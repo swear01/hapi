@@ -166,22 +166,18 @@ export class SharedCodexRoot {
                 });
                 const input = buildUserInputFromMessage(resolved);
                 const expectedTurnId = message.meta?.expectedFollowUpTurnId;
-                if (expectedTurnId && localId && !this.queue.owns(id)) {
-                    const messageId = message.hubMessageId;
+                const messageId = message.hubMessageId;
+                const queueBatchKey = text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey;
+                if (expectedTurnId && localId && messageId && !this.queue.owns(id)) {
                     const result = await this.queue.steer(id, expectedTurnId, input, () => this.followUpRefusal(expectedTurnId), messageId);
                     if (result.steered || result.indeterminate || result.notSent === 'claim-denied') return;
                     if (this.queue.state(id) === 'rejected') {
-                        const restored = await this.session.restoreUnsentSteer(id, messageId, this.followUpRestoreAbort.signal);
-                        if (restored !== true) {
-                            if (restored === null) this.session.emitSteerIndeterminate([id], messageId);
-                            return;
-                        }
+                        await this.recoverUnsentFollowUps({ localId: id, batchKey: queueBatchKey });
+                        return;
                     }
                     if (this.closed || this.stopping) return;
                 }
-                // A definite refusal falls back here before later HAPI submissions.
-                await this.queue.enqueue(id, input, this.interrupted,
-                    text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey, message.hubMessageId);
+                await this.queue.enqueue(id, input, this.interrupted, queueBatchKey, messageId);
             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
         });
         this.session.onCancelQueuedMessage(async (id, intent) => {
@@ -340,18 +336,21 @@ export class SharedCodexRoot {
     async activate(options: SharedLaunchOptions = {}): Promise<void> {
         // Restored input cannot run before the cold-resume settings are applied.
         if (!this.host.attached) await this.initialSettings(options);
-        const signal = this.followUpRestoreAbort.signal;
-        await this.queue.recoverUnsentFollowUps(async (id, messageId) => {
-            const restored = await this.session.restoreUnsentSteer(id, messageId, signal);
-            // The Hub may have replayed this row before its cancellation or replacement.
-            if (restored === false && !signal.aborted) this.deniedRecoveredRows.add(messageId);
-            return restored;
-        }, this.interrupted, signal).catch(error => {
+        await this.recoverUnsentFollowUps().catch(error => {
             this.notice(`Message recovery failed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`);
         });
         if (this.stopping) throw new Error('Codex execution is stopping');
         this.registerControls(); this.ready();
         this.heartbeat = setInterval(() => this.alive(), SESSION_KEEP_ALIVE_INTERVAL_MS); this.alive(); this.session.emitSessionReady();
+    }
+    private recoverUnsentFollowUps(followUp?: { localId: string; batchKey?: string }): Promise<void> {
+        const signal = this.followUpRestoreAbort.signal;
+        return this.queue.recoverUnsentFollowUps(async (id, messageId) => {
+            const restored = await this.session.restoreUnsentSteer(id, messageId, signal);
+            // The Hub may have replayed this row before its cancellation or replacement.
+            if (restored === false && !signal.aborted) this.deniedRecoveredRows.add(messageId);
+            return restored;
+        }, () => this.interrupted, signal, followUp);
     }
     private steerableTurnId(): string | null {
         if (this.stopping || this.closed || this.reconnecting || !this.client.isInitialized()) return null;

@@ -535,15 +535,17 @@ export class SharedCodexQueue {
         }
     }
 
-    /** A crash before a fresh claim ended cannot have written to the native turn. */
+    /** Restore a proven unsent row before admitting it through the ordinary native queue. */
     recoverUnsentFollowUps(
         restore: (localId: string, messageId: string) => Promise<boolean | null>,
-        resumeInterrupted: boolean,
-        signal: AbortSignal
+        resumeInterrupted: () => boolean,
+        signal: AbortSignal,
+        followUp?: { localId: string; batchKey?: string }
     ): Promise<void> {
         return this.serial(async () => {
             let hubUnconfirmed = false;
             for (const [id, entry] of Object.entries(this.entries)) {
+                if (followUp && id !== followUp.localId) continue;
                 const messageId = entry.hubMessageId;
                 if (!messageId || (entry.state !== 'awaitingClaim' && entry.state !== 'rejected')) continue;
                 if (signal.aborted) return;
@@ -564,8 +566,11 @@ export class SharedCodexQueue {
                     this.uncertain([id], messageId);
                     continue;
                 }
-                delete entry.hubMessageId;
-                await this.enqueueLegacy(id, entry.input, resumeInterrupted);
+                if (followUp?.batchKey) {
+                    await this.enqueueBatched(id, entry.input, resumeInterrupted(), followUp.batchKey, messageId);
+                } else {
+                    await this.enqueueLegacy(id, entry.input, resumeInterrupted());
+                }
             }
         });
     }
@@ -608,7 +613,9 @@ export class SharedCodexQueue {
             throw error;
         }
     }
-    private async enqueueBatched(id: string, input: QueueInput, resumeInterrupted: boolean, batchKey: string): Promise<void> {
+    private async enqueueBatched(
+        id: string, input: QueueInput, resumeInterrupted: boolean, batchKey: string, restoredFollowUpMessageId?: string
+    ): Promise<void> {
         const existing = this.entries[id];
         if (existing && !['rejected', 'canceled', 'released'].includes(existing.state)) {
             if (existing.state === 'consumed') this.acknowledgeEntry(id, existing);
@@ -617,10 +624,16 @@ export class SharedCodexQueue {
         }
         if (existing?.state === 'released') input = existing.input;
         // Read-only preflight cannot deliver input; keep it retryable until a mutation is journaled.
-        const entry: Entry = { state: existing?.state === 'released' ? 'released' : 'rejected', input };
+        const entry: Entry = {
+            state: existing?.state === 'released' ? 'released' : 'rejected', input,
+            ...(restoredFollowUpMessageId ? { hubMessageId: restoredFollowUpMessageId } : {})
+        };
         this.entries[id] = entry; await this.save();
         const tail = (await this.list()).at(-1);
         if (entry.state === 'consumed') return;
+        // Keep the original row recoverable through preflight. The next ledger write
+        // prepares a native mutation whose outcome must be reconciled after a crash.
+        delete entry.hubMessageId;
         entry.state = 'unknown';
         const batch = tail ? this.batches[tail.clientUserMessageId] : undefined;
         // Never cross a mode boundary, and never extend a tail whose own append/update outcome is still unknown.
@@ -822,12 +835,13 @@ export class SharedCodexQueue {
                 return { steered: true };
             } catch (error) {
                 if (this.state(id) === 'consumed') return { steered: true };
-                delete entry.hubMessageId;
                 if (isIndeterminateError(error)) {
+                    delete entry.hubMessageId;
                     entry.state = 'unknown'; await this.save();
                     this.uncertain([id]); return { steered: false, indeterminate: true };
                 }
                 delete entry.followUpTurnId;
+                const notSent = error instanceof FollowUpNotSentError ? error.recovery : undefined;
                 // Definitely rejected; restoring a removed queued item is safe. Never restore an unknown dispatch.
                 if (!freshInput) {
                     try {
@@ -836,12 +850,16 @@ export class SharedCodexQueue {
                         }));
                         if (entry.state !== 'consumed') { entry.state = 'queued'; entry.nativeId = response.queuedSubmission.id; }
                     } catch { if (this.state(id) !== 'consumed') { entry.state = 'unknown'; this.uncertain([id]); } }
-                } else entry.state = 'rejected';
+                } else {
+                    entry.state = 'rejected';
+                    if (guard && messageId && notSent !== 'claim-denied') entry.hubMessageId = messageId;
+                    else delete entry.hubMessageId;
+                }
                 await this.save();
                 return {
                     steered: false,
                     error: error instanceof Error ? error.message : String(error),
-                    ...(error instanceof FollowUpNotSentError ? { notSent: error.recovery } : {})
+                    ...(notSent ? { notSent } : {})
                 };
             }
         });

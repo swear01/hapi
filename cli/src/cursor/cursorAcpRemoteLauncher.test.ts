@@ -721,6 +721,58 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('keeps later Cursor input behind a follow-up restored after the turn ends during its Hub claim', async () => {
+        const firstPrompt = Promise.withResolvers<void>();
+        const claim = Promise.withResolvers<boolean>();
+        const restore = Promise.withResolvers<boolean>();
+        harness.deferPrompt = firstPrompt.promise;
+        const session = makeSession(null, { keepQueueOpen: true });
+        const mode = { permissionMode: 'default' } as EnhancedMode;
+        const readQueue = vi.spyOn(session.queue, 'waitForMessagesAndGetAsString');
+        const requestClaim = vi.mocked(session.client.requestSteerDeliveryState).mockReturnValueOnce(claim.promise);
+        const requestRestore = vi.mocked(session.client.restoreUnsentSteer).mockReturnValueOnce(restore.promise);
+        session.queue.push('first prompt', mode, 'first');
+        const run = cursorAcpRemoteLauncher(session);
+        let steer: Promise<unknown> | undefined;
+        try {
+            await vi.waitFor(() => expect(harness.promptSends).toBe(1));
+            const expectedFollowUpTurnId = vi.mocked(session.client.updateAgentState).mock.calls
+                .map(([update]) => update({}).followUpSteerTurnId).find(id => typeof id === 'string');
+            expect(expectedFollowUpTurnId).toEqual(expect.any(String));
+            const handlers = (session.client.rpcHandlerManager as unknown as {
+                handlers: Map<string, (payload: unknown) => Promise<unknown>>
+            }).handlers;
+            session.queue.push('earlier follow-up', mode, 'earlier', 'hub-earlier');
+            steer = handlers.get(RPC_METHODS.SteerFollowUpMessage)!({
+                localId: 'earlier', messageId: 'hub-earlier', expectedFollowUpTurnId
+            });
+            await vi.waitFor(() => expect(requestClaim).toHaveBeenCalledWith(['earlier'], 'dispatching', 'hub-earlier'));
+            session.queue.push('later queued input', mode, 'later', 'hub-later');
+
+            harness.deferPrompt = null;
+            firstPrompt.resolve();
+            await vi.waitFor(() => expect(readQueue).toHaveBeenCalledTimes(2));
+            claim.resolve(true);
+            await vi.waitFor(() => expect(requestRestore).toHaveBeenCalledWith('earlier', 'hub-earlier'));
+            expect(harness.promptSends).toBe(1);
+            expect(session.queue.peekByLocalId('later')).not.toBeNull();
+
+            restore.resolve(true);
+            await expect(steer).resolves.toEqual({ steered: false, error: 'Active turn changed' });
+            await vi.waitFor(() => expect(harness.prompts[1]).toEqual([
+                { type: 'text', text: 'earlier follow-up\nlater queued input' },
+            ]));
+        } finally {
+            session.queue.close();
+            harness.deferPrompt = null;
+            firstPrompt.resolve();
+            claim.resolve(true);
+            restore.resolve(true);
+            await run;
+            await steer;
+        }
+    });
+
     it('does not auto-bridge after a soft-steer accepted newer input', async () => {
         // Cold-review Major 2026-09-12: steer B into prompt A, then A hits 429.
         // Bridge must not replay A (would override the accepted correction).

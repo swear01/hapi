@@ -185,8 +185,10 @@ describe('shared root recovery before native follow-up dispatch', () => {
         }
     });
 
-    it('restores the journaled row once before admitting later buffered input after restart', async () => {
-        const f = await fixture({ initialLedger });
+    it.each(['awaitingClaim', 'rejected'])('restores an unsent journal once before later buffered input (%s)', async state => {
+        const f = await fixture({ initialLedger: {
+            ...initialLedger, entries: { first: { ...initialLedger.entries.first, state } }
+        } });
         const restore = Promise.withResolvers<boolean | null>();
         vi.mocked(f.session.restoreUnsentSteer).mockReturnValueOnce(restore.promise);
         f.submit('Later', 'later', undefined, 'hub-later');
@@ -998,10 +1000,10 @@ describe('shared steering availability', () => {
         const request = vi.spyOn(f.root.client, 'request');
         f.native.thread.turns = [{ id: 'turn', status: 'inProgress', items: [] }];
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
-        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' });
+        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' }, 'hub-follow-up');
         await f.drainWork();
 
-        expect(f.session.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'dispatching', undefined);
+        expect(f.session.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'dispatching', 'hub-follow-up');
         expect(request).toHaveBeenCalledWith('turn/steer', expect.objectContaining({ expectedTurnId: 'turn' }));
         expect(request).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
         expect(f.consumed).not.toHaveBeenCalled();
@@ -1016,7 +1018,7 @@ describe('shared steering availability', () => {
         await f.root.activate();
         const request = vi.spyOn(f.root.client, 'request');
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
-        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' });
+        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' }, 'hub-follow-up');
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'next' } });
         await f.drainWork();
 
@@ -1049,9 +1051,14 @@ describe('shared steering availability', () => {
         await vi.waitFor(() => expect(f.session.restoreUnsentSteer)
             .toHaveBeenCalledExactlyOnceWith('follow-up', 'hub-follow-up', expect.any(AbortSignal)));
         expect(f.session.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'dispatching', 'hub-follow-up');
+        expect((await f.ledger()).entries['follow-up']).toMatchObject({
+            state: 'rejected', hubMessageId: 'hub-follow-up'
+        });
         expect(spy).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
+        if (restored) f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'turn', status: 'interrupted' } });
         restoreQueue.resolve(restored);
         await f.drainWork();
+        if (restored) expect(spy).toHaveBeenCalledWith('thread/queue/start', { threadId: 'thread' });
 
         expect(f.native.queue.map(item => item.input)).toEqual([
             ...(restored ? [[expect.objectContaining({ text: 'Also lint' })]] : []),
@@ -1076,6 +1083,7 @@ describe('shared steering availability', () => {
         await vi.waitFor(() => expect(f.session.restoreUnsentSteer)
             .toHaveBeenCalledExactlyOnceWith('first', 'hub-first', expect.any(AbortSignal)));
         expect(f.session.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['first'], 'dispatching', 'hub-first');
+        expect((await f.ledger()).entries.first).toMatchObject({ state: 'rejected', hubMessageId: 'hub-first' });
         expect(request).not.toHaveBeenCalledWith('turn/steer', expect.anything());
         expect(request).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
 
@@ -1090,6 +1098,46 @@ describe('shared steering availability', () => {
         else expect(f.uncertain).not.toHaveBeenCalled();
     });
 
+    it('keeps a restored row restartable through read-only native queue preflight', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+        vi.mocked(f.session.requestSteerDeliveryState).mockResolvedValueOnce(null);
+        const preflight = Promise.withResolvers<void>();
+        const request = f.root.client.request.bind(f.root.client);
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/queue/list') await preflight.promise;
+            return request(method, params);
+        });
+        f.submit('First', 'first', { expectedFollowUpTurnId: 'turn' }, 'hub-first');
+        try {
+            await vi.waitFor(() => expect(spy).toHaveBeenCalledWith('thread/queue/list', expect.anything()));
+            expect(f.session.restoreUnsentSteer).toHaveBeenCalledExactlyOnceWith('first', 'hub-first', expect.any(AbortSignal));
+            expect((await f.ledger()).entries.first).toMatchObject({ state: 'rejected', hubMessageId: 'hub-first' });
+            expect(spy).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
+        } finally {
+            preflight.resolve();
+            await f.drainWork();
+        }
+        const admitted = (await f.ledger()).entries.first;
+        expect(admitted.state).toBe('queued');
+        expect(admitted.hubMessageId).toBeUndefined();
+        expect(f.native.queue).toHaveLength(1);
+    });
+
+    it('queues a hint that lacks the immutable Hub row identity', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+        const request = vi.spyOn(f.root.client, 'request');
+        f.submit('First', 'first', { expectedFollowUpTurnId: 'turn' });
+        await f.drainWork();
+
+        expect(f.session.requestSteerDeliveryState).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalledWith('turn/steer', expect.anything());
+        expect(f.native.queue).toHaveLength(1);
+    });
+
     it('leaves a denied claim with its current Hub owner', async () => {
         const f = await fixture();
         await f.root.activate();
@@ -1102,6 +1150,7 @@ describe('shared steering availability', () => {
 
         expect(f.session.restoreUnsentSteer).not.toHaveBeenCalled();
         expect(f.uncertain).not.toHaveBeenCalled();
+        expect((await f.ledger()).entries.first.hubMessageId).toBeUndefined();
         expect(request).not.toHaveBeenCalledWith('turn/steer', expect.anything());
         expect(request).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
     });
