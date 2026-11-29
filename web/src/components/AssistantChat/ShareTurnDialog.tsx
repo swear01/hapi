@@ -713,7 +713,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
     const [error, setError] = useState<string | null>(null)
     const [copied, setCopied] = useState(false)
     const [ready, setReady] = useState(false)
-    const [diagramsReady, setDiagramsReady] = useState(false)
+    const [promptContentReady, setPromptContentReady] = useState(false)
     const [userPrompts, setUserPrompts] = useState<Array<{ text: string; target: HTMLElement }>>([])
     const [preparedBlob, setPreparedBlob] = useState<Blob | null>(null)
     const [previewRevision, setPreviewRevision] = useState(0)
@@ -724,7 +724,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
         naturalHeight: number
     } | null>(null)
     const showNativeShareButton = true
-    const canCapture = ready && diagramsReady
+    const canCapture = ready && promptContentReady
     const usesCoarsePrimaryPointer = window.matchMedia('(pointer: coarse)').matches
     const preserveSourceLayout = Boolean(
         props.sourceContentWidth
@@ -779,7 +779,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                 if (snapshot.html.trim().length === 0) appendTextFallback(body, snapshot)
             }
         }
-        setDiagramsReady(false)
+        setPromptContentReady(false)
         setUserPrompts(prompts)
         setReady(true)
 
@@ -794,21 +794,23 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
     }, [])
 
     useLayoutEffect(() => {
-        // Cloned snapshots cannot change. Wait only for Mermaid output from the
-        // live prompts rendered when the share dialog opens.
-        const syncPendingDiagrams = () => {
-            setDiagramsReady(!userPrompts.some(({ target }) => target.querySelector('[data-mermaid-pending]')))
+        // Cloned snapshots cannot change. Wait only for content still loading
+        // in live prompts rendered when the share dialog opens.
+        const loadingAttributes = ['data-mermaid-pending', 'data-hapi-markdown-image-loading']
+        const loadingSelector = loadingAttributes.map((attribute) => `[${attribute}]`).join(', ')
+        const syncPromptReadiness = () => {
+            setPromptContentReady(!userPrompts.some(({ target }) => target.querySelector(loadingSelector)))
         }
-        syncPendingDiagrams()
+        syncPromptReadiness()
         if (userPrompts.length === 0) return
 
-        const observer = new MutationObserver(syncPendingDiagrams)
+        const observer = new MutationObserver(syncPromptReadiness)
         for (const { target } of userPrompts) {
             observer.observe(target, {
                 subtree: true,
                 childList: true,
                 attributes: true,
-                attributeFilter: ['data-mermaid-pending'],
+                attributeFilter: loadingAttributes,
             })
         }
         return () => observer.disconnect()

@@ -1,6 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import html2canvas from 'html2canvas-pro'
+import type { ApiClient } from '@/api/client'
+import { HappyChatProvider } from '@/components/AssistantChat/context'
+import { MAX_MARKDOWN_IMAGE_BYTES } from '@/lib/markdown-file-assets'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ShareTurnDialog, inlineBlobImageSources } from './ShareTurnDialog'
 
@@ -86,6 +89,59 @@ it('waits for the live Mermaid diagram before preparing the shared PNG', async (
     await waitFor(() => {
         expect(vi.mocked(html2canvas).mock.calls[0]?.[0].querySelector('[data-test-diagram]')).toBeTruthy()
         expect(screen.getByRole('button', { name: 'Download' })).toBeEnabled()
+    }, { timeout: 8000 })
+}, 20_000)
+
+it('includes workspace images read asynchronously in the shared PNG', async () => {
+    vi.mocked(html2canvas).mockClear()
+    let resolveImage!: (result: { success: true; content: string }) => void
+    const readSessionFile = vi.fn(() => new Promise((resolve) => { resolveImage = resolve }))
+    const text = '![Workspace chart](images/chart.png)\n\n' + 'long prompt '.repeat(500)
+    render(
+        <I18nProvider>
+            <HappyChatProvider value={{
+                api: { readSessionFile } as unknown as ApiClient,
+                sessionId: 'session-1',
+                metadata: { path: '/workspace', host: 'local' },
+                terminalToolDisplayMode: 'compact',
+                showSessionSummaryInChat: false,
+                disabled: false,
+                onRefresh: () => {},
+                isSyncingTail: false,
+                hasMoreMessages: false,
+                isLoadingMoreMessages: false,
+                loadOlderMessagesPreservingScroll: async () => 'loaded',
+            }}>
+                <ShareTurnDialog
+                    isOpen
+                    title="Delayed workspace image"
+                    metadataItems={[]}
+                    sourceSnapshots={[{
+                        html: '<div data-hapi-message-role="user"><div data-hapi-user-prompt-preview="true">Prompt preview</div></div>',
+                        text,
+                    }]}
+                    onClose={vi.fn()}
+                />
+            </HappyChatProvider>
+        </I18nProvider>
+    )
+
+    await waitFor(() => {
+        expect(readSessionFile).toHaveBeenCalledWith('session-1', 'images/chart.png', MAX_MARKDOWN_IMAGE_BYTES)
+    }, { timeout: 5000 })
+    expect(document.querySelector('[data-hapi-markdown-image-loading]')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Download' })).toBeDisabled()
+    expect(document.querySelector('iframe')).toBeNull()
+
+    await act(async () => {
+        resolveImage({ success: true, content: 'iVBORw0KGgo=' })
+    })
+    await waitFor(() => {
+        const exportImage = document.querySelector('iframe')?.contentDocument?.querySelector('img')
+        if (exportImage) fireEvent.load(exportImage)
+
+        const capture = vi.mocked(html2canvas).mock.calls[0]?.[0]
+        expect(capture?.querySelector('img[alt="Workspace chart"]')?.getAttribute('src')).toBe('data:image/png;base64,iVBORw0KGgo=')
     }, { timeout: 8000 })
 }, 20_000)
 
