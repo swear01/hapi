@@ -191,6 +191,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private lastUserMessage: string | null = null;
     private lastUserMessageItems: readonly CollectedQueueItem[] = [];
     private lastUserMessageWasSlashCommand = false;
+    private activePromptAcceptsSteer = false;
+    private slashCommandBridgeEventId: string | null = null;
     /** Set only while the bridge prompt itself is the active turn. */
     private bridgingForEventId: string | null = null;
     private bridgingSource: 'auto' | 'manual' | null = null;
@@ -611,7 +613,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // remains the hard stop path (GUI "Stop & send").
         session.client.rpcHandlerManager.registerHandler(
             RPC_METHODS.SteerQueuedMessage,
-            async (payload: unknown) => {
+            this.trackSteerReservation(async (payload, reservationSignal) => {
                 const localId = typeof (payload as { localId?: unknown } | null)?.localId === 'string'
                     ? (payload as { localId: string }).localId
                     : '';
@@ -620,7 +622,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 }
                 const backend = this.backend;
                 const acpSessionId = this.acpSessionId;
-                if (!this.promptInFlight || !acpSessionId || !backend) {
+                if (!this.promptInFlight || !this.activePromptAcceptsSteer || !acpSessionId || !backend) {
                     return { steered: false, error: 'No active steerable turn' };
                 }
                 const targetPromptGeneration = backend.getPromptGeneration();
@@ -715,16 +717,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 }
                 if (!this.promptInFlight
                     || this.shouldExit
+                    || reservationSignal.aborted
                     || this.backend !== backend
                     || this.acpSessionId !== acpSessionId
                     || backend.getPromptGeneration() !== targetPromptGeneration) {
                     await restoreQueuedReservation();
                     return { steered: false, error: 'Active turn changed' };
                 }
-                if (isCursorSlashCommand(taken.item.message, session.availableSlashCommands)) {
-                    const restore = restoreQueuedReservation();
-                    this.trackSoftSteerWaiter(restore.then(() => {}, () => {}));
-                    await restore;
+                if (!this.activePromptAcceptsSteer || isCursorSlashCommand(taken.item.message, session.availableSlashCommands)) {
+                    await restoreQueuedReservation();
                     return { steered: false, error: 'Control commands cannot be steered' };
                 }
                 let steer: { dispatched: Promise<void>; completed: Promise<string | null> };
@@ -810,13 +811,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     });
                 });
                 return { steered: true };
-            }
+            })
         );
 
         // Restart / resume: hub metadata may still hold an unresolved error from
         // the previous process. Hydrate before the queue loop so the first newer
         // normal turn can durably set supersededByUserTurn.
         this.hydrateLastRecordedModelErrorFromMetadata();
+        this.revokeBridgeForSlashCommand();
 
         const sendReady = () => {
             if (this.turnHasModelError) {
@@ -1039,7 +1041,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.pendingTextFailure = null;
             this.pendingStderrFailure = null;
             this.promptInFlight = true;
-            session.client.updateAgentState?.((state) => ({ ...state, steeringActive: true }));
             this.activePromptModeHash = batch.hash;
 
             let requeueBatch = false;
@@ -1130,6 +1131,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         this.lastUserMessageWasSlashCommand = isCursorSlashCommand(
                             batch.message, session.availableSlashCommands, batch.isolate
                         );
+                        this.activePromptAcceptsSteer = !this.lastUserMessageWasSlashCommand;
+                        session.client.updateAgentState?.((state) => ({ ...state, steeringActive: this.activePromptAcceptsSteer }));
                         const specialCommand = parseCursorSpecialCommand(batch.message);
                         if (specialCommand.type === 'pass-through') {
                             messageBuffer.addMessage(cursorPassThroughStatusMessage(specialCommand.command), 'status');
@@ -1194,6 +1197,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                 shouldSend: () => {
                                     if (waitSignal.aborted || this.userAbortRequested || this.shouldExit) {
                                         requeueBatch = !batchSettled && !this.shouldExit;
+                                        return false;
+                                    }
+                                    if (this.bridgingForEventId !== null && this.bridgingForEventId === this.slashCommandBridgeEventId) {
+                                        this.bridgingForEventId = null;
+                                        this.bridgingSource = null;
                                         return false;
                                     }
                                     if (this.bridgingForEventId !== null && session.queue.hasPendingNonBridgeTurn()) {
@@ -1409,6 +1417,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             } finally {
                 this.activePromptGenerationAtStart = null;
                 this.promptInFlight = false;
+                this.activePromptAcceptsSteer = false;
                 session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
                 // Soft-steers share the ACP session; wait for them before ready /
                 // the next prompt so message handlers are not swapped mid-inject.
@@ -1586,6 +1595,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.lastUserMessageWasSlashCommand ||= this.lastUserMessageItems.some(item =>
                 isCursorSlashCommand(item.message, commands)
             );
+            if (this.lastUserMessageWasSlashCommand && this.activePromptAcceptsSteer) {
+                this.activePromptAcceptsSteer = false;
+                session.client.updateAgentState?.(state => ({ ...state, steeringActive: false }));
+            }
+            this.revokeBridgeForSlashCommand();
             if (previous?.size === commands.size && [...commands].every((name) => previous.has(name))) return;
             session.client.updateMetadata((metadata) => ({ ...metadata, slashCommands: [...commands] }));
         };
@@ -2069,6 +2083,24 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         return this.tryEnqueueModelErrorBridge('manual');
     }
 
+    private revokeBridgeForSlashCommand(): void {
+        const error = this.lastRecordedModelError;
+        if (!error?.lastUserMessage || error.supersededByUserTurn || error.eventId === this.slashCommandBridgeEventId) return;
+        const isCommand = error.lastUserMessage === this.lastUserMessage
+            ? this.lastUserMessageWasSlashCommand
+            // After restart only the joined text survives, so treat a known
+            // command at a possible batch boundary as unsafe to replay.
+            : error.lastUserMessage.split('\n').some(message => isCursorSlashCommand(message, this.session.availableSlashCommands));
+        if (!isCommand) return;
+
+        this.slashCommandBridgeEventId = error.eventId;
+        this.cancelPendingBridge();
+        this.lastRecordedModelError = { ...error, bridgeable: false };
+        this.session.client.updateMetadata(metadata => metadata.lastModelError?.eventId === error.eventId
+            ? { ...metadata, lastModelError: { ...metadata.lastModelError, bridgeable: false } }
+            : metadata);
+    }
+
     private tryEnqueueModelErrorBridge(source: 'auto' | 'manual'): { ok: boolean; reason?: string } {
         const metadataError = this.lastRecordedModelError;
 
@@ -2081,6 +2113,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Auto-bridge may still fire while settling the failed turn itself.
         if (source === 'manual' && this.promptInFlight) {
             return { ok: false, reason: 'prompt_in_flight' };
+        }
+
+        this.revokeBridgeForSlashCommand();
+        if (metadataError.eventId === this.slashCommandBridgeEventId) {
+            return { ok: false, reason: 'not_bridgeable' };
         }
 
         if (metadataError.supersededByUserTurn) {
@@ -2889,6 +2926,27 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // un-aborted signal and start() never reaches cleanup().
         this.session.queue.reset({ preserveDispatchingReservations: true });
         this.abortController.abort();
+    }
+
+    private trackSteerReservation(
+        handle: (payload: unknown, signal: AbortSignal) => Promise<{ steered: boolean; error?: string }>
+    ): (payload: unknown) => Promise<{ steered: boolean; error?: string }> {
+        return (payload) => {
+            const signal = this.abortController.signal;
+            const result = handle(payload, signal);
+            const reservation = new Promise<void>((resolve) => {
+                const release = () => {
+                    signal.removeEventListener('abort', release);
+                    resolve();
+                };
+                // Stop drains real ACP requests without waiting for a hub ACK.
+                if (signal.aborted) release();
+                else signal.addEventListener('abort', release, { once: true });
+                void result.then(release, release);
+            });
+            this.trackSoftSteerWaiter(reservation);
+            return result;
+        };
     }
 
     private trackSoftSteerWaiter(waiter: Promise<void>): void {

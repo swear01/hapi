@@ -6458,7 +6458,7 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('preserves queue order while restoring a newly advertised command from soft steer', async () => {
+    it.each(['dispatching', 'queued'])('preserves queue order when a steer is awaiting %s acknowledgement', async (parkedState) => {
         const session = makeSession(null, { keepQueueOpen: true });
         const updateAgentState = vi.fn<typeof session.client.updateAgentState>();
         session.client.updateAgentState = updateAgentState;
@@ -6484,16 +6484,22 @@ describe('cursorAcpRemoteLauncher', () => {
             await vi.waitFor(() => expect(session.client.setSteerDeliveryState).toHaveBeenCalledWith(['command'], 'dispatching'));
             harness.availableCommands = [{ name: 'rename-chat' }];
             harness.availableCommandsListener?.('new-acp-session');
-            dispatch.resolve(true);
-            await vi.waitFor(() => expect(session.client.setSteerDeliveryState).toHaveBeenCalledWith(['command'], 'queued'));
+            if (parkedState === 'queued') {
+                dispatch.resolve(true);
+                await vi.waitFor(() => expect(session.client.setSteerDeliveryState).toHaveBeenCalledWith(['command'], 'queued'));
+            }
             updateAgentState.mockClear();
             active.resolve();
             await vi.waitFor(() => expect(updateAgentState.mock.calls.some(([update]) =>
                 update({} as never).steeringActive === false
             )).toBe(true));
             expect(vi.mocked(session.client.emitMessagesConsumed).mock.calls).toEqual([[['first']]]);
+            dispatch.resolve(true);
             restore.resolve(true);
-            await expect(steering).resolves.toEqual({ steered: false, error: 'Control commands cannot be steered' });
+            await expect(steering).resolves.toEqual({
+                steered: false,
+                error: parkedState === 'queued' ? 'Control commands cannot be steered' : 'Active turn changed'
+            });
             await vi.waitFor(() => expect(harness.prompts).toEqual(['first turn', command, 'next task']
                 .map(text => [{ type: 'text', text }])));
         } finally {
@@ -6539,6 +6545,94 @@ describe('cursorAcpRemoteLauncher', () => {
         } finally {
             attempt.resolve();
             retryDrain.resolve();
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it.each([false, true])('disables steer into a slash command (late advertisement: %s)', async (late) => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const state = vi.fn<typeof session.client.updateAgentState>();
+        session.client.updateAgentState = state;
+        const active = Promise.withResolvers<void>();
+        harness.deferPrompt = active.promise;
+        if (!late) harness.availableCommands = [{ name: 'rename-chat' }];
+        const mode: EnhancedMode = { permissionMode: 'default' };
+        const command = '/rename-chat New title';
+        enqueueCursorUserMessage(session.queue, command, mode, 'command');
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.promptSends).toBe(1));
+            if (late) {
+                expect(state.mock.calls.at(-1)?.[0]({} as never).steeringActive).toBe(true);
+                harness.availableCommands = [{ name: 'rename-chat' }];
+                harness.availableCommandsListener?.('new-acp-session');
+            }
+            expect(state.mock.calls.at(-1)?.[0]({} as never).steeringActive).toBe(false);
+
+            enqueueCursorUserMessage(session.queue, 'next task', mode, 'next');
+            const handlers = (session.client as unknown as {
+                rpcHandlerManager: { handlers: Map<string, (payload: unknown) => Promise<unknown>> };
+            }).rpcHandlerManager.handlers;
+            await expect(handlers.get(RPC_METHODS.SteerQueuedMessage)!({ localId: 'next' }))
+                .resolves.toEqual({ steered: false, error: 'No active steerable turn' });
+            expect(session.client.setSteerDeliveryState).not.toHaveBeenCalled();
+            active.resolve();
+            await vi.waitFor(() => expect(harness.prompts).toEqual([command, 'next task']
+                .map(text => [{ type: 'text', text }])));
+        } finally {
+            active.resolve();
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it.each([false, true])('revokes Bridge after a command is advertised following failure (Bridge dequeued: %s)', async (dequeued) => {
+        setAutoBridgeTransientModelErrors(true);
+        const session = makeSession(null, { keepQueueOpen: true });
+        const command = '/rename-chat New title';
+        const mode: EnhancedMode = { permissionMode: 'default' };
+        const attempt = Promise.withResolvers<void>();
+        const bridgeGate = Promise.withResolvers<void>();
+        harness.deferPrompt = attempt.promise;
+        harness.promptErrors = [new Error('status 429 ratelimitexceeded')];
+        const nextBatch = session.queue.waitForDeferredBatch.bind(session.queue);
+        const batches = vi.spyOn(session.queue, 'waitForDeferredBatch');
+        batches.mockImplementationOnce(nextBatch);
+        if (!dequeued) {
+            batches.mockImplementationOnce(async (...args) => {
+                await bridgeGate.promise;
+                return nextBatch(...args);
+            });
+        }
+        const getMetadata = vi.mocked(session.client.getMetadata);
+        let metadata = {} as NonNullable<ReturnType<typeof session.client.getMetadata>>;
+        getMetadata.mockImplementation(() => metadata);
+        vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata); });
+        enqueueCursorUserMessage(session.queue, command, mode, 'command');
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.promptSends).toBe(1));
+            if (dequeued) harness.deferBeforeSend = bridgeGate.promise;
+            attempt.resolve();
+            await vi.waitFor(() => expect(batches).toHaveBeenCalledTimes(2));
+            if (dequeued) {
+                await vi.waitFor(() => expect(harness.promptCalls).toBe(2));
+            } else {
+                expect(metadata.lastModelError?.bridgeable).not.toBe(false);
+                expect(session.queue.size()).toBe(1);
+            }
+            harness.availableCommands = [{ name: 'rename-chat' }];
+            harness.availableCommandsListener?.('new-acp-session');
+            expect(metadata.lastModelError?.bridgeable).toBe(false);
+            bridgeGate.resolve();
+            enqueueCursorUserMessage(session.queue, 'next task', mode, 'next');
+            await vi.waitFor(() => expect(harness.prompts).toEqual([command, 'next task']
+                .map(text => [{ type: 'text', text }])));
+            expect(harness.promptCalls).toBe(dequeued ? 3 : 2);
+        } finally {
+            attempt.resolve();
+            bridgeGate.resolve();
             session.queue.close();
             await running;
         }
