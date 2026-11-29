@@ -425,9 +425,12 @@ describe('applyCursorAcpModel', () => {
         ]);
     });
 
-    it.each([false, true])('uses an empty strict restore ACK only for an exact advertised wire (%s)', async (exact) => {
+    it.each([
+        ['agent-model[fast=false,quota=standard]', true],
+        ['agent-model[quota=standard,fast=false]', true],
+        ['agent-model[thinking=true,quota=standard,fast=false]', false]
+    ] as const)('uses an empty strict restore ACK only for an equivalent advertised wire (%s)', async (target, equivalent) => {
         const requested = 'agent-model[fast=false,quota=standard]';
-        const target = exact ? requested : 'agent-model[quota=standard,fast=false]';
         const model = { id: 'model', options: [{ value: target }] };
         const setConfigOption = vi.fn(async () => undefined);
         const backend = mockModelBackend({
@@ -439,10 +442,10 @@ describe('applyCursorAcpModel', () => {
         await expect(applyCursorAcpModel(backend, 's', requested, {
             restoreStoredModel: true,
             requireStoredParameters: true
-        })).resolves.toEqual(exact
-            ? { applied: true, resolvedWireId: requested, requestedWireId: requested }
+        })).resolves.toEqual(equivalent
+            ? { applied: true, resolvedWireId: target, requestedWireId: requested }
             : { applied: false });
-        if (exact) expect(backend.pinSessionModelWireId).toHaveBeenCalledExactlyOnceWith('s', requested);
+        if (equivalent) expect(backend.pinSessionModelWireId).toHaveBeenCalledExactlyOnceWith('s', target);
         else expect(backend.pinSessionModelWireId).not.toHaveBeenCalled();
         expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', target);
     });
@@ -468,6 +471,29 @@ describe('applyCursorAcpModel', () => {
         })).resolves.toEqual({
             applied: false, partiallyAppliedWireId: `${base}[fast=false]`, incompleteReadback: true
         });
+        expect(setConfigOption.mock.calls).toEqual([['s', 'model', base], ['s', 'fast', 'false']]);
+    });
+
+    it('preserves opaque settings freshly reported during replay across a later empty ACK', async () => {
+        const base = 'agent-model';
+        const requested = `${base}[fast=false,quota=standard]`;
+        const options = separateOptions();
+        const setConfigOption = vi.fn()
+            .mockResolvedValueOnce({ currentModelId: `${base}[fast=true,quota=standard]` })
+            .mockResolvedValueOnce(undefined);
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => ({
+                availableModels: [{ modelId: base }], currentModelId: `${base}[fast=true,quota=restricted]`
+            }),
+            getSessionConfigOptions: () => options,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+
+        await expect(applyCursorAcpModel(backend, 's', requested, {
+            restoreStoredModel: true,
+            requireStoredParameters: true
+        })).resolves.toEqual({ applied: true, resolvedWireId: requested, requestedWireId: requested });
         expect(setConfigOption.mock.calls).toEqual([['s', 'model', base], ['s', 'fast', 'false']]);
     });
 

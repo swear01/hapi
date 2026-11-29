@@ -118,8 +118,7 @@ export function wireIdForCursorSessionState(requested: string, resolved: string)
         }
         // Preserve the user's spelling only if it describes the same variant.
         // A confirmed superset contains settings needed to reopen in the CLI.
-        return confirmsCursorWire(trimmedResolved, trimmedRequested)
-            && confirmsCursorWire(trimmedRequested, trimmedResolved)
+        return equivalentCursorWires(trimmedRequested, trimmedResolved)
             ? trimmedRequested : trimmedResolved || trimmedRequested;
     }
 
@@ -218,6 +217,10 @@ export function confirmsCursorWire(actual: string, expected: string): boolean {
     return actual === expected || (actual.includes('[') && expected.includes('[')
         && cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))
         && includesWireParameters(actual, expected));
+}
+
+function equivalentCursorWires(a: string, b: string): boolean {
+    return confirmsCursorWire(a, b) && confirmsCursorWire(b, a);
 }
 
 function cursorRequestBaseId(modelId: string, modelOption?: ConfigOption): string {
@@ -421,13 +424,10 @@ async function applyParameterizedCursorModel(
                     keepOpaqueModelParameters(confirmedParams, reportedParams);
                 }
                 confirmedParams = reportedParams;
-            } else if (requireStoredParameters) {
-                // The empty ACK adds evidence for the advertised write, but
-                // may only carry settings confirmed during this replay.
-                // Opaque settings still require fresh readback.
-                confirmedParams = new Map([...confirmedParams].filter(([name]) => MODEL_PARAMETER_KEYS.has(name)));
-                setReportedParameter(confirmedParams, parameter, value);
             } else {
+                // The legacy ACK confirms this advertised write. Strict
+                // restore begins without cached evidence, so any other values
+                // here have already been confirmed during the current replay.
                 setReportedParameter(confirmedParams, parameter, value);
             }
             if (readback?.conflicted || !cursorModelBaseMatches(confirmedBase, baseModel)) {
@@ -513,11 +513,11 @@ export async function applyCursorAcpModel(
 
     if (!modelOption || !backend.setConfigOption) return { applied: false };
 
-    const exactAdvertisedWire = resolved === trimmed && optionHasValue(modelOption, trimmed);
+    const equivalentAdvertisedWire = optionHasValue(modelOption, resolved) && equivalentCursorWires(resolved, trimmed);
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
             const { wireId: actual, conflicted } = await setCursorModelOption(backend, sessionId, modelOption, resolved, {
-                requireReadback: requireStoredParameters && !exactAdvertisedWire
+                requireReadback: requireStoredParameters && !equivalentAdvertisedWire
             });
             if (!actual) return { applied: false };
             backend.pinSessionModelWireId(sessionId, actual);
