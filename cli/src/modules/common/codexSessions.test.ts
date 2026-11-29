@@ -449,6 +449,27 @@ describe('listLocalCodexSessionSummaries', () => {
         rmSync(root, { recursive: true, force: true })
     })
 
+    it.each([undefined, null])('rejects a paginated fork with history_base=%j and a nonzero start', async (historyBase) => {
+        const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
+        process.env.CODEX_HOME = root
+        const sessionsDir = join(root, 'sessions')
+        mkdirSync(sessionsDir, { recursive: true })
+        writeFileSync(join(sessionsDir, 'fork.jsonl'), [
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 3, type: 'session_meta',
+                payload: { id: 'fork-session-id', history_mode: 'paginated', history_base: historyBase } }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 4, type: 'event_msg',
+                payload: { type: 'user_message', message: 'tail without its inherited history' } })
+        ].join('\n'))
+
+        try {
+            const [session] = await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id']))
+            expect(session).toMatchObject({ loadError: expect.stringContaining('paginated rollout has no parent cutoff and does not start at zero') })
+            expect(session).not.toHaveProperty('messages')
+        } finally {
+            rmSync(root, { recursive: true, force: true })
+        }
+    })
+
     it('requires the saved byte range and recognizes a before-turn cutoff after a skipped ordinal', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root

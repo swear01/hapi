@@ -317,7 +317,7 @@ function readCodexRolloutOrdinal(record: Record<string, unknown> | undefined): n
     return ordinal
 }
 
-type CodexSessionMetadata = { payload: Record<string, unknown>; ordinal: number | undefined }
+type CodexSessionMetadata = { payload: Record<string, unknown>; ordinal: number | undefined; paginated: boolean }
 
 function findCodexSessionMetadata(records: Iterable<Record<string, unknown>>): CodexSessionMetadata | null {
     let legacyMetadata: CodexSessionMetadata | null = null
@@ -327,8 +327,9 @@ function findCodexSessionMetadata(records: Iterable<Record<string, unknown>>): C
         if (!payload) continue
         const ordinal = readCodexRolloutOrdinal(record)
         const paginated = record.ordinal !== undefined || payload.history_mode === 'paginated' || payload.history_base != null
-        if (asString(payload.id) && (!paginated || ordinal !== undefined)) return { payload, ordinal }
-        legacyMetadata ??= { payload, ordinal }
+        const metadata = { payload, ordinal, paginated }
+        if (asString(payload.id) && (!paginated || ordinal !== undefined)) return metadata
+        legacyMetadata ??= metadata
     }
     return legacyMetadata
 }
@@ -537,7 +538,10 @@ async function resolveCodexRolloutSegments(
     const meta = metadata?.payload
     const currentRollout = cutoff?.rolloutId ?? asString(meta?.id) ?? 'selected fork'
     if (meta?.history_base == null) {
-        return [cutoff || meta?.history_mode === 'paginated' ? projectCodexRolloutRecords(records, currentRollout, 0, cutoff) : records]
+        if (metadata?.paginated && metadata.ordinal !== 0) {
+            throw new Error(`Codex fork history is incomplete: paginated rollout has no parent cutoff and does not start at zero (${currentRollout})`)
+        }
+        return [cutoff || metadata?.paginated ? projectCodexRolloutRecords(records, currentRollout, 0, cutoff) : records]
     }
     const base = asRecord(meta.history_base)
     const rolloutId = asString(base?.thread_id)
