@@ -85,6 +85,13 @@ function cursorParameterDimensions(params: Record<string, string>): Set<string> 
         ['reasoning', 'reasoning_effort', 'thought_level'].includes(key) ? 'effort' : key));
 }
 
+export function isCursorWireDimensionSubset(model: string, reference: string): boolean {
+    if (!cursorModelBaseMatches(cursorModelBaseId(model), cursorModelBaseId(reference))) return false;
+    const dimensions = cursorParameterDimensions(parseCursorWireParams(model));
+    const referenceDimensions = cursorParameterDimensions(parseCursorWireParams(reference));
+    return dimensions.size > 0 && [...dimensions].every(key => referenceDimensions.has(key));
+}
+
 export function resolveCursorResumeSpawnModel(
     model: string | null | undefined,
     partialModelId?: string
@@ -109,11 +116,11 @@ export function resolveCursorResumeSpawnModel(
         .filter(coverage => [...dimensions].every(key => coverage.has(key)));
     const lacksAdvertisedCoverage = matchingCoverage.length > 0
         && matchingCoverage.every(coverage => coverage.size > dimensions.size);
-    const knownIncomplete = model === partialModelId || dimensions.size === 0 || lacksAdvertisedCoverage
-        || knownCompleteness === false;
+    const knownIncomplete = knownCompleteness !== true
+        && (dimensions.size === 0 || lacksAdvertisedCoverage || knownCompleteness === false);
     const advertisedWire = dimensions.size > 0 && snapshot?.parameterized !== true
         && advertisedWires.some(entry => entry.modelId === model);
-    if (advertisedWire || !knownIncomplete) return model;
+    if (model !== partialModelId && (advertisedWire || !knownIncomplete)) return model;
 
     // Partial ACP readbacks are suitable for display and replay, but may not spawn.
     const catalog = catalogEntriesFromCursorModelsResponse(snapshot)

@@ -4167,6 +4167,22 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('clears a partial marker when Cursor confirms that exact advertised variant', async () => {
+        const wire = 'composer-2.5[fast=true]';
+        const session = makeSession(null, { keepQueueOpen: true });
+        session.partialModelId = wire;
+        harness.modelOptionValues = [wire];
+        const launch = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            await expect(session.applyModelConfig(wire)).resolves.toBe(wire);
+            expect(session.partialModelId).toBeUndefined();
+        } finally {
+            session.queue.close();
+            await launch;
+        }
+    });
+
     it('hands off a confirmed full variant to the terminal when the model request was only a subset', async () => {
         const requested = 'claude-opus-4-8[fast=false]';
         const confirmed = 'claude-opus-4-8[thinking=true,context=300k,effort=high,fast=false]';

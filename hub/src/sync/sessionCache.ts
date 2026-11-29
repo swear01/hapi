@@ -101,6 +101,10 @@ export function mergeSessionMetadataForSessionMerge(
         merged.preferredCopilotAgentMode = oldObj.preferredCopilotAgentMode
         changed = true
     }
+    if (oldObj.cursorPartialModelId !== undefined && newObj.cursorPartialModelId === undefined) {
+        merged.cursorPartialModelId = oldObj.cursorPartialModelId
+        changed = true
+    }
 
     // Preserve structured PR links when the replacement row never set them.
     if (Array.isArray(oldObj.externalRefs) && !Object.prototype.hasOwnProperty.call(newObj, 'externalRefs')) {

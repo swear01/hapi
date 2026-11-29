@@ -676,6 +676,36 @@ describe('session model', () => {
         expect(cache.getSession(newSession.id)?.globalPinned).toBe(true)
     })
 
+    it.each([
+        { change: 'omitted', marker: undefined },
+        { change: 'cleared', marker: null },
+        { change: 'replaced', marker: 'claude-opus-4-8[fast=true,effort=high]' }
+    ])('preserves the Cursor partial model provenance when a replacement row has $change metadata', async ({ marker }) => {
+        const store = new Store(':memory:')
+        const cache = new SessionCache(store, createPublisher([]))
+        const prior = 'claude-opus-4-8[fast=false,effort=high]'
+        const metadata = { path: '/tmp/project', host: 'localhost', flavor: 'cursor' as const }
+        try {
+            const source = cache.getOrCreateSession(
+                'cursor-provenance-old', { ...metadata, cursorPartialModelId: prior }, null, 'default'
+            )
+            const target = cache.getOrCreateSession('cursor-provenance-new', metadata, null, 'default')
+            if (marker !== undefined) {
+                expect(store.sessions.updateSessionMetadata(
+                    target.id, { ...metadata, cursorPartialModelId: marker }, target.metadataVersion, 'default'
+                ).result).toBe('success')
+            }
+
+            await cache.mergeSessions(source.id, target.id, 'default')
+
+            expect(store.sessions.getSession(target.id)?.metadata).toMatchObject({
+                cursorPartialModelId: marker === undefined ? prior : marker
+            })
+        } finally {
+            store.close()
+        }
+    })
+
     it('keeps a global-pinned merge target when the source is only project-pinned', async () => {
         const store = new Store(':memory:')
         const events: SyncEvent[] = []

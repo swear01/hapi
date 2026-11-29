@@ -1502,6 +1502,40 @@ describe('updateSessionMetadata: protocol resume token preservation', () => {
     // sentinel: `null` in `next` means "drop this field entirely from
     // the merged blob" (key removed, not stored as null) — distinct
     // from omitted (`undefined`) which carries forward.
+    it('preserves or explicitly clears Cursor partial model provenance across sparse updates', () => {
+        const store = makeStore()
+        const prior = 'claude-opus-4-8[fast=false,effort=high]'
+        const latest = 'claude-opus-4-8[fast=true,effort=high]'
+        try {
+            const session = store.sessions.getOrCreateSession('cursor-partial-model-provenance', {
+                path: '/tmp/project',
+                host: 'example',
+                flavor: 'cursor',
+                cursorSessionId: 'cursor-thread',
+                cursorPartialModelId: prior
+            }, null, 'default')
+
+            const update = (metadata: Record<string, unknown>) => store.sessions.updateSessionMetadata(
+                session.id, metadata, store.sessions.getSession(session.id)!.metadataVersion, 'default'
+            )
+            expect(update({ name: 'Title update' })).toMatchObject({
+                result: 'success', value: { cursorPartialModelId: prior }
+            })
+            expect(update({ cursorPartialModelId: latest })).toMatchObject({
+                result: 'success', value: { cursorPartialModelId: latest }
+            })
+            expect(update({ cursorPartialModelId: null })).toMatchObject({
+                result: 'success', value: { cursorPartialModelId: null }
+            })
+            expect(update({ name: 'Another title update' })).toMatchObject({
+                result: 'success', value: { cursorSessionId: 'cursor-thread', cursorPartialModelId: null }
+            })
+            expect(getMetadata(store, session.id)?.cursorPartialModelId).toBeNull()
+        } finally {
+            store.close()
+        }
+    })
+
     it('drops a carry-forward field when next sets it to null (explicit clear)', () => {
         const store = makeStore()
         const session = store.sessions.getOrCreateSession(

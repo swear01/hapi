@@ -352,6 +352,40 @@ describe('AcpSdkBackend', () => {
         expect(backend.getSessionConfigOptions('session-1')).toMatchObject([option]);
     });
 
+    it('treats Cursor acknowledgements without model readback as legacy replies', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
+        const option = { id: 'fast', currentValue: 'false', options: [{ value: 'false' }] };
+        const sendRequest = vi.fn()
+            .mockResolvedValueOnce({ configOptions: [option] })
+            .mockResolvedValueOnce({ _meta: { trace: 'acknowledged' } })
+            .mockResolvedValueOnce({ availableCommands: [{ name: 'help' }] })
+            .mockResolvedValueOnce({ models: { currentModelId: 'composer-2.5[fast=true]' } });
+        Object.assign(backend, { transport: { sendRequest } });
+
+        await backend.setConfigOption('s1', 'fast', 'false');
+        await expect(backend.setConfigOption('s1', 'fast', 'true')).resolves.toBeUndefined();
+        await expect(backend.setConfigOption('s1', 'fast', 'true')).resolves.toBeUndefined();
+        expect(backend.getSessionConfigOptions('s1')).toMatchObject([option]);
+        expect(backend.getAvailableCommands('s1')).toContainEqual({ name: 'help' });
+        await expect(backend.setConfigOption('s1', 'fast', 'true')).resolves.toEqual({
+            options: undefined, currentModelId: 'composer-2.5[fast=true]'
+        });
+    });
+
+    it('treats an explicitly empty Cursor options list as fresh readback', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
+        const sendRequest = vi.fn()
+            .mockResolvedValueOnce({ configOptions: [{ id: 'fast', currentValue: 'false', options: [] }] })
+            .mockResolvedValueOnce({ configOptions: [] });
+        Object.assign(backend, { transport: { sendRequest } });
+
+        await backend.setConfigOption('s1', 'fast', 'false');
+        await expect(backend.setConfigOption('s1', 'fast', 'true')).resolves.toEqual({
+            options: [], currentModelId: undefined
+        });
+        expect(backend.getSessionConfigOptions('s1')).toEqual([]);
+    });
+
     it('uses session/set_config_option when flavor is opencode and captures thought_level', async () => {
         const backend = new AcpSdkBackend({ command: 'opencode' });
         const calls: Array<{ method: string; params: unknown }> = [];

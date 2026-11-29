@@ -43,6 +43,16 @@ describe('cursorStaleModelRemap', () => {
         expect(resolveCursorResumeSpawnModel(partial)).toBe('claude-opus-4-8');
     });
 
+    it('preserves a known complete wire unless the session marks that exact readback as partial', () => {
+        const wire = 'composer-2.5[fast=true]';
+        const richer = { modelId: 'composer-2.5[context=300k,fast=true]' };
+        writeSharedCursorModelsCache({ success: true, availableModels: [richer], currentModelId: richer.modelId });
+        expect(resolveCursorResumeSpawnModel(wire)).toBe(wire);
+
+        writeSharedCursorModelsCache({ success: true, availableModels: [richer, { modelId: wire }], currentModelId: wire });
+        expect(resolveCursorResumeSpawnModel(wire, wire)).toBe('composer-2.5');
+    });
+
     it('pins default aliases to CLI auto before spawn remap', () => {
         expect(resolveCursorSpawnModel('auto')).toBe('auto');
         expect(resolveCursorSpawnModel('default[]')).toBe('auto');

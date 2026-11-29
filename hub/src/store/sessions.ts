@@ -246,6 +246,11 @@ export function mergeSessionMetadata(prior: unknown, next: unknown): unknown {
     merged = carryForwardIfMissing(prior, next, merged, CONTRIBUTION_FIELDS)
     merged = carryForwardIfMissing(prior, next, merged, ALERT_STATE_FIELDS)
     merged = carryForwardIfMissing(prior, next, merged, HUB_OWNED_METADATA_FIELDS)
+    // An explicit null must survive later replacement-row merges; dropping it
+    // would let an older source row copy back the cleared model provenance.
+    if (next.cursorPartialModelId === undefined && prior.cursorPartialModelId !== undefined) {
+        merged = { ...(merged ?? next), cursorPartialModelId: prior.cursorPartialModelId }
+    }
     merged = preserveForkSummary(prior, next, merged)
     // A stale CLI cache may still contain the pre-launch branch state. Once
     // delivery succeeded, sparse/full CLI updates must not regress its outcome.

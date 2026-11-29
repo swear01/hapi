@@ -57,6 +57,7 @@ import {
 } from './utils/cursorNotifyRuleOverlay';
 import {
     isCursorAccountDefaultModel,
+    isCursorWireDimensionSubset,
     knownCursorModelWireCompleteness,
     resolveCursorResumeSpawnModel,
     resolveCursorSpawnModel,
@@ -128,9 +129,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private softSteerWaiters: Promise<void>[] = [];
     /** True when ACP process was spawned with `--auto-review`. */
     private spawnedWithAutoReview = false;
-    /** True when this ACP process was spawned with `--model auto`. */
+    /** Model flag used to start the current ACP process. */
     private spawnModel: string | null | undefined;
-    private spawnedWithCliAuto = false;
+    /** True when the current process launched with CLI Auto and no fresh readback has contradicted it. */
+    private trustsCliAutoLaunch = false;
     /**
      * Resolves when an in-place ACP relaunch finishes (success or failed restore).
      * The message loop awaits this instead of exiting when `backend` is briefly null.
@@ -549,7 +551,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         }
         this.acpSessionId = acpSessionId;
         this.spawnModel = spawnModel;
-        this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
+        this.trustsCliAutoLaunch = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
 
         if (acpSessionId !== resumeSessionId) {
             session.onSessionFoundWithProtocol(acpSessionId, 'acp');
@@ -2390,7 +2392,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     if (appliedLive) {
                         backend.pinSessionModelWireId(acpSessionId, autoWire);
                     } else if (actual) {
-                        this.spawnedWithCliAuto = false;
+                        this.trustsCliAutoLaunch = false;
                         contradictedModel = actual;
                         contradictedModelIsPartial = synthesizedParameters === true
                             && knownCursorModelWireCompleteness(actual) !== true;
@@ -2404,7 +2406,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             // Auto (#1817). When ACP cannot confirm Auto, relaunch the same hub
             // session under `--model auto` + session/load (#1908).
             const publishAutoModel = () => {
-                previousSetModel(CURSOR_AUTO_MODEL_ID);
+                this.publishModelReadback(CURSOR_AUTO_MODEL_ID, previousSetModel, undefined, undefined);
                 this.currentBackendModel = CURSOR_AUTO_MODEL_ID;
                 this.pushModelStatusLine(CURSOR_AUTO_MODEL_ID);
                 this.session.pushKeepAlive();
@@ -2414,7 +2416,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     syncCursorModelsFromAcp(liveBackend, liveSessionId);
                 }
             };
-            if (!appliedLive && !this.spawnedWithCliAuto) {
+            if (!appliedLive && !this.trustsCliAutoLaunch) {
                 try {
                     await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID, rollbackSpawnModel, async () => {
                         const restoredBackend = this.backend;
@@ -2428,7 +2430,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         const confirmedModel = restored?.resolvedWireId ?? restored?.partiallyAppliedWireId;
                         const reportedModel = restoredBackend.getSessionModelsMetadata(restoredSessionId)?.currentModelId;
                         if (confirmedModel || (reportedModel && !isCursorAutoModelId(reportedModel))) {
-                            this.spawnedWithCliAuto = false;
+                            this.trustsCliAutoLaunch = false;
                         }
                         const restoredSelection = accountDefault ?? (previousModel && restored?.resolvedWireId
                             ? wireIdForCursorSessionState(previousModel, restored.resolvedWireId)
@@ -2477,7 +2479,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         const result = await applyCursorAcpModel(backend, acpSessionId, requested, options);
         if (result.applied || result.partiallyAppliedWireId) {
-            this.spawnedWithCliAuto = false;
+            this.trustsCliAutoLaunch = false;
         }
         if (!result.applied || !result.resolvedWireId) {
             const message = `Cursor model is not available via ACP: ${requested}`
@@ -2532,14 +2534,24 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         sourceModel: string | null | undefined,
         incomplete: boolean | undefined
     ): void {
-        if (model && (incomplete || (model === sourceModel && this.session.partialModelId === sourceModel))) {
+        const previousPartial = this.session.partialModelId;
+        const options = this.acpSessionId
+            ? this.backend?.getConfigOptionByCategory?.(this.acpSessionId, 'model')?.options
+            : undefined;
+        const advertisedComplete = model && isCursorAcpWireModelId(model)
+            && options?.some(({ value }) => value === model);
+        if (model && (incomplete || (!advertisedComplete && previousPartial && sourceModel === previousPartial
+            && isCursorWireDimensionSubset(model, previousPartial)))) {
             this.markPartialModelReadback(model);
+        } else if (previousPartial && (advertisedComplete || (model && model !== previousPartial))) {
+            this.session.partialModelId = undefined;
+            this.session.client.updateMetadata(metadata => ({ ...metadata, cursorPartialModelId: null }));
         }
         setModel(model);
     }
 
     private markPartialModelReadback(model: string): void {
-        if (!isCursorAcpWireModelId(model) || isCursorAutoModelId(model)) return;
+        if (!isCursorAcpWireModelId(model) || isCursorAutoModelId(model) || this.session.partialModelId === model) return;
         this.session.partialModelId = model;
         this.session.client.updateMetadata(metadata => metadata.cursorPartialModelId === model
             ? metadata
@@ -2560,7 +2572,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     ): Promise<void> {
         if (this.acpRelaunchPromise) {
             await this.acpRelaunchPromise;
-            if (this.spawnedWithCliAuto && cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID) {
+            if (this.trustsCliAutoLaunch && cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID) {
                 publishModel();
                 return;
             }
@@ -2630,7 +2642,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             });
             this.spawnedWithAutoReview = autoReview;
             this.spawnModel = spawnModel;
-            this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
+            this.trustsCliAutoLaunch = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
             logger.info(
                 `[cursor-acp] In-place relaunch with --model ${cursorSpawnModelId(spawnModel) ?? spawnModel} (session=${this.acpSessionId})`
             );
@@ -2645,7 +2657,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 });
                 this.spawnedWithAutoReview = rollbackAutoReview;
                 this.spawnModel = rollbackSpawnModel;
-                this.spawnedWithCliAuto = cursorSpawnModelId(rollbackSpawnModel) === CURSOR_AUTO_MODEL_ID;
+                this.trustsCliAutoLaunch = cursorSpawnModelId(rollbackSpawnModel) === CURSOR_AUTO_MODEL_ID;
                 await restoreModel();
             } catch (restoreError) {
                 logger.warn('[cursor-acp] Prior-spawn restore after failed relaunch also failed', restoreError);

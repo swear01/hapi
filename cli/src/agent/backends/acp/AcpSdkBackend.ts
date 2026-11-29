@@ -724,10 +724,13 @@ export class AcpSdkBackend implements AgentBackend {
         const captured = this.sessionConfigOptions.get(sessionId);
         if (!isObject(response) || Object.keys(response).length === 0) return undefined;
 
-        return {
-            options: captured === previous ? undefined : captured,
-            currentModelId: this.extractReportedModelId(response)
-        };
+        const options = captured === previous ? undefined : captured;
+        const currentModelId = this.extractReportedModelId(response);
+        if (this.options.flavor === 'cursor' && !Array.isArray(response.configOptions)
+            && options === undefined && currentModelId === undefined) {
+            return undefined;
+        }
+        return { options, currentModelId };
     }
 
     /**
@@ -2149,7 +2152,9 @@ export class AcpSdkBackend implements AgentBackend {
             });
         }
 
-        if (options.length > 0) {
+        const explicitlyEmpty = this.options.flavor === 'cursor'
+            && Array.isArray(response.configOptions) && response.configOptions.length === 0;
+        if (options.length > 0 || explicitlyEmpty) {
             this.sessionConfigOptions.set(sessionId, options);
         }
     }
