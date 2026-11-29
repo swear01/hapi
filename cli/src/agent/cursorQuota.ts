@@ -1,14 +1,20 @@
 import { execFile } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { AgentQuotaAccount, AgentQuotaBucket } from '@hapi/protocol/apiTypes'
 import { getAgentAvailability } from './agentAvailability'
+import { windowsSystemTool } from '@/utils/windowsSystemTools'
 
 const dashboard = 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage'
 const execFileAsync = promisify(execFile)
+const storedLoginSchema = z.object({
+    accessToken: z.string().trim().optional(),
+    storedIn: z.string().optional()
+})
+let linuxLogin: { path: string; modified: number; token: Promise<string | null> } | undefined
 const usageSchema = z.object({
     billingCycleEnd: z.union([z.string(), z.number()]).optional(),
     planUsage: z.object({
@@ -45,20 +51,43 @@ export function cursorQuotaBuckets(response: unknown): AgentQuotaBucket[] {
 
 async function readLinuxKeyringLogin(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
     try {
-        // Search without requesting an unlock so a background quota poll never prompts the user.
         const { stdout } = await execFileAsync('secret-tool', [
             'search', 'service', 'cursor-credentials', 'account', 'cursor-user'
         ], { env, timeout: timeoutMs, maxBuffer: 32_768 })
         const secret = /^secret = (.*)$/m.exec(stdout)?.[1].trim()
         if (!secret) return null
-        const credential = z.object({ accessToken: z.string().trim().min(1) }).safeParse(JSON.parse(secret))
-        return credential.data?.accessToken ?? null
+        const credential = storedLoginSchema.safeParse(JSON.parse(secret))
+        return credential.data?.accessToken || null
     } catch {
         return null
     }
 }
 
-async function readLogin(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null | undefined> {
+async function readWindowsDpapiLogin(config: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
+    try {
+        const blob = z.object({ version: z.literal(1), dpapi: z.string().min(1) })
+            .parse(JSON.parse(await readFile(join(config, 'auth.dpapi'), 'utf8')))
+        const command = [
+            "$ErrorActionPreference = 'Stop'",
+            'Add-Type -AssemblyName System.Security',
+            '$encrypted = [Convert]::FromBase64String([Console]::In.ReadToEnd())',
+            '$plain = [Security.Cryptography.ProtectedData]::Unprotect($encrypted, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)',
+            '[Console]::Out.Write([Convert]::ToBase64String($plain))'
+        ].join('; ')
+        const result = execFileAsync(windowsSystemTool('powershell', env), [
+            '-NoProfile', '-NonInteractive', '-Command', command
+        ], { env, timeout: timeoutMs, maxBuffer: 32_768, windowsHide: true })
+        result.child.stdin?.on('error', () => {})
+        result.child.stdin?.end(blob.dpapi)
+        const { stdout } = await result
+        const credential = storedLoginSchema.parse(JSON.parse(Buffer.from(stdout.trim(), 'base64').toString('utf8')))
+        return credential.accessToken || null
+    } catch {
+        return null
+    }
+}
+
+async function readLogin(env: NodeJS.ProcessEnv, timeoutMs: number, refresh: boolean): Promise<string | null | undefined> {
     if (env.CURSOR_AUTH_TOKEN?.trim()) return env.CURSOR_AUTH_TOKEN.trim()
     const home = env.HOME || env.USERPROFILE || homedir()
     if (process.platform === 'darwin') {
@@ -73,15 +102,25 @@ async function readLogin(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<str
         : process.platform === 'win32' ? join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Cursor')
         : join(env.XDG_CONFIG_HOME || join(home, '.config'), 'cursor')
     try {
-        const { accessToken, storedIn } = JSON.parse(await readFile(join(config, 'auth.json'), 'utf8'))
+        const authPath = join(config, 'auth.json')
+        const { accessToken, storedIn } = storedLoginSchema.parse(JSON.parse(await readFile(authPath, 'utf8')))
+        if (accessToken) return accessToken
         if (process.platform === 'linux' && storedIn === 'os-secret-store') {
-            return await readLinuxKeyringLogin(env, timeoutMs)
+            const modified = (await stat(authPath)).mtimeMs
+            if (refresh) {
+                linuxLogin = { path: authPath, modified, token: readLinuxKeyringLogin(env, timeoutMs) }
+            }
+            // Some Secret Service providers prompt even when search doesn't request an unlock.
+            return linuxLogin?.path === authPath && linuxLogin.modified === modified ? await linuxLogin.token : null
         }
-        return typeof accessToken === 'string' ? accessToken.trim() : undefined
+        if (process.platform === 'win32' && storedIn === 'os-secret-store') {
+            return await readWindowsDpapiLogin(config, env, timeoutMs)
+        }
+        return undefined
     } catch { return undefined }
 }
 
-export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<AgentQuotaAccount> {
+export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number, refresh = false): Promise<AgentQuotaAccount> {
     const { available } = getAgentAvailability('cursor', env)
     const account: AgentQuotaAccount = { agent: 'cursor', available, status: 'unavailable', updatedAt: Date.now(), buckets: [] }
     if (!available) return account
@@ -89,8 +128,10 @@ export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number
         || (env.CURSOR_API_KEY && !env.CURSOR_AUTH_TOKEN)) {
         return { ...account, status: 'custom_provider' }
     }
-    const token = await readLogin(env, timeoutMs)
-    if (token === null) return { ...account, note: 'Cursor’s Linux keyring is unavailable to this runner.' }
+    const token = await readLogin(env, timeoutMs, refresh)
+    if (token === null) return { ...account, note: process.platform === 'linux'
+        ? 'Refresh quotas to read your Cursor Linux keyring.'
+        : 'Cursor’s Windows credential store is unavailable to this runner.' }
     if (!token) return { ...account, status: 'unauthenticated' }
     try {
         const res = await fetch(dashboard, {
@@ -98,7 +139,11 @@ export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'connect-protocol-version': '1' },
             body: '{}',
         })
-        if (res.status === 401) return { ...account, status: 'unauthenticated' }
+        if (res.status === 401) {
+            const cached = linuxLogin
+            if (cached && await cached.token === token && linuxLogin === cached) linuxLogin = undefined
+            return { ...account, status: 'unauthenticated' }
+        }
         if (!res.ok) return { ...account, status: 'error', note: `Cursor usage service returned HTTP ${res.status}.` }
         const buckets = cursorQuotaBuckets(await res.json())
         return buckets.length ? { ...account, status: 'ok', buckets }

@@ -1233,7 +1233,7 @@ export async function getAgentQuotasResponse(options?: {
             probeCodexQuota(env, probeTimeoutMs),
             probeAgyQuota(env),
             probeClaudeQuota(env),
-            probeCursorQuota(env, probeTimeoutMs)
+            probeCursorQuota(env, probeTimeoutMs, refresh)
         ])
         const fetchedAt = Date.now()
         const response: AgentQuotasResponse = {

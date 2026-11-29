@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { cursorQuotaBuckets, probeCursorQuota } from './cursorQuota'
 import * as availability from './agentAvailability'
+import * as systemTools from '@/utils/windowsSystemTools'
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
@@ -44,7 +45,7 @@ it.skipIf(process.platform !== 'linux')('uses the configured Linux store and rep
         expect(fetcher.mock.calls[0][1].headers.authorization).toBe('Bearer file-test-login')
 
         await writeFile(auth, JSON.stringify({ storedIn: 'os-secret-store' }))
-        expect(await probeCursorQuota(env, 500)).toMatchObject({ status: 'unavailable', note: expect.stringContaining('keyring') })
+        expect(await probeCursorQuota(env, 500, true)).toMatchObject({ status: 'unavailable', note: expect.stringContaining('keyring') })
         expect(fetcher).toHaveBeenCalledTimes(1)
 
         await writeFile(join(root, 'secret-tool'), [
@@ -52,11 +53,50 @@ it.skipIf(process.platform !== 'linux')('uses the configured Linux store and rep
             '[ "$#" = 5 ] && [ "$1" = search ] || exit 1',
             'printf \'%s\\n\' \'secret = {"accessToken":"keyring-test-login"}\'',
         ].join('\n'), { mode: 0o700 })
-        const quota = await probeCursorQuota(env, 500)
+        expect((await probeCursorQuota(env, 500)).status).toBe('unavailable')
+        expect(fetcher).toHaveBeenCalledTimes(1)
+        const quota = await probeCursorQuota(env, 500, true)
         expect(quota.status).toBe('ok')
         expect(fetcher.mock.calls[1][1].headers.authorization).toBe('Bearer keyring-test-login')
         expect(JSON.stringify(quota)).not.toContain('keyring-test-login')
+        expect((await probeCursorQuota(env, 500)).status).toBe('ok')
+        expect(fetcher.mock.calls[2][1].headers.authorization).toBe('Bearer keyring-test-login')
     } finally {
+        await rm(root, { recursive: true, force: true })
+    }
+})
+
+it.skipIf(process.platform === 'win32')('reads a Windows DPAPI login through the current-user system tool', async () => {
+    vi.spyOn(availability, 'getAgentAvailability').mockReturnValue({ agent: 'cursor', available: true })
+    const fetcher = vi.fn().mockImplementation(async () => Response.json({ planUsage: { totalPercentUsed: 18 } }))
+    vi.stubGlobal('fetch', fetcher)
+    const root = await mkdtemp(join(tmpdir(), 'hapi-cursor-windows-quota-'))
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    try {
+        const config = join(root, 'Cursor')
+        await mkdir(config)
+        Object.defineProperty(process, 'platform', { value: 'win32' })
+        const env = { APPDATA: root }
+        const auth = join(config, 'auth.json')
+        await writeFile(auth, JSON.stringify({ accessToken: 'windows-file-login' }))
+        expect((await probeCursorQuota(env, 500)).status).toBe('ok')
+        expect(fetcher.mock.calls[0][1].headers.authorization).toBe('Bearer windows-file-login')
+        await writeFile(auth, JSON.stringify({ storedIn: 'os-secret-store' }))
+        expect(await probeCursorQuota(env, 500)).toMatchObject({ status: 'unavailable', note: expect.stringContaining('Windows') })
+        const powerShell = join(root, 'mock-powershell')
+        const clear = Buffer.from(JSON.stringify({ accessToken: 'windows-dpapi-login' })).toString('base64')
+        await writeFile(powerShell, [
+            '#!/bin/sh', 'IFS= read -r encrypted || :', '[ "$encrypted" = c3ludGhldGlj ] || exit 1',
+            `printf '%s' '${clear}'`,
+        ].join('\n'), { mode: 0o700 })
+        vi.spyOn(systemTools, 'windowsSystemTool').mockReturnValue(powerShell)
+        await writeFile(join(config, 'auth.dpapi'), JSON.stringify({ version: 1, dpapi: 'c3ludGhldGlj' }))
+        const quota = await probeCursorQuota(env, 500)
+        expect(quota.status).toBe('ok')
+        expect(fetcher.mock.calls[1][1].headers.authorization).toBe('Bearer windows-dpapi-login')
+        expect(JSON.stringify(quota)).not.toContain('windows-dpapi-login')
+    } finally {
+        Object.defineProperty(process, 'platform', originalPlatform)
         await rm(root, { recursive: true, force: true })
     }
 })
