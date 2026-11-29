@@ -6408,6 +6408,32 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('requeues an unsent batch when a command is advertised during mode setup', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
+            harness.deferSetConfigOption = new Promise<void>((resolve) => { harness.releaseSetConfigOption = resolve; });
+            harness.deferModeConfigOption = true;
+            const mode: EnhancedMode = { permissionMode: 'default' };
+            enqueueCursorUserMessage(session.queue, '/rename-chat New title', mode, 'command');
+            enqueueCursorUserMessage(session.queue, 'after', mode, 'after');
+            await vi.waitFor(() => expect(harness.setConfigOptionWaiting).toBe(1));
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
+            harness.availableCommands = [{ name: 'rename-chat' }];
+            harness.availableCommandsListener?.('new-acp-session');
+            harness.deferModeConfigOption = false;
+            harness.releaseSetConfigOption?.();
+            await vi.waitFor(() => expect(harness.prompts).toEqual(['/rename-chat New title', 'after']
+                .map(text => [{ type: 'text', text }])));
+        } finally {
+            harness.deferModeConfigOption = false;
+            harness.releaseSetConfigOption?.();
+            session.queue.close();
+            await running;
+        }
+    });
+
     it.each([false, true])('does not replay an advertised command after a retryable failure (tool activity: %s)', async (ranTool) => {
         const session = makeSession(null, { keepQueueOpen: true });
         harness.availableCommands = [{ name: 'rename-chat' }];

@@ -1,4 +1,5 @@
 import { compareSessionSummaries } from '@hapi/protocol'
+import { getBuiltinSlashCommands } from '@hapi/protocol/slashCommands'
 import {
     AcknowledgeModelErrorRequestSchema,
     AttachedJobPatchSchema,
@@ -2363,24 +2364,27 @@ export function createSessionsRoutes(
         const metadataCommands = commandsFromMetadataSlashCommands(
             sessionResult.session.metadata?.slashCommands, agent === 'cursor' ? 'session' : 'builtin'
         )
+        const fallbackCommands = agent === 'cursor'
+            ? mergeSlashCommands(getBuiltinSlashCommands(agent), metadataCommands)
+            : metadataCommands
 
         try {
             const result = await engine.listSlashCommands(sessionResult.sessionId, agent)
             if (result.success && result.commands) {
                 return c.json({
                     ...result,
-                    commands: mergeSlashCommands(result.commands, metadataCommands)
+                    commands: mergeSlashCommands(result.commands, fallbackCommands)
                 })
             }
 
-            if (metadataCommands.length > 0) {
-                return c.json({ success: true, commands: metadataCommands })
+            if (fallbackCommands.length > 0) {
+                return c.json({ success: true, commands: fallbackCommands })
             }
 
             return c.json(result)
         } catch (error) {
-            if (metadataCommands.length > 0) {
-                return c.json({ success: true, commands: metadataCommands })
+            if (fallbackCommands.length > 0) {
+                return c.json({ success: true, commands: fallbackCommands })
             }
 
             return c.json({

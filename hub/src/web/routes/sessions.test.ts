@@ -1704,6 +1704,23 @@ describe('sessions routes', () => {
         })
     })
 
+    it.each(['failure', 'exception'])('retains Cursor built-ins when the slash RPC reports %s', async kind => {
+        const session = createSession({
+            metadata: { path: '/tmp/project', host: 'localhost', flavor: 'cursor', slashCommands: ['rename-chat'] }
+        })
+        const { app } = createApp(session, {
+            listSlashCommands: async () => {
+                if (kind === 'exception') throw new Error('RPC unavailable')
+                return { success: false, error: 'Runner unavailable' }
+            }
+        })
+        const response = await app.request('/api/sessions/session-1/slash-commands')
+        expect(await response.json()).toMatchObject({
+            success: true,
+            commands: [{ name: 'rename-chat', source: 'session' }, { name: 'compress', source: 'builtin' }]
+        })
+    })
+
     it('reopens an archived session and reports resumed=true', async () => {
         const session = createSession({
             active: false,

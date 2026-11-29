@@ -1082,6 +1082,17 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         continue;
                     }
 
+                    // Mode or model setup can finish after a fresh catalog arrives.
+                    if (batch.items.length > 1 && batch.items.some(item =>
+                        isCursorSlashCommand(item.message, session.availableSlashCommands)
+                    )) {
+                        if (!session.queue.isClosed()) {
+                            session.queue.unshiftBatch(batch);
+                            batchSettled = true;
+                        }
+                        continue;
+                    }
+
                     // Dispatch commit point — reached only after every
                     // pre-dispatch bail-out has passed. The hub ack, the
                     // durable Bridge-gate mutations and the user-turn echo all
