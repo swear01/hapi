@@ -21,6 +21,8 @@ type HistoryMatchContext = {
     nativeInput?: unknown;
     repeatedPrompt?: boolean;
     legacyAssistantText?: string;
+    nativeAssistantItemId?: string;
+    nativeAssistantItemIds?: ReadonlySet<string>;
     clientId?: string;
     nativeClientIds: ReadonlySet<string>;
 };
@@ -30,7 +32,10 @@ export type MatchStoredHistory = (
     context: HistoryMatchContext
 ) => boolean | string;
 
-type StoredItem = { key: string; order: number; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[]; compactionId?: string };
+type StoredItem = {
+    key: string; order: number; turnId?: string; used: boolean;
+    precedingReasoning?: StoredReasoning[]; compactionId?: string; assistantItemId?: string;
+};
 type StoredPrompt = StoredItem & {
     text: string; invokedAt: number; localId?: string; storedLocalId?: string;
     expansion?: { argument: string; attachmentHeader: string };
@@ -368,12 +373,15 @@ function consumeStoredPrompt(
     if (identifiedPosition === undefined && first.expansion) {
         const expansion = first.expansion;
         if (!matchesExpansion(text, expansion)) return;
-        const { storedReplies } = storedAssistantSegment(sequence, end, turnId);
+        const { storedReplies, nextPrompt } = storedAssistantSegment(sequence, end, turnId);
         if (!matchesAssistantSegment(storedReplies, promptEvidence?.replies)) return;
         let candidates = 0;
         for (const candidate of nativePrompts ?? []) {
             if (matchesExpansion(mentionInput(candidate.input)?.text ?? candidate.text, expansion)
-                && matchesAssistantSegment(storedReplies, candidate.replies) && ++candidates > 1) return;
+                && matchesAssistantSegment(storedReplies, candidate.replies) && ++candidates > 1) {
+                sequence.ambiguousPrompts.set(position, nextPrompt);
+                return;
+            }
         }
         if (candidates !== 1) return;
     } else if (first.text !== text && first.localId && !first.expansion && text.startsWith(first.text)) {
@@ -456,6 +464,8 @@ export function matchStoredHistory(
         const item: StoredItem = {
             key: status ? legacyStartFailure : key, order, turnId, used: status === true,
             ...(body.type === 'context_compacted' ? { compactionId: string(body.id) } : {}),
+            ...(role === 'agent' && body.type === 'message' && turnId && row.localId == null
+                ? { assistantItemId: string(body.id) } : {}),
         };
         const callId = string(body.callId);
         if (role === 'user' || body.type === 'message' || body.type === 'context_compacted'
@@ -512,7 +522,7 @@ export function matchStoredHistory(
         }
     }
     return (threadId, turnId, role, body, context) => {
-        const { followingReply, legacyAssistantText } = context;
+        const { followingReply, legacyAssistantText, nativeAssistantItemId, nativeAssistantItemIds } = context;
         const key = messageKey(role, body);
         if (!key) return false;
         if (body.type === 'generated-image') {
@@ -526,9 +536,18 @@ export function matchStoredHistory(
         const legacyKey = role === 'agent' && body.type === 'message' && legacyAssistantText !== undefined
             ? `message:${normalizeStoredAgentString(legacyAssistantText)}` : undefined;
         const exactKey = JSON.stringify([threadId, turnId, key]);
-        const exact = exactItems.get(exactKey)?.find(item => !item.used);
-        const legacy = legacyKey ? exactItems.get(JSON.stringify([threadId, turnId, legacyKey]))?.find(item => !item.used) : undefined;
-        const matched = (legacy && (!exact || legacy.order < exact.order) ? legacy : exact)
+        const exact = exactItems.get(exactKey);
+        const legacy = legacyKey ? exactItems.get(JSON.stringify([threadId, turnId, legacyKey])) : undefined;
+        const firstUnused = (eligible: (item: StoredItem) => boolean) => {
+            const currentText = exact?.find(item => !item.used && eligible(item));
+            const legacyText = legacy?.find(item => !item.used && eligible(item));
+            return legacyText && (!currentText || legacyText.order < currentText.order) ? legacyText : currentText;
+        };
+        // Older notifications also used random display IDs. Reserve only
+        // IDs that exist as assistant items in this exact native turn.
+        const identified = nativeAssistantItemId ? firstUnused(item => item.assistantItemId === nativeAssistantItemId) : undefined;
+        const matched = identified
+            ?? firstUnused(item => !item.assistantItemId || !nativeAssistantItemIds?.has(item.assistantItemId))
             ?? (typeof body.callId === 'string'
                 ? exactItems.get(JSON.stringify([threadId, undefined, key]))?.find(item => !item.used) : undefined);
         if (matched && !compaction) {

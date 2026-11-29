@@ -464,6 +464,7 @@ export class SharedCodexProjection {
             const captureOnly = replay === 'none' || (replay === 'latest' && index < turns.length - 1);
             const followingReplies: Array<HistoryAssistantText | undefined> = [];
             const legacyReplies: Array<HistoryAssistantText | undefined> = [];
+            const nativeAssistantItemIds = new Set<string>();
             if (matchStored && !skip) {
                 let reply: HistoryAssistantText | undefined;
                 for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex--) {
@@ -471,6 +472,8 @@ export class SharedCodexProjection {
                     if (item.type === 'reasoning') followingReplies[itemIndex] = reply;
                     else if (item.type === 'userMessage') reply = undefined;
                     else if (item.type === 'agentMessage') {
+                        const id = string(item.id);
+                        if (id) nativeAssistantItemIds.add(id);
                         reply = historyAssistantReply(turn, item);
                         if (reply?.legacyText !== undefined) legacyReplies[itemIndex] = reply;
                     }
@@ -481,11 +484,14 @@ export class SharedCodexProjection {
                 const previous = storedHistoryMatch(baseline, id);
                 if (previous) return previous;
                 if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)) return false;
+                const item = record(items[itemIndex]);
                 const stored = matchStored(this.threadId, turnId, role, body, {
                     clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
                     legacyAssistantText: legacyReplies[itemIndex]?.legacyText,
                     repeatedPrompt: role === 'user' && typeof body.text === 'string' && repeatedPrompts.has(body.text),
                     promptEvidence: promptEvidence.get(items[itemIndex]), nativeInput, nativePrompts,
+                    nativeAssistantItemIds,
+                    nativeAssistantItemId: body.type === 'message' && item.type === 'agentMessage' ? string(item.id) : undefined,
                 });
                 if (!stored) return false;
                 baseline.messageIds.add(id);

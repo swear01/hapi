@@ -217,8 +217,8 @@ describe('legacy history baseline (#2086)', () => {
             content: { role: 'user', content: { type: 'text', text } } };
     }
 
-    function storedAgent(seq: number, text: string, options: { localId?: string; turnId?: string; childId?: string } = {}): StoredMessages[number] {
-        const message = { type: 'message', message: text, turn_id: options.turnId };
+    function storedAgent(seq: number, text: string, options: { localId?: string; turnId?: string; childId?: string; itemId?: string } = {}): StoredMessages[number] {
+        const message = { type: 'message', message: text, turn_id: options.turnId, id: options.itemId };
         const data = options.childId ? { type: 'agent-run-trace', agentId: options.childId, message } : message;
         return { id: String(seq), seq, createdAt: 1, invokedAt: 1, localId: options.localId ?? null,
             content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data } } };
@@ -235,6 +235,22 @@ describe('legacy history baseline (#2086)', () => {
         f.native.thread.turns.push({ id: 'new', status: 'completed', items: [{ id: 'c', type: 'agentMessage', text }] });
         await f.root.refresh();
         expect(f.send.mock.calls.map(([body]) => body.message)).toEqual([text, text]);
+    });
+
+    it.each([
+        { storedId: 'second', missing: 'first', preserved: 'second' },
+        { storedId: '88249229-767e-43d7-af3a-c632c6569201', missing: 'second', preserved: 'first' },
+    ])('reserves identical assistant replies only for a verified native item ID ($storedId)', async ({ storedId, missing, preserved }) => {
+        const text = 'Same reply';
+        const turn: NativeTurn = { id: 'turn', status: 'completed', items: [
+            { id: 'first', type: 'agentMessage', text },
+            { id: 'second', type: 'agentMessage', text },
+        ] };
+        const f = await fixture({ metadata: legacy(), native: { turns: [turn] },
+            storedMessages: [storedAgent(1, text, { turnId: 'turn', itemId: storedId })] });
+
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([`codex:thread:turn:${missing}:agent_message`]);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([`codex:thread:turn:${preserved}:agent_message`]);
     });
 
     it.each([undefined, null, 1])('replays a repeated native suffix with import label %s during reconnect', async (codexImportedAt) => {
@@ -545,12 +561,16 @@ describe('legacy history baseline (#2086)', () => {
 
             expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
                 'codex:thread:user:offline-input',
-                ...(unique ? [] : ['codex:thread:user:stored-input', 'codex:thread:user:follow-up-input']),
+                ...(unique ? [] : ['codex:thread:user:stored-input']),
             ]));
-            expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual(unique ? {
-                'codex:thread:user:stored-input': 'legacy-command',
+            expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+                'codex:thread:offline:offline-progress:agent_message', 'codex:thread:offline:offline-reply:agent_message',
+                ...(unique ? [] : ['codex:thread:stored:stored-progress:agent_message', 'codex:thread:stored:stored-reply:agent_message']),
+            ]);
+            expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({
+                ...(unique ? { 'codex:thread:user:stored-input': 'legacy-command' } : {}),
                 'codex:thread:user:follow-up-input': 'legacy-follow-up',
-            } : undefined);
+            });
         });
 
     it.each([true, false])('uses the first client ID and exact text for a legacy batch (shared ACK=%s)', async (sharedAck) => {
