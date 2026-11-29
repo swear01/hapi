@@ -295,7 +295,8 @@ describe('applyCursorAcpModel', () => {
             const actual = readback === 'reset'
                 ? 'agent-model[thinking=false,context=300k,fast=false,effort=high]'
                 : 'agent-model[thinking=false,fast=false,effort=high]';
-            expect(result).toEqual({ applied: false, partiallyAppliedWireId: actual });
+            expect(result).toEqual({ applied: false, partiallyAppliedWireId: actual,
+                ...(readback === 'omitted' ? { incompleteReadback: true } : {}) });
             expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', actual);
         } else {
             expect(result).toEqual({ applied: true, requestedWireId: requested, resolvedWireId: requested });

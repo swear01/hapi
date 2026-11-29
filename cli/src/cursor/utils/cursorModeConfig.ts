@@ -81,6 +81,8 @@ export async function applyCursorAcpMode(
 export type ApplyCursorAcpModelResult = {
     applied: boolean;
     partiallyAppliedWireId?: string;
+    /** A reported selection omits dimensions known for that same model. */
+    incompleteReadback?: true;
     /** Wire id applied via ACP when switching succeeds */
     resolvedWireId?: string;
     /** Original hub/UI request before catalog resolution */
@@ -263,6 +265,21 @@ function confirmsModelParameter(params: ReadonlyMap<string, string>, key: string
     return reported !== undefined && (EFFORT_OPTION_VALUES[value] ?? [value]).includes(reported);
 }
 
+function incompleteCursorWireReadback(
+    expected: string,
+    reported: string,
+    modelOption?: ConfigOption
+): { incompleteReadback?: true } {
+    if (!reported.includes('[') || optionHasValue(modelOption, reported)
+        || !cursorModelBaseMatches(cursorModelBaseId(expected), cursorModelBaseId(reported))) return {};
+
+    const actual = parseCursorWireParams(reported);
+    const missing = Object.keys(parseCursorWireParams(expected)).some(key => !(
+        key in actual || (isEffortParameter(key) && EFFORT_OPTION_IDS.some(alias => alias in actual))
+    ));
+    return missing ? { incompleteReadback: true } : {};
+}
+
 function keepOpaqueModelParameters(previous: ReadonlyMap<string, string>, next: Map<string, string>): void {
     for (const [key, value] of previous) {
         if (!MODEL_PARAMETER_KEYS.has(key) && !next.has(key)) next.set(key, value);
@@ -403,12 +420,14 @@ async function applyParameterizedCursorModel(
         }
         const resolved = partiallyAppliedWireId;
         backend.pinSessionModelWireId(sessionId, resolved);
-        return { applied: true, resolvedWireId: resolved, requestedWireId: requested };
+        return { applied: true, resolvedWireId: resolved, requestedWireId: requested,
+            ...incompleteCursorWireReadback(requested, resolved, modelOption) };
     } catch (error) {
         logger.debug('[cursor-acp] parameterized model config failed', error);
         if (partiallyAppliedWireId) {
             backend.pinSessionModelWireId(sessionId, partiallyAppliedWireId);
-            return { applied: false, partiallyAppliedWireId };
+            return { applied: false, partiallyAppliedWireId,
+                ...incompleteCursorWireReadback(requested, partiallyAppliedWireId, modelOption) };
         }
         return 'failed';
     }
@@ -470,7 +489,10 @@ export async function applyCursorAcpModel(
             const { wireId: actual, conflicted } = await setCursorModelOption(backend, sessionId, modelOption, resolved);
             if (!actual) return { applied: false };
             backend.pinSessionModelWireId(sessionId, actual);
-            if (conflicted || !confirmsCursorWire(actual, resolved)) return { applied: false, partiallyAppliedWireId: actual };
+            if (conflicted || !confirmsCursorWire(actual, resolved)) {
+                return { applied: false, partiallyAppliedWireId: actual,
+                    ...incompleteCursorWireReadback(resolved, actual, modelOption) };
+            }
             return { applied: true, resolvedWireId: actual, requestedWireId: trimmed };
         } catch (error) {
             logger.debug('[cursor-acp] session/set_config_option failed for model', error);

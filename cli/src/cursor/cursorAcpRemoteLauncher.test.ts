@@ -4037,10 +4037,11 @@ describe('cursorAcpRemoteLauncher', () => {
     });
 
     it.each(['composer-2.5[fast=false]', 'default[]'])('preserves the reported %s model and queued input when Auto is contradicted during a turn', async (actual) => {
+        const prior = 'composer-2.5[fast=false]';
         const session = makeSession(null, { keepQueueOpen: true });
+        if (actual === 'default[]') session.setModel(prior);
         const run = cursorAcpRemoteLauncher(session);
         await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
-        const prior = 'composer-2.5[fast=false]';
         await session.applyModelConfig(prior);
         let finish!: () => void;
         harness.deferPrompt = new Promise((resolve) => { finish = resolve; });
@@ -4064,8 +4065,10 @@ describe('cursorAcpRemoteLauncher', () => {
                 harness.failNextInitialize = new Error('auto spawn refused');
                 await expect(session.applyModelConfig('auto')).rejects.toThrow(/auto spawn refused/);
                 const backends = vi.mocked(createCursorAcpBackend).mock.calls;
+                expect(backends.at(0)?.[0]?.model).toBe(prior);
                 expect(backends.at(-2)?.[0]?.model).toBe('auto');
-                expect(backends.at(-1)?.[0]?.model).toBe(backends.at(0)?.[0]?.model);
+                expect(backends.at(-1)?.[0]?.model).toBeUndefined();
+                expect(session.model).toBe('default[]');
             }
         } finally {
             harness.deferPrompt = null;
@@ -4364,6 +4367,67 @@ describe('cursorAcpRemoteLauncher', () => {
 
             session.queue.push('queued after rollback', { permissionMode: 'default', modelIsInherited: true });
             await vi.waitFor(() => expect(recoveryBackend.prompt).toHaveBeenCalledOnce());
+        } finally {
+            factory.mockImplementation(create);
+            session.queue.close();
+            await run;
+        }
+    });
+
+    it('hands off with a bare terminal model if Auto recovery drops a saved parameter', async () => {
+        const base = 'claude-opus-4-8';
+        const prior = `${base}[thinking=true,context=300k,fast=false,effort=high]`;
+        const partial = `${base}[thinking=true,fast=false,effort=high]`;
+        const knobs: Record<string, string> = { thinking: 'true', context: '300k', fast: 'false', effort: 'high' };
+        const session = makeSession('opus-thread', { keepQueueOpen: true });
+        session.setModel(prior);
+        harness.modelOptionValues = [base];
+        const handlers = (session.client as unknown as {
+            rpcHandlerManager: { handlers: Map<string, (payload?: unknown) => Promise<unknown>> };
+        }).rpcHandlerManager.handlers;
+        const factory = vi.mocked(createCursorAcpBackend);
+        const create = factory.getMockImplementation()!;
+        let recovering = false;
+        factory.mockImplementation((opts) => {
+            const backend = create(opts);
+            const getConfig = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
+            vi.mocked(backend.getConfigOptionByCategory).mockImplementation((id, key) =>
+                knobs[key] ? { id: key, options: [{ value: knobs[key] }] } : getConfig(id, key)
+            );
+            if (recovering && opts?.model !== 'auto') {
+                const applied: Record<string, string> = {};
+                vi.mocked(backend.setConfigOption).mockImplementation(async (_id, key, value) => {
+                    if (key === 'mode-opt') return undefined;
+                    if (knobs[key]) applied[key] = value;
+                    if (key === 'effort') delete applied.context;
+                    const settings = Object.entries(applied).map(([axis, setting]) => `${axis}=${setting}`);
+                    return { currentModelId: settings.length ? `${base}[${settings.join(',')}]` : base };
+                });
+            }
+            return backend;
+        });
+
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            expect(session.model).toBe(prior);
+            expect(session.partialModelId).toBeUndefined();
+            recovering = true;
+            harness.failNextInitialize = new Error('auto spawn refused');
+            await expect(session.applyModelConfig('auto')).rejects.toThrow(/auto spawn refused/);
+            expect(session.model).toBe(partial);
+            expect(session.partialModelId).toBe(partial);
+
+            await handlers.get(RPC_METHODS.Switch)!();
+            await expect(run).resolves.toBe('switch');
+            _resetSharedCursorModelsCacheForTests();
+            vi.mocked(spawnWithTerminalGuard).mockImplementationOnce(async () => {
+                void handlers.get(RPC_METHODS.Switch)!();
+            });
+            await expect(cursorLocalLauncher(session)).resolves.toBe('switch');
+            expect(spawnWithTerminalGuard).toHaveBeenCalledWith(expect.objectContaining({
+                args: ['--resume', 'opus-thread', '--model', base]
+            }));
         } finally {
             factory.mockImplementation(create);
             session.queue.close();

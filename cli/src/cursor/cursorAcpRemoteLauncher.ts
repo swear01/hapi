@@ -2345,7 +2345,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const previousModel = this.currentBackendModel ?? this.session.model ?? null;
 
         if (!requested || isCursorAutoModelId(requested)) {
-            let rollbackSpawnModel = this.spawnModel;
+            const accountDefault = isCursorAccountDefaultModel(this.session.model)
+                ? this.session.model
+                : isCursorAccountDefaultModel(previousModel) ? previousModel : undefined;
+            let rollbackSpawnModel = accountDefault ? undefined : this.spawnModel;
             if (cursorSpawnModelId(rollbackSpawnModel) === CURSOR_AUTO_MODEL_ID) {
                 // The recovery launch must be independent of the Auto target that failed.
                 const concrete = previousModel && !isCursorAutoModelId(previousModel)
@@ -2398,7 +2401,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         const restoredBackend = this.backend;
                         const restoredSessionId = this.acpSessionId;
                         if (!restoredBackend || !restoredSessionId) return;
-                        const restored = previousModel && !isCursorAutoModelId(previousModel)
+                        const restored = !accountDefault && previousModel && !isCursorAutoModelId(previousModel)
                             ? await applyCursorAcpModel(restoredBackend, restoredSessionId, previousModel, {
                                 restoreStoredModel: true
                             })
@@ -2408,10 +2411,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         if (confirmedModel || (reportedModel && !isCursorAutoModelId(reportedModel))) {
                             this.spawnedWithCliAuto = false;
                         }
-                        this.currentBackendModel = previousModel && restored?.resolvedWireId
+                        const restoredSelection = accountDefault ?? (previousModel && restored?.resolvedWireId
                             ? wireIdForCursorSessionState(previousModel, restored.resolvedWireId)
-                            : confirmedModel ?? reportedModel ?? previousModel;
-                        previousSetModel(this.currentBackendModel);
+                            : confirmedModel ?? reportedModel ?? previousModel);
+                        this.currentBackendModel = accountDefault ? reportedModel ?? accountDefault : restoredSelection;
+                        this.publishModelReadback(
+                            restoredSelection, previousSetModel, previousModel, restored?.incompleteReadback
+                        );
                         this.session.pushKeepAlive();
                         syncCursorModelsFromAcp(restoredBackend, restoredSessionId);
                     }, publishAutoModel);
@@ -2460,9 +2466,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             logger.warn(`[cursor-acp] ${message}`);
 
             if (result.partiallyAppliedWireId) {
-                this.markPartialModelReadback(result.partiallyAppliedWireId);
                 this.currentBackendModel = result.partiallyAppliedWireId;
-                previousSetModel(result.partiallyAppliedWireId);
+                this.publishModelReadback(
+                    result.partiallyAppliedWireId, previousSetModel, previousModel, result.incompleteReadback
+                );
                 this.pushModelStatusLine(result.partiallyAppliedWireId);
                 this.session.pushKeepAlive();
             } else if (options.optimistic) {
@@ -2487,19 +2494,29 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             result.resolvedWireId
         );
 
-        if (options.restoreStoredModel && (sessionWire !== requested
-            || this.session.partialModelId === requested)) {
-            this.markPartialModelReadback(sessionWire);
-        }
         const changed = sessionWire !== this.currentBackendModel || this.session.model !== sessionWire;
         this.currentBackendModel = sessionWire;
-        previousSetModel(sessionWire);
+        this.publishModelReadback(
+            sessionWire, previousSetModel, options.restoreStoredModel ? requested : undefined, result.incompleteReadback
+        );
         if (changed) {
             this.pushModelStatusLine(sessionWire);
         }
         this.session.pushKeepAlive();
         syncCursorModelsFromAcp(backend, acpSessionId);
         return sessionWire;
+    }
+
+    private publishModelReadback(
+        model: string | null,
+        setModel: CursorSession['setModel'],
+        sourceModel: string | null | undefined,
+        incomplete: boolean | undefined
+    ): void {
+        if (model && (incomplete || (model === sourceModel && this.session.partialModelId === sourceModel))) {
+            this.markPartialModelReadback(model);
+        }
+        setModel(model);
     }
 
     private markPartialModelReadback(model: string): void {
