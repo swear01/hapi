@@ -1690,6 +1690,20 @@ describe('sessions routes', () => {
         })
     })
 
+    it('distinguishes the live Cursor command catalog from static built-ins', async () => {
+        const session = createSession({
+            metadata: { path: '/tmp/project', host: 'localhost', flavor: 'cursor', slashCommands: ['rename-chat'] }
+        })
+        const { app } = createApp(session, {
+            listSlashCommands: async () => ({ success: true, commands: [{ name: 'compress', source: 'builtin' }] })
+        })
+        const response = await app.request('/api/sessions/session-1/slash-commands')
+        expect(await response.json()).toEqual({
+            success: true,
+            commands: [{ name: 'rename-chat', source: 'session' }, { name: 'compress', source: 'builtin' }]
+        })
+    })
+
     it('reopens an archived session and reports resumed=true', async () => {
         const session = createSession({
             active: false,

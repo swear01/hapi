@@ -26,6 +26,15 @@ struct SlashCommandSuggestionsTests {
         #expect(merged.first?.source == "session")
     }
 
+    @Test func liveCatalogRemovalDoesNotRestoreCachedCommands() {
+        let cached = [
+            SlashCommand(name: "rename-chat", source: "session"),
+            SlashCommand(name: "compress", source: "builtin"),
+        ]
+        #expect(SlashCommandSuggestions.merge(metadataNames: nil, fetched: cached).map(\.name) == ["rename-chat", "compress"])
+        #expect(SlashCommandSuggestions.merge(metadataNames: [], fetched: cached).map(\.name) == ["compress"])
+    }
+
     @Test func rankingIsExactPrefixContainsThenCloseTypos() {
         let commands = ["review", "compact", "context", "co", "status", "plan"].map {
             SlashCommand(name: $0, source: "builtin")

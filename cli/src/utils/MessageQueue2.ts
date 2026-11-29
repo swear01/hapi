@@ -708,10 +708,10 @@ export class MessageQueue2<T> {
      * {@link commitBatch}, {@link releaseBatch}, {@link unshiftBatch},
      * {@link reset}, or {@link close}.
      */
-    async waitForDeferredBatch(abortSignal?: AbortSignal): Promise<CollectedQueueBatch<T> | null> {
+    async waitForDeferredBatch(abortSignal?: AbortSignal, isolateMessage?: (message: string) => boolean): Promise<CollectedQueueBatch<T> | null> {
         this.deferredAckDepth += 1;
         try {
-            const batch = await this.waitForMessagesAndGetAsString(abortSignal);
+            const batch = await this.waitForMessagesAndGetAsString(abortSignal, isolateMessage);
             if (batch) {
                 this.beginBatch(batch);
             }
@@ -758,7 +758,7 @@ export class MessageQueue2<T> {
      * Wait for messages and return all messages with the same mode as a single string
      * Returns { message: string, mode: T } or null if aborted/closed
      */
-    async waitForMessagesAndGetAsString(abortSignal?: AbortSignal): Promise<CollectedQueueBatch<T> | null> {
+    async waitForMessagesAndGetAsString(abortSignal?: AbortSignal, isolateMessage?: (message: string) => boolean): Promise<CollectedQueueBatch<T> | null> {
         // If we have messages, return them immediately — but never collect for
         // an aborted signal: collectBatch fires onBatchConsumed, so an aborted
         // caller must neither ACK nor replay a pending batch.
@@ -766,7 +766,7 @@ export class MessageQueue2<T> {
             if (abortSignal?.aborted) {
                 return null;
             }
-            return this.collectBatch();
+            return this.collectBatch(isolateMessage);
         }
 
         // If closed or already aborted, return null
@@ -788,13 +788,13 @@ export class MessageQueue2<T> {
             return null;
         }
 
-        return this.collectBatch();
+        return this.collectBatch(isolateMessage);
     }
 
     /**
      * Collect a batch of messages with the same mode, respecting isolation requirements
      */
-    private collectBatch(): CollectedQueueBatch<T> | null {
+    private collectBatch(isolateMessage?: (message: string) => boolean): CollectedQueueBatch<T> | null {
         if (this.queue.length === 0) {
             return null;
         }
@@ -810,11 +810,12 @@ export class MessageQueue2<T> {
         // localId intact) don't have to re-split an already-joined string.
         const items: CollectedQueueItem[] = [];
         let mode = firstItem.mode;
-        let isolate = firstItem.isolate ?? false;
+        const requiresIsolation = (item: QueueItem<T>) => item.isolate || isolateMessage?.(item.message) === true;
+        const isolate = requiresIsolation(firstItem);
         const targetModeHash = firstItem.modeHash;
 
         // If the first message requires isolation, only process it alone
-        if (firstItem.isolate) {
+        if (isolate) {
             const item = this.queue.shift()!;
             sameModeMessages.push(item.message);
             items.push({ message: item.message, localId: item.localId, internal: item.internal });
@@ -824,7 +825,7 @@ export class MessageQueue2<T> {
             // Collect all messages with the same mode until we hit an isolated message
             while (this.queue.length > 0 &&
                 this.queue[0].modeHash === targetModeHash &&
-                !this.queue[0].isolate) {
+                !requiresIsolation(this.queue[0])) {
                 const item = this.queue.shift()!;
                 sameModeMessages.push(item.message);
                 items.push({ message: item.message, localId: item.localId, internal: item.internal });

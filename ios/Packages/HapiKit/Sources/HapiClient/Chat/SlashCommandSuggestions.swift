@@ -25,7 +25,8 @@ public enum SlashCommandSuggestions {
             if name.hasPrefix("/") { name.removeFirst() }
             return name.isEmpty ? nil : SlashCommand(name: name, source: "session")
         }
-        combined += fetched ?? []
+        // Live metadata replaces the cached session catalog, including when it becomes empty.
+        combined += (fetched ?? []).filter { $0.source != "session" || metadataNames == nil }
         var order: [String] = []
         var byName: [String: SlashCommand] = [:]
         for command in combined {

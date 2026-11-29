@@ -81,6 +81,7 @@ const harness = vi.hoisted(() => ({
     notifyRuleInstallCalls: [] as Array<{ cwd: string; project?: string | null; agentId?: string | null }>,
     notifyRuleCleanup: null as ReturnType<typeof vi.fn> | null,
     availableCommands: [] as Array<{ name: string }>,
+    reportedEmptyCommands: false,
     availableCommandsListener: null as ((sessionId: string | null) => void) | null,
     agentActivityListener: null as ((thinking: boolean, source?: string) => void) | null,
     titleSyncControllers: [] as unknown[],
@@ -321,7 +322,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 harness.stderrErrorHandler = handler;
             }),
             getAvailableCommands: vi.fn(() => harness.availableCommands),
-            hasSessionAvailableCommands: vi.fn(() => harness.availableCommands.length > 0),
+            hasReportedAvailableCommands: vi.fn(() => harness.availableCommands.length > 0 || harness.reportedEmptyCommands),
             setAvailableCommandsUpdateListener: vi.fn((listener: typeof harness.availableCommandsListener) => {
                 harness.availableCommandsListener = listener;
             }),
@@ -657,6 +658,7 @@ describe('cursorAcpRemoteLauncher', () => {
         harness.notifyRuleInstallCalls = [];
         harness.notifyRuleCleanup = null;
         harness.availableCommands = [];
+        harness.reportedEmptyCommands = false;
         harness.availableCommandsListener = null;
         harness.agentActivityListener = null;
         resetSessionSummaryContractForTests();
@@ -6367,6 +6369,39 @@ describe('cursorAcpRemoteLauncher', () => {
 
             harness.availableCommandsListener?.('loaded-acp-session');
             expect(session.availableSlashCommands).toEqual(new Set());
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it('clears the resumed catalog when initialize explicitly advertises an empty list', async () => {
+        const session = makeSession('previous-session', { keepQueueOpen: true });
+        vi.mocked(session.client.getMetadata).mockReturnValue({ slashCommands: ['rename-chat'] } as never);
+        harness.reportedEmptyCommands = true;
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.availableSlashCommands).toEqual(new Set()));
+            expect(vi.mocked(session.client.updateMetadata).mock.calls.some(([update]) =>
+                update({} as Parameters<typeof update>[0]).slashCommands?.length === 0
+            )).toBe(true);
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it('isolates an advertised command queued before the catalog was known', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const mode: EnhancedMode = { permissionMode: 'default' };
+        enqueueCursorUserMessage(session.queue, 'before', mode, 'before');
+        enqueueCursorUserMessage(session.queue, '/rename-chat New title', mode, 'command');
+        enqueueCursorUserMessage(session.queue, 'after', mode, 'after');
+        harness.availableCommands = [{ name: 'rename-chat' }];
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.prompts).toEqual(['before', '/rename-chat New title', 'after']
+                .map(text => [{ type: 'text', text }])));
         } finally {
             session.queue.close();
             await running;

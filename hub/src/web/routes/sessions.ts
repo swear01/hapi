@@ -183,7 +183,9 @@ async function readBoundedChunkBytes(
     return { ok: true, bytes: combined }
 }
 
-function commandsFromMetadataSlashCommands(names: readonly string[] | undefined): SlashCommand[] {
+function commandsFromMetadataSlashCommands(
+    names: readonly string[] | undefined, source: SlashCommand['source']
+): SlashCommand[] {
     if (!names?.length) {
         return []
     }
@@ -192,7 +194,7 @@ function commandsFromMetadataSlashCommands(names: readonly string[] | undefined)
         .filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
         .map((name) => ({
             name,
-            source: 'builtin'
+            source
         }))
 }
 
@@ -2359,7 +2361,7 @@ export function createSessionsRoutes(
         const agent = sessionResult.session.metadata?.flavor ?? 'claude'
 
         const metadataCommands = commandsFromMetadataSlashCommands(
-            sessionResult.session.metadata?.slashCommands
+            sessionResult.session.metadata?.slashCommands, agent === 'cursor' ? 'session' : 'builtin'
         )
 
         try {

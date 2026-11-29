@@ -58,6 +58,16 @@ class SlashCommandsTest {
         )
     }
 
+    @Test
+    fun `live catalog removal keeps only static items from the cache`() {
+        val cached = listOf(
+            SlashCommand(name = "rename-chat", source = "session"),
+            SlashCommand(name = "compress", source = "builtin"),
+        )
+        assertEquals(listOf("rename-chat", "compress"), SlashCommands.merge(null, cached).map { it.name })
+        assertEquals(listOf("compress"), SlashCommands.merge(emptyList(), cached).map { it.name })
+    }
+
     // ------------------------------------------------------------- filter --
 
     private val commands = listOf(

@@ -1516,7 +1516,7 @@ export type PiCommandsResponse = {
 export type SlashCommand = {
     name: string
     description?: string
-    source: 'builtin' | 'user' | 'plugin' | 'project'
+    source: 'builtin' | 'user' | 'plugin' | 'project' | 'session'
     content?: string
     pluginName?: string
 }

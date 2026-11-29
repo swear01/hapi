@@ -847,7 +847,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             }
 
             // Defer hub ack until we confirm a live backend can take the turn.
-            const batch = await session.queue.waitForDeferredBatch(waitSignal);
+            const batch = await session.queue.waitForDeferredBatch(
+                waitSignal, (message) => isCursorSlashCommand(message, session.availableSlashCommands)
+            );
 
             if (!batch) {
                 if (waitSignal.aborted && !this.shouldExit) {
@@ -1571,7 +1573,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         backend.setAvailableCommandsUpdateListener((updatedSessionId) => {
             if (updatedSessionId === null || updatedSessionId === sessionId) publish(true);
         });
-        publish(backend.hasSessionAvailableCommands(sessionId));
+        publish(backend.hasReportedAvailableCommands(sessionId));
     }
 
     private wireStderrErrorListener(

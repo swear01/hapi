@@ -36,7 +36,8 @@ object SlashCommands {
             val name = raw.trim().removePrefix("/")
             if (name.isNotEmpty()) combined += SlashCommand(name = name, source = "session")
         }
-        fetched?.let(combined::addAll)
+        // When metadata supplies a live catalog, don't restore its removed commands from the cached response.
+        fetched?.filterTo(combined) { it.source != "session" || metadataNames == null }
         val byName = LinkedHashMap<String, SlashCommand>()
         for (command in combined) {
             val key = command.name.lowercase()

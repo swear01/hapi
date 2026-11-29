@@ -25,7 +25,8 @@ function levenshteinDistance(a: string, b: string): number {
 export function useSlashCommands(
     api: ApiClient | null,
     sessionId: string | null,
-    agentType: string = 'claude'
+    agentType: string = 'claude',
+    liveCommands?: readonly string[]
 ): {
     commands: SlashCommand[]
     isLoading: boolean
@@ -58,14 +59,12 @@ export function useSlashCommands(
     // keep local built-ins as an offline fallback, then append/override from RPC.
     const commands = useMemo(() => {
         const builtin = getBuiltinSlashCommands(agentType)
-
-        if (query.data?.success && query.data.commands) {
-            return mergeSlashCommands([...builtin, ...query.data.commands])
-        }
-
-        // Fallback to built-in commands only
-        return builtin
-    }, [agentType, query.data])
+        const live = (liveCommands ?? []).map((name): SlashCommand => ({ name, source: 'session' }))
+        const fetched = query.data?.success ? query.data.commands ?? [] : []
+        return mergeSlashCommands([...live, ...builtin, ...fetched.filter(command => {
+            return liveCommands === undefined || command.source !== 'session'
+        })])
+    }, [agentType, liveCommands, query.data])
 
     const getSuggestions = useCallback(async (queryText: string): Promise<Suggestion[]> => {
         // Opening the menu is the one moment a stale list is visible, so
@@ -86,7 +85,7 @@ export function useSlashCommands(
                 key: `/${cmd.name}`,
                 text: `/${cmd.name}`,
                 label: `/${cmd.name}`,
-                description: cmd.description ?? (cmd.source === 'builtin' ? undefined : 'Custom command'),
+                description: cmd.description ?? (cmd.source === 'builtin' || cmd.source === 'session' ? undefined : 'Custom command'),
                 content: cmd.content,
                 source: cmd.source
             }))
@@ -112,7 +111,7 @@ export function useSlashCommands(
                 key: `/${cmd.name}`,
                 text: `/${cmd.name}`,
                 label: `/${cmd.name}`,
-                description: cmd.description ?? (cmd.source === 'builtin' ? undefined : 'Custom command'),
+                description: cmd.description ?? (cmd.source === 'builtin' || cmd.source === 'session' ? undefined : 'Custom command'),
                 content: cmd.content,
                 source: cmd.source
             }))

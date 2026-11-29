@@ -802,7 +802,7 @@ function SessionPage() {
     const {
         commands: slashCommands,
         getSuggestions: getSlashSuggestions,
-    } = useSlashCommands(api, sessionId, agentType)
+    } = useSlashCommands(api, sessionId, agentType, agentType === 'cursor' ? session?.metadata?.slashCommands : undefined)
     const {
         getSuggestions: getSkillSuggestions,
     } = useSkills(api, sessionId)

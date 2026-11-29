@@ -159,7 +159,7 @@ export class AcpSdkBackend implements AgentBackend {
     private readonly sessionModelsMetadata = new Map<string, AcpSessionModelsMetadata>();
     private readonly sessionConfigOptions = new Map<string, AcpConfigOptionDescriptor[]>();
     private readonly sessionInfoRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
-    private readonly initialAvailableCommands = new Map<string, AcpAvailableCommand>();
+    private initialAvailableCommands: Map<string, AcpAvailableCommand> | undefined;
     private readonly sessionAvailableCommands = new Map<string, Map<string, AcpAvailableCommand>>();
     private availableCommandsUpdateListener: ((sessionId: string | null, commands: AcpAvailableCommand[]) => void) | null = null;
     private autoPermissionModeEnabled: boolean | null = null;
@@ -757,7 +757,7 @@ export class AcpSdkBackend implements AgentBackend {
             return true;
         }
         return this.sessionAvailableCommands.get(sessionId)?.has(command)
-            ?? this.initialAvailableCommands.has(command);
+            ?? this.initialAvailableCommands?.has(command) ?? false;
     }
 
     hasSessionAvailableCommands(sessionId: string): boolean {
@@ -772,11 +772,11 @@ export class AcpSdkBackend implements AgentBackend {
     getAvailableCommands(sessionId?: string | null): AcpAvailableCommand[] {
         const sessionCommands = sessionId ? this.sessionAvailableCommands.get(sessionId) : undefined;
         const source = sessionCommands ?? this.initialAvailableCommands;
-        return Array.from(source.values(), (command) => ({ ...command }));
+        return source ? Array.from(source.values(), (command) => ({ ...command })) : [];
     }
 
-    hasSessionAvailableCommands(sessionId: string): boolean {
-        return this.sessionAvailableCommands.has(sessionId);
+    hasReportedAvailableCommands(sessionId: string): boolean {
+        return this.hasSessionAvailableCommands(sessionId) || this.initialAvailableCommands !== undefined;
     }
 
     setAvailableCommandsUpdateListener(
@@ -1392,7 +1392,7 @@ export class AcpSdkBackend implements AgentBackend {
         this.foregroundPromptRequests = 0;
         this.isProcessingMessage = false;
         this.sessionModelsMetadata.clear();
-        this.initialAvailableCommands.clear();
+        this.initialAvailableCommands = undefined;
         this.sessionAvailableCommands.clear();
         this.autoPermissionModeEnabled = null;
         this.notifyResponseComplete();
@@ -2093,10 +2093,7 @@ export class AcpSdkBackend implements AgentBackend {
             return;
         }
 
-        this.initialAvailableCommands.clear();
-        for (const [name, command] of commands) {
-            this.initialAvailableCommands.set(name, command);
-        }
+        this.initialAvailableCommands = commands;
         this.availableCommandsUpdateListener?.(
             null,
             Array.from(commands.values(), (command) => ({ ...command }))
