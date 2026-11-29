@@ -942,7 +942,7 @@ export class SharedCodexRoot {
         const turn = (Array.isArray(thread.turns) ? thread.turns.map(record) : []).find(turn => turn.id === turnId);
         const first = (Array.isArray(turn?.items) ? turn.items.map(record) : []).find(item => item.type === 'userMessage');
         const firstId = string(first?.clientId ?? first?.clientUserMessageId) ?? (first?.id ? `codex:${this.threadId}:user:${first.id}` : undefined);
-        const boundaryId = firstId ? this.queue.originalBoundaryId(firstId, first?.content) : undefined;
+        const boundaryId = firstId ? this.historyBaseline.promptIds?.get(firstId) ?? this.queue.originalBoundaryId(firstId, first?.content) : undefined;
         if (boundaryId !== localId) throw new Error('Cannot cut inside a steered native turn. Select its first message.');
         return thread;
     }

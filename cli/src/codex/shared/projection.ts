@@ -1,6 +1,7 @@
 import { CodexRoundDuration } from '../utils/roundDuration';
 import { CodexGenerationLedger } from '../utils/codexGenerationLedger';
 import { createHash } from 'node:crypto';
+import { normalizeStoredAgentString } from '@hapi/protocol';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename';
 import { registerGeneratedImageFromPath } from '@/modules/common/generatedImages';
@@ -27,6 +28,15 @@ export function userMessageDisplayText(item: Record<string, unknown>): string {
     const text = inputText(item.content);
     const replies = asyncQuestionReplies(text);
     return replies.length ? replies.map(reply => [reply.question, reply.answer].filter(Boolean).join('\n')).join('\n\n') : text;
+}
+
+function historyAssistantReply(turn: Record<string, unknown>, item: Record<string, unknown>): HistoryAssistantText | undefined {
+    if (!string(item.id) || (turn.status === 'inProgress' && item.status !== 'completed')) return;
+    const raw = extractItemText(item);
+    if (!raw) return;
+    const text = codexAssistantText(raw, item.phase);
+    // Older launchers stored the same interim item with its footer.
+    return text === raw ? { text } : { text, legacyText: raw };
 }
 
 function requestedTitle(item: Record<string, unknown>): string | undefined {
@@ -57,7 +67,7 @@ export type HistoryBaseline = {
 };
 export type HistoryReplayScope = 'all' | 'latest' | 'none';
 type SuppressHistoryMessage = (
-    id: string, role: 'user' | 'agent', body: Record<string, unknown>, clientId?: string
+    id: string, role: 'user' | 'agent', body: Record<string, unknown>, clientId?: string, nativeInput?: unknown
 ) => boolean | string;
 
 function storedHistoryMatch(baseline: HistoryBaseline | undefined, id: string): boolean | string {
@@ -196,23 +206,32 @@ export class SharedCodexProjection {
             const id = clientId ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
             if (id && captureOnly) {
                 const displayText = userMessageDisplayText(item);
-                if (displayText) suppress?.(id, 'user', { type: 'text', text: displayText }, clientId);
+                if (displayText) suppress?.(id, 'user', { type: 'text', text: displayText }, clientId, item.content);
             } else if (id) {
                 const aliases = await this.committed(id, item.content);
                 for (const member of aliases ?? [{ id, input: item.content }]) {
-                    const firstInTurn = turnId ? [...this.turns].find(([, value]) => value === turnId)?.[0] : undefined;
-                    if (turnId) this.turns.set(member.id, turnId);
                     const text = inputText(member.input);
                     const replies = asyncQuestionReplies(text);
                     const displayText = replies.length ? replies.map(reply => [reply.question, reply.answer].filter(Boolean).join('\n')).join('\n\n') : text;
-                    if (displayText && !suppress?.(member.id, 'user', { type: 'text', text: displayText }, aliases ? member.id : clientId)) {
+                    const matched = displayText ? suppress?.(member.id, 'user', { type: 'text', text: displayText },
+                        aliases ? member.id : clientId, member.input) : undefined;
+                    if (displayText && !matched) {
                         this.session.sendUserMessage(displayText, undefined, member.id);
                     }
-                    this.session.updateMetadata(metadata => ({ ...metadata, conversationHistoryTurns: Object.fromEntries(this.turns),
-                        ...(turnId && (!firstInTurn || firstInTurn === member.id) ? {
-                            conversationHistoryPoints: { ...metadata.conversationHistoryPoints, [member.id]: true }
-                        } : {})
-                    }));
+                    const hubId = typeof matched === 'string' ? matched : member.id;
+                    const firstInTurn = turnId ? [...this.turns].find(([, value]) => value === turnId)?.[0] : undefined;
+                    const replaced = turnId !== undefined && hubId !== member.id && this.turns.get(member.id) === turnId;
+                    if (replaced) this.turns.delete(member.id);
+                    if (turnId) this.turns.set(hubId, turnId);
+                    const pointId = turnId && (!firstInTurn || firstInTurn === member.id || firstInTurn === hubId) ? hubId : undefined;
+                    this.session.updateMetadata(metadata => {
+                        const history = { ...metadata, conversationHistoryTurns: Object.fromEntries(this.turns) };
+                        if (!pointId && !replaced) return history;
+                        const points = { ...metadata.conversationHistoryPoints };
+                        if (replaced) delete points[member.id];
+                        if (pointId) points[pointId] = true;
+                        return { ...history, conversationHistoryPoints: points };
+                    });
                 }
             }
         }
@@ -398,14 +417,30 @@ export class SharedCodexProjection {
         if (!Array.isArray(turns)) return;
         const nativeClientIds = new Set<string>();
         const repeatedPrompts = new Set<string>();
+        const finalReplyCounts = new Map<string, number>();
         if (matchStored && !this.parentThreadId) {
             const promptTurns = new Map<string, number>();
             for (const [turnIndex, value] of turns.entries()) {
-                const items = record(value).items;
+                const turn = record(value);
+                const items = turn.items;
                 if (!Array.isArray(items)) continue;
+                let hasPrompt = false;
+                let finalReply: string | undefined;
+                const countFinalReply = () => {
+                    if (!finalReply) return;
+                    const key = normalizeStoredAgentString(finalReply);
+                    finalReplyCounts.set(key, (finalReplyCounts.get(key) ?? 0) + 1);
+                    finalReply = undefined;
+                };
                 for (const value of items) {
                     const item = record(value);
+                    if (hasPrompt && item.type === 'agentMessage') {
+                        const reply = historyAssistantReply(turn, item)?.text;
+                        if (reply) finalReply = reply;
+                    }
                     if (item.type !== 'userMessage') continue;
+                    countFinalReply();
+                    hasPrompt = true;
                     const clientId = string(item.clientId ?? item.clientUserMessageId);
                     if (clientId) nativeClientIds.add(clientId);
                     const text = userMessageDisplayText(item);
@@ -414,6 +449,7 @@ export class SharedCodexProjection {
                     if (previousTurn === undefined) promptTurns.set(text, turnIndex);
                     else if (previousTurn !== turnIndex) repeatedPrompts.add(text);
                 }
+                countFinalReply();
             }
         }
         const titleRevision = this.titleRevision;
@@ -427,44 +463,40 @@ export class SharedCodexProjection {
             const captureOnly = replay === 'none' || (replay === 'latest' && index < turns.length - 1);
             const followingReplies: Array<HistoryAssistantText | undefined> = [];
             const legacyReplies: Array<HistoryAssistantText | undefined> = [];
-            const promptReplies: Array<HistoryAssistantText | undefined> = [];
+            const promptReplies: Array<HistoryAssistantText[] | undefined> = [];
             if (matchStored && !skip) {
                 let reply: HistoryAssistantText | undefined;
-                let lastReply: HistoryAssistantText | undefined;
+                let assistantSegment: HistoryAssistantText[] = [];
                 for (let itemIndex = turn.items.length - 1; itemIndex >= 0; itemIndex--) {
                     const item = record(turn.items[itemIndex]);
                     if (item.type === 'reasoning') followingReplies[itemIndex] = reply;
                     else if (item.type === 'userMessage') {
-                        promptReplies[itemIndex] = lastReply;
-                        reply = lastReply = undefined;
+                        promptReplies[itemIndex] = assistantSegment.reverse();
+                        assistantSegment = [];
+                        reply = undefined;
                     }
                     else if (item.type === 'agentMessage') {
-                        const text = string(item.id) && (turn.status !== 'inProgress' || item.status === 'completed')
-                            && extractItemText(item);
-                        reply = undefined;
-                        if (text) {
-                            const projected = codexAssistantText(text, item.phase);
-                            reply = { text: projected };
-                            if (projected !== text) {
-                                // Older launchers stored the same interim item with its footer.
-                                reply.legacyText = text;
-                                legacyReplies[itemIndex] = reply;
-                            }
-                            if (projected) lastReply ??= reply;
+                        reply = historyAssistantReply(turn, item);
+                        if (reply) {
+                            assistantSegment.push(reply);
+                            if (reply.legacyText !== undefined) legacyReplies[itemIndex] = reply;
                         }
                     }
                 }
             }
             let itemIndex = 0;
-            const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body, clientId) => {
+            const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body, clientId, nativeInput) => {
                 const previous = storedHistoryMatch(baseline, id);
                 if (previous) return previous;
                 if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)) return false;
+                const replies = promptReplies[itemIndex];
+                const finalReply = replies?.filter(reply => reply.text).at(-1)?.text;
                 const stored = matchStored(this.threadId, turnId, role, body, {
                     clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
                     legacyAssistantText: legacyReplies[itemIndex]?.legacyText,
                     repeatedPrompt: role === 'user' && typeof body.text === 'string' && repeatedPrompts.has(body.text),
-                    promptReply: promptReplies[itemIndex],
+                    promptReplies: replies, nativeInput,
+                    uniquePromptReply: finalReply !== undefined && finalReplyCounts.get(normalizeStoredAgentString(finalReply)) === 1,
                 });
                 if (!stored) return false;
                 baseline.messageIds.add(id);

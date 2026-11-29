@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApiClient } from '@/api/api';
@@ -104,7 +104,8 @@ const legacy = (): Partial<Metadata> => ({ codexSessionId: 'thread', ...legacyHi
 async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'];
     attached?: boolean; beforeSubscribe?: RootHost['beforeSubscribe']; validateHistory?: RootHost['validateHistory']; initialState?: AgentState;
     resumeSettings?: Record<string, unknown>; metadata?: Partial<Metadata>; native?: NativeSetup; bindMayFail?: boolean;
-    storedMessages?: StoredMessages; duringStoredRead?: (reconnect: () => void) => Promise<void> }) {
+    storedMessages?: StoredMessages; duringStoredRead?: (reconnect: () => void) => Promise<void>;
+    prepareDirectory?: (directory: string) => Promise<void> }) {
     const directory = await mkdtemp(join(tmpdir(), 'hapi-shared-root-'));
     let state: AgentState = opts?.initialState ?? { steeringActive: true };
     let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', ...opts?.metadata };
@@ -150,6 +151,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         end
     } satisfies RootHost);
     cleanups.push(async () => { await root.close(false); await rm(directory, { recursive: true, force: true }); });
+    await opts?.prepareDirectory?.(directory);
     await root.prepare();
     const native = root.client as unknown as {
         initialized: boolean;
@@ -330,16 +332,18 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
-    it('finds the stored turn among repeated ID-less prompts with different final replies', async () => {
+    it.each(['commentary', 'final'] as const)('finds the stored turn among repeated ID-less prompts using its %s', async difference => {
+        const progress = (id: string) => difference === 'commentary' ? `${id} progress` : 'Working…';
+        const final = (id: string) => difference === 'final' ? `${id} final` : 'Same final reply';
         const turns = ['earlier-offline', 'stored', 'later-offline'].map(id => ({
             id, status: 'completed', items: [
                 { id: `${id}-input`, type: 'userMessage', content: [{ type: 'text', text: 'same prompt' }] },
-                { id: `${id}-progress`, type: 'agentMessage', phase: 'commentary', text: 'Working…' },
-                { id: `${id}-final`, type: 'agentMessage', phase: 'final_answer', text: `${id} final` },
+                { id: `${id}-progress`, type: 'agentMessage', phase: 'commentary', text: progress(id) },
+                { id: `${id}-final`, type: 'agentMessage', phase: 'final_answer', text: final(id) },
             ],
         }));
         const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
-            storedUser(1, 'same prompt', 'legacy-prompt'), storedAgent(2, 'Working…'), storedAgent(3, 'stored final'),
+            storedUser(1, 'same prompt', 'legacy-prompt'), storedAgent(2, progress('stored')), storedAgent(3, final('stored')),
         ] });
 
         expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
@@ -352,6 +356,76 @@ describe('legacy history baseline (#2086)', () => {
             'codex:thread:later-offline:later-offline-final:agent_message',
         ]);
         expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({ 'codex:thread:user:stored-input': 'legacy-prompt' });
+    });
+
+    it('matches the legacy inline file mention through its native text and mention parts', async () => {
+        const prompt = 'Inspect @"src/index.ts" please';
+        const turns: NativeTurn[] = [
+            { id: 'literal', status: 'completed', items: [
+                { id: 'literal-input', type: 'userMessage', content: [{ type: 'text', text: prompt }] },
+                { id: 'literal-reply', type: 'agentMessage', text: 'File inspected' },
+            ] },
+            { id: 'mentioned', status: 'completed', items: [
+                { id: 'mention-input', type: 'userMessage', content: [
+                    { type: 'text', text: 'Inspect ' },
+                    { type: 'mention', path: 'src/index.ts', name: 'index.ts' },
+                    { type: 'text', text: ' please' },
+                ] },
+                { id: 'mention-reply', type: 'agentMessage', text: 'File inspected' },
+            ] },
+            { id: 'later', status: 'completed', items: [
+                { id: 'later-input', type: 'userMessage', content: [{ type: 'text', text: 'follow-up' }] },
+                { id: 'later-reply', type: 'agentMessage', text: 'Follow-up answered' },
+            ] },
+        ];
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+            storedUser(1, prompt, 'legacy-mention'), storedAgent(2, 'File inspected'),
+            storedUser(3, 'follow-up', 'legacy-later'), storedAgent(4, 'Follow-up answered'),
+        ] });
+
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set(['codex:thread:user:literal-input']));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:literal:literal-reply:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({
+            'codex:thread:user:mention-input': 'legacy-mention',
+            'codex:thread:user:later-input': 'legacy-later',
+        });
+    });
+
+    it.each(['', ' beta'] as const)('matches an expanded legacy project command with historical arguments %j', async argument => {
+        const expansion = 'Historical project command';
+        const text = argument ? `${expansion}\n\nUser arguments: ${argument.trim()}` : expansion;
+        const turns: NativeTurn[] = [
+            { id: 'offline', status: 'completed', items: [
+                { id: 'offline-input', type: 'userMessage', content: [{ type: 'text', text: 'other prompt' }] },
+                { id: 'offline-reply', type: 'agentMessage', text: 'Other reply' },
+            ] },
+            { id: 'expanded', status: 'completed', items: [
+                { id: 'expanded-input', type: 'userMessage', content: [{ type: 'text', text }] },
+                { id: 'expanded-reply', type: 'agentMessage', text: 'Historical command completed' },
+            ] },
+            { id: 'later', status: 'completed', items: [
+                { id: 'later-input', type: 'userMessage', content: [{ type: 'text', text: 'follow-up' }] },
+                { id: 'later-reply', type: 'agentMessage', text: 'Follow-up answered' },
+            ] },
+        ];
+        const f = await fixture({ metadata: legacy(), native: { turns }, prepareDirectory: async directory => {
+            const commands = join(directory, '.codex', 'prompts');
+            await mkdir(commands, { recursive: true });
+            await writeFile(join(commands, 'project-check.md'), 'Current project command with different instructions');
+        }, storedMessages: [
+            { ...storedUser(1, `/project-check${argument}`, 'legacy-command'), createdAt: 10, invokedAt: 30 },
+            { ...storedAgent(2, 'Expanded /project-check'), createdAt: 20, invokedAt: null },
+            { ...storedAgent(3, 'Historical command completed'), createdAt: 40, invokedAt: null },
+            { ...storedUser(4, 'follow-up', 'legacy-later'), createdAt: 50, invokedAt: 55 },
+            { ...storedAgent(5, 'Follow-up answered'), createdAt: 60, invokedAt: null },
+        ] });
+
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set(['codex:thread:user:offline-input']));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:offline-reply:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({
+            'codex:thread:user:expanded-input': 'legacy-command',
+            'codex:thread:user:later-input': 'legacy-later',
+        });
     });
 
     it.each([true, false])('uses the first client ID and exact text for a legacy batch (shared ACK=%s)', async (sharedAck) => {
@@ -900,6 +974,10 @@ describe('legacy history baseline (#2086)', () => {
             const response = preview({ mode: 'latestCompleted' });
             if (storedLocalId) {
                 await expect(response).resolves.toEqual({ nativeTurnId: 'latest-completed', cutBeforeLocalId: storedLocalId });
+                expect(current.metadata().conversationHistoryPoints?.[storedLocalId]).toBe(true);
+                expect(current.metadata().conversationHistoryTurns?.[storedLocalId]).toBe('partial');
+                await expect(preview({ mode: 'message', messageLocalId: storedLocalId }))
+                    .resolves.toEqual({ nativeTurnId: 'latest-completed', cutBeforeLocalId: storedLocalId });
             } else {
                 await expect(response).rejects.toThrow('stored legacy boundary has no local ID');
             }

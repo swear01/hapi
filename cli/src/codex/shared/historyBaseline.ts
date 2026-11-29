@@ -1,6 +1,7 @@
 import { AGENT_MESSAGE_PAYLOAD_TYPE, normalizeStoredAgentString, type CliMessagesResponse } from '@hapi/protocol';
 import { AttachmentMetadataSchema } from '@hapi/protocol/schemas';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
+import { buildUserInputFromMessage } from '../utils/appServerConfig';
 import { MAX_CODEX_GOAL_OBJECTIVE_CHARS, resolveCodexSlashCommand } from '../utils/slashCommands';
 import { record, string } from './gateway';
 
@@ -11,7 +12,9 @@ const legacyImageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-
 export type HistoryAssistantText = { text: string; legacyText?: string };
 type HistoryMatchContext = {
     followingReply?: HistoryAssistantText;
-    promptReply?: HistoryAssistantText;
+    promptReplies?: readonly HistoryAssistantText[];
+    uniquePromptReply?: boolean;
+    nativeInput?: unknown;
     repeatedPrompt?: boolean;
     legacyAssistantText?: string;
     clientId?: string;
@@ -24,7 +27,10 @@ export type MatchStoredHistory = (
 ) => boolean | string;
 
 type StoredItem = { key: string; order: number; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[]; compactionId?: string };
-type StoredPrompt = StoredItem & { text: string; invokedAt: number; localId?: string; storedLocalId?: string };
+type StoredPrompt = StoredItem & {
+    text: string; invokedAt: number; localId?: string; storedLocalId?: string;
+    expansion?: { argument: string; attachmentHeader: string };
+};
 type StoredReasoning = { key: string; items: StoredItem[] };
 type StoredSequence = {
     items: Array<StoredItem | StoredPrompt>;
@@ -43,6 +49,7 @@ type StoredHistoryEntry = {
     body: Record<string, unknown>;
     key: string;
     status?: true;
+    expansionArgument?: string;
 };
 
 function messageKey(role: 'user' | 'agent', body: Record<string, unknown>): string | undefined {
@@ -111,11 +118,16 @@ function readStoredEntries(
     return entries;
 }
 
-function matchLocalCommandReply(text: string, reply: string): boolean | string {
+function matchLocalCommandReply(text: string, reply: string): boolean | string | { expandedArgument: string } {
     const command = /^\s*\/([a-z0-9:_-]+)(?:\s+([\s\S]*))?$/i.exec(text);
     if (!command) return false;
-    const resolved = resolveCodexSlashCommand(text, { permissionMode: 'default', collaborationMode: 'default' });
     const name = command[1]!.toLowerCase();
+    const argument = command[2]?.trim() ?? '';
+    const expansionPrefix = 'Expanded /';
+    if (reply.startsWith(expansionPrefix) && reply.slice(expansionPrefix.length).toLowerCase() === name) {
+        return { expandedArgument: argument };
+    }
+    const resolved = resolveCodexSlashCommand(text, { permissionMode: 'default', collaborationMode: 'default' });
     if (resolved.kind === 'replace') {
         // The legacy built-in /plan handler recorded this note and sent
         // only the prompt to the native turn.
@@ -123,7 +135,6 @@ function matchLocalCommandReply(text: string, reply: string): boolean | string {
     }
     if (resolved.kind !== 'handled') return false;
 
-    const argument = command[2]?.trim() ?? '';
     // These two replies predate the permission mode rename.
     if (name === 'permissions' || name === 'permission') {
         if (argument === 'safe-yolo') return reply === 'Codex permission mode set to safe-yolo';
@@ -199,6 +210,7 @@ function nativeTranscript(
         const reply = string(entry.body.message);
         let index = -1;
         let forwardedText: string | undefined;
+        let expansionArgument: string | undefined;
         if (reply && !entry.turnId && entry.row.localId == null) {
             index = pendingCommands.findIndex(command => {
                 const text = String(command.body.text);
@@ -206,9 +218,10 @@ function nativeTranscript(
                 const match = entry.status
                     ? entry.row.createdAt >= command.row.invokedAt! && matchesLocalCommandStatus(text, reply)
                     : matchLocalCommandReply(text, reply);
-                if (typeof match === 'string') {
+                if (typeof match === 'string' || typeof match === 'object') {
                     if (entry.row.createdAt > command.row.invokedAt!) return false;
-                    forwardedText = match;
+                    if (typeof match === 'string') forwardedText = match;
+                    else expansionArgument = match.expandedArgument;
                 }
                 return Boolean(match);
             });
@@ -230,6 +243,8 @@ function nativeTranscript(
         if (forwardedText !== undefined) {
             command.body = { ...command.body, text: forwardedText };
             command.key = `user:${forwardedText}`;
+        } else if (expansionArgument !== undefined) {
+            command.expansionArgument = expansionArgument;
         } else {
             skipped.add(command);
         }
@@ -262,9 +277,45 @@ function matchesAssistantKey(key: string, reply: HistoryAssistantText): boolean 
         || (reply.legacyText !== undefined && key === `message:${normalizeStoredAgentString(reply.legacyText)}`);
 }
 
+/** Reverse the legacy builder's text/mention split without changing Hub display text. */
+function mentionInput(input: unknown): { text: string; parts: string } | undefined {
+    if (!Array.isArray(input)) return;
+    const parts: Array<['text' | 'mention', string]> = [];
+    for (const value of input) {
+        const part = record(value);
+        if (part.type === 'text' && typeof part.text === 'string') parts.push(['text', part.text]);
+        else if (part.type === 'mention' && typeof part.path === 'string' && part.path) parts.push(['mention', part.path]);
+        else return;
+    }
+    if (!parts.some(([type]) => type === 'mention')) return;
+    return {
+        text: parts.map(([type, value]) => type === 'text' ? value : `@"${value.replace(/[\\"]/g, '\\$&')}"`).join(''),
+        parts: JSON.stringify(parts),
+    };
+}
+
+function matchesAssistantSegment(
+    sequence: StoredSequence, end: number, turnId: string | undefined, nativeReplies: readonly HistoryAssistantText[] | undefined
+): boolean {
+    if (!nativeReplies?.some(reply => reply.text)) return false;
+    const storedReplies: string[] = [];
+    for (let index = end; index < sequence.items.length; index++) {
+        const item = sequence.items[index]!;
+        if ('text' in item || (item.turnId !== undefined && item.turnId !== turnId)) break;
+        if (!item.used && item.key.startsWith('message:')) storedReplies.push(item.key);
+    }
+    let index = 0;
+    for (const reply of nativeReplies) {
+        const key = storedReplies[index];
+        if (key && matchesAssistantKey(key, reply)) index++;
+        else if (reply.text) return false;
+    }
+    return index === storedReplies.length;
+}
+
 function consumeStoredPrompt(
     sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
-    { clientId, nativeClientIds, repeatedPrompt, promptReply }: HistoryMatchContext
+    { clientId, nativeClientIds, repeatedPrompt, promptReplies, uniquePromptReply, nativeInput }: HistoryMatchContext
 ): { end: number; storedLocalId?: string } | undefined {
     const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
         : turnId ? sequence.firstPromptByTurn.get(turnId) : undefined;
@@ -273,16 +324,24 @@ function consumeStoredPrompt(
     const first = sequence.items[position];
     if (!first || !('text' in first) || first.used || (first.turnId !== undefined && first.turnId !== turnId)) return;
     let end = position + 1;
+    const mention = mentionInput(nativeInput);
+    if (mention) text = mention.text;
     // Reserve rows with a proven native identity for that prompt, even
     // when an earlier native-only turn repeats its text.
     if (identifiedPosition === undefined && ((first.localId && (clientId || nativeClientIds.has(first.localId))) || first.turnId)) return;
-    if (first.text !== text && first.localId && text.startsWith(first.text)) {
+    if (identifiedPosition === undefined && first.expansion) {
+        const { argument, attachmentHeader } = first.expansion;
+        const expansion = attachmentHeader ? text.slice(attachmentHeader.length + 2) : text;
+        if ((attachmentHeader && !text.startsWith(`${attachmentHeader}\n\n`)) || !expansion.trim()
+            || (argument && !expansion.endsWith(`\n\nUser arguments: ${argument}`))
+            || !uniquePromptReply || !matchesAssistantSegment(sequence, end, turnId, promptReplies)) return;
+    } else if (first.text !== text && first.localId && !first.expansion && text.startsWith(first.text)) {
         // One dequeue ACK stamps all queued members with the same time. The
         // old launcher submitted their exact newline-joined text.
         let offset = first.text.length;
         for (let candidateIndex = end; text[offset] === '\n'; candidateIndex++) {
             const candidate = sequence.items[candidateIndex];
-            if (!candidate || !('text' in candidate) || candidate.used || !candidate.localId
+            if (!candidate || !('text' in candidate) || candidate.used || !candidate.localId || candidate.expansion
                 || nativeClientIds.has(candidate.localId) || candidate.invokedAt !== first.invokedAt
                 || (candidate.turnId !== undefined && (identifiedPosition === undefined || candidate.turnId !== turnId))
                 || !text.startsWith(candidate.text, offset + 1)) break;
@@ -293,18 +352,18 @@ function consumeStoredPrompt(
             }
         }
     }
-    if (identifiedPosition === undefined && end === position + 1 && first.text !== text) return;
-    if (identifiedPosition === undefined && repeatedPrompt) {
-        // A repeated prompt alone cannot tell an offline turn from one the
-        // Hub already has. Check the end of the same assistant segment.
-        let storedReply: StoredItem | undefined;
-        for (let replyIndex = end; replyIndex < sequence.items.length; replyIndex++) {
-            const candidate = sequence.items[replyIndex]!;
-            if ('text' in candidate || (candidate.turnId !== undefined && candidate.turnId !== turnId)) break;
-            if (!candidate.used && candidate.key.startsWith('message:')) storedReply = candidate;
+    if (!first.expansion && (identifiedPosition === undefined || end > position + 1)) {
+        if (end === position + 1 && first.text !== text) return;
+        if (mention || text.includes('@"')) {
+            const expected = mentionInput(buildUserInputFromMessage(text));
+            if (expected?.parts !== mention?.parts) {
+                if (identifiedPosition === undefined) return;
+                end = position + 1;
+            }
         }
-        if (!storedReply || !promptReply || !matchesAssistantKey(storedReply.key, promptReply)) return;
     }
+    if (identifiedPosition === undefined && repeatedPrompt && !first.expansion
+        && !matchesAssistantSegment(sequence, end, turnId, promptReplies)) return;
     for (let index = position; index < end; index++) sequence.items[index]!.used = true;
     return { end, storedLocalId: first.storedLocalId };
 }
@@ -318,7 +377,7 @@ export function matchStoredHistory(
     const exactItems = new Map<string, StoredItem[]>();
     const images = new Map<string, string | null>();
     const imageOwners = new Map<string, string | null>();
-    for (const [order, { row, threadId, role, turnId, body, key }] of nativeTranscript(rootId, rows, storedTurns).entries()) {
+    for (const [order, { row, threadId, role, turnId, body, key, expansionArgument }] of nativeTranscript(rootId, rows, storedTurns).entries()) {
         if (body.type === 'generated-image') {
             const imageId = string(body.imageId);
             if (imageId && legacyImageIdPattern.test(imageId)) {
@@ -351,10 +410,16 @@ export function matchStoredHistory(
                     if (localId) sequence.promptPositions.set(localId, sequence.items.length);
                     if (turnId && !sequence.firstPromptByTurn.has(turnId)) sequence.firstPromptByTurn.set(turnId, sequence.items.length);
                     const text = String(body.text);
-                    const attachments = storedAttachmentsSchema.safeParse(body.attachments);
+                    const parsed = storedAttachmentsSchema.safeParse(body.attachments);
+                    const attachments = parsed.success ? parsed.data : undefined;
+                    const formatted = formatMessageWithAttachments(text, attachments);
                     sequence.items.push({
-                        ...item, text: formatMessageWithAttachments(text, attachments.success ? attachments.data : undefined),
+                        ...item,
+                        text: formatted.includes('@"') ? mentionInput(buildUserInputFromMessage(formatted))?.text ?? formatted : formatted,
                         invokedAt: row.invokedAt!, localId, storedLocalId: row.localId ?? undefined,
+                        ...(expansionArgument === undefined ? {} : {
+                            expansion: { argument: expansionArgument, attachmentHeader: formatMessageWithAttachments('', attachments) },
+                        }),
                     });
                 } else {
                     sequence.items.push(item);
