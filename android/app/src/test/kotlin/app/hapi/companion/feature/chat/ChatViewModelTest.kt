@@ -839,6 +839,12 @@ class ModelErrorRecoveryTest {
         assertEquals("bridge response lost", f.recovery.state.value.failureReason)
         assertEquals(event.eventId, f.recovery.state.value.error?.eventId)
         assertEquals(1, f.api.bridges.size)
+
+        f.store.setDetail(session(event.copy(bridgedForEventId = event.eventId)))
+        runCurrent()
+        assertEquals(ModelErrorStatus.Recovered, f.recovery.state.value.error?.recoveryStatus)
+        assertEquals(null, f.recovery.state.value.failureReason)
+        assertEquals(null, f.recovery.state.value.fallbackResource)
     }
 
     @Test
@@ -853,7 +859,10 @@ class ModelErrorRecoveryTest {
 
         f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
         runCurrent()
+        f.store.setDetail(session(event.copy(bridgeable = false), thinking = true))
+        runCurrent()
         assertTrue(f.recovery.state.value.bridging)
+        assertTrue(!f.recovery.state.value.canBridge)
         assertEquals(null, f.recovery.state.value.error?.bridgedForEventId)
         f.recovery.bridge(event.eventId)
         runCurrent()
@@ -930,6 +939,10 @@ class ModelErrorRecoveryTest {
         assertEquals(event.eventId, f.recovery.state.value.error?.eventId)
         assertEquals(app.hapi.companion.R.string.model_error_ack_unconfirmed, f.recovery.state.value.fallbackResource)
         assertTrue(!f.recovery.state.value.busy)
+
+        f.store.setDetail(session(event.copy(bridgedForEventId = event.eventId)))
+        runCurrent()
+        assertEquals(app.hapi.companion.R.string.model_error_ack_unconfirmed, f.recovery.state.value.fallbackResource)
     }
 
     @Test

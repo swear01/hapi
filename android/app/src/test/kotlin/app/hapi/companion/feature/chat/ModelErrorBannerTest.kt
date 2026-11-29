@@ -54,7 +54,12 @@ class ModelErrorBannerTest {
         compose.onNodeWithText("A turn is already running.").assertExists()
         compose.runOnIdle { reason.value = "runner_busy" }
         compose.onNodeWithText("runner_busy").assertExists()
-        compose.runOnIdle { reason.value = null; settling.value = true; idle.value = false }
+        compose.runOnIdle {
+            current.value = event.copy(bridgeable = false)
+            reason.value = null
+            settling.value = true
+            idle.value = false
+        }
         compose.onNodeWithText("Bridging…").assertIsNotEnabled()
         compose.onNodeWithText("Dismiss").assertIsEnabled()
         compose.onNodeWithText("Last message resent", substring = true).assertDoesNotExist()

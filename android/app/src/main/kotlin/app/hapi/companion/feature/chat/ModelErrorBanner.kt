@@ -99,7 +99,7 @@ internal fun ModelErrorBanner(
                 )
             }
             FlowRow {
-                if ((canBridge || bridging) && error.isBridgeable) {
+                if (bridging || (canBridge && error.isBridgeable)) {
                     TextButton(onClick = { onBridge(error.eventId) }, enabled = canBridge && !busy && !bridging) {
                         Text(stringResource(if (bridging) R.string.chat_model_error_bridging else R.string.chat_model_error_bridge))
                     }

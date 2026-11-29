@@ -43,7 +43,7 @@ internal class ModelErrorRecovery(
     private data class Request(val eventId: String, val bridge: Boolean)
     private var request: Request? = null
     private var pendingBridge: String? = null
-    private data class Failure(val eventId: String, val reason: String?, @StringRes val fallback: Int)
+    private data class Failure(val request: Request, val reason: String?, @StringRes val fallback: Int)
     private var failure: Failure? = null
 
     init {
@@ -53,16 +53,21 @@ internal class ModelErrorRecovery(
     private fun render(session: Session? = store.currentDetail(sessionId)) {
         val error = session?.metadata?.lastModelError?.takeIf { it.recoveryStatus != null }
         val eventId = error?.eventId
-        if (pendingBridge != eventId || session?.active != true || error?.isBridgeable != true) {
+        val retryUnsettled = error?.recoveryStatus == ModelErrorStatus.Unrecovered &&
+            error.supersededByUserTurn != true && session?.active == true
+        if (pendingBridge != eventId || !retryUnsettled) {
             pendingBridge = null
         }
-        if (failure?.eventId != eventId) failure = null
+        val failedRequest = failure?.request
+        if (failedRequest?.eventId != eventId ||
+            (failedRequest?.bridge == true && error?.recoveryStatus == ModelErrorStatus.Recovered)
+        ) failure = null
         mutableState.value = ModelErrorRecoveryState(
             error = error,
             canBridge = error?.isBridgeable == true &&
                 session?.active == true && !session.thinking && session.metadata?.flavor == "cursor",
             busy = request != null,
-            bridging = eventId != null && (pendingBridge == eventId ||
+            bridging = retryUnsettled && (pendingBridge == eventId ||
                 (request?.eventId == eventId && request?.bridge == true)),
             failureReason = failure?.reason,
             fallbackResource = failure?.fallback,
@@ -104,7 +109,7 @@ internal class ModelErrorRecovery(
                 val result = withContext(io) { api.bridgeModelError(sessionId, eventId) }
                 if (request === operation) {
                     if (result.ok) pendingBridge = eventId
-                    else fail(eventId, result.reason ?: "not_bridgeable")
+                    else fail(operation, result.reason ?: "not_bridgeable")
                 }
             } else {
                 withContext(io) { api.acknowledgeModelError(sessionId, eventId) }
@@ -112,7 +117,7 @@ internal class ModelErrorRecovery(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (request === operation) fail(eventId, e.message)
+            if (request === operation) fail(operation, e.message)
         }
         // A lost response can hide an accepted write; a stale-event rejection can
         // also mean a newer error replaced it. Refresh without sending the action again.
@@ -122,16 +127,16 @@ internal class ModelErrorRecovery(
             val observed = detail.metadata?.lastModelError
             if (!bridge && request === operation && failure == null &&
                 observed?.eventId == eventId && observed.recoveryStatus != null
-            ) fail(eventId, null, R.string.model_error_ack_unconfirmed)
+            ) fail(operation, null, R.string.model_error_ack_unconfirmed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (request === operation && failure == null) fail(eventId, e.message)
+            if (request === operation && failure == null) fail(operation, e.message)
         }
     }
 
-    private fun fail(eventId: String, message: String?, @StringRes resource: Int = R.string.model_error_action_failed) {
-        failure = Failure(eventId, message?.takeIf { it.isNotBlank() }, resource)
+    private fun fail(request: Request, message: String?, @StringRes resource: Int = R.string.model_error_action_failed) {
+        failure = Failure(request, message?.takeIf { it.isNotBlank() }, resource)
     }
 }
 
