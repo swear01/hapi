@@ -53,17 +53,16 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 let family = acpFamilies.contains(base) || !acpFamilies.contains(alias) ? base : alias
                 if live {
                     let wires = groups[family] ?? []
-                    let canApplySKU = response.parameterized == true
-                        && wires.contains { $0.modelId == family }
-                        && !wires.contains { $0.modelId.contains("[") }
-                        && Self.parameters(id)["thinking"] == nil
-                    if !canApplySKU {
-                        // An equivalent SKU can describe the existing selection, but new
-                        // changes on a wire-only session must send the exact ACP ID.
-                        let matches = wires.filter { $0.modelId.contains("[") && Self.matchingSKU(for: $0.modelId, cli: [row]) == id }
-                        if matches.count == 1 { aliases[id] = matches[0].modelId }
-                        continue
+                    // A SKU carries no capability or context guarantee for a live model.
+                    let matches = wires.filter { wire in
+                        wire.modelId.contains("[")
+                            && Self.matchingSKU(for: wire.modelId, cli: [row]) == id
                     }
+                    if matches.count == 1, let wire = matches.first?.modelId,
+                       response.currentModelId == wire || Self.parameters(wire)["context"] == nil {
+                        aliases[id] = wire
+                    }
+                    continue
                 }
                 cliFamilies.insert(family)
                 add(row, family: family)
@@ -143,32 +142,21 @@ public struct CursorModelCatalog: Equatable, Sendable {
     public func fields(for wire: String) -> [Field] {
         guard let family = family(for: wire), let all = byFamily[family], all.count > 1 else { return [] }
         let cli = all.filter { !$0.modelId.contains("[") }
-        var variants = all
-        var currentID = wire
         let usesSKUParameters = familiesWithCLI.contains(family)
         if usesSKUParameters, cli.count < all.count {
-            // A SKU describes its parameters through suffixes. Mix representations
-            // only if all ACP settings are represented by the advertised SKU menu.
-            let acp = all.filter { $0.modelId.contains("[") }
-            let contexts = Set(acp.map { Self.parameters($0.modelId)["context"] })
-            guard cli.count > 1, contexts.count == 1 else { return Self.variantMenu(all) }
-            for row in acp {
-                guard let matched = Self.matchingSKU(for: row.modelId, cli: cli) else {
-                    return Self.variantMenu(all)
-                }
-                if row.modelId == wire { currentID = matched }
-            }
-            variants = cli
+            // SKU suffixes do not encode all settings, including context. List
+            // complete choices so a parameter edit never substitutes a SKU.
+            return Self.variantMenu(all)
         }
-        guard let current = variants.firstIndex(where: { $0.modelId == currentID }) else { return [] }
-        let params = variants.map { row in
+        guard let current = all.firstIndex(where: { $0.modelId == wire }) else { return [] }
+        let params = all.map { row in
             // A bare ACP base publishes no parameters. Only the CLI SKU naming
             // convention gives the absence of "-fast" an explicit false value.
             usesSKUParameters || row.modelId.contains("[") ? Self.parameters(row.modelId) : [:]
         }
         let keys = Set(params.flatMap(\.keys)).filter { key in params.contains { $0[key] != params[0][key] } }
         let axes = Self.axes.filter { keys.contains($0.0) }
-        guard !axes.isEmpty, axes.count == keys.count, Set(params).count == variants.count else {
+        guard !axes.isEmpty, axes.count == keys.count, Set(params).count == all.count else {
             return Self.variantMenu(all)
         }
         var visited: Set<Int> = [current]
@@ -181,7 +169,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 }
             }
         }
-        guard visited.count == variants.count else { return Self.variantMenu(all) }
+        guard visited.count == all.count else { return Self.variantMenu(all) }
         return axes.map { axis, title in
             var seen = Set<String?>()
             let choices: [Field.Choice] = params.compactMap { row in
@@ -198,7 +186,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 case ("fast", "false"): label = "Standard"
                 default: label = value ?? "Default"
                 }
-                return .init(label: label, wire: target.map { $0 == current ? wire : variants[$0].modelId })
+                return .init(label: label, wire: target.map { all[$0].modelId })
             }
             return Field(title: title, choices: choices)
         }

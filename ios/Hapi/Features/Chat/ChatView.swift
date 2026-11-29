@@ -98,7 +98,7 @@ struct ChatView: View {
                 if let error = model.cursorModelError {
                     CursorModelErrorBanner(
                         error: error, active: model.sessionIsActive == true,
-                        abortRevision: model.interactor.abortRevision
+                        retryAccepted: model.acceptedModelErrorRetry == error.eventId
                     ) { action in
                         try await model.performModelErrorAction(action, eventId: error.eventId)
                     }

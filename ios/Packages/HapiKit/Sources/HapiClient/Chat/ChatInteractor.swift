@@ -65,8 +65,6 @@ public final class ChatInteractor {
     public private(set) var composerText = ""
     /// A send (or its resume recovery) is in flight.
     public private(set) var isSending = false
-    /// A successful abort cancels a queued Cursor bridge without changing its error event.
-    public private(set) var abortRevision = 0
     /// Latest window state (feeds ``queuedRows``).
     public private(set) var windowState: MessageWindowState?
     /// Codex model catalog load state (feeds ``config``).
@@ -502,7 +500,7 @@ public final class ChatInteractor {
             guard let self else { return }
             do {
                 try await self.api.abortSession(id: self.sessionId)
-                self.abortRevision += 1
+                self.sessionStore.clearModelErrorRetry(sessionId: self.sessionId)
             } catch {
                 self.emit(.notice(Self.errorMessage(error, fallback: "Failed to abort")))
             }
@@ -879,6 +877,7 @@ public final class ChatInteractor {
                         requestId: requestId,
                         decision: .abort
                     )
+                    self.sessionStore.clearModelErrorRetry(sessionId: self.sessionId)
                 default:
                     try await self.api.approvePermission(
                         sessionId: self.sessionId,

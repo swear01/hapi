@@ -68,6 +68,44 @@ struct CursorModelErrorTests {
         }
     }
 
+    @MainActor @Test func acceptedRetrySurvivesClosingAndReopeningChatUntilTheEventSettles() throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        let store = SessionListStore(api: harness.client)
+        var session = try makeSession()
+        let eventId = try #require(session.visibleCursorModelError?.eventId)
+        store.applySessionEvent(.sessionAdded(namespace: nil, sessionId: session.id, data: .session(session)))
+        let token = try #require(store.beginModelErrorRetry(sessionId: session.id, eventId: eventId))
+        #expect(store.beginModelErrorRetry(sessionId: session.id, eventId: eventId) == nil)
+        store.completeModelErrorRetry(sessionId: session.id, token: token, accepted: true)
+
+        store.releaseDetail(session.id)
+        #expect(store.acceptedModelErrorRetry(sessionId: session.id) == eventId)
+        session.metadata?.lastModelError?.bridgeable = false
+        session.metadataVersion += 1
+        store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .session(session)))
+        #expect(store.acceptedModelErrorRetry(sessionId: session.id) == eventId)
+
+        store.releaseDetail(session.id)
+        session.metadata?.lastModelError?.bridgedForEventId = eventId
+        let patch = SessionPatch(metadata: .init(version: session.metadataVersion + 1, value: session.metadata))
+        store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .patch(patch)))
+        #expect(store.acceptedModelErrorRetry(sessionId: session.id) == nil)
+    }
+
+    @MainActor @Test func lateRetryAdmissionCannotReviveTheOldAttemptAfterDisconnect() throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        let store = SessionListStore(api: harness.client)
+        let session = try makeSession()
+        let eventId = try #require(session.visibleCursorModelError?.eventId)
+        store.applySessionEvent(.sessionAdded(namespace: nil, sessionId: session.id, data: .session(session)))
+        let token = try #require(store.beginModelErrorRetry(sessionId: session.id, eventId: eventId))
+        store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .patch(.init(active: false))))
+        store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .patch(.init(active: true))))
+        store.completeModelErrorRetry(sessionId: session.id, token: token, accepted: true)
+        #expect(store.acceptedModelErrorRetry(sessionId: session.id) == nil)
+        #expect(store.beginModelErrorRetry(sessionId: session.id, eventId: eventId) != nil)
+    }
+
     @Test func refusalOrMalformedSuccessCannotConfirmRecovery() async throws {
         let harness = try makeHarness(jwt: freshJWT())
         for (status, body) in [(409, #"{"ok":false,"reason":"superseded"}"#),

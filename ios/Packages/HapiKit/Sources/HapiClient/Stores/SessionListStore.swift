@@ -83,6 +83,14 @@ public final class SessionListStore: SessionListStoring {
     /// All cached details, keyed by session id.
     public private(set) var details: [String: Session] = [:]
 
+    private struct ModelErrorRetry {
+        let eventId: String
+        let token = UUID()
+        var metadataVersion: Int
+        var accepted = false
+    }
+    private var modelErrorRetries: [String: ModelErrorRetry] = [:]
+
     /// Bumps on every real list mutation. Keep-alive suppression means an
     /// applied event does not necessarily move it — tests (and diff-averse
     /// UI) can use it where the reference asserts object identity.
@@ -136,7 +144,7 @@ public final class SessionListStore: SessionListStoring {
         var session = try await api.session(id: sessionId)
         session.contentRevision = [details[sessionId]?.contentRevision, session.contentRevision].compactMap { $0 }.max()
         session.readState = SessionReadState.merge(details[sessionId]?.readState, session.readState)
-        details[sessionId] = session
+        storeDetail(session, for: sessionId)
         return session
     }
 
@@ -148,12 +156,60 @@ public final class SessionListStore: SessionListStoring {
     public func updateDetailLocal(_ sessionId: String, _ transform: (inout Session) -> Void) {
         guard var session = details[sessionId] else { return }
         transform(&session)
-        details[sessionId] = session
+        storeDetail(session, for: sessionId)
     }
 
     /// Drops a detail nobody observes anymore (chat closed).
     public func releaseDetail(_ sessionId: String) {
         details.removeValue(forKey: sessionId)
+    }
+
+    public func beginModelErrorRetry(sessionId: String, eventId: String) -> UUID? {
+        guard modelErrorRetries[sessionId] == nil, let session = details[sessionId],
+              let error = session.visibleCursorModelError, error.eventId == eventId,
+              error.canBridge(sessionActive: session.active) else { return nil }
+        let retry = ModelErrorRetry(eventId: eventId, metadataVersion: session.metadataVersion)
+        modelErrorRetries[sessionId] = retry
+        return retry.token
+    }
+
+    public func completeModelErrorRetry(sessionId: String, token: UUID, accepted: Bool) {
+        guard var retry = modelErrorRetries[sessionId], retry.token == token else { return }
+        retry.accepted = accepted
+        modelErrorRetries[sessionId] = accepted ? retry : nil
+    }
+
+    public func acceptedModelErrorRetry(sessionId: String) -> String? {
+        guard let retry = modelErrorRetries[sessionId], retry.accepted else { return nil }
+        return retry.eventId
+    }
+
+    public func clearModelErrorRetry(sessionId: String, eventId: String? = nil) {
+        guard let retry = modelErrorRetries[sessionId], eventId == nil || retry.eventId == eventId else { return }
+        modelErrorRetries.removeValue(forKey: sessionId)
+    }
+
+    private func storeDetail(_ session: Session, for sessionId: String) {
+        details[sessionId] = session
+        reconcileModelErrorRetry(sessionId: sessionId, active: session.active,
+            metadata: VersionedValue(version: session.metadataVersion, value: session.metadata))
+    }
+
+    private func reconcileModelErrorRetry(sessionId: String, active: Bool?, metadata: VersionedValue<SessionMetadata>?) {
+        guard var retry = modelErrorRetries[sessionId] else { return }
+        if active == false {
+            clearModelErrorRetry(sessionId: sessionId)
+        } else if let metadata, metadata.version >= retry.metadataVersion {
+            guard metadata.value?.flavor == "cursor", let error = metadata.value?.lastModelError,
+                  error.eventId == retry.eventId, error.canShowRetryProgress(sessionActive: true) else {
+                clearModelErrorRetry(sessionId: sessionId)
+                return
+            }
+            if metadata.version > retry.metadataVersion {
+                retry.metadataVersion = metadata.version
+                modelErrorRetries[sessionId] = retry
+            }
+        }
     }
 
     /// Forces the debounced snapshot to disk (app background / tests).
@@ -214,15 +270,16 @@ public final class SessionListStore: SessionListStoring {
             upsertOrPatch(sessionId: sessionId, data: data)
         case .sessionRemoved(_, let sessionId):
             details.removeValue(forKey: sessionId)
+            clearModelErrorRetry(sessionId: sessionId)
             let next = sessions.filter { $0.id != sessionId }
             if next.count != sessions.count {
                 setSessions(next)
             }
             onSessionRemoved?(sessionId)
-        case .sessionEnded:
+        case .sessionEnded(_, let sessionId, _):
             // The reference has no session-ended cache branch: the state
             // change always arrives through the session-updated flow too.
-            break
+            clearModelErrorRetry(sessionId: sessionId)
         default:
             break
         }
@@ -318,6 +375,7 @@ public final class SessionListStore: SessionListStoring {
         details.removeValue(forKey: sessionId)
         do {
             try await api.deleteSession(id: sessionId)
+            clearModelErrorRetry(sessionId: sessionId)
             onSessionRemoved?(sessionId)
         } catch {
             // 409 while active (archive first) or plain failure: restore.
@@ -363,10 +421,11 @@ public final class SessionListStore: SessionListStoring {
             var merged = full
             merged.contentRevision = [details[full.id]?.contentRevision, full.contentRevision].compactMap { $0 }.max()
             merged.readState = SessionReadState.merge(details[full.id]?.readState, full.readState)
-            details[full.id] = merged
+            storeDetail(merged, for: full.id)
             upsertSummary(merged)
         case .patch(let patch) where patch != SessionPatch():
             patchDetail(sessionId: sessionId, patch: patch)
+            reconcileModelErrorRetry(sessionId: sessionId, active: patch.active, metadata: patch.metadata)
             if !patchSummary(sessionId: sessionId, patch: patch) {
                 // Row not in the list yet (fresh spawn raced the refetch).
                 scheduleRefresh()

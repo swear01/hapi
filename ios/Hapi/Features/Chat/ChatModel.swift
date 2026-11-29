@@ -164,12 +164,26 @@ final class ChatModel {
         hub.sessionStore.detail(for: sessionId)?.visibleCursorModelError
     }
 
+    var acceptedModelErrorRetry: String? {
+        hub.sessionStore.acceptedModelErrorRetry(sessionId: sessionId)
+    }
+
     func performModelErrorAction(_ action: ModelErrorAction, eventId: String) async throws {
-        guard let error = cursorModelError, error.eventId == eventId,
-              action != .bridge || error.canBridge(sessionActive: sessionIsActive == true) else { throw CancellationError() }
+        guard cursorModelError?.eventId == eventId else { throw CancellationError() }
+        let store = hub.sessionStore
+        let token = action == .bridge ? store.beginModelErrorRetry(sessionId: sessionId, eventId: eventId) : nil
+        if action == .bridge, token == nil { throw CancellationError() }
         do {
             try await hub.api.performModelErrorAction(action, sessionId: sessionId, eventId: eventId)
+            if let token {
+                store.completeModelErrorRetry(sessionId: sessionId, token: token, accepted: true)
+            } else {
+                store.clearModelErrorRetry(sessionId: sessionId, eventId: eventId)
+            }
         } catch {
+            if let token {
+                store.completeModelErrorRetry(sessionId: sessionId, token: token, accepted: false)
+            }
             // A 409 can mean a newer turn or a replacement error won the race.
             if (error as? APIError)?.status == 409, cursorModelError?.eventId == eventId {
                 await loadDetail()

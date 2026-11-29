@@ -2,16 +2,14 @@ import HapiClient
 import HapiProtocol
 import SwiftUI
 
-/// ChatView keys this view by eventId, including in-flight, accepted and
-/// failure state. A late response cannot dismiss or disable a newer alert.
+/// ChatView keys local action feedback by eventId. The accepted retry lives in the hub store.
 struct CursorModelErrorBanner: View {
     let error: SessionModelError
     let active: Bool
-    let abortRevision: Int
+    let retryAccepted: Bool
     let perform: (ModelErrorAction) async throws -> Void
 
     @State private var busy = false
-    @State private var queuedAtAbortRevision: Int?
     @State private var dismissed = false
     @State private var failure: String?
 
@@ -43,7 +41,7 @@ struct CursorModelErrorBanner: View {
                             .lineLimit(2)
                     }
                 }
-                if canShowRetry, queuedAtAbortRevision == abortRevision {
+                if canShowRetry, retryAccepted {
                     Text("Bridge retry queued")
                 } else if error.canBridge(sessionActive: active) {
                     Button("Bridge & retry") { submit(.bridge) }
@@ -56,9 +54,6 @@ struct CursorModelErrorBanner: View {
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.bar)
-            .onChange(of: canShowRetry) { _, canShowRetry in
-                if !canShowRetry { queuedAtAbortRevision = nil }
-            }
         }
     }
 
@@ -70,10 +65,7 @@ struct CursorModelErrorBanner: View {
             defer { busy = false }
             do {
                 try await perform(action)
-                switch action {
-                case .bridge: queuedAtAbortRevision = abortRevision
-                case .acknowledge: dismissed = true
-                }
+                if action == .acknowledge { dismissed = true }
             } catch is CancellationError {
                 return
             } catch {

@@ -45,15 +45,14 @@ struct CursorModelCatalogTests {
         #expect(named.defaultWire(for: "thinking-machine") == "thinking-machine-high")
     }
 
-    @Test func mixedCatalogUsesSKUParametersAndMatchesOnlyConfirmedSettings() {
+    @Test func mixedCatalogKeepsCompleteVariantsWhenSKUsCannotConfirmContext() {
         let current = "a[context=272k,reasoning=medium,fast=false]"
         let skus = ["a-low", "a-medium", "a-medium-fast"]
         let mixed = catalog([current], skus: skus)
         for selection in [current, "a-medium"] {
             let fields = mixed.fields(for: selection)
-            #expect(fields.map(\.title) == ["Reasoning effort", "Fast mode"])
-            #expect(fields.first?.choices.compactMap(\.wire) == ["a-low", selection])
-            #expect(fields.last?.choices.compactMap(\.wire) == [selection, "a-medium-fast"])
+            #expect(fields.map(\.title) == ["Variant"])
+            #expect(fields.first?.choices.compactMap(\.wire) == [current] + skus)
         }
         for alternative in [
             "a[context=272k,reasoning=high,fast=false]",
@@ -110,7 +109,8 @@ struct CursorModelCatalogTests {
         let fast = "a[context=272k,reasoning=medium,fast=true]"
         let catalog = CursorModelCatalog(response: AgentModelsResponse(
             success: true, availableModels: [.init(modelId: standard), .init(modelId: fast)],
-            cliModelSkus: [.init(modelId: "a-medium"), .init(modelId: "a-high-fast")]
+            cliModelSkus: [.init(modelId: "a-medium"), .init(modelId: "a-high-fast")],
+            currentModelId: standard
         ), live: true)
         #expect(catalog.displayWire(for: "a-medium") == standard)
         #expect(catalog.fields(for: standard).first?.choices.compactMap(\.wire) == [standard, fast])
@@ -118,13 +118,9 @@ struct CursorModelCatalogTests {
         #expect(!catalog.contains("a-medium"))
     }
 
-    @Test func liveBareModelsOfferSKUsOnlyWithSeparateParameterSupport() {
+    @Test func liveBareModelsWithoutPerModelOptionsDoNotOfferSKUs() {
         let available: [AgentModelSummary] = [.init(modelId: "a")]
         let skus: [AgentModelSummary] = [.init(modelId: "a-fast"), .init(modelId: "a-thinking")]
-        let response = AgentModelsResponse(
-            success: true, availableModels: available, cliModelSkus: skus, parameterized: true
-        )
-        #expect(CursorModelCatalog(response: response, live: true).options.map(\.modelId) == ["a", "a-fast"])
         let cached = AgentModelsResponse(success: true, availableModels: available, cliModelSkus: skus)
         #expect(CursorModelCatalog(response: cached, live: true).options.map(\.modelId) == ["a"])
     }

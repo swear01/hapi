@@ -136,8 +136,8 @@ selection the catalog no longer offers falls back to Default, and Create waits
 while a non-default selection is still being validated.
 
 Cursor uses the same model controls in Create and chat. Live chat uses the complete
-IDs advertised by ACP, and also offers CLI SKUs when the live catalog supports
-separate model parameters. Catalogs with coupled settings offer complete variants.
+IDs advertised by ACP. The Create form lists ACP and CLI combinations as complete
+variants when the catalog includes both formats for a model.
 Create preserves a draft's selected model during catalog errors. Retry loads the
 catalog to validate it, or the operator can select Auto.
 The permission menu offers Default, Plan Mode, Ask Mode, Debug Mode, Auto and Yolo.
