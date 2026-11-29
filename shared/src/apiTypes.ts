@@ -472,12 +472,24 @@ export const SessionCopilotAgentModeRequestSchema = z.object({
 
 export type SessionCopilotAgentModeRequest = z.infer<typeof SessionCopilotAgentModeRequestSchema>
 
-export const CursorParameterEditSchema = z.object({
+const CursorSeparateParameterEditSchema = z.object({
     expectedModelId: z.string().trim().min(1),
     key: z.enum(['fast', 'effort', 'thinking', 'context']),
     value: z.string().trim().min(1)
 })
 
+const CursorVariantEditSchema = z.object({
+    expectedModelId: z.string().trim().min(1),
+    variant: z.object({
+        expectedWireId: z.string().trim().min(1),
+        targetWireId: z.string().trim().min(1)
+    })
+})
+
+export const CursorParameterEditSchema = z.union([CursorVariantEditSchema, CursorSeparateParameterEditSchema])
+
+export type CursorSeparateParameterEdit = z.infer<typeof CursorSeparateParameterEditSchema>
+export type CursorVariantEdit = z.infer<typeof CursorVariantEditSchema>
 export type CursorParameterEdit = z.infer<typeof CursorParameterEditSchema>
 
 export const SessionModelRequestSchema = z.object({

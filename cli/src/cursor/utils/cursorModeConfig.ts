@@ -1,4 +1,4 @@
-import type { CursorParameterEdit } from '@hapi/protocol/apiTypes';
+import type { CursorSeparateParameterEdit, CursorVariantEdit } from '@hapi/protocol/apiTypes';
 import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
 import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase } from '@hapi/protocol';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
@@ -147,16 +147,6 @@ function optionHasValue(option: ConfigOption | undefined, value: string): boolea
     return Boolean(option?.options?.some((entry) => entry.value === value));
 }
 
-function fastHintForCursorSkuOrWire(modelId: string): 'false' | 'true' {
-    const lower = modelId.trim().toLowerCase();
-    const fastMatch = lower.match(/[\[,](?:\s*)fast=(true|false)(?:\s*)[\],]/)
-        ?? lower.match(/\[\s*fast=(true|false)\s*\]/);
-    if (fastMatch?.[1] === 'true' || fastMatch?.[1] === 'false') {
-        return fastMatch[1];
-    }
-    return lower.includes('-fast') ? 'true' : 'false';
-}
-
 function cursorRequestBaseId(modelId: string, modelOption?: ConfigOption): string {
     const raw = modelId.includes('[')
         ? cursorModelBaseId(modelId)
@@ -233,42 +223,81 @@ async function applyParameterizedCursorModel(
     }
 
     const baseModel = cursorRequestBaseId(requested, modelOption);
-    const fast = fastHintForCursorSkuOrWire(requested);
-    // Parameterized sessions advertise bare bases. A model option holding complete
-    // wires belongs to the non-parameterized path, which applies the wire as-is.
-    if (!optionHasValue(modelOption, baseModel)) {
+    const explicitWire = requested.includes('[');
+    const saved = explicitWire ? parseCursorWireParams(requested) : {};
+    // Prefer an exact advertised complete wire when it exists. Separate options
+    // restore saved settings when the backend only advertises a bare base.
+    if (!optionHasValue(modelOption, baseModel) || (explicitWire && optionHasValue(modelOption, requested))) {
         return 'unsupported';
+    }
+    if (Object.keys(saved).some(key => !['thinking', 'context', 'fast', ...EFFORT_OPTION_IDS].includes(key))) {
+        return 'failed';
     }
 
     let partiallyAppliedWireId: string | undefined;
     try {
-        await backend.setConfigOption(sessionId, modelOption.id, baseModel);
-        partiallyAppliedWireId = baseModel;
-
-        // Selecting the base refreshes Cursor's per-model config options. Re-read them so
-        // the parameters are applied against the model that is now active, and skipped
-        // for models that do not expose that axis.
-        const appliedParams: string[] = [];
-        const activeFast = findConfigOption(backend, sessionId, 'fast');
-        if (activeFast && optionHasValue(activeFast, fast)) {
-            await backend.setConfigOption(sessionId, activeFast.id, fast);
-            appliedParams.push(`fast=${fast}`);
-            partiallyAppliedWireId = `${baseModel}[${appliedParams.join(',')}]`;
+        const baseReceipt = await backend.setConfigOption(sessionId, modelOption.id, baseModel);
+        const reportedBase = baseReceipt?.currentModelId
+            ?? baseReceipt?.options?.find(option => option.id === modelOption.id)?.currentValue;
+        partiallyAppliedWireId = reportedBase ?? baseModel;
+        if (reportedBase && !cursorModelBaseMatches(cursorModelBaseId(reportedBase), baseModel)) {
+            throw new Error(`Cursor reported model ${reportedBase} after requesting ${baseModel}`);
         }
 
-        const effortHint = effortHintForCursorSkuOrWire(requested);
-        const effort = effortHint ? findEffortConfigOption(backend, sessionId, effortHint) : null;
-        if (effort) {
-            await backend.setConfigOption(sessionId, effort.option.id, effort.value);
-            appliedParams.push(`${effort.option.id}=${effort.value}`);
-            partiallyAppliedWireId = `${baseModel}[${appliedParams.join(',')}]`;
-        }
-
-        // Only parameters that were actually applied belong in the pinned wire; a model
-        // that exposes neither axis stays on its bare base.
-        const resolved = appliedParams.length > 0
-            ? `${baseModel}[${appliedParams.join(',')}]`
+        // Each write can replace the live option list. Resolve the next setting
+        // on the active model, and require all explicit settings in saved wires.
+        const applied = new Map<string, { key: string; value: string }>();
+        const dimensions = [
+            ['thinking', saved.thinking],
+            ['context', saved.context],
+            ['fast', explicitWire ? saved.fast : requested.toLowerCase().includes('-fast') ? 'true' : 'false'],
+            ['effort', effortHintForCursorSkuOrWire(requested)]
+        ] as const;
+        const wire = () => applied.size
+            ? `${baseModel}[${[...applied].map(([id, setting]) => `${id}=${setting.value}`).join(',')}]`
             : baseModel;
+        for (const [key, wanted] of dimensions) {
+            if (!wanted) continue;
+            const choice = key === 'effort' ? findEffortConfigOption(backend, sessionId, wanted) : null;
+            const option = key === 'effort' ? choice?.option : findConfigOption(backend, sessionId, key);
+            const value = choice?.value ?? wanted;
+            if (!option || !optionHasValue(option, value)) {
+                const explicitlyRequested = key === 'effort'
+                    ? EFFORT_OPTION_IDS.some(id => saved[id] !== undefined)
+                    : saved[key] !== undefined;
+                if (explicitlyRequested) throw new Error(`Cursor model ${baseModel} does not offer ${key}=${wanted}`);
+                continue;
+            }
+
+            const receipt = await backend.setConfigOption(sessionId, option.id, value);
+            const actualModel = receipt?.currentModelId
+                ?? receipt?.options?.find(entry => entry.id === modelOption.id)?.currentValue;
+            if (actualModel && !cursorModelBaseMatches(cursorModelBaseId(actualModel), baseModel)) {
+                partiallyAppliedWireId = actualModel;
+                throw new Error(`Cursor changed the active model to ${actualModel}`);
+            }
+
+            const reported = readReceiptCursorParameters(receipt, actualModel);
+            const reportedValue = cursorParameterReadbackValue(reported, key);
+            const expectedValue = cursorParameterReadbackValue({ [key]: value }, key);
+            let confirmed = !receipt || reportedValue === expectedValue;
+            for (const [id, setting] of applied) {
+                const current = cursorParameterReadbackValue(reported, setting.key);
+                const expected = cursorParameterReadbackValue({ [setting.key]: setting.value }, setting.key);
+                if (current !== undefined && current !== expected) {
+                    applied.set(id, { key: setting.key, value: current });
+                    confirmed = false;
+                }
+            }
+            if (!receipt || reportedValue === expectedValue) {
+                applied.set(option.id, { key, value });
+            } else if (reportedValue !== undefined) {
+                applied.set(option.id, { key, value: reportedValue });
+            }
+            partiallyAppliedWireId = wire();
+            if (!confirmed) throw new Error(`Cursor did not confirm ${key}=${wanted}`);
+        }
+        const resolved = wire();
         backend.pinSessionModelWireId(sessionId, resolved);
         return { applied: true, resolvedWireId: resolved, requestedWireId: requested };
     } catch (error) {
@@ -281,11 +310,54 @@ async function applyParameterizedCursorModel(
     }
 }
 
+function sameCursorVariant(actual: string, expected: string): boolean {
+    if (!cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))) return false;
+    const actualParams = parseCursorWireParams(actual);
+    const expectedParams = parseCursorWireParams(expected);
+    const axes = new Set([...Object.keys(actualParams), ...Object.keys(expectedParams)].map(cursorParameterAxis));
+    return [...axes].every(axis =>
+        cursorParameterReadbackValue(actualParams, axis) === cursorParameterReadbackValue(expectedParams, axis));
+}
+
+/** Select an advertised complete wire only while its original settings are still active. */
+export async function applyCursorAcpVariantEdit(
+    backend: AcpSdkBackend,
+    sessionId: string,
+    { expectedModelId, variant: { expectedWireId, targetWireId } }: CursorVariantEdit
+): Promise<ApplyCursorAcpModelResult> {
+    const modelOption = findConfigOption(backend, sessionId, 'model');
+    const reported = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
+    const currentWire = reported?.includes('[') ? reported : modelOption?.currentValue ?? reported;
+    if (!currentWire || !sameCursorVariant(currentWire, expectedWireId)
+        || (reported && !cursorModelBaseMatches(cursorCliSkuBaseId(reported), expectedModelId))) {
+        throw new Error('Cursor model or parameters changed before the variant edit');
+    }
+    if (!modelOption || !optionHasValue(modelOption, targetWireId)
+        || !cursorModelBaseMatches(cursorModelBaseId(currentWire), expectedModelId)
+        || !cursorModelBaseMatches(cursorModelBaseId(targetWireId), expectedModelId)) {
+        return { applied: false };
+    }
+
+    const receipt = await backend.setConfigOption(sessionId, modelOption.id, targetWireId);
+    const reportedWire = receipt?.currentModelId;
+    const optionWire = receipt?.options?.find(option => option.id === modelOption.id)?.currentValue;
+    const readback = reportedWire && (reportedWire.includes('[')
+        || !cursorModelBaseMatches(cursorModelBaseId(reportedWire), expectedModelId))
+        ? reportedWire
+        : optionWire ?? reportedWire;
+    const appliedWire = receipt ? readback : targetWireId;
+    if (!appliedWire) return { applied: false };
+    backend.pinSessionModelWireId(sessionId, appliedWire);
+    return sameCursorVariant(appliedWire, targetWireId)
+        ? { applied: true, resolvedWireId: appliedWire }
+        : { applied: false, partiallyAppliedWireId: appliedWire };
+}
+
 /** Apply a single live option without selecting a model or changing other options. */
 export async function applyCursorAcpParameterEdit(
     backend: AcpSdkBackend,
     sessionId: string,
-    { expectedModelId, key, value }: CursorParameterEdit
+    { expectedModelId, key, value }: CursorSeparateParameterEdit
 ): Promise<ApplyCursorAcpModelResult> {
     const modelOption = findConfigOption(backend, sessionId, 'model');
     const base = modelOption?.currentValue;
@@ -299,8 +371,10 @@ export async function applyCursorAcpParameterEdit(
         : findConfigOption(backend, sessionId, key);
     if (!option || !optionHasValue(option, value)) return { applied: false };
 
-    const parameters = previous ? parseCursorWireParams(previous) : {};
-    const before = readCurrentCursorParameters(backend, sessionId);
+    const before = overlayCursorParameters(
+        previous ? parseCursorWireParams(previous) : {},
+        readCurrentCursorParameters(backend, sessionId)
+    );
     const receipt = await backend.setConfigOption(sessionId, option.id, value, true);
     const actualModel = receipt?.currentModelId
         ?? receipt?.options?.find(candidate => candidate.id === modelOption.id || candidate.category === 'model')?.currentValue;
@@ -308,26 +382,57 @@ export async function applyCursorAcpParameterEdit(
         backend.pinSessionModelWireId(sessionId, actualModel);
         return { applied: false, partiallyAppliedWireId: actualModel };
     }
-    const after = receipt
-        ? receipt.options ? readCurrentCursorParameters(backend, sessionId) : before
-        : { ...before, [key]: value };
-    const unchanged = Object.entries(before).every(([axis, current]) => axis === key || after[axis] === current);
-    delete parameters[key];
-    for (const axis of Object.keys(before)) delete parameters[axis];
-    if (before.effort || after.effort || key === 'effort') {
-        delete parameters.reasoning;
-        delete parameters.reasoning_effort;
-    }
-    Object.assign(parameters, after);
-    const settings = Object.entries(parameters).map(([axis, current]) => `${axis}=${current}`);
+    // A genuinely empty reply is the legacy ACP acknowledgement. A populated
+    // reply must confirm this edit, even if it reports only a model wire ID.
+    const confirmed = receipt ? readReceiptCursorParameters(receipt, actualModel) : { [key]: value };
+    const after = overlayCursorParameters(before, confirmed);
+    const unchanged = Object.keys(before).every(axis =>
+        cursorParameterAxis(axis) === key
+        || cursorParameterReadbackValue(after, axis) === cursorParameterReadbackValue(before, axis)
+    );
+    const settings = Object.entries(after).map(([axis, current]) => `${axis}=${current}`);
     const resolved = settings.length ? `${base}[${settings.join(',')}]` : base;
     backend.pinSessionModelWireId(sessionId, resolved);
-    return unchanged && after[key] === value && (!receipt || receipt.options)
+    return unchanged && cursorParameterReadbackValue(confirmed, key) === cursorParameterReadbackValue({ [key]: value }, key)
         ? { applied: true, resolvedWireId: resolved }
         : { applied: false, partiallyAppliedWireId: resolved };
 }
 
-function readCurrentCursorParameters(backend: AcpSdkBackend, sessionId: string): Record<string, string> {
+function cursorParameterAxis(axis: string): string {
+    return EFFORT_OPTION_IDS.some(alias => alias === axis) ? 'effort' : axis;
+}
+
+function cursorParameterReadbackValue(parameters: Record<string, string>, axis: string): string | undefined {
+    if (cursorParameterAxis(axis) !== 'effort') return parameters[axis];
+    const effort = parameters.effort ?? parameters.reasoning ?? parameters.reasoning_effort;
+    return effort === 'extra-high' ? 'xhigh' : effort;
+}
+
+function overlayCursorParameters(previous: Record<string, string>, fresh: Record<string, string>): Record<string, string> {
+    const parameters = { ...previous };
+    if (cursorParameterReadbackValue(fresh, 'effort') !== undefined) {
+        for (const alias of EFFORT_OPTION_IDS) {
+            if (fresh[alias] === undefined) delete parameters[alias];
+        }
+    }
+    return Object.assign(parameters, fresh);
+}
+
+function readReceiptCursorParameters(
+    receipt: Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>,
+    actualModel: string | undefined
+): Record<string, string> {
+    const reportedOptions = readCurrentCursorParameters({
+        getConfigOptionByCategory: (_sessionId, key) =>
+            receipt?.options?.find(option => option.id === key || option.category === key)
+    }, '');
+    return overlayCursorParameters(actualModel ? parseCursorWireParams(actualModel) : {}, reportedOptions);
+}
+
+function readCurrentCursorParameters(
+    backend: Parameters<typeof findConfigOption>[0],
+    sessionId: string
+): Record<string, string> {
     const parameters: Record<string, string> = {};
     for (const key of ['context', 'thinking', 'fast'] as const) {
         const value = findConfigOption(backend, sessionId, key)?.currentValue;

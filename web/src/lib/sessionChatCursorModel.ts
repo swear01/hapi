@@ -24,18 +24,25 @@ export function resolveSessionCursorModelChange(
         if (picker.mode === 'dual') return resolveDefaultCursorVariantWire(base, picker.catalog)
     }
     if (!value || value === picker.wireId || !picker.catalog.wireToBase.has(value)) return null
-    if (kind === 'parameter' && picker.catalog.wireToBase.get(value) !== picker.baseKey) return null
-    if (kind === 'parameter' && picker.liveParameterBase) {
+    if (kind === 'parameter') {
         const edit = resolveSessionCursorParameterEdit(picker, value)
-        return edit ? `${edit.expectedModelId}[${edit.key}=${edit.value}]` : null
+        if (!edit) return null
+        return 'variant' in edit
+            ? edit.variant.targetWireId
+            : `${edit.expectedModelId}[${edit.key}=${edit.value}]`
     }
     return value
 }
 
 export function resolveSessionCursorParameterEdit(picker: CursorPickerState, value: string): CursorParameterEdit | undefined {
-    const expectedModelId = picker.liveParameterBase
-    if (!expectedModelId || !picker.wireId || picker.catalog.wireToBase.get(value) !== picker.baseKey) return
-    const previous = parseCursorWireParams(picker.wireId)
+    const current = picker.wireId
+    if (!current || current === value || !picker.baseKey || picker.catalog.wireToBase.get(value) !== picker.baseKey) return
+    const expectedModelId = picker.liveParameterBase ?? picker.baseKey
+    if (!picker.liveParameterBase) {
+        if (!isCursorAcpWireModelId(value)) return
+        return { expectedModelId, variant: { expectedWireId: current, targetWireId: value } }
+    }
+    const previous = parseCursorWireParams(current)
     const changed = Object.entries(parseCursorWireParams(value))
         .filter(([key, next]) => previous[key] !== next)
     if (changed.length !== 1) return

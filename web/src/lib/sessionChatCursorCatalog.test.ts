@@ -27,6 +27,10 @@ describe('in-session cursor catalog with CLI skus', () => {
         })
         expect(picker.effortOptions.map(row => row.value)).toEqual([standard, wider])
         expect(resolveSessionCursorModelChange(picker, 'parameter', wider)).toBe(wider)
+        expect(resolveSessionCursorParameterEdit(picker, wider)).toEqual({
+            expectedModelId: 'gpt-5.5',
+            variant: { expectedWireId: standard, targetWireId: wider }
+        })
         expect(resolveSessionCursorModelChange(picker, 'parameter', cliSkus[0].modelId)).toBeNull()
     })
 

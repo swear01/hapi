@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { ApiClient } from '@/api/client'
@@ -9,7 +9,8 @@ import { ToastProvider } from '@/lib/toast-context'
 import { SessionChat } from './SessionChat'
 
 type ComposerProps = {
-    onModelChange?: unknown
+    onModelChange?: (model: string) => Promise<void>
+    onModelEffortChange?: (variant: string) => Promise<void>
     onEffortChange?: unknown
     onModelReasoningEffortChange?: unknown
 }
@@ -45,6 +46,7 @@ const ok = (extra: Record<string, unknown> = {}) => ({ success: true, ...extra }
 const api = {
     getSessionCodexModels: vi.fn(async () => ok({ models: [] })),
     getMachineCodexModels: vi.fn(async () => ok({ models: [] })),
+    setModel: vi.fn(async () => undefined),
     getSessionCursorModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
     getMachineAgyModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
     getMachineClaudeModels: vi.fn(async () => ok({ availableModels: [] })),
@@ -198,4 +200,27 @@ it('refreshes the live Cursor catalog when another client changes the session mo
     await waitFor(() => expect(getModels).toHaveBeenCalledTimes(1))
     rerender(shell({ ...session, model: 'grok-4.6[effort=high]' }, queryClient))
     await waitFor(() => expect(getModels).toHaveBeenCalledTimes(2))
+})
+
+it('guards complete Cursor variant edits without changing the ordinary model switch path', async () => {
+    const setModel = vi.mocked(api.setModel)
+    setModel.mockClear()
+    const current = 'grok-4.7[reasoning_effort=medium,fast=false]'
+    const target = 'grok-4.7[reasoning_effort=high,fast=false]'
+    const response = {
+        success: true, currentModelId: current,
+        availableModels: [current, target, 'composer-2.5'].map(modelId => ({ modelId }))
+    }
+    vi.mocked(api.getSessionCursorModels).mockResolvedValueOnce(response).mockResolvedValueOnce(response)
+    render(shell({ ...makeSession('cursor', false), model: current }))
+    await waitFor(() => expect(state.captured?.onModelEffortChange).toBeTypeOf('function'))
+    await act(async () => { await state.captured?.onModelEffortChange?.(target) })
+    expect(setModel).toHaveBeenNthCalledWith(1, 'ses-visibility', target, {
+        cursorParameterEdit: {
+            expectedModelId: 'grok-4.7',
+            variant: { expectedWireId: current, targetWireId: target }
+        }
+    })
+    await act(async () => { await state.captured?.onModelChange?.('composer-2.5') })
+    expect(setModel).toHaveBeenNthCalledWith(2, 'ses-visibility', 'composer-2.5', undefined)
 })

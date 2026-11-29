@@ -3,6 +3,7 @@ import type { AcpSdkBackend } from '@/agent/backends/acp';
 import {
     applyCursorAcpModel,
     applyCursorAcpParameterEdit,
+    applyCursorAcpVariantEdit,
     applyCursorAcpMode,
     isCursorAutoReviewMode,
     resolveCursorAcpWireId,
@@ -264,14 +265,30 @@ describe('applyCursorAcpModel', () => {
         expect(setConfigOption).toHaveBeenCalledWith('s1', 'model-opt', 'composer-2.5[fast=false]');
     });
 
-    it.each(['confirmed', 'contradicted', 'empty'] as const)('applies only the advertised speed on the current model (reply=%s)', async (reply) => {
+    it.each([
+        { reply: 'confirmed', applied: true, expected: 'context=64k,reasoning=high,fast=true' },
+        { reply: 'contradicted', applied: false, expected: 'context=64k,reasoning=high,fast=false' },
+        { reply: 'empty', applied: true, expected: 'context=64k,reasoning=high,fast=true' },
+        { reply: 'wire-only', applied: true, expected: 'context=64k,reasoning=high,fast=true' },
+        { reply: 'wire-context-changed', applied: false, expected: 'context=128k,reasoning=high,fast=true' },
+        { reply: 'mixed', applied: true, expected: 'context=64k,fast=true,effort=high' },
+        { reply: 'model-only', applied: false, expected: 'context=64k,reasoning=high,fast=false' },
+    ])('applies only the advertised speed on the current model (reply=$reply)', async ({ reply, applied, expected }) => {
         const base = 'composer-2.5';
         const current = `${base}[context=64k,reasoning=high,fast=false]`;
-        let fast = 'false';
         const setConfigOption = vi.fn(async () => {
             if (reply === 'empty') return undefined;
-            if (reply === 'confirmed') fast = 'true';
-            return { options: [{ id: 'fast', currentValue: fast, options: [] }] };
+            if (reply === 'model-only') return { currentModelId: base };
+            if (reply === 'wire-only') return { currentModelId: `${base}[fast=true]` };
+            if (reply === 'wire-context-changed') return { currentModelId: `${base}[context=128k,fast=true]` };
+            if (reply === 'mixed') return {
+                currentModelId: `${base}[context=64k,reasoning_effort=low,fast=false]`,
+                options: [
+                    { id: 'fast', currentValue: 'true', options: [] },
+                    { id: 'thought_level', currentValue: 'high', options: [] }
+                ]
+            };
+            return { options: [{ id: 'fast', currentValue: reply === 'confirmed' ? 'true' : 'false', options: [] }] };
         });
         const backend = mockModelBackend({
             setConfigOption,
@@ -281,15 +298,15 @@ describe('applyCursorAcpModel', () => {
             getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) => {
                 if (category === 'model') return { id: 'model', currentValue: base, options: [{ value: base }] };
                 if (category === 'fast') return {
-                    id: 'fast', currentValue: fast, options: [{ value: 'false' }, { value: 'true' }]
+                    id: 'fast', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }]
                 };
                 return undefined;
             })
         });
 
         const result = await applyCursorAcpParameterEdit(backend, 's1', { expectedModelId: base, key: 'fast', value: 'true' });
-        const actual = `${base}[context=64k,reasoning=high,fast=${reply !== 'contradicted'}]`;
-        expect(result.applied).toBe(reply !== 'contradicted');
+        const actual = `${base}[${expected}]`;
+        expect(result.applied).toBe(applied);
         expect(result.resolvedWireId ?? result.partiallyAppliedWireId).toBe(actual);
         expect(setConfigOption.mock.calls).toEqual([['s1', 'fast', 'true', true]]);
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s1', actual);
@@ -332,6 +349,34 @@ describe('applyCursorAcpModel', () => {
             expectedModelId: 'grok-4.6', key: 'effort', value: 'high'
         })).rejects.toThrow('Cursor model changed');
         expect(setConfigOption).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('guards complete variant edits against a competing speed change (%s)', async (stale) => {
+        const base = 'grok-4.7';
+        const expectedWireId = `${base}[reasoning_effort=medium,fast=false]`;
+        const targetWireId = `${base}[reasoning_effort=high,fast=false]`;
+        const currentWire = stale ? `${base}[reasoning_effort=medium,fast=true]` : expectedWireId;
+        const setConfigOption = vi.fn(async () => ({ currentModelId: targetWireId }));
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => ({ currentModelId: currentWire, availableModels: [] }),
+            getConfigOptionByCategory: () => ({
+                id: 'model',
+                currentValue: expectedWireId,
+                options: [expectedWireId, targetWireId, currentWire].map(value => ({ value }))
+            })
+        });
+        const apply = applyCursorAcpVariantEdit(backend, 's', {
+            expectedModelId: base,
+            variant: { expectedWireId, targetWireId }
+        });
+        if (stale) {
+            await expect(apply).rejects.toThrow('Cursor model or parameters changed');
+            expect(setConfigOption).not.toHaveBeenCalled();
+        } else {
+            await expect(apply).resolves.toEqual({ applied: true, resolvedWireId: targetWireId });
+            expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', targetWireId);
+        }
     });
 
     it('applies parameterized Cursor Composer fast=false for base CLI sku requests', async () => {

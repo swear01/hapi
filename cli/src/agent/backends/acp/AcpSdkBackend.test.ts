@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import agySteeredTurn from './__fixtures__/agy-steered-turn.json';
 import type { AgentMessage, PermissionRequest } from '@/agent/types';
 import { logger } from '@/ui/logger';
+import { buildCursorModelsSnapshotFromAcp } from '@/cursor/utils/cursorAcpModelsSnapshot';
 import { AcpSdkBackend } from './AcpSdkBackend';
 import { AcpMessageHandler } from './AcpMessageHandler';
 import { ACP_INDETERMINATE_SYMBOL, AcpStdioTransport, buildAcpStdioSpawnOptions } from './AcpStdioTransport';
@@ -350,6 +351,40 @@ describe('AcpSdkBackend', () => {
         await expect(backend.setConfigOption('s1', 'fast', 'false')).resolves.toMatchObject({ options: [fast, thinking] });
         await expect(backend.setConfigOption('s1', 'fast', 'true', true)).resolves.toBeUndefined();
         expect(backend.getSessionConfigOptions('s1')).toMatchObject([{ ...fast, currentValue: 'true' }, thinking]);
+    });
+
+    it('refreshes Picker options from a Cursor wire-only reply without overriding fresh config values', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
+        const base = 'composer-2.5';
+        const option = (id: string, category: string, currentValue: string, choices: string[]) => ({
+            id, category, currentValue, options: choices.map(value => ({ value }))
+        });
+        const model = option('model', 'model', base, [base]);
+        const speed = option('speed', 'fast', 'false', ['false', 'true']);
+        const effort = option('reasoning', 'thought_level', 'high', ['high', 'extra-high']);
+        const context = option('context', 'context', '64k', ['64k', '128k']);
+        const firstWire = `${base}[context=128k,reasoning_effort=xhigh,fast=true]`;
+        const secondWire = `${base}[context=64k,reasoning_effort=high,fast=false]`;
+        const sendRequest = vi.fn()
+            .mockResolvedValueOnce({ configOptions: [model, speed, effort, context] })
+            .mockResolvedValueOnce({ models: { currentModelId: firstWire } })
+            .mockResolvedValueOnce({
+                currentModelId: secondWire,
+                configOptions: [model, { ...speed, currentValue: 'true' }, { ...context, currentValue: undefined }]
+            });
+        Object.assign(backend, { transport: { sendRequest } });
+        await backend.setConfigOption('s1', 'model', base);
+        await expect(backend.setConfigOption('s1', 'speed', 'true', true)).resolves.toEqual({
+            options: undefined, currentModelId: firstWire
+        });
+        expect(buildCursorModelsSnapshotFromAcp(backend, 's1')?.activeModelParameters).toMatchObject({
+            fast: 'true', effort: { currentValue: 'extra-high' }, context: { currentValue: '128k' }
+        });
+
+        await backend.setConfigOption('s1', 'context', '64k', true);
+        expect(buildCursorModelsSnapshotFromAcp(backend, 's1')?.activeModelParameters).toMatchObject({
+            fast: 'true', context: { currentValue: '64k' }
+        });
     });
 
     it('uses session/set_config_option when flavor is opencode and captures thought_level', async () => {

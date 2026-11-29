@@ -31,6 +31,7 @@ import {
     applyCursorAcpMode,
     applyCursorAcpModel,
     applyCursorAcpParameterEdit,
+    applyCursorAcpVariantEdit,
     isCursorAutoReviewMode,
     resolveCursorModeAfterPlanApproval,
     wireIdForCursorSessionState
@@ -2386,8 +2387,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.session.pushKeepAlive();
         }
 
-        const result = options.cursorParameterEdit
-            ? await applyCursorAcpParameterEdit(backend, acpSessionId, options.cursorParameterEdit)
+        const edit = options.cursorParameterEdit;
+        const result = edit
+            ? ('variant' in edit
+                ? await applyCursorAcpVariantEdit(backend, acpSessionId, edit)
+                : await applyCursorAcpParameterEdit(backend, acpSessionId, edit))
             : await applyCursorAcpModel(backend, acpSessionId, requested);
         if (result.applied || result.partiallyAppliedWireId) {
             this.spawnedWithCliAuto = false;

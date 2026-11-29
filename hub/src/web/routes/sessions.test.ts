@@ -1188,8 +1188,10 @@ describe('sessions routes', () => {
         ])
     })
 
-    it('forwards a Cursor parameter edit without a model switch to the runner', async () => {
-        const cursorParameterEdit = { expectedModelId: 'composer-2.5', key: 'fast', value: 'true' }
+    it.each([
+        { expectedModelId: 'composer-2.5', key: 'fast', value: 'true' },
+        { expectedModelId: 'composer-2.5', variant: { expectedWireId: 'composer-2.5[fast=false]', targetWireId: 'composer-2.5[fast=true]' } }
+    ])('forwards a Cursor parameter edit without an unguarded model switch (%j)', async (cursorParameterEdit) => {
         const session = createSession({
             metadata: { path: '/tmp/project', host: 'localhost', flavor: 'cursor' }
         })

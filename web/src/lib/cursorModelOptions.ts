@@ -104,8 +104,8 @@ export function getCursorReasoningOptions(
     const isWire = isCursorAcpWireModelId(current)
     const parse = isWire ? parseCursorWireParams : parseCursorSkuParamHints
     const readVariant = (value: string) => {
-        const { effort, reasoning, ...settings } = parse(value)
-        const level = effort ?? reasoning
+        const { effort, reasoning, reasoning_effort, ...settings } = parse(value)
+        const level = effort ?? reasoning ?? reasoning_effort
         const rank = cursorReasoningLevels.indexOf(level === 'extra-high' ? 'xhigh' : level === 'none' ? 'off' : level)
         return { rank, settings }
     }

@@ -3,6 +3,7 @@ import type { ReactNode, TextareaHTMLAttributes } from 'react'
 import { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
+import { CHAT_SHORTCUTS_STORAGE_KEY } from '@/lib/chatShortcuts'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
 import type { ComposerSendIntent } from '@/lib/messageDelivery'
 import type { ComposerToolbarLayout } from '@/hooks/useComposerToolbarLayout'
@@ -146,6 +147,7 @@ describe('HappyComposer generic model/effort value buttons', () => {
         runtime.snapshot.thread.isRunning = false
         runtime.cancelRun.mockClear()
         localStorage.removeItem('hapi.fue.v1.rich-composer-mentions')
+        localStorage.removeItem(CHAT_SHORTCUTS_STORAGE_KEY)
         runtime.snapshot.thread.isDisabled = false
         runtime.sentIntents = []
     })
@@ -476,6 +478,29 @@ describe('HappyComposer generic model/effort value buttons', () => {
         const other = Array.from(speed.options).find((option) => !option.selected && !option.disabled)!
         fireEvent.change(speed, { target: { value: other.value } })
         expect(changeVariant.mock.calls).toEqual([[cursorSpeedOptions[0].value]])
+        expect(changeModel).not.toHaveBeenCalled()
+    })
+
+    it('routes Grok reasoning shortcuts through the parameter control and keeps speed and context', () => {
+        localStorage.setItem(CHAT_SHORTCUTS_STORAGE_KEY, JSON.stringify({
+            effort: 'alt+e', effortDecrease: 'alt+ArrowDown', effortIncrease: 'alt+ArrowUp'
+        }))
+        const changeModel = vi.fn()
+        const changeVariant = vi.fn()
+        const context = 'context=256k,fast=true'
+        const current = `grok-4.7[reasoning_effort=medium,${context}]`
+        const low = `grok-4.7[reasoning_effort=low,${context}]`
+        const high = `grok-4.7[reasoning_effort=high,${context}]`
+        renderComposer('cursor', {
+            model: current, selectedModelBase: 'grok-4.7', selectedModelVariant: current,
+            modelEffortOptions: [current, high, low, 'grok-4.7[reasoning_effort=high,context=128k,fast=false]']
+                .map(value => ({ value, label: value })),
+            onModelChange: changeModel, onModelEffortChange: changeVariant,
+        })
+        fireEvent.keyDown(window, { key: 'ArrowUp', altKey: true })
+        fireEvent.keyDown(window, { key: 'ArrowDown', altKey: true })
+        fireEvent.keyDown(window, { key: 'e', altKey: true })
+        expect(changeVariant.mock.calls).toEqual([[high], [low], [high]])
         expect(changeModel).not.toHaveBeenCalled()
     })
 

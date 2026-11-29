@@ -3476,6 +3476,45 @@ describe('cursorAcpRemoteLauncher', () => {
         await runPromise;
     });
 
+    it('restores saved thinking and context after remapping a resumed session to a bare model', async () => {
+        const base = 'composer-2.5';
+        const saved = `${base}[thinking=true,context=1m]`;
+        writeSharedCursorModelsCache({
+            success: true,
+            availableModels: [{ modelId: base }],
+            currentModelId: base,
+            cliModelSkus: [{ modelId: base }]
+        });
+        const model = { id: 'model-opt', category: 'model', currentValue: base, options: [{ value: base }] };
+        const thinking = { id: 'thinking', category: 'thinking', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }] };
+        const context = { id: 'context', category: 'context', currentValue: '272k', options: [{ value: '272k' }, { value: '1m' }] };
+        const options = [model, thinking, context];
+        const createBackend = vi.mocked(createCursorAcpBackend);
+        const create = createBackend.getMockImplementation()!;
+        createBackend.mockImplementationOnce((args) => {
+            const backend = create(args);
+            vi.mocked(backend.getConfigOptionByCategory).mockImplementation((_id, category) =>
+                options.find(option => option.id === category || option.category === category));
+            vi.mocked(backend.setConfigOption).mockImplementation(async (_id, configId, value) => {
+                const option = options.find(candidate => candidate.id === configId);
+                if (!option) return undefined;
+                option.currentValue = value;
+                return { options };
+            });
+            return backend;
+        });
+
+        const session = makeSession('existing-cursor-session');
+        session.setModel(saved);
+        await cursorAcpRemoteLauncher(session);
+
+        expect(harness.loadSessionCalled).toBe(true);
+        expect(harness.backendArgs?.args).toEqual(['--model', base, 'acp']);
+        expect(thinking.currentValue).toBe('true');
+        expect(context.currentValue).toBe('1m');
+        expect(session.model).toBe(saved);
+    });
+
     it('fails launch when remapped spawn cannot restore the desired variant (#1430)', async () => {
         _resetSharedCursorModelsCacheForTests();
         harness.failSetConfigOption = true;

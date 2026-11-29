@@ -1,6 +1,6 @@
 import type { AgentFlavor } from '@hapi/protocol';
 import type { AgentBackend, AgentMessage, AgentSessionConfig, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
-import { asString, isObject } from '@hapi/protocol';
+import { asString, cursorModelBaseId, cursorModelBaseMatches, isObject, parseCursorWireParams } from '@hapi/protocol';
 import { AcpStdioTransport, isAcpIndeterminateError, type AcpStderrError } from './AcpStdioTransport';
 import { AcpMessageHandler, type AcpTextChunkMode } from './AcpMessageHandler';
 import { ACP_SESSION_UPDATE_TYPES, OPENCODE_CHILD_SESSION_UPDATES, OPENCODE_CHILD_UPDATE_METHOD } from './constants';
@@ -733,10 +733,12 @@ export class AcpSdkBackend implements AgentBackend {
 
         const options = this.sessionConfigOptions.get(sessionId);
         const models = isObject(response.models) ? response.models : null;
-        return {
-            options: options !== previousOptions ? options : undefined,
-            currentModelId: asString(response.currentModelId) ?? asString(models?.currentModelId) ?? undefined
-        };
+        const currentModelId = asString(response.currentModelId) ?? asString(models?.currentModelId) ?? undefined;
+        const freshOptions = options !== previousOptions ? options : undefined;
+        if (this.options.flavor === 'cursor' && assumeValueOnEmpty && currentModelId && options) {
+            this.syncCursorParameterOptions(sessionId, currentModelId, options, Boolean(freshOptions));
+        }
+        return { options: freshOptions, currentModelId };
     }
 
     /**
@@ -2012,6 +2014,35 @@ export class AcpSdkBackend implements AgentBackend {
                 ? { ...option, currentValue: value }
                 : option
         )));
+    }
+
+    private syncCursorParameterOptions(
+        sessionId: string,
+        wireId: string,
+        options: AcpConfigOptionDescriptor[],
+        fresh: boolean
+    ): void {
+        if (!wireId.includes('[')) return;
+        const model = options.find(option => option.id === 'model' || option.category === 'model')?.currentValue;
+        if (!model || !cursorModelBaseMatches(cursorModelBaseId(wireId), cursorModelBaseId(model))) return;
+
+        // Some Cursor replies report just models.currentModelId. Keep the
+        // existing picker choices, and fill their values from that fresh wire.
+        const params = parseCursorWireParams(wireId);
+        const effort = params.effort ?? params.reasoning ?? params.reasoning_effort;
+        this.sessionConfigOptions.set(sessionId, options.map(option => {
+            if (fresh && option.currentValue !== undefined) return option;
+            const keys = [option.id, option.category];
+            const scalar = keys.find(key => key === 'context' || key === 'thinking' || key === 'fast');
+            const isEffort = !scalar && keys.some(key =>
+                key === 'effort' || key === 'reasoning' || key === 'reasoning_effort' || key === 'thought_level');
+            const value = scalar ? params[scalar] : isEffort ? effort : undefined;
+            const alias = isEffort && value === 'xhigh' ? 'extra-high'
+                : isEffort && value === 'extra-high' ? 'xhigh' : undefined;
+            const confirmed = [value, alias].find(candidate =>
+                candidate !== undefined && option.options.some(choice => choice.value === candidate));
+            return confirmed !== undefined ? { ...option, currentValue: confirmed } : option;
+        }));
     }
 
     /** After a successful model config apply, avoid stale base-only ACP currentValue overwriting cache. */
