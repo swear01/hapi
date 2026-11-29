@@ -5579,10 +5579,12 @@ export class SyncEngine {
             }
         }
 
-        const metadataPermissionMode = session.metadata?.preferredPermissionMode
+        const pendingCursorMode = flavor === 'cursor' ? metadata.cursorPendingPermissionMode : undefined
+        const metadataPermissionMode = pendingCursorMode ?? session.metadata?.preferredPermissionMode
         const preferredPermissionMode = metadataPermissionMode === 'yolo' && opts?.permissionMode === 'default'
             ? metadataPermissionMode
             : opts?.permissionMode
+                ?? pendingCursorMode
                 ?? session.permissionMode
                 ?? metadataPermissionMode
         const resumedStartingMode =

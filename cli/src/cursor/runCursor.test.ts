@@ -160,6 +160,16 @@ describe('runCursor', () => {
         );
     });
 
+    it('registers a remote launch mode and uses it for unstamped startup messages', async () => {
+        await runCursor({ startedBy: 'runner', permissionMode: 'plan' });
+        expect(harness.bootstrapArgs[0]).toMatchObject({ metadataOverrides: { cursorPendingPermissionMode: 'plan' } });
+        const receive = harness.session.onUserMessage.mock.calls[0][0];
+        receive({ content: { text: 'queued while ACP starts' } }, 'startup');
+        expect(enqueueCursorUserMessage).toHaveBeenCalledWith(
+            expect.anything(), 'queued while ACP starts', { permissionMode: 'plan', model: undefined }, 'startup'
+        );
+    });
+
     it('publishes mode and queues new turns only after native acknowledgement', async () => {
         const acknowledgment = Promise.withResolvers<PermissionMode>();
         await runCursor({ startedBy: 'runner', permissionMode: 'default' });

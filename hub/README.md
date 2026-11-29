@@ -334,8 +334,9 @@ inside agent messages (giant tool output) are head+tail truncated at ingest,
 and payloads ≥256 chars are zstd-compressed (TEXT = plaintext JSON, BLOB =
 zstd). User prompts are never truncated — queued rows are delivered to the CLI
 verbatim. For Cursor prompts submitted through the Hub, the queue row also
-stores the session's permission mode at submission so reconnect and backfill
-deliver the same mode to the runner. Older rows without this field use the
+stores the confirmed permission mode at submission, or the remote launch
+selection while Cursor is still starting. Reconnect and backfill deliver that
+same mode to the runner. Older rows without this field use the
 runner's current selection.
 
 Maintenance scripts (run with the hub stopped before swapping files):

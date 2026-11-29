@@ -976,12 +976,11 @@ export class MessageService {
         }
     ): Promise<{ actualSessionId: string; createdAt: number }> {
         const metadata = this.store.sessions.getSession(sessionId)?.metadata
-        const permissionMode = isObject(metadata) ? metadata.preferredPermissionMode : undefined
-        const cursorPermissionMode = isObject(metadata) && metadata.flavor === 'cursor'
-            ? typeof permissionMode === 'string' && Flavors.cursor.allowsPermissionMode(permissionMode)
-                ? permissionMode
-                : 'default'
+        const permissionMode = isObject(metadata) && metadata.flavor === 'cursor'
+            ? metadata.cursorPendingPermissionMode ?? metadata.preferredPermissionMode
             : undefined
+        const cursorPermissionMode = typeof permissionMode === 'string' && Flavors.cursor.allowsPermissionMode(permissionMode)
+            ? permissionMode : undefined
 
         // An explicit per-session choice wins; otherwise the hub-wide default
         // decides (read inside the chain so it cannot reorder prompts).

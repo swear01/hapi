@@ -48,6 +48,28 @@ describe('alive incremental events', () => {
         } finally { engine.stop() }
     })
 
+    it('keeps the Cursor launch mode for queued prompts until native confirmation', async () => {
+        const store = new Store(':memory:')
+        const io = { of: () => ({ to: () => ({ emit() {} }) }) }
+        const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('cursor-startup', {
+                path: '/tmp/project', host: 'localhost', flavor: 'cursor',
+                cursorPendingPermissionMode: 'plan'
+            }, null, 'default')
+            const now = Date.now()
+            engine.handleSessionAlive({ sid: session.id, time: now, mode: 'remote', thinking: false })
+            expect(engine.getSession(session.id)?.permissionMode).toBeUndefined()
+            await engine.sendMessage(session.id, { text: 'startup prompt', localId: 'startup' })
+            engine.handleSessionAlive({ sid: session.id, time: now + 1, mode: 'remote', thinking: false, permissionMode: 'ask' })
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBeUndefined()
+            await engine.sendMessage(session.id, { text: 'subsequent prompt', localId: 'subsequent' })
+            const [startup, subsequent] = store.messages.getAllMessages(session.id)
+            expect(startup.content).toMatchObject({ meta: { cursorPermissionMode: 'plan' } })
+            expect(subsequent.content).toMatchObject({ meta: { cursorPermissionMode: 'ask' } })
+        } finally { engine.stop() }
+    })
+
     it('includes active=true in session alive updates', () => {
         const store = new Store(':memory:')
         const events: SyncEvent[] = []

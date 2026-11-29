@@ -2824,11 +2824,16 @@ export class SessionCache {
 
     private persistPreferredPermissionMode(session: Session, permissionMode: PermissionMode): void {
         const currentMetadata = session.metadata
-        if (!currentMetadata || currentMetadata.preferredPermissionMode === permissionMode) {
-            return
-        }
+        if (!currentMetadata) return
+        const clearCursorPendingMode = currentMetadata.flavor === 'cursor'
+            && currentMetadata.cursorPendingPermissionMode !== undefined
+        if (!clearCursorPendingMode && currentMetadata.preferredPermissionMode === permissionMode) return
 
-        const nextMetadata = { ...currentMetadata, preferredPermissionMode: permissionMode }
+        const nextMetadata = {
+            ...currentMetadata,
+            preferredPermissionMode: permissionMode,
+            ...(clearCursorPendingMode && { cursorPendingPermissionMode: undefined })
+        }
         const result = this.store.sessions.updateSessionMetadata(
             session.id,
             nextMetadata,

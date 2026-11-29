@@ -4551,6 +4551,8 @@ describe('cursorAcpRemoteLauncher', () => {
             expect(session.queue.size()).toBe(1);
             expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
             expect(harness.promptSends).toBe(0);
+            await expect(session.applyModelConfig('auto')).rejects.toThrow('restarts ACP');
+            expect(harness.initializeAttempts).toBe(1);
 
             await expect(session.applyPermissionModeConfig('default')).resolves.toBe('default');
             await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued']));
@@ -4563,13 +4565,42 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('confirms the remapped startup model before releasing permission recovery', async () => {
+        _resetSharedCursorModelsCacheForTests();
+        harness.newSessionError = new Error(
+            'ACP process exited (code=1, signal=null). stderr: Cannot use this model: composer-2.5[fast=true]. Available models: auto, composer-2.5'
+        );
+        harness.failSetConfigOption = true;
+        harness.rejectedModes.add('plan');
+        const session = makeSession(null, { keepQueueOpen: true, permissionMode: 'plan' });
+        session.model = 'composer-2.5[fast=true]';
+        session.queue.push('queued prompt', { permissionMode: 'plan', model: session.model }, 'queued');
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.rejectedModeAttempts).toBeGreaterThan(0));
+            harness.rejectedModes.delete('plan');
+            await expect(session.applyPermissionModeConfig('plan')).rejects.toThrow('Cursor model is not available via ACP');
+            expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
+            expect(harness.promptSends).toBe(0);
+
+            harness.failSetConfigOption = false;
+            await expect(session.applyPermissionModeConfig('plan')).resolves.toBe('plan');
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued']));
+            expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1);
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('rejects unavailable Smart Auto without publishing it or dispatching an unconfirmed toggle', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         const running = cursorAcpRemoteLauncher(session);
         await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
         await expect(session.applyPermissionModeConfig('autoReview')).rejects.toThrow('does not offer Smart Auto');
         expect(session.getPermissionMode()).toBe('default');
-        session.queue.pushIsolated('/auto-review', { permissionMode: 'default' }, 'toggle');
+        session.queue.pushIsolated('/auto-review on', { permissionMode: 'default' }, 'toggle');
         await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['toggle']));
         expect(harness.promptSends).toBe(0);
         session.queue.close();
@@ -4582,12 +4613,30 @@ describe('cursorAcpRemoteLauncher', () => {
         const running = cursorAcpRemoteLauncher(session);
         await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
         await expect(session.applyPermissionModeConfig('autoReview')).resolves.toBe('autoReview');
-        session.queue.pushIsolated('/auto-review', { permissionMode: 'autoReview' }, 'leave-smart-auto');
+        session.queue.pushIsolated('/auto-review off', { permissionMode: 'autoReview' }, 'leave-smart-auto');
         await vi.waitFor(() => expect(session.getPermissionMode()).toBe('default'));
         expect(harness.setConfigOptionCalls.map(call => call.value)).toEqual(expect.arrayContaining(['auto-review', 'agent']));
         expect(harness.promptSends).toBe(0);
         session.queue.close();
         await running;
+    });
+
+    it('rejects a bare Smart Auto command without toggling the current mode', async () => {
+        harness.advertisesSmartAuto = true;
+        const session = makeSession(null, { keepQueueOpen: true, permissionMode: 'autoReview' });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
+            const before = harness.setConfigOptionCalls.length;
+            session.queue.pushIsolated('/auto-review', { permissionMode: 'autoReview' }, 'bare');
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['bare']));
+            expect(harness.setConfigOptionCalls).toHaveLength(before);
+            expect(session.getPermissionMode()).toBe('autoReview');
+            expect(harness.promptSends).toBe(0);
+        } finally {
+            session.queue.close();
+            await running;
+        }
     });
 
     it('publishes the confirmed Smart Auto selection before acknowledging the command', async () => {

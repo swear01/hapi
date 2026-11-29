@@ -41,6 +41,9 @@ export async function runCursor(opts: {
 }): Promise<void> {
     const workingDirectory = opts.workingDirectory ?? getInvokedCwd();
     const startedBy = opts.startedBy ?? 'terminal';
+    const startupMode = startedBy === 'runner' && opts.permissionMode !== undefined
+        ? { cursorPendingPermissionMode: opts.permissionMode }
+        : undefined;
 
     logger.debug(`[cursor] Starting with options: startedBy=${startedBy}`);
 
@@ -52,7 +55,8 @@ export async function runCursor(opts: {
             sessionId: opts.existingSessionId,
             flavor: 'cursor',
             startedBy,
-            workingDirectory
+            workingDirectory,
+            ...(startupMode && { metadataOverrides: startupMode, requireMetadataFlush: () => true })
         })
         : await bootstrapSession({
             flavor: 'cursor',
@@ -60,7 +64,8 @@ export async function runCursor(opts: {
             workingDirectory,
             agentState: state,
             model: opts.model,
-            reservedSessionId: opts.reservedSessionId
+            reservedSessionId: opts.reservedSessionId,
+            ...(startupMode && { metadataOverrides: startupMode })
         });
     const { api, session } = bootstrap;
 
@@ -77,7 +82,7 @@ export async function runCursor(opts: {
 
     const sessionWrapperRef: { current: CursorSession | null } = { current: null };
 
-    let currentPermissionMode: PermissionMode = opts.permissionMode ?? 'default';
+    let currentPermissionMode: PermissionMode = opts.permissionMode ?? bootstrap.metadata?.cursorPendingPermissionMode ?? 'default';
     let currentModel = opts.model;
 
     let shuttingDown = false;

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { SessionReadStateSchema } from './sessionReadState'
 import { COPILOT_AGENT_MODES, type CopilotAgentMode } from './copilotModes'
-import { CODEX_COLLABORATION_MODES, PERMISSION_MODES } from './modes'
+import { CODEX_COLLABORATION_MODES, Flavors, PERMISSION_MODES } from './modes'
 import { AgentConfigDescriptorSchema } from './agentConfig'
 import { githubPrIdentityKey, isValidGitHubHost } from './projectRegistry'
 
@@ -248,6 +248,8 @@ export const MetadataSchema = z.object({
     cursorSessionProtocol: z.enum(['acp', 'stream-json']).optional(),
     // HAPI mode IDs from the live ACP catalog, including HAPI-managed default and yolo.
     cursorAcpPermissionModes: z.array(z.string()).optional(),
+    // The remote runner's launch selection, before native confirmation.
+    cursorPendingPermissionMode: z.enum(Flavors.cursor.permissionModes).optional(),
     // Drives the web `CursorMigrationBanner`:
     //   'in_progress' = legacy-to-ACP transplant currently running; banner shows spinner + "Upgrading..."
     //   'ambiguous'   = migrator refused to transplant (ambiguous source drawer OR size mismatch);

@@ -570,24 +570,21 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.surfacePromptFailure(`Cursor could not start in ${initialPermissionMode} mode. Select a supported permission mode to continue. ${detail}`);
         }
         const modelToApply = desiredModel ?? session.model;
-        if (modelToApply && !this.permissionModeRecovery) {
-            // If we remapped --model for spawn, restoring the original variant is
-            // mandatory — continuing on whatever ACP defaulted to silently changes
-            // capabilities/cost (#1430).
-            const mustRestoreDesiredModel = Boolean(
-                desiredModel
-                && spawnModel
-                && spawnModel !== desiredModel
-            );
-            await this.applyLiveModel(modelToApply, previousSetModel, {
-                optimistic: false,
-                throwOnFailure: mustRestoreDesiredModel
-            });
-        } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
-            this.pushModelStatusLine(this.currentBackendModel);
-        }
-
-        this.installLiveSessionConfigSync(previousSetModel);
+        const verifyStartupModel = async () => {
+            if (modelToApply) {
+                // A remapped spawn must still confirm the requested variant.
+                const mustRestoreDesiredModel = Boolean(desiredModel && spawnModel && spawnModel !== desiredModel);
+                await this.applyLiveModelLocked(modelToApply, previousSetModel, {
+                    optimistic: false,
+                    throwOnFailure: mustRestoreDesiredModel,
+                    allowRecoveryRelaunch: true
+                });
+            } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
+                this.pushModelStatusLine(this.currentBackendModel);
+            }
+        };
+        if (!this.permissionModeRecovery) await this.sessionConfigLock.inLock(verifyStartupModel);
+        this.installLiveSessionConfigSync(previousSetModel, this.permissionModeRecovery ? verifyStartupModel : undefined);
 
         if (!this.permissionModeRecovery) session.client.emitSessionReady();
 
@@ -1000,10 +997,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                             : 'not reported by Cursor ACP';
                         session.sendSessionEvent({ type: 'message', message: `Smart Auto: ${status}` });
                     } else {
-                        if (!['', 'on', 'off'].includes(argument)) throw new Error('Use /auto-review [on|off|status]');
+                        if (argument !== 'on' && argument !== 'off') throw new Error('Use /auto-review on, /auto-review off, or /auto-review status.');
                         if (!smart) throw new Error('This Cursor ACP session does not offer Smart Auto. Use /auto-review in the Cursor terminal.');
                         const selected = session.getPermissionMode() ?? 'default';
-                        const enable = argument === 'on' || (argument === '' && selected !== 'autoReview');
+                        const enable = argument === 'on';
                         const disable = selected === 'autoReview' || native?.currentValue === smart.value;
                         await session.applyPermissionModeConfig(enable ? 'autoReview' : disable ? 'default' : selected, true);
                     }
@@ -2320,7 +2317,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     private installLiveSessionConfigSync(
-        previousSetModel: CursorSession['setModel']
+        previousSetModel: CursorSession['setModel'],
+        verifyStartupModel?: () => Promise<void>
     ): void {
         const session = this.session;
         this.unregisterPermissionModeApplyHandler = session.registerPermissionModeApplyHandler(async (mode, publishToHub) => {
@@ -2333,7 +2331,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 if (this.promptInFlight || this.softSteerOutstanding()) {
                     throw new Error('Wait for the current Cursor turn to finish before changing the permission mode');
                 }
-                const confirmsStartup = this.backendPermissionMode === null;
                 await applyCursorAcpMode(backend, acpSessionId, mode, this.backendPermissionMode ?? undefined);
                 if (this.shouldExit || this.sessionTeardownStarted) {
                     throw new Error('Cursor ACP session ended while applying permission mode');
@@ -2344,17 +2341,23 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.applyDisplayMode(mode);
                 if (publishToHub) {
                     // The next Hub submission snapshots this durable metadata.
-                    session.client.updateMetadata(metadata => ({ ...metadata, preferredPermissionMode: mode }));
+                    session.client.updateMetadata(metadata => ({
+                        ...metadata, preferredPermissionMode: mode, cursorPendingPermissionMode: undefined
+                    }));
                     if (!await session.client.flushMetadata()
                         || session.client.getMetadata()?.preferredPermissionMode !== mode) {
                         throw new Error('Cursor changed permission mode, but HAPI could not confirm the update. Retry the command.');
                     }
                 }
+                if (verifyStartupModel) {
+                    await verifyStartupModel();
+                    verifyStartupModel = undefined;
+                    session.client.emitSessionReady();
+                }
                 if (this.rejectedBatchItems.some(item => this.isPlanContinuation(item))) this.setPlanContinuationParked(false);
                 this.rejectedBatchItems = [];
                 this.permissionModeRecovery?.resolve();
                 this.permissionModeRecovery = null;
-                if (confirmsStartup) session.client.emitSessionReady();
                 return mode;
             });
         });
@@ -2388,7 +2391,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModelLocked(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean }
+        options: { optimistic: boolean; throwOnFailure: boolean; allowRecoveryRelaunch?: boolean }
     ): Promise<string | null> {
         const backend = this.backend;
         const acpSessionId = this.acpSessionId;
@@ -2422,6 +2425,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             // Auto (#1817). When ACP cannot confirm Auto, relaunch the same hub
             // session under `--model auto` + session/load (#1908).
             if (!appliedLive && !this.spawnedWithCliAuto) {
+                if (this.permissionModeRecovery && !options.allowRecoveryRelaunch) {
+                    throw new Error('Confirm the Cursor permission mode before changing to a model that restarts ACP');
+                }
                 try {
                     await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID);
                 } catch (error) {
