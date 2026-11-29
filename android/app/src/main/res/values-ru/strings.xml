@@ -863,6 +863,7 @@
     <string name="chat_model_error_hide_details">Скрыть подробности</string>
     <string name="model_error_action_failed">Не удалось обновить состояние ошибки модели.</string>
     <string name="model_error_ack_unconfirmed">Скрытие ошибки пока не подтверждено.</string>
+    <string name="model_error_bridge_unconfirmed">Результат повтора не подтверждён.</string>
     <string name="model_error_reason_model_error_changed">Ошибка модели изменилась.</string>
     <string name="model_error_reason_no_model_error">Сейчас ошибки модели нет.</string>
     <string name="model_error_reason_prompt_in_flight">Ответ уже формируется.</string>

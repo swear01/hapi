@@ -849,6 +849,7 @@
     <string name="chat_model_error_hide_details">收起详情</string>
     <string name="model_error_action_failed">无法更新模型错误状态。</string>
     <string name="model_error_ack_unconfirmed">尚未确认已忽略此错误。</string>
+    <string name="model_error_bridge_unconfirmed">尚未确认重试结果。</string>
     <string name="model_error_reason_model_error_changed">模型错误已更改。</string>
     <string name="model_error_reason_no_model_error">当前没有模型错误。</string>
     <string name="model_error_reason_prompt_in_flight">已有一轮对话正在运行。</string>

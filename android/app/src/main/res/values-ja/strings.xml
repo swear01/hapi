@@ -849,6 +849,7 @@
     <string name="chat_model_error_hide_details">詳細を隠す</string>
     <string name="model_error_action_failed">モデルエラーの状態を更新できませんでした。</string>
     <string name="model_error_ack_unconfirmed">エラーを閉じたことを確認できませんでした。</string>
+    <string name="model_error_bridge_unconfirmed">再試行の結果は未確認です。</string>
     <string name="model_error_reason_model_error_changed">モデルエラーが変わりました。</string>
     <string name="model_error_reason_no_model_error">現在モデルエラーはありません。</string>
     <string name="model_error_reason_prompt_in_flight">すでに応答を生成しています。</string>

@@ -66,6 +66,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.CompletableDeferred
@@ -980,6 +981,49 @@ class ModelErrorRecoveryTest {
         f.recovery.bridge(event.eventId)
         runCurrent()
         assertEquals(listOf(SESSION_ID to event.eventId, SESSION_ID to event.eventId), f.api.bridges)
+    }
+
+    @Test
+    fun `retry settles unconfirmed when it returns idle without recovery metadata`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
+        runCurrent()
+        val dispatched = event.copy(bridgeable = false)
+        f.store.setDetail(session(dispatched, thinking = true))
+        runCurrent()
+        advanceTimeBy(8_000)
+        assertTrue(f.recovery.state.value.bridging)
+
+        f.store.setDetail(session(dispatched))
+        f.store.detailToLoad = session(dispatched)
+        runCurrent()
+        advanceTimeBy(4_999)
+        assertTrue(f.recovery.state.value.bridging)
+        advanceTimeBy(1)
+        runCurrent()
+        assertTrue(!f.recovery.state.value.bridging)
+        assertEquals(app.hapi.companion.R.string.model_error_bridge_unconfirmed, f.recovery.state.value.fallbackResource)
+    }
+
+    @Test
+    fun `replacement event can be dismissed while old retry request is still outstanding`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        val replacement = event.copy(eventId = "new-error")
+        f.store.setDetail(session(replacement))
+        runCurrent()
+        f.recovery.dismiss(replacement.eventId)
+        runCurrent()
+        assertEquals(listOf(SESSION_ID to replacement.eventId), f.api.dismissals)
+
+        f.store.detailToLoad = session(replacement.copy(acknowledgedAt = 2))
+        f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
+        f.api.dismissReply.complete(Unit)
+        runCurrent()
+        assertEquals(null, f.recovery.state.value.error)
+        assertTrue(!f.recovery.state.value.bridging)
     }
 
     @Test

@@ -15,10 +15,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class ModelErrorRecoveryState(
     val error: ModelError? = null,
@@ -43,6 +46,7 @@ internal class ModelErrorRecovery(
     private data class Request(val eventId: String, val bridge: Boolean)
     private var request: Request? = null
     private var pendingBridge: String? = null
+    private var idleReconciliation: Job? = null
     private data class Failure(val request: Request, val reason: String?, @StringRes val fallback: Int)
     private var failure: Failure? = null
 
@@ -58,7 +62,9 @@ internal class ModelErrorRecovery(
         if (pendingBridge != eventId || !retryUnsettled) {
             pendingBridge = null
         }
-        if (session?.active != true && request?.bridge == true) request = null
+        request?.let {
+            if (it.eventId != eventId || (it.bridge && session?.active != true)) request = null
+        }
         val failedRequest = failure?.request
         if (failedRequest?.eventId != eventId ||
             (failedRequest?.bridge == true && error?.recoveryStatus == ModelErrorStatus.Recovered)
@@ -73,6 +79,36 @@ internal class ModelErrorRecovery(
             failureReason = failure?.reason,
             fallbackResource = failure?.fallback,
         )
+        reconcileIdleRetry(pendingBridge?.takeIf { session?.thinking == false })
+    }
+
+    private fun reconcileIdleRetry(eventId: String?) {
+        if (eventId == null) {
+            idleReconciliation?.cancel()
+            idleReconciliation = null
+            return
+        }
+        if (idleReconciliation != null) return
+        idleReconciliation = scope.launch {
+            delay(5_000) // Recovery metadata can arrive after the turn goes idle.
+            try {
+                withTimeoutOrNull(3_000) { withContext(io) { store.loadSessionDetail(sessionId) } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // No confirmed outcome was read. The current event still controls the banner.
+            }
+            idleReconciliation = null
+            val detail = store.currentDetail(sessionId)
+            val error = detail?.metadata?.lastModelError
+            if (pendingBridge == eventId && detail?.active == true && !detail.thinking &&
+                error?.eventId == eventId && error.recoveryStatus == ModelErrorStatus.Unrecovered &&
+                error.supersededByUserTurn != true) {
+                pendingBridge = null
+                fail(Request(eventId, bridge = true), null, R.string.model_error_bridge_unconfirmed)
+            }
+            render(detail)
+        }
     }
 
     @MainThread fun bridge(eventId: String) = submit(eventId, bridge = true)

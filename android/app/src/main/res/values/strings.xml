@@ -849,6 +849,7 @@
     <string name="chat_model_error_hide_details">Hide details</string>
     <string name="model_error_action_failed">Could not update the model error.</string>
     <string name="model_error_ack_unconfirmed">Dismissal is still unconfirmed.</string>
+    <string name="model_error_bridge_unconfirmed">Retry outcome is unconfirmed.</string>
     <string name="model_error_reason_model_error_changed">The model error has changed.</string>
     <string name="model_error_reason_no_model_error">No current model error.</string>
     <string name="model_error_reason_prompt_in_flight">A turn is already running.</string>
