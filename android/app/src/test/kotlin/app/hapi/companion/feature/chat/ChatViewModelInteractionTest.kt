@@ -702,7 +702,9 @@ class ChatViewModelInteractionTest {
 
     @Test
     fun `composer shows the hub default without translation and can queue one follow-up`() = runTest {
-        val session = detail(thinking = true, agentState = AgentState(followUpSteerTurnId = "turn-1"))
+        val session = detail(thinking = true, agentState = AgentState(
+            followUpSteerTurnId = "turn-1", requests = mapOf("request" to bashRequest()),
+        ))
         val harness = InteractionHarness(this, session)
         harness.api.hubSettingsResult = HubSettingsResponse(followUpDefault = "steer")
         harness.viewModel.start()

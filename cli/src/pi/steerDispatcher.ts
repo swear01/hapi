@@ -54,16 +54,20 @@ export class PiSteerDispatcher {
         this.options.onPendingStateChange?.();
     }
 
-    /** True only while the entry is still local and has not reached Pi stdin. */
-    cancelByLocalId(localId: string): boolean {
+    /** A guarded native dispatch owns the ID until Pi settles it. */
+    cancelByLocalId(localId: string): boolean | 'in-flight' {
         const index = this.entries.findIndex((entry) => entry.localId === localId);
         if (index !== -1) {
             this.entries.splice(index, 1);
             this.options.onPendingStateChange?.();
             return true;
         }
-        if (this.active?.entry.localId === localId && !this.active.nativeSent && !this.active.claiming) {
-            this.active.cancelled = true;
+        const active = this.active;
+        if (active?.entry.localId === localId) {
+            if (active.nativeSent || active.claiming) {
+                return active.entry.expectedFollowUpTurnId !== undefined ? 'in-flight' : false;
+            }
+            active.cancelled = true;
             this.options.onPendingStateChange?.();
             return true;
         }

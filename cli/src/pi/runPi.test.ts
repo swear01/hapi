@@ -1188,9 +1188,12 @@ describe('Pi steer-queued-message RPC', () => {
         const steers = harness.sent.filter((c) => (c as { type: string }).type === 'steer') as { id: string; message: string }[];
         expect(steers).toHaveLength(1);
         expect(steers[0]!.message).toBe('check parser');
+        const cancel = harness.session.onCancelQueuedMessage.mock.calls.at(-1)![0];
+        expect(cancel('follow')).toBe('in-flight');
         harness.onEvent!({ type: 'response', id: steers[0]!.id, command: 'steer', success: true });
         harness.onEvent!({ type: 'agent_end', messages: [] });
         expect(publishedFollowUpTurn()).toBeNull();
+        expect(harness.sent.filter((entry) => (entry as { type?: string }).type === 'prompt')).toHaveLength(0);
         harness.onError?.(new Error('stop test transport'));
         await running;
     });

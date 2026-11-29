@@ -399,6 +399,20 @@ struct ChatInteractorTests {
         #expect(sends == [#"{"expectedFollowUpTurnId":"pi-turn","followUpIntent":"default","localId":"local-1","text":"update"}"#])
     }
 
+    @Test func pendingApprovalStillAllowsAnExplicitQueueFollowUp() async throws {
+        let state = AgentState(requests: ["request": bashRequest()], followUpSteerTurnId: "active-turn")
+        let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))
+        harness.interactor.followUpDefault = .steer
+        #expect(harness.interactor.canChooseFollowUpMode)
+        harness.interactor.setComposerText("wait for the next turn")
+        harness.interactor.sendMessage(followUpIntent: .queue)
+        #expect(await eventually { await harness.row(localId: "local-1")?.status == .queued })
+        let sends = await harness.performer.bodies("POST", pathSuffix: "/api/sessions/sess-1/messages")
+        let body = try #require(sends.first)
+        let json = try #require(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        #expect(json["followUpIntent"] as? String == "queue")
+    }
+
     @Test(arguments: [false, true])
     func livePiKeepsExplicitLegacySteerAndShowsQueueAsDefault(borrowedAttachment: Bool) async throws {
         let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "pi", thinking: true))

@@ -279,8 +279,8 @@ public final class ChatInteractor {
     public var canChooseFollowUpMode: Bool {
         guard let detail = sessionStore.detail(for: sessionId), detail.active, detail.thinking else { return false }
         let agentState = detail.agentState
-        return (detail.metadata?.flavor == "pi" || agentState?.followUpSteerTurnId != nil)
-            && agentState?.requests?.isEmpty != false
+        return (agentState?.followUpSteerTurnId != nil
+                || (detail.metadata?.flavor == "pi" && agentState?.requests?.isEmpty != false))
             && (agentState?.controlledByUser != true || detail.metadata?.capabilities?.concurrentClients == true)
     }
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, render, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { ApiClient } from '@/api/client'
@@ -12,6 +12,8 @@ type ComposerProps = {
     onModelChange?: unknown
     onEffortChange?: unknown
     onModelReasoningEffortChange?: unknown
+    followUpDefault?: 'queue' | 'steer'
+    followUpTurnId?: string
 }
 
 const state = vi.hoisted(() => ({ captured: null as ComposerProps | null }))
@@ -43,6 +45,7 @@ if (typeof Element.prototype.scrollTo !== 'function') {
 const ok = (extra: Record<string, unknown> = {}) => ({ success: true, ...extra })
 
 const api = {
+    getHubSettings: vi.fn(async () => ({ followUpDefault: 'steer' })),
     getSessionCodexModels: vi.fn(async () => ok({ models: [] })),
     getMachineCodexModels: vi.fn(async () => ok({ models: [] })),
     getSessionCursorModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
@@ -114,6 +117,23 @@ function shell(session: Session): ReactNode {
 afterEach(() => {
     cleanup()
     state.captured = null
+})
+
+it('keeps the follow-up delivery menu available during a pending approval', async () => {
+    const session = {
+        ...makeSession('codex', false),
+        thinking: true,
+        agentState: {
+            controlledByUser: false,
+            followUpSteerTurnId: 'active-turn',
+            requests: { decision: { tool: 'Bash', arguments: { command: 'pwd' } } }
+        }
+    } satisfies Session
+    render(shell(session))
+    await waitFor(() => expect(state.captured).toMatchObject({
+        followUpDefault: 'steer',
+        followUpTurnId: 'active-turn'
+    }))
 })
 
 const FLAVORS = [

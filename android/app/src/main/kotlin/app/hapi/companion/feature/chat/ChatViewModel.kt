@@ -2218,8 +2218,8 @@ class ChatViewModel(
 
     private fun canChooseFollowUpMode(detail: Session?): Boolean =
         detail?.active == true && detail.thinking && !terminalControlled(detail) &&
-            detail.agentState?.requests.isNullOrEmpty() &&
-            (detail.metadata?.flavor == "pi" || detail.agentState?.followUpSteerTurnId != null)
+            (detail.agentState?.followUpSteerTurnId != null ||
+                (detail.metadata?.flavor == "pi" && detail.agentState?.requests.isNullOrEmpty()))
 
     private fun isLivePiSteerTurn(detail: Session?): Boolean =
         detail?.metadata?.flavor == "pi" && canChooseFollowUpMode(detail)

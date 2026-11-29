@@ -10,7 +10,8 @@ export const SubmissionSchema = z.object({ id: z.string(), input: InputSchema, c
 const StateSchema = z.enum(['unknown', 'queued', 'consumed', 'canceled', 'rejected', 'released', 'awaitingPickup']);
 const EntrySchema = z.object({
     input: InputSchema, state: StateSchema, nativeId: z.string().optional(), batchId: z.string().optional(),
-    detachedSteer: z.boolean().optional(), followUpTurnId: z.string().optional()
+    detachedSteer: z.boolean().optional(), followUpTurnId: z.string().optional(),
+    followUpTurnEnded: z.boolean().optional()
 });
 const MemberSchema = z.object({ id: z.string(), input: InputSchema });
 const RemovalSchema = z.object({
@@ -123,6 +124,10 @@ export class SharedCodexQueue {
     }
     owns(id: string): boolean { return id in this.entries; }
     state(id: string): Entry['state'] | undefined { return this.entries[id]?.state; }
+    canRetry(id: string): boolean {
+        const entry = this.entries[id];
+        return Boolean(entry && !entry.followUpTurnId && ['rejected', 'canceled', 'released'].includes(entry.state));
+    }
 
     private nativeIdFor(entry: Entry): string | undefined {
         if (entry.detachedSteer || entry.followUpTurnId) return undefined;
@@ -258,16 +263,18 @@ export class SharedCodexQueue {
     finishUnconfirmedSteers(ended: (turnId: string) => boolean): Promise<void> {
         return this.serial(async () => {
             const unresolved: string[] = [];
+            let changed = false;
             for (const [id, entry] of Object.entries(this.entries)) {
-                if (entry.state === 'awaitingPickup' && entry.followUpTurnId && ended(entry.followUpTurnId)) {
+                if ((entry.state === 'awaitingPickup' || entry.state === 'unknown')
+                    && entry.followUpTurnId && !entry.followUpTurnEnded && ended(entry.followUpTurnId)) {
+                    entry.followUpTurnEnded = true;
+                    changed = true;
+                    if (entry.state === 'awaitingPickup') unresolved.push(id);
                     entry.state = 'unknown';
-                    unresolved.push(id);
                 }
             }
-            if (unresolved.length) {
-                await this.save();
-                this.uncertain(unresolved);
-            }
+            if (changed) await this.save();
+            if (unresolved.length) this.uncertain(unresolved);
         });
     }
 
@@ -523,7 +530,11 @@ export class SharedCodexQueue {
     }
 
     enqueue(id: string, input: QueueInput, resumeInterrupted = false, batchKey?: string): Promise<void> {
-        return this.serial(() => batchKey ? this.enqueueBatched(id, input, resumeInterrupted, batchKey) : this.enqueueLegacy(id, input, resumeInterrupted));
+        return this.serial(async () => {
+            const existing = this.entries[id];
+            if (existing?.state === 'canceled' && existing.followUpTurnId) return;
+            return batchKey ? this.enqueueBatched(id, input, resumeInterrupted, batchKey) : this.enqueueLegacy(id, input, resumeInterrupted);
+        });
     }
     private async enqueueLegacy(id: string, input: QueueInput, resumeInterrupted: boolean): Promise<void> {
         const existing = this.entries[id];
@@ -647,7 +658,13 @@ export class SharedCodexQueue {
             const entry = this.entries[id];
             if (!entry) return 'indeterminate';
             if (entry.state === 'consumed') return 'consumed';
-            if (entry.followUpTurnId) return 'indeterminate';
+            if (entry.followUpTurnId) {
+                if (!entry.followUpTurnEnded) return 'indeterminate';
+                // Keep the delivery marker to recognize a late receipt and forbid retry.
+                entry.state = 'canceled';
+                await this.save();
+                return true;
+            }
             if (entry.state === 'canceled' || entry.state === 'rejected' || entry.state === 'released') {
                 entry.state = 'canceled'; await this.save(); return true;
             }

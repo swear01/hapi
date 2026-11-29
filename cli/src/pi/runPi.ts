@@ -1276,7 +1276,7 @@ export async function runPi(opts: {
             cancelledWhilePreparing.add(localId);
             return true;
         }
-        return promptQueue.cancelByLocalId(localId) || steerDispatcher?.cancelByLocalId(localId) === true;
+        return promptQueue.cancelByLocalId(localId) || (steerDispatcher?.cancelByLocalId(localId) ?? false);
     });
 
     // --- Abort handler ---

@@ -132,10 +132,15 @@ it('holds admission without pickup for resolution after the target ends and acce
     await f.queue.steer('correction', 'target', undefined, () => null);
     await f.queue.finishUnconfirmedSteers(id => id === 'earlier');
     expect(f.queue.state('correction')).toBe('awaitingPickup');
+    expect(await f.queue.cancel('correction')).toBe('indeterminate');
     await f.queue.finishUnconfirmedSteers(id => id === 'target');
     expect(f.queue.state('correction')).toBe('unknown');
     expect(f.uncertain).toHaveBeenCalledWith(['correction']);
     expect(f.consumed).not.toHaveBeenCalled();
+    expect(await f.queue.cancel('correction')).toBe(true);
+    expect(f.queue.canRetry('correction')).toBe(false);
+    await f.queue.enqueue('correction', text('fix'));
+    expect(f.native).toHaveLength(0);
     await f.queue.committed('correction', text('fix'), 'other-native-turn');
     expect(f.consumed).toHaveBeenCalledExactlyOnceWith(['correction']);
 });

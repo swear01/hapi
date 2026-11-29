@@ -1323,7 +1323,6 @@ function SessionChatInner(props: SessionChatProps) {
     const inputTranslation = useSessionInputTranslation(props.api, props.session)
     const canSteerFollowUp = props.session.active && props.session.thinking && !controlledByUser
         && Boolean(props.session.agentState?.followUpSteerTurnId)
-        && Object.keys(props.session.agentState?.requests ?? {}).length === 0
     const followUpSettingsQuery = useQuery({
         queryKey: queryKeys.hubSettings,
         queryFn: () => props.api.getHubSettings(),

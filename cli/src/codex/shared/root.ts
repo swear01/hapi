@@ -171,7 +171,7 @@ export class SharedCodexRoot {
             await this.bound;
             if (this.stopping) return false;
             await this.refresh();
-            return ['rejected', 'canceled', 'released'].includes(this.queue.state(id) ?? '');
+            return this.queue.canRetry(id);
         });
         this.session.onReconnect(() => {
             if (!this.threadId || this.closed || this.stopping) return;
