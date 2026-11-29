@@ -188,6 +188,25 @@ class CursorModelPickerTest {
         assertEquals(listOf(base, fast), ambiguous.fields.getValue("variant").map { it.value })
     }
 
+    @Test fun restoresPartialLiveWireFromACompatibleConfirmedOffer() {
+        val family = "claude-opus-4-8"
+        val saved = "$family[effort=high]"
+        val high = "$family[thinking=true,context=300k,reasoning_effort=high,fast=false]"
+        val fast = high.replace("false", "true")
+        val low = high.replace("high", "low")
+        val response = catalog(high, fast, low).copy(currentModelId = high)
+
+        val picker = CursorModelPicker(response, saved, live = true)
+        assertEquals(high, picker.selection)
+        assertEquals(listOf(high, fast), picker.fields.getValue("fast").map { it.value })
+
+        for (otherCurrent in listOf(low, "other[effort=high]", null)) {
+            val ambiguous = CursorModelPicker(response.copy(currentModelId = otherCurrent), saved, live = true)
+            assertEquals(saved, ambiguous.selection)
+            assertEquals(listOf(high, fast, low), ambiguous.fields.getValue("variant").map { it.value })
+        }
+    }
+
     @Test fun machineSkuWithUnspecifiedContextStaysSeparateFromThe272kWire() {
         val wire = "gpt-5.5[context=272k,reasoning=medium,fast=false]"
         val sku = "gpt-5.5-medium"

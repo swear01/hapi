@@ -419,21 +419,20 @@ class SessionStore(
     override suspend fun reopenSession(sessionId: String): ReopenSessionResponse {
         val response = api.reopenSession(sessionId)
         // Mirror the web's markSessionActiveInCache: the session-alive SSE may
-        // arrive before or after — optimistically show the RETURNED id active
-        // so the UI does not sit on "inactive" until the next event.
-        val now = System.currentTimeMillis()
+        // arrive before or after — optimistically show the returned id active.
+        // Keep the hub's timestamp so later lifecycle events can settle this.
         updateSummaries { list ->
             val index = list.indexOfFirst { it.id == response.sessionId }
             if (index < 0) return@updateSummaries list
             val current = list[index]
             sortSessionSummaries(
                 list.toMutableList().also {
-                    it[index] = current.copy(active = true, activeAt = maxOf(current.activeAt, now))
+                    it[index] = current.copy(active = true)
                 }
             )
         }
         updateDetailLocal(response.sessionId) { detail ->
-            detail.copy(active = true, activeAt = maxOf(detail.activeAt, now))
+            detail.copy(active = true)
         }
         // A superseding id will not be in the list yet — refetch covers both.
         scheduleRefresh()

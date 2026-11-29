@@ -34,13 +34,13 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
         val family = wiresByBase[selectedBase].orEmpty()
         val selectedIsSku = '[' !in selected && family.none { it.id == selected } &&
             (parsedSelection.base != selected || skusByBase[selectedBase].orEmpty().any { it.id == selected })
-        val confirmedWire = family.firstOrNull {
-            it.id == catalog.currentModelId && '[' in it.id && matchesSkuHints(parsedSelection, it)
-        }
-        val requestedSelection = if (live && selectedIsSku && confirmedWire != null) {
-            confirmedWire.id
-        } else {
-            selected
+        val missingWire = live && '[' in selected && family.none { it.id == selected }
+        val confirmedWire = family.firstOrNull { it.id == catalog.currentModelId && '[' in it.id }
+        val requestedSelection = when {
+            !live || confirmedWire == null -> selected
+            selectedIsSku && matchesSkuHints(parsedSelection, confirmedWire) -> confirmedWire.id
+            missingWire && matchesSavedWire(parsedSelection, confirmedWire) -> confirmedWire.id
+            else -> selected
         }
         groups = wiresByBase.mapValues { (base, wires) ->
             val acceptsSkuVariants = if (live) {
@@ -74,9 +74,7 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
             choices
         }
         val rows = groups[selectedBase].orEmpty()
-        val missingWire = live && catalog.parameterized == true && '[' in selected &&
-            rows.none { it.id == selected }
-        selection = if (missingWire) {
+        selection = if (missingWire && requestedSelection == selected && catalog.parameterized == true) {
             val params = liveSkuParameters(parsedSelection)
             rows.singleOrNull { '[' !in it.id && params != null && liveSkuParameters(it) == params }?.id
                 ?: requestedSelection
@@ -161,15 +159,26 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
             }
         }
 
+        private fun matchesSavedWire(saved: Variant, confirmed: Variant): Boolean {
+            val requested = normalizedWireParameters(saved.params) ?: return false
+            val applied = normalizedWireParameters(confirmed.params) ?: return false
+            return requested.isNotEmpty() && requested.all { (key, value) -> applied[key] == value }
+        }
+
+        private fun normalizedWireParameters(params: Map<String, String>): Map<String, String>? {
+            val reasoning = reasoningKeys.mapNotNull(params::get)
+                .map { if (it == "xhigh") "extra-high" else it }.distinct()
+            if (reasoning.size > 1) return null
+            return buildMap {
+                params.filterKeys { it !in reasoningKeys }.forEach { (key, value) -> put(key, value) }
+                reasoning.singleOrNull()?.let { put("reasoning", it) }
+            }
+        }
+
         private fun liveSkuParameters(row: Variant): Map<String, String>? {
             val params = row.params
             if (params.keys.any { it != "fast" && it !in reasoningKeys }) return null
-            val reasoning = reasoningKeys.mapNotNull(params::get).map { if (it == "xhigh") "extra-high" else it }.distinct()
-            if (reasoning.size > 1) return null
-            return buildMap {
-                params["fast"]?.let { put("fast", it) }
-                reasoning.singleOrNull()?.let { put("reasoning", it) }
-            }
+            return normalizedWireParameters(params)
         }
 
         private val reasoningKeys = listOf("reasoning", "reasoning_effort", "effort")

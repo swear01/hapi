@@ -492,6 +492,23 @@ class SessionStoreTest {
         store.sessions.first { list -> list.first { it.id == "s2" }.active }
     }
 
+    @Test
+    fun `optimistic reopen preserves server activity time and accepts the next stop`() = runStoreTest { store, server ->
+        val inactive = session("s1", active = false).copy(activeAt = 10)
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(inactive)))
+        server.enqueueJson("""{"ok":true,"sessionId":"s1","resumed":true}""")
+
+        store.reopenSession("s1")
+
+        assertEquals(true, store.currentDetail("s1")?.active)
+        assertEquals(10L, store.currentDetail("s1")?.activeAt)
+        assertEquals(10L, store.sessions.value.single().activeAt)
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """{"active":false,"activeAt":11}"""))
+        assertEquals(false, store.currentDetail("s1")?.active)
+        assertEquals(11L, store.currentDetail("s1")?.activeAt)
+        assertEquals(false, store.sessions.value.single().active)
+    }
+
     // ------------------------------------------------------------ snapshot --
 
     @Test
