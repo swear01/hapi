@@ -8,12 +8,14 @@ import { record, string } from './gateway';
 const storedAttachmentsSchema = AttachmentMetadataSchema.array().optional();
 // The legacy launcher minted registry IDs with randomUUID().
 const legacyImageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const legacyStartFailure = 'Process exited unexpectedly';
 
 export type HistoryAssistantText = { text: string; legacyText?: string };
+export type HistoryPromptEvidence = { text: string; input: unknown; replies: HistoryAssistantText[] };
 type HistoryMatchContext = {
     followingReply?: HistoryAssistantText;
     promptReplies?: readonly HistoryAssistantText[];
-    uniquePromptReply?: boolean;
+    expansionCandidates?: readonly HistoryPromptEvidence[];
     nativeInput?: unknown;
     repeatedPrompt?: boolean;
     legacyAssistantText?: string;
@@ -251,7 +253,7 @@ function nativeTranscript(
         skipped.add(entry);
     }
     return entries.filter(entry => {
-        if (entry.status || skipped.has(entry)) return false;
+        if (skipped.has(entry) || (entry.status && entry.body.message !== legacyStartFailure)) return false;
         if (!reset || entry.threadId !== rootId) return true;
         // The old launcher retained the Hub transcript across /clear.
         // Only compare rows from the root's replacement native thread.
@@ -294,16 +296,18 @@ function mentionInput(input: unknown): { text: string; parts: string } | undefin
     };
 }
 
-function matchesAssistantSegment(
-    sequence: StoredSequence, end: number, turnId: string | undefined, nativeReplies: readonly HistoryAssistantText[] | undefined
-): boolean {
-    if (!nativeReplies?.some(reply => reply.text)) return false;
+function storedAssistantSegment(sequence: StoredSequence, end: number, turnId: string | undefined): string[] {
     const storedReplies: string[] = [];
     for (let index = end; index < sequence.items.length; index++) {
         const item = sequence.items[index]!;
-        if ('text' in item || (item.turnId !== undefined && item.turnId !== turnId)) break;
+        if ('text' in item || item.key === legacyStartFailure || (item.turnId !== undefined && item.turnId !== turnId)) break;
         if (!item.used && item.key.startsWith('message:')) storedReplies.push(item.key);
     }
+    return storedReplies;
+}
+
+function matchesAssistantSegment(storedReplies: readonly string[], nativeReplies: readonly HistoryAssistantText[] | undefined): boolean {
+    if (!nativeReplies?.some(reply => reply.text)) return false;
     let index = 0;
     for (const reply of nativeReplies) {
         const key = storedReplies[index];
@@ -313,9 +317,31 @@ function matchesAssistantSegment(
     return index === storedReplies.length;
 }
 
+function matchesExpansion(text: string, { argument, attachmentHeader }: NonNullable<StoredPrompt['expansion']>): boolean {
+    if (attachmentHeader && !text.startsWith(`${attachmentHeader}\n\n`)) return false;
+    const expansion = attachmentHeader ? text.slice(attachmentHeader.length + 2) : text;
+    const suffix = argument ? `\n\nUser arguments: ${argument}` : '';
+    return suffix ? expansion.endsWith(suffix) && Boolean(expansion.slice(0, -suffix.length).trim()) : Boolean(expansion.trim());
+}
+
+/** The old queue acknowledged the whole same-invocation batch before turn/start. */
+function afterFailedSubmission(sequence: StoredSequence, index: number, nativeClientIds: ReadonlySet<string>): number | undefined {
+    const first = sequence.items[index];
+    if (!first || !('text' in first)) return;
+    let end = index;
+    while (true) {
+        const item = sequence.items[end];
+        if (!item || !('text' in item)) break;
+        if (item.used || !item.localId || nativeClientIds.has(item.localId) || item.turnId || item.invokedAt !== first.invokedAt) return;
+        end++;
+    }
+    return sequence.items[end]?.key === legacyStartFailure ? end + 1 : undefined;
+}
+
 function consumeStoredPrompt(
     sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
-    { clientId, nativeClientIds, repeatedPrompt, promptReplies, uniquePromptReply, nativeInput }: HistoryMatchContext
+    { clientId, nativeClientIds, repeatedPrompt, promptReplies, expansionCandidates, nativeInput }: HistoryMatchContext,
+    requireReply = false
 ): { end: number; storedLocalId?: string } | undefined {
     const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
         : turnId ? sequence.firstPromptByTurn.get(turnId) : undefined;
@@ -330,11 +356,16 @@ function consumeStoredPrompt(
     // when an earlier native-only turn repeats its text.
     if (identifiedPosition === undefined && ((first.localId && (clientId || nativeClientIds.has(first.localId))) || first.turnId)) return;
     if (identifiedPosition === undefined && first.expansion) {
-        const { argument, attachmentHeader } = first.expansion;
-        const expansion = attachmentHeader ? text.slice(attachmentHeader.length + 2) : text;
-        if ((attachmentHeader && !text.startsWith(`${attachmentHeader}\n\n`)) || !expansion.trim()
-            || (argument && !expansion.endsWith(`\n\nUser arguments: ${argument}`))
-            || !uniquePromptReply || !matchesAssistantSegment(sequence, end, turnId, promptReplies)) return;
+        const expansion = first.expansion;
+        if (!matchesExpansion(text, expansion)) return;
+        const storedReplies = storedAssistantSegment(sequence, end, turnId);
+        if (!matchesAssistantSegment(storedReplies, promptReplies)) return;
+        let candidates = 0;
+        for (const candidate of expansionCandidates ?? []) {
+            if (matchesExpansion(mentionInput(candidate.input)?.text ?? candidate.text, expansion)
+                && matchesAssistantSegment(storedReplies, candidate.replies) && ++candidates > 1) return;
+        }
+        if (candidates !== 1) return;
     } else if (first.text !== text && first.localId && !first.expansion && text.startsWith(first.text)) {
         // One dequeue ACK stamps all queued members with the same time. The
         // old launcher submitted their exact newline-joined text.
@@ -362,8 +393,8 @@ function consumeStoredPrompt(
             }
         }
     }
-    if (identifiedPosition === undefined && repeatedPrompt && !first.expansion
-        && !matchesAssistantSegment(sequence, end, turnId, promptReplies)) return;
+    if (identifiedPosition === undefined && (repeatedPrompt || requireReply) && !first.expansion
+        && !matchesAssistantSegment(storedAssistantSegment(sequence, end, turnId), promptReplies)) return;
     for (let index = position; index < end; index++) sequence.items[index]!.used = true;
     return { end, storedLocalId: first.storedLocalId };
 }
@@ -377,7 +408,7 @@ export function matchStoredHistory(
     const exactItems = new Map<string, StoredItem[]>();
     const images = new Map<string, string | null>();
     const imageOwners = new Map<string, string | null>();
-    for (const [order, { row, threadId, role, turnId, body, key, expansionArgument }] of nativeTranscript(rootId, rows, storedTurns).entries()) {
+    for (const [order, { row, threadId, role, turnId, body, key, status, expansionArgument }] of nativeTranscript(rootId, rows, storedTurns).entries()) {
         if (body.type === 'generated-image') {
             const imageId = string(body.imageId);
             if (imageId && legacyImageIdPattern.test(imageId)) {
@@ -390,7 +421,7 @@ export function matchStoredHistory(
             continue;
         }
         const item: StoredItem = {
-            key, order, turnId, used: false,
+            key: status ? legacyStartFailure : key, order, turnId, used: status === true,
             ...(body.type === 'context_compacted' ? { compactionId: string(body.id) } : {}),
         };
         const callId = string(body.callId);
@@ -493,7 +524,16 @@ export function matchStoredHistory(
         let index = turn.index;
         while (sequence.items[index]?.used || sequence.items[index]?.key === 'context_compacted') index++;
         if (role === 'user' && typeof body.text === 'string') {
-            const matched = consumeStoredPrompt(sequence, index, turnId, body.text, context);
+            let recoveryIndex = index;
+            let afterFailure: number | undefined;
+            while ((afterFailure = afterFailedSubmission(sequence, recoveryIndex, context.nativeClientIds)) !== undefined) {
+                recoveryIndex = afterFailure;
+            }
+            // A transport failure can also follow native acceptance. Only
+            // move past its submission with independent prompt/reply proof.
+            const recovered = recoveryIndex === index ? undefined
+                : consumeStoredPrompt(sequence, recoveryIndex, turnId, body.text, context, true);
+            const matched = recovered ?? consumeStoredPrompt(sequence, index, turnId, body.text, context);
             turn.promptMatched = matched !== undefined;
             if (!matched) return false;
             // A known prompt can also recover its assistant segment when the

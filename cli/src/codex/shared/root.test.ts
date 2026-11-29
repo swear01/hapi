@@ -307,6 +307,46 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
+    it.each([
+        { status: 'Process exited unexpectedly', reply: 'Completed', recovers: true },
+        { status: 'Aborted by user', reply: 'Completed', recovers: false },
+        { status: 'Process exited unexpectedly', reply: 'Conflicting reply', recovers: false },
+    ])('matches after a failed legacy start only with corroborating evidence ($status, $reply)', async ({ status, reply, recovers }) => {
+        const turns = ['before', 'successful', 'follow-up'].map((id, index) => ({
+            id, status: 'completed', items: [
+                { id: `${id}-input`, type: 'userMessage', content: [{ type: 'text', text: id }] },
+                { id: `${id}-reply`, type: 'agentMessage', text: ['Before reply', reply, 'Follow-up reply'][index] },
+            ],
+        }));
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+            { ...storedUser(1, 'before', 'legacy-before'), createdAt: 10, invokedAt: 11 },
+            { ...storedAgent(2, 'Before reply'), createdAt: 20, invokedAt: null },
+            { ...storedUser(3, 'Rejected first submission', 'legacy-rejected-one'), createdAt: 24, invokedAt: 31 },
+            { ...storedUser(4, 'Rejected second submission', 'legacy-rejected-two'), createdAt: 25, invokedAt: 31 },
+            { ...storedUser(5, 'successful', 'legacy-success'), createdAt: 29, invokedAt: 50 },
+            { id: '6', seq: 6, localId: null, createdAt: 40, invokedAt: null,
+                content: { role: 'agent', content: { type: 'event', data: { type: 'message', message: status } } } },
+            { ...storedAgent(7, 'Completed'), createdAt: 60, invokedAt: null },
+            { ...storedUser(8, 'follow-up', 'legacy-follow-up'), createdAt: 65, invokedAt: 70 },
+            { ...storedAgent(9, 'Follow-up reply'), createdAt: 80, invokedAt: null },
+        ] });
+
+        expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({
+            'codex:thread:user:before-input': 'legacy-before',
+            ...(recovers ? {
+                'codex:thread:user:successful-input': 'legacy-success',
+                'codex:thread:user:follow-up-input': 'legacy-follow-up',
+            } : {}),
+        });
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set(recovers ? [] : [
+            'codex:thread:user:successful-input', 'codex:thread:user:follow-up-input',
+        ]));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(recovers ? [] : [
+            'codex:thread:successful:successful-reply:agent_message',
+            'codex:thread:follow-up:follow-up-reply:agent_message',
+        ]);
+    });
+
     it.each(['native client ID', 'stored turn link'] as const)('reserves a repeated web turn by its %s', async (identity) => {
         const turnLink = identity === 'stored turn link' ? { 'web-prompt': 'web' } : undefined;
         const turns = ['native', 'web', 'unmatched'].map(id => ({
@@ -427,6 +467,47 @@ describe('legacy history baseline (#2086)', () => {
             'codex:thread:user:later-input': 'legacy-later',
         });
     });
+
+    it.each([
+        { otherArgument: 'alpha', otherCommentary: 'Other progress', unique: true },
+        { otherArgument: 'alpha', otherCommentary: 'Stored progress', unique: true },
+        { otherArgument: 'beta', otherCommentary: 'Other progress', unique: true },
+        { otherArgument: 'beta', otherCommentary: 'Stored progress', unique: false },
+    ])('checks complete expansion evidence when final replies match ($otherArgument, $otherCommentary)',
+        async ({ otherArgument, otherCommentary, unique }) => {
+            const expanded = (id: string, argument: string, commentary: string): NativeTurn => ({
+                id, status: 'completed', items: [
+                    { id: `${id}-input`, type: 'userMessage',
+                        content: [{ type: 'text', text: `Historical body\n\nUser arguments: ${argument}` }] },
+                    { id: `${id}-progress`, type: 'agentMessage', phase: 'commentary', text: commentary },
+                    { id: `${id}-reply`, type: 'agentMessage', phase: 'final_answer', text: 'Done' },
+                ],
+            });
+            const turns: NativeTurn[] = [expanded('offline', otherArgument, otherCommentary),
+                expanded('stored', 'beta', 'Stored progress'),
+                { id: 'follow-up', status: 'completed', items: [
+                    { id: 'follow-up-input', type: 'userMessage', content: [{ type: 'text', text: 'continue' }] },
+                    { id: 'follow-up-reply', type: 'agentMessage', text: 'Continued' },
+                ] },
+            ];
+            const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+                { ...storedUser(1, '/project-check beta', 'legacy-command'), createdAt: 10, invokedAt: 30 },
+                { ...storedAgent(2, 'Expanded /project-check'), createdAt: 20, invokedAt: null },
+                { ...storedAgent(3, 'Stored progress'), createdAt: 35, invokedAt: null },
+                { ...storedAgent(4, 'Done'), createdAt: 40, invokedAt: null },
+                { ...storedUser(5, 'continue', 'legacy-follow-up'), createdAt: 50, invokedAt: 55 },
+                { ...storedAgent(6, 'Continued'), createdAt: 60, invokedAt: null },
+            ] });
+
+            expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
+                'codex:thread:user:offline-input',
+                ...(unique ? [] : ['codex:thread:user:stored-input', 'codex:thread:user:follow-up-input']),
+            ]));
+            expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual(unique ? {
+                'codex:thread:user:stored-input': 'legacy-command',
+                'codex:thread:user:follow-up-input': 'legacy-follow-up',
+            } : undefined);
+        });
 
     it.each([true, false])('uses the first client ID and exact text for a legacy batch (shared ACK=%s)', async (sharedAck) => {
         const turn = (id: string, text: string, reply: string, clientId: string): NativeTurn => ({
