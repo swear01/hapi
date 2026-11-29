@@ -119,7 +119,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private unregisterModelApplyHandler: (() => void) | null = null;
     private unregisterPermissionModeApplyHandler: (() => void) | null = null;
     private readonly sessionConfigLock = new AsyncLock();
-    private rejectedBatchIds: string[] = [];
+    private rejectedBatchItems: CollectedQueueItem[] = [];
     private permissionModeRecovery: ReturnType<typeof Promise.withResolvers<void>> | null = null;
     private activePromptModeHash: string | null = null;
     /** Concurrent soft-steer session/prompt RPCs still running after kickoff. */
@@ -245,7 +245,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     protected createDisplay(context: RemoteLauncherDisplayContext): React.ReactElement {
-        return React.createElement(OpencodeDisplay, context);
+        return React.createElement(OpencodeDisplay, { ...context, agentName: 'Cursor' });
     }
 
     protected async runMainLoop(): Promise<void> {
@@ -873,7 +873,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
             // Handle the native toggle as a confirmed HAPI mode change. Forwarding
             // it as plain prompt text cannot tell us whether approval policy changed.
-            if (/^\s*\/auto-review(?:\s|$)/.test(batch.message)) {
+            const specialCommand = batch.items.length === 1 ? parseCursorSpecialCommand(batch.message) : null;
+            if (specialCommand?.type === 'pass-through' && specialCommand.command === 'auto-review') {
                 if (waitSignal.aborted || this.userAbortRequested) {
                     requeueAborted();
                     continue;
@@ -881,7 +882,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 session.queue.commitBatch(batch);
                 batchSettled = true;
                 try {
-                    const argument = batch.message.trim().slice('/auto-review'.length).trim();
+                    const argument = specialCommand.message.slice('/auto-review'.length).trim();
                     const native = this.acpSessionId ? this.backend?.getConfigOptionByCategory(this.acpSessionId, 'mode') : undefined;
                     const smart = cursorSmartAutoOption(native);
                     if (argument === 'status') {
@@ -1070,17 +1071,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         && batch.items[0]?.internal?.kind === 'control'
                         && batch.message === CURSOR_PLAN_CONTINUE;
                     const selectedMode = session.getPermissionMode();
-                    let mode = requestedMode;
-                    if (planContinue) {
-                        mode = selectedMode && selectedMode !== requestedMode
-                            ? selectedMode
-                            : resolveCursorModeAfterPlanApproval(requestedMode);
-                    }
+                    const mode = planContinue ? resolveCursorModeAfterPlanApproval(selectedMode ?? requestedMode) : requestedMode;
                     try {
                         await applyCursorAcpMode(liveBackend, liveSessionId, mode, this.backendPermissionMode ?? undefined);
                     } catch (error) {
                         if (this.shouldExit || waitSignal.aborted || this.userAbortRequested) return null;
-                        this.rejectedBatchIds = batch.items.flatMap((item) => item.localId ? [item.localId] : []);
+                        this.rejectedBatchItems = batch.items;
                         this.permissionModeRecovery ??= Promise.withResolvers<void>();
                         const detail = error instanceof Error ? error.message : String(error);
                         this.surfacePromptFailure(
@@ -1188,8 +1184,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     this.session.queue.commitBatch(batch);
                     this.lastUserMessage = batch.message;
 
-                    const specialCommand = parseCursorSpecialCommand(batch.message);
-                    if (specialCommand.type === 'pass-through') {
+                    if (specialCommand?.type === 'pass-through') {
                         messageBuffer.addMessage(cursorPassThroughStatusMessage(specialCommand.command), 'status');
                     }
                     messageBuffer.addMessage(batch.message, 'user');
@@ -2337,7 +2332,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.backendPermissionMode = mode;
                 session.setPermissionMode(mode);
                 this.applyDisplayMode(mode);
-                this.rejectedBatchIds = [];
+                this.rejectedBatchItems = [];
                 this.permissionModeRecovery?.resolve();
                 this.permissionModeRecovery = null;
                 return mode;
@@ -2715,6 +2710,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     this.session.setPermissionMode(lastConfirmed);
                     this.session.pushKeepAlive();
                 }
+                this.rejectedBatchItems = [];
                 this.permissionModeRecovery ??= Promise.withResolvers<void>();
                 const detail = error instanceof Error ? error.message : String(error);
                 this.surfacePromptFailure(
@@ -2730,10 +2726,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         if (!recovery || signal.aborted) return;
         const queue = this.session.queue;
         const check = () => {
-            if (queue.isClosed() || (this.rejectedBatchIds.length > 0 && this.rejectedBatchIds.every((id) => !queue.peekByLocalId(id)))) {
+            const rejectedItemsRemoved = this.rejectedBatchItems.length > 0 && this.rejectedBatchItems.every((item) => {
+                if (item.localId) return !queue.peekByLocalId(item.localId);
+                return item.internal?.kind === 'model-error-bridge' && !queue.hasPendingModelErrorBridge(item.internal.eventId);
+            });
+            if (queue.isClosed() || rejectedItemsRemoved) {
                 recovery.resolve();
                 this.permissionModeRecovery = null;
-                this.rejectedBatchIds = [];
+                this.rejectedBatchItems = [];
             }
         };
         const aborted = Promise.withResolvers<void>();

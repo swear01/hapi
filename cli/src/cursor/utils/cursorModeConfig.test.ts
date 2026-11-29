@@ -106,6 +106,16 @@ describe('applyCursorAcpMode', () => {
         expect(setMode).toHaveBeenCalledWith('session-1', 'ask');
     });
 
+    it('checks the config receipt returned by the setMode fallback', async () => {
+        const backend = {
+            getConfigOptionByCategory: () => ({ id: 'mode-opt', options: [{ value: 'ask' }] }),
+            setConfigOption: vi.fn().mockRejectedValue(new Error('initial request failed')),
+            setMode: vi.fn().mockResolvedValue([{ id: 'mode-opt', currentValue: 'agent' }])
+        } as unknown as AcpSdkBackend;
+
+        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toThrow('did not confirm ask mode (reported: agent)');
+    });
+
     it('requires affirmative native readback when entering or leaving Smart Auto', async () => {
         const backend = {
             getConfigOptionByCategory: () => ({ id: 'mode-opt', options: [{value: 'auto-review'}, {value: 'agent'}] }),

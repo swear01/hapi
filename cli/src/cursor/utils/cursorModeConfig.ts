@@ -47,23 +47,23 @@ export async function applyCursorAcpMode(
     // its native policy uncertain. Reconfirm even the operator's prior choice
     // before allowing the next queued turn to use it.
     const needsReadback = smart !== undefined || previousMode === 'autoReview';
+    let receipt: Awaited<ReturnType<AcpSdkBackend['setMode']>>;
     if (option && backend.setConfigOption) {
-        let receipt: Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>;
         try {
             receipt = await backend.setConfigOption(sessionId, option.id, value);
         } catch (error) {
             if (needsReadback) throw error;
             logger.debug('[cursor-acp] session/set_config_option for mode failed, trying set_mode', error);
-            return await backend.setMode(sessionId, value);
+            receipt = await backend.setMode(sessionId, value);
         }
-        const reported = receipt?.find((entry) => entry.id === option.id)?.currentValue;
-        if ((needsReadback || reported != null) && reported !== value) {
-            throw new Error(`Cursor ACP did not confirm ${value} mode (reported: ${reported ?? 'unknown'})`);
-        }
-        return;
+    } else {
+        if (needsReadback) throw new Error('Cursor ACP cannot confirm a Smart Auto transition');
+        receipt = await backend.setMode(sessionId, value);
     }
-    if (needsReadback) throw new Error('Cursor ACP cannot confirm a Smart Auto transition');
-    await backend.setMode(sessionId, value);
+    const reported = receipt?.find((entry) => option ? entry.id === option.id : entry.category === 'mode')?.currentValue;
+    if ((needsReadback || reported != null) && reported !== value) {
+        throw new Error(`Cursor ACP did not confirm ${value} mode (reported: ${reported ?? 'unknown'})`);
+    }
 }
 
 export type ApplyCursorAcpModelResult = {

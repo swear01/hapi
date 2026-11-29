@@ -391,7 +391,12 @@ export class MessageQueue2<T> {
         );
         if (idx === -1) return false;
         this.queue.splice(idx, 1);
+        this.onPendingRemoval?.();
         return true;
+    }
+
+    hasPendingModelErrorBridge(eventId: string): boolean {
+        return this.queue.some((item) => item.internal?.kind === 'model-error-bridge' && item.internal.eventId === eventId);
     }
 
     /**

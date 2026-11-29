@@ -3840,6 +3840,32 @@ describe('cursorAcpRemoteLauncher', () => {
         await running;
     });
 
+    it('resumes the queue after Stop removes a rejected Bridge without a local id', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1));
+            harness.rejectedModes.add('ask');
+            session.queue.unshiftIsolated('Bridge retry', { permissionMode: 'ask' }, undefined, {
+                internal: { kind: 'model-error-bridge', eventId: 'rejected-bridge' }
+            });
+            await vi.waitFor(() => {
+                expect(harness.rejectedModeAttempts).toBe(1);
+                expect(session.queue.hasPendingModelErrorBridge('rejected-bridge')).toBe(true);
+            });
+            expect(harness.promptSends).toBe(0);
+            const client = session.client as unknown as { rpcHandlerManager: { handlers: Map<string, () => Promise<void>> } };
+            await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
+            expect(session.queue.hasPendingModelErrorBridge('rejected-bridge')).toBe(false);
+            session.queue.push('next task', { permissionMode: 'default' }, 'next');
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['next']));
+            expect(harness.promptNativeModes).toEqual(['agent']);
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('keeps rejected Ask input queued and retries its own permission policy after a broader selection', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         const running = cursorAcpRemoteLauncher(session);
@@ -3916,6 +3942,30 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(session.getPermissionMode()).toBe('default');
         session.queue.close();
         await running;
+    });
+
+    it('uses an executable mode for an accepted queued plan while Ask remains selected', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const planPrompt = Promise.withResolvers<void>();
+        harness.deferPrompt = planPrompt.promise;
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1));
+            await session.applyPermissionModeConfig('ask');
+            session.queue.push('write a plan', { permissionMode: 'plan' }, 'plan-user');
+            await vi.waitFor(() => expect(harness.promptSends).toBe(1));
+            expect(harness.acceptPlan).not.toBeNull();
+            harness.acceptPlan?.();
+            harness.deferPrompt = null;
+            planPrompt.resolve();
+            await vi.waitFor(() => expect(harness.promptNativeModes).toEqual(['plan', 'agent']));
+            await vi.waitFor(() => expect(harness.permissionPolicy?.()).toBe('ask'));
+            expect(session.getPermissionMode()).toBe('ask');
+        } finally {
+            planPrompt.resolve();
+            session.queue.close();
+            await running;
+        }
     });
 
     it('keeps the acknowledged Ask state visible if restoring the selected default fails', async () => {

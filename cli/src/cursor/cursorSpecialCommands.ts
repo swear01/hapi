@@ -31,10 +31,9 @@ export type CursorSpecialCommand =
 
 function matchCommandWithOptionalArgs(trimmed: string, command: CursorPassThroughCommand): string | null {
     const prefix = `/${command}`;
-    if (trimmed === prefix) {
-        return trimmed;
-    }
-    if (trimmed.startsWith(`${prefix} `)) {
+    if (!trimmed.startsWith(prefix)) return null;
+    const separator = trimmed[prefix.length];
+    if (separator === undefined || separator === ' ' || (command === 'auto-review' && /\s/.test(separator))) {
         return trimmed;
     }
     return null;

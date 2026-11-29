@@ -57,4 +57,16 @@ describe('enqueueCursorUserMessage', () => {
         const third = await queue.waitForMessagesAndGetAsString();
         expect(third?.message).toBe('after compress');
     });
+
+    it('isolates Smart Auto with a newline before its argument', async () => {
+        const queue = new MessageQueue2<EnhancedMode>((m) => m.permissionMode);
+        enqueueCursorUserMessage(queue, '/auto-review\nstatus', mode, 'toggle');
+        enqueueCursorUserMessage(queue, 'next task', mode, 'prompt');
+
+        const first = await queue.waitForMessagesAndGetAsString();
+        expect(first?.isolate).toBe(true);
+        expect(parseCursorSpecialCommand(first!.message)).toMatchObject({ command: 'auto-review', message: '/auto-review\nstatus' });
+        const second = await queue.waitForMessagesAndGetAsString();
+        expect(second?.message).toBe('next task');
+    });
 });
