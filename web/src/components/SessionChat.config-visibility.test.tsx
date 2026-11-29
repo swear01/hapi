@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
-import type { ApiClient } from '@/api/client'
+import { ApiError, type ApiClient } from '@/api/client'
 import type { Session } from '@/types/api'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ToastProvider } from '@/lib/toast-context'
@@ -10,6 +10,7 @@ import { SessionChat } from './SessionChat'
 
 type ComposerProps = {
     onModelSettingsOpen?: () => void
+    selectedModelBase?: string | null
     selectedModelVariant?: string | null
     modelEffortOptions?: ReadonlyArray<{ value: string }>
     onModelChange?: (model: string) => Promise<void>
@@ -199,9 +200,9 @@ it('keeps new Hub intent while the earlier Cursor catalog is cached', async () =
     const getModels = vi.mocked(api.getSessionCursorModels)
     getModels.mockClear()
     const old = 'grok-4.6[effort=medium,fast=false]'
-    const intent = 'grok-4.6[effort=high,fast=false]'
-    const confirmed = 'grok-4.6[effort=high,fast=true]'
-    const availableModels = [old, intent, confirmed].map(modelId => ({ modelId }))
+    const intent = 'composer-2.5[effort=high,fast=false]'
+    const confirmed = 'composer-2.5[effort=high,fast=true]'
+    const availableModels = [old, 'grok-4.6[effort=high,fast=false]', intent, confirmed].map(modelId => ({ modelId }))
     const initial = { success: true, currentModelId: old, availableModels }
     let respond!: (data: typeof initial) => void
     const pending = new Promise<typeof initial>(resolve => { respond = resolve })
@@ -268,6 +269,39 @@ it('uses a fresh Cursor-side variant as the guard after reopening settings', asy
         cursorParameterEdit: {
             expectedModelId: 'grok-4.6', variant: { expectedWireId: live, targetWireId: target }
         }
+    })
+})
+
+it('shows the new Cursor family after a stale edit is rejected and settings reopen', async () => {
+    const setModel = vi.mocked(api.setModel)
+    setModel.mockClear()
+    setModel.mockRejectedValueOnce(new ApiError('Cursor model changed before the variant edit', 409))
+    const getModels = vi.mocked(api.getSessionCursorModels)
+    getModels.mockClear()
+    const old = 'grok-4.6[effort=medium,fast=false,context=1m]'
+    const oldEdit = 'grok-4.6[effort=high,fast=false,context=1m]'
+    const family = 'composer-2.5'
+    const availableModels = [old, oldEdit, family].map(modelId => ({ modelId }))
+    const fresh = {
+        success: true, currentModelId: family, availableModels,
+        activeModelParameters: { modelId: family, fast: 'false' as const }
+    }
+    getModels.mockResolvedValueOnce({ success: true, currentModelId: old, availableModels })
+        .mockResolvedValueOnce(fresh)
+        .mockResolvedValueOnce(fresh)
+
+    render(shell({ ...makeSession('cursor', false), model: old }))
+    await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(old))
+    await act(async () => { await state.captured?.onModelEffortChange?.(oldEdit) })
+    await waitFor(() => expect(state.captured?.selectedModelBase).toBe(family))
+    expect(getModels).toHaveBeenCalledTimes(2)
+    expect(state.captured?.selectedModelVariant).toBe(`${family}[fast=false]`)
+
+    act(() => state.captured?.onModelSettingsOpen?.())
+    await waitFor(() => expect(getModels).toHaveBeenCalledTimes(3))
+    await act(async () => { await state.captured?.onModelEffortChange?.(`${family}[fast=true]`) })
+    expect(setModel).toHaveBeenLastCalledWith('ses-visibility', `${family}[fast=true]`, {
+        cursorParameterEdit: { expectedModelId: family, key: 'fast', value: 'true' }
     })
 })
 

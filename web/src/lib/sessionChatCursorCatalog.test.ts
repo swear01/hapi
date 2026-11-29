@@ -162,21 +162,23 @@ describe('in-session cursor catalog with CLI skus', () => {
         })
     })
 
-    it('does not use live readback from another family as a variant edit guard', () => {
+    it('moves variant selection and its guard to a newly confirmed family', () => {
         const saved = 'composer-2.5[fast=true]'
-        const target = 'composer-2.5[effort=high,fast=true]'
         const live = 'other[effort=medium,fast=true]'
+        const target = 'other[effort=high,fast=true]'
+        const variants = [saved, live, target]
         const picker = buildSessionCursorPickerState({
-            sessionModels: [live, target].map(modelId => ({ modelId })),
-            selectableModelIds: [live, target],
+            sessionModels: variants.map(modelId => ({ modelId })),
+            selectableModelIds: variants,
             sessionModel: saved,
             sessionCurrentModelId: live
         })
-        expect(picker.wireId).toBe(saved)
+        expect(picker.wireId).toBe(live)
         expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
-            expectedModelId: 'composer-2.5',
-            variant: { expectedWireId: saved, targetWireId: target }
+            expectedModelId: 'other',
+            variant: { expectedWireId: live, targetWireId: target }
         })
+        expect(resolveSessionCursorParameterEdit(picker, saved)).toBeUndefined()
     })
 
     it('does not guess a selected row when multiple variants are equivalent', () => {

@@ -1,4 +1,4 @@
-import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, parseCursorSkuParamHints, parseCursorWireParams, sameCursorVariant } from '@hapi/protocol'
+import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, isCursorAutoModelId, parseCursorSkuParamHints, parseCursorWireParams, sameCursorVariant } from '@hapi/protocol'
 import type { CursorParameterEdit } from '@hapi/protocol/apiTypes'
 import { buildCursorModelCatalog, resolveDefaultCursorVariantWire } from '@/lib/cursorModelOptions'
 import type { CursorModelsResponse, CursorModelSummary } from '@/types/api'
@@ -100,7 +100,16 @@ export function buildSessionCursorPickerState(args: {
     autoRestartLabel?: string
     accountDefaultLabel?: string
 }): CursorPickerState {
-    const requested = args.sessionModel ?? args.sessionCurrentModelId
+    const saved = args.sessionModel?.trim()
+    const live = args.sessionCurrentModelId?.trim()
+    const sameFamily = saved && live
+        && cursorModelBaseMatches(cursorCliSkuBaseId(saved), cursorCliSkuBaseId(live))
+    // A fresh catalog can report a native switch without a Hub update. A
+    // bare same-family hint carries fewer settings than the saved wire.
+    const preferSaved = saved === 'auto'
+        || (live === 'auto' && isCursorAutoModelId(saved))
+        || (saved && live && sameFamily && isCursorAcpWireModelId(saved) && !isCursorAcpWireModelId(live))
+    const requested = preferSaved ? saved : live || saved
     let currentWireId = requested
     const advertisedParameters = args.activeModelParameters
     const editable = requested && advertisedParameters
@@ -123,7 +132,8 @@ export function buildSessionCursorPickerState(args: {
     if (requested && editable) {
         const bare = liveRows.findIndex(row => row.modelId === editable.modelId)
         if (bare >= 0) {
-            const confirmed = parseCursorWireParams(requested)
+            const confirmed = saved && cursorModelBaseMatches(cursorCliSkuBaseId(saved), editable.modelId)
+                ? parseCursorWireParams(saved) : {}
             const axes = [
                 ['effort', editable.effort, confirmed.effort ?? confirmed.reasoning ?? confirmed.reasoning_effort ?? confirmed.thought_level],
                 ['fast', editable.fast ? { currentValue: editable.fast, choices: ['false', 'true'] } : undefined, confirmed.fast],
@@ -147,20 +157,11 @@ export function buildSessionCursorPickerState(args: {
         }
     }
     const catalog = buildCursorModelCatalog(liveRows)
-    const live = args.sessionCurrentModelId
-    const liveMatchesFamily = live && currentWireId
-        && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))
-    // A complete confirmation can add settings or supersede a saved variant
-    // after a Cursor-side change. Separate controls use their own readback.
-    if (live && !liveParameterBase && currentWireId !== 'auto' && liveMatchesFamily && isCursorAcpWireModelId(live)) {
-        currentWireId = live
-    }
     if (currentWireId && !catalog.wireToBase.has(currentWireId) && currentWireId !== 'auto') {
-        const candidate = live && liveMatchesFamily && !isCursorAcpWireModelId(currentWireId) ? live : currentWireId
         const advertised = [...catalog.wireToBase.keys()]
-            .filter(value => isCursorAcpWireModelId(value) || value === candidate)
+            .filter(isCursorAcpWireModelId)
             .map(value => ({ value }))
-        const matched = resolveSessionCursorVariantSelectValue(candidate, advertised)
+        const matched = resolveSessionCursorVariantSelectValue(currentWireId, advertised)
         if (matched) {
             currentWireId = matched
         } else if (!isCursorAcpWireModelId(currentWireId) && args.cliModelSkus?.some(row => row.modelId === currentWireId)) {
@@ -171,8 +172,7 @@ export function buildSessionCursorPickerState(args: {
     }
     const picker = buildCursorPickerState({ catalog, currentWireId })
     picker.liveParameterBase = liveParameterBase
-    // Prefer the hub selection, including explicit CLI Auto. Otherwise the
-    // running session's reported account default keeps CLI Auto available.
+    // Account default is shown separately from the selectable CLI Auto row.
     const reported = requested?.trim()
     if (!reported) {
         picker.wireId = null
