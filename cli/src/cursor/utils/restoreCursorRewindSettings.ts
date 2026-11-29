@@ -1,6 +1,6 @@
 import type { AcpSdkBackend } from '@/agent/backends/acp';
 import type { PermissionMode } from '../loop';
-import { toCursorAcpMode } from './cursorModeConfig';
+import { applyCursorAcpMode, cursorSmartAutoOption, toCursorAcpMode } from './cursorModeConfig';
 
 const modelParameters = new Set(['thinking', 'context', 'fast', 'effort', 'reasoning', 'reasoning_effort', 'thought_level']);
 
@@ -13,10 +13,12 @@ export async function restoreCursorRewindSettings(
     source: AcpSdkBackend, sourceId: string, candidate: AcpSdkBackend, id: string, mode: PermissionMode
 ): Promise<void> {
     const policy = candidate.getConfigOptionByCategory(id, 'mode');
-    const smart = policy?.options.find(({ value }) => value === 'auto-review' || value === 'autoReview');
+    const smart = cursorSmartAutoOption(policy);
     if (mode === 'autoReview' && !smart) throw new Error('Cursor cannot verify Smart Auto at the rewind point');
     const target = mode === 'autoReview' && smart ? smart.value : toCursorAcpMode(mode);
-    if (policy) {
+    if (mode === 'autoReview') {
+        await applyCursorAcpMode(candidate, id, mode);
+    } else if (policy) {
         try {
             await candidate.setConfigOption(id, policy.id, target);
         } catch (error) {
@@ -47,7 +49,7 @@ export async function restoreCursorRewindSettings(
         throw new Error('Cursor could not restore the exact model settings at the rewind point');
     }
     const reported = candidate.getConfigOptionByCategory(id, 'mode')?.currentValue;
-    if ((smart || reported !== undefined) && reported !== target) {
+    if ((mode === 'autoReview' || reported !== undefined) && reported !== target) {
         throw new Error('Cursor could not restore the permission mode at the rewind point');
     }
 }

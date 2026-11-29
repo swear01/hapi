@@ -9,7 +9,7 @@ export function toCursorAcpMode(mode: PermissionModeOf<typeof Flavors.cursor> | 
     if (mode === 'plan') return 'plan';
     if (mode === 'ask') return 'ask';
     if (mode === 'debug') return 'debug';
-    // autoReview / yolo / default map to agent; auto-review is a spawn flag + slash, not ACP mode.
+    // Older ACP catalogs use agent mode with Smart Auto controlled separately.
     return 'agent';
 }
 
@@ -32,36 +32,33 @@ export function isCursorAutoReviewMode(mode: PermissionModeOf<typeof Flavors.cur
     return mode === 'autoReview';
 }
 
-function resolveAcpModeConfigValue(
-    mode: PermissionModeOf<typeof Flavors.cursor> | undefined,
-    backend: AcpSdkBackend,
-    sessionId: string
-): string {
-    const acpMode = toCursorAcpMode(mode);
-    const modeOption = backend.getConfigOptionByCategory?.(sessionId, 'mode');
-    const optionValues = modeOption?.options.map((entry) => entry.value) ?? [];
-    if (optionValues.includes(acpMode)) {
-        return acpMode;
-    }
-    if (mode === 'yolo' || mode === 'default' || mode === 'autoReview') {
-        if (optionValues.includes('agent')) {
-            return 'agent';
-        }
-    }
-    if (mode === 'debug' && optionValues.includes('debug')) {
-        return 'debug';
-    }
-    return acpMode;
+export function cursorSmartAutoOption(option: ReturnType<AcpSdkBackend['getConfigOptionByCategory']>) {
+    return option?.options.find(({ value }) => value === 'auto-review' || value === 'autoReview');
 }
 
 export async function applyCursorAcpMode(
     backend: AcpSdkBackend,
     sessionId: string,
-    mode: PermissionModeOf<typeof Flavors.cursor> | undefined
+    mode: PermissionModeOf<typeof Flavors.cursor> | undefined,
+    requireNativeSmartAuto = false
 ): Promise<void> {
-    const configValue = resolveAcpModeConfigValue(mode, backend, sessionId);
-
     const modeOption = backend.getConfigOptionByCategory?.(sessionId, 'mode');
+    const smart = mode === 'autoReview' ? cursorSmartAutoOption(modeOption) : undefined;
+    const configValue = smart?.value ?? toCursorAcpMode(mode);
+
+    if (mode === 'autoReview' && requireNativeSmartAuto && !smart) {
+        throw new Error('Cursor ACP no longer reports the verified Smart Auto mode');
+    }
+    if (modeOption && smart) {
+        if (modeOption.currentValue !== smart.value) {
+            await backend.setConfigOption(sessionId, modeOption.id, smart.value);
+            if (backend.getConfigOptionByCategory(sessionId, 'mode')?.currentValue !== smart.value) {
+                throw new Error('Cursor ACP did not confirm Smart Auto');
+            }
+        }
+        return;
+    }
+
     if (modeOption && backend.setConfigOption) {
         try {
             await backend.setConfigOption(sessionId, modeOption.id, configValue);

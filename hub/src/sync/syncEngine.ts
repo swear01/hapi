@@ -3214,7 +3214,10 @@ export class SyncEngine {
             this.sessionCache.getOrCreateSession(
                 `fork:${childId}`,
                 childMetadata,
-                null,
+                flavor === 'cursor' ? {
+                    cursorTodoRevision: rpcResult.nativeSessionId,
+                    cursorTodoSnapshot: cursorTodoSnapshotAfterCut(prefix)
+                } : null,
                 namespace,
                 forkModel,
                 forkEffort,
@@ -3713,7 +3716,8 @@ export class SyncEngine {
                     throw new Error('Cursor source changed during rewind')
                 }
                 const update = this.store.sessions.updateSessionMetadata(sessionId, {
-                    ...metadata, cursorSessionId: childId, conversationHistoryPoints: {}, lastModelError: null
+                    ...metadata, cursorSessionId: childId, cursorHistoryGapSessionId: undefined,
+                    conversationHistoryPoints: {}, lastModelError: null
                 }, version, namespace)
                 if (update.result !== 'success') throw new Error('Cursor session binding changed during rewind')
                 this.store.messages.truncateMessagesFromLocalId(sessionId, localId)

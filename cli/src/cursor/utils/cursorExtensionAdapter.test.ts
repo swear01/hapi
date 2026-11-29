@@ -11,15 +11,21 @@ import { CursorExtensionAdapter } from './cursorExtensionAdapter';
 
 type ExtensionHandler = (params: unknown, requestId: string | number | null) => Promise<unknown>;
 
-function createHarness(options?: { onCreatePlanAccepted?: () => void; priorState?: AgentState }) {
+function createHarness(options?: {
+    onCreatePlanAccepted?: () => void;
+    priorState?: AgentState;
+    deferStateUpdates?: boolean;
+}) {
     const handlers = new Map<string, ExtensionHandler>();
     let agentState: AgentState = options?.priorState ?? { requests: {}, completedRequests: {} };
     const messages: AgentMessage[] = [];
+    const delayedStateUpdates: Array<(state: AgentState) => AgentState> = [];
 
     const session = {
         getAgentStateSnapshot: () => agentState,
         updateAgentState(handler: (state: AgentState) => AgentState) {
-            agentState = handler(agentState);
+            if (options?.deferStateUpdates) delayedStateUpdates.push(handler);
+            else agentState = handler(agentState);
         }
     } as unknown as ApiSessionClient;
 
@@ -45,6 +51,9 @@ function createHarness(options?: { onCreatePlanAccepted?: () => void; priorState
         handlers,
         adapter,
         getAgentState: () => agentState,
+        receiveStateAndRetry: (state: AgentState) => {
+            agentState = delayedStateUpdates.reduce((current, update) => update(current), state);
+        },
         getMessages: () => messages
     };
 }
@@ -270,6 +279,34 @@ describe('CursorExtensionAdapter', () => {
         const next = [retained[0], { ...retained[1], status: 'completed' }];
         expect(getMessages()).toEqual([{ type: 'plan', items: next }]);
         expect(getAgentState()).toMatchObject({ cursorTodoRevision: 'native-id', cursorTodoSnapshot: next });
+    });
+
+    it('preserves the replacement checklist when a source todo write retries after rewind', async () => {
+        const retained = [{ id: 'keep', content: 'Retained', priority: 'medium', status: 'pending' }] as const;
+        const source = createHarness({ deferStateUpdates: true });
+        source.adapter.bindTodoSession('source');
+        await source.handlers.get('cursor/update_todos')!({ todos: [{ id: 'old', content: 'Source update' }] }, null);
+        source.receiveStateAndRetry({ cursorTodoRevision: 'replacement', cursorTodoSnapshot: [...retained] });
+
+        const resumed = createHarness({ priorState: source.getAgentState() });
+        resumed.adapter.bindTodoSession('replacement');
+        await resumed.handlers.get('cursor/update_todos')!({ todos: [{ id: 'keep', status: 'completed' }] }, null);
+        expect(resumed.getMessages()).toEqual([{ type: 'plan', items: [{ ...retained[0], status: 'completed' }] }]);
+    });
+
+    it('starts a fresh checklist when a new native session replaces the old one', async () => {
+        const { adapter, handlers, getAgentState } = createHarness({
+            priorState: {
+                cursorTodoRevision: 'previous',
+                cursorTodoSnapshot: [{ id: 'old', content: 'Old', priority: 'medium', status: 'pending' }]
+            }
+        });
+        adapter.bindTodoSession('fresh');
+        await handlers.get('cursor/update_todos')!({ todos: [{ id: 'new', content: 'New' }] }, null);
+        expect(getAgentState()).toMatchObject({
+            cursorTodoRevision: 'fresh',
+            cursorTodoSnapshot: [{ id: 'new', content: 'New', priority: 'medium', status: 'pending' }]
+        });
     });
 
     it('emits CursorTask tool call and result for cursor/task', async () => {

@@ -15,7 +15,7 @@ function fixture(plans?: { retained: unknown[]; discarded: unknown[] }) {
     const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
     const source = engine.getOrCreateSession('cursor-history', {
         path: '/tmp/synthetic', host: 'localhost', machineId: 'machine', flavor: 'cursor',
-        cursorSessionId: 'original', cursorSessionProtocol: 'acp',
+        cursorSessionId: 'original', cursorSessionProtocol: 'acp', cursorHistoryGapSessionId: 'original',
         capabilities: { conversationHistory: { forkCurrent: true, forkAtMessage: true, rewindToMessage: true } },
         conversationHistoryPoints: { second: true },
         lastModelError: { eventId: 'discarded', transient: true, kind: 'model', rawSnippet: '', atTs: 1, priorAssistantClaimsDone: false }
@@ -69,13 +69,17 @@ describe('Cursor native history', () => {
     })
 
     it('spawns an ACP child with the exclusive transcript prefix and fresh history points', async () => {
-        f = fixture()
+        const retained = [{ id: 'keep', content: 'Retained', priority: 'medium', status: 'pending' }]
+        f = fixture({ retained, discarded: [{ id: 'later', content: 'Discarded', priority: 'medium', status: 'completed' }] })
         f.rpc.forkConversation = async () => ({ nativeSessionId: 'copy' })
         f.rpc.spawnSession = async (...args) => {
             expect(args[8]).toBe('copy')
             const childId = args[12]!
             expect(f.engine.getSession(childId)?.metadata).toMatchObject({
                 cursorSessionId: 'copy', cursorSessionProtocol: 'acp', conversationHistoryPoints: {}, forkedFrom: f.id
+            })
+            expect(f.store.sessions.getSession(childId)?.agentState).toMatchObject({
+                cursorTodoRevision: 'copy', cursorTodoSnapshot: retained
             })
             f.engine.handleSessionAlive({ sid: childId, time: Date.now(), mode: 'remote' })
             f.engine.handleSessionReady({ sid: childId, time: Date.now() })
@@ -85,8 +89,8 @@ describe('Cursor native history', () => {
         expect(preview.status).toBe(200)
         const response = await f.post('fork', { messageLocalId: 'second', boundary: previewSchema.parse(await preview.json()).boundary })
         expect(response.status).toBe(200)
-        expect(f.store.messages.getAllMessages(z.object({ sessionId: z.string() }).parse(await response.json()).sessionId).map(m => m.localId)).toEqual(['first'])
-        expect(f.rows()).toEqual(['first', 'second'])
+        expect(f.store.messages.getAllMessages(z.object({ sessionId: z.string() }).parse(await response.json()).sessionId).map(m => m.localId)).toEqual(['first', null])
+        expect(f.rows()).toEqual(['first', null, 'second', null])
     })
 
     it('asks the runner to verify the exact last invoked Hub user prompt before a current fork', async () => {
@@ -113,6 +117,7 @@ describe('Cursor native history', () => {
             expect(params.cursorCommittedSessionId).toBe('copy')
             expect(f.engine.getSession(f.id)?.metadata).toMatchObject({ cursorSessionId: 'copy', conversationHistoryPoints: {} })
             expect(f.engine.getSession(f.id)?.metadata?.lastModelError).toBeUndefined()
+            expect(f.engine.getSession(f.id)?.metadata?.cursorHistoryGapSessionId).toBeUndefined()
             expect(f.rows()).toEqual(['first'])
             calls.push('activate')
             return { success: true, truncateFromLocalId: 'second' }

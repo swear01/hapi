@@ -785,6 +785,54 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('keeps confirmed native Smart Auto active at the first prompt after rewind', async () => {
+        const fork = vi.spyOn(CursorConversationHistory.prototype, 'fork').mockReturnValue('loaded-acp-session');
+        const session = makeSession(null, { keepQueueOpen: true });
+        const { handlers } = session.client.rpcHandlerManager as unknown as {
+            handlers: Map<string, (payload: unknown) => Promise<unknown>>
+        };
+        const create = vi.mocked(createCursorAcpBackend);
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.setConfigOptionCalls).toContainEqual({
+                sessionId: 'new-acp-session', configId: 'mode-opt', value: 'agent'
+            }));
+            vi.spyOn(session, 'getPermissionMode').mockReturnValue('autoReview');
+            const candidate = create.getMockImplementation()!({ cwd: session.path });
+            const defaultPicker = vi.mocked(candidate.getConfigOptionByCategory).getMockImplementation()!;
+            let nativeMode = 'agent';
+            candidate.getConfigOptionByCategory = vi.fn((id, category) => category === 'mode' ? {
+                id: 'mode-opt', currentValue: nativeMode, options: [{ value: 'agent' }, { value: 'auto-review' }]
+            } : defaultPicker(id, category));
+            vi.mocked(candidate.setConfigOption).mockImplementation(async (_id, option, value) => {
+                if (option === 'mode-opt') nativeMode = value;
+            });
+            const prompt = vi.mocked(candidate.prompt).getMockImplementation()!;
+            const firstPromptPolicy = vi.fn();
+            vi.mocked(candidate.prompt).mockImplementation((...args) => {
+                firstPromptPolicy(nativeMode);
+                return prompt(...args);
+            });
+            create.mockReturnValueOnce(candidate);
+
+            const rewind = handlers.get(RPC_METHODS.RewindConversation)!;
+            const messageLocalId = 'synthetic-turn';
+            await rewind({ cursorSourceSessionId: 'new-acp-session', messageLocalId });
+            session.queue.pushIsolated('/auto-review', { permissionMode: 'autoReview' }, undefined, { internal: { kind: 'control' } });
+            session.queue.push('next prompt', { permissionMode: 'autoReview' }, 'next');
+            await rewind({ cursorCommittedSessionId: 'loaded-acp-session', cursorTodoSnapshot: [], messageLocalId });
+
+            await vi.waitFor(() => expect(firstPromptPolicy).toHaveBeenCalledWith('auto-review'));
+            expect(candidate.setConfigOption).toHaveBeenCalledExactlyOnceWith('loaded-acp-session', 'mode-opt', 'auto-review');
+            expect(candidate.prompt).toHaveBeenCalledOnce();
+            expect(vi.mocked(candidate.prompt).mock.calls[0][1]).toEqual([{ type: 'text', text: 'next prompt' }]);
+        } finally {
+            await session.kill();
+            await running;
+            fork.mockRestore();
+        }
+    });
+
     it.each(['permission', 'model', 'model parameter'] as const)(
         'keeps the original session usable when rewind cannot confirm the %s', async (rejection) => {
             const fork = vi.spyOn(CursorConversationHistory.prototype, 'fork').mockReturnValue('loaded-acp-session');

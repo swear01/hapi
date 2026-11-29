@@ -47,6 +47,20 @@ describe('resolveCursorModeAfterPlanApproval', () => {
 });
 
 describe('applyCursorAcpMode', () => {
+    it('rejects a lost native Smart Auto picker without writing any fallback mode', async () => {
+        const setMode = vi.fn();
+        const setConfigOption = vi.fn();
+        const backend = mockModelBackend({
+            getConfigOptionByCategory: () => ({ id: 'mode', currentValue: 'agent', options: [{ value: 'agent' }] }),
+            setMode,
+            setConfigOption
+        });
+
+        await expect(applyCursorAcpMode(backend, 'session-1', 'autoReview', true)).rejects.toThrow('verified Smart Auto');
+        expect(setMode).not.toHaveBeenCalled();
+        expect(setConfigOption).not.toHaveBeenCalled();
+    });
+
     it('prefers set_config_option for mode changes', async () => {
         const setConfigOption = vi.fn(async () => {});
         const setMode = vi.fn(async () => {});

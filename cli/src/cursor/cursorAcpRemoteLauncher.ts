@@ -33,6 +33,7 @@ import { CursorExtensionAdapter } from './utils/cursorExtensionAdapter';
 import {
     applyCursorAcpMode,
     applyCursorAcpModel,
+    cursorSmartAutoOption,
     isCursorAutoReviewMode,
     resolveCursorModeAfterPlanApproval,
     wireIdForCursorSessionState
@@ -137,6 +138,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private sessionTeardownStarted = false;
     /** Avoid re-queueing `/auto-review` on every mid-session mode sync. */
     private autoReviewSlashQueued = false;
+    private rewindRequiresNativeSmartAuto = false;
     private cursorMcpOverlay: CursorMcpOverlayHandle | null = null;
     /** Transient workspace `.cursor/rules` overlay when emit status summaries is on. */
     private notifyRuleOverlay: CursorNotifyRuleOverlay | null = null;
@@ -570,7 +572,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             ? await loadCursorHistoryStore() : null;
         this.history = new CursorConversationHistory(session, store);
         if (store || session.client.getMetadata?.()?.capabilities?.conversationHistory) {
-            this.history.reset();
+            this.history.reset(acpSessionId);
             this.history.refresh(acpSessionId);
         }
         session.client.rpcHandlerManager.registerHandler(RPC_METHODS.ForkConversation, (payload: {
@@ -994,11 +996,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 break;
             }
 
-            // Internal Auto-review toggle already dequeued, then held across an
-            // in-place relaunch that spawned with --auto-review: prompting would
-            // toggle Auto-review off while HAPI still displays it.
+            // An internal toggle may already be dequeued when a replacement
+            // activates. The replacement can already own the Smart Auto mode.
             if (
-                this.spawnedWithAutoReview
+                (this.spawnedWithAutoReview || this.rewindRequiresNativeSmartAuto
+                    || cursorSmartAutoOption(liveBackend.getConfigOptionByCategory(liveSessionId, 'mode')))
                 && batch.items.length > 0
                 && batch.items.every(
                     (item) => item.internal?.kind === 'control' && item.message.trim() === '/auto-review'
@@ -1081,7 +1083,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 if (this.backend !== liveBackend || this.acpSessionId !== liveSessionId) {
                     requeueBatch = true;
                 } else {
-                    await applyCursorAcpMode(liveBackend, liveSessionId, batch.mode.permissionMode as PermissionMode);
+                    try {
+                        await applyCursorAcpMode(
+                            liveBackend, liveSessionId, batch.mode.permissionMode as PermissionMode, this.rewindRequiresNativeSmartAuto
+                        );
+                    } catch (error) {
+                        if (!session.queue.isClosed()) {
+                            session.queue.unshiftBatch(batch);
+                            batchSettled = true;
+                        }
+                        this.surfacePromptFailure(error instanceof Error ? error.message : String(error));
+                        break;
+                    }
                     this.applyDisplayMode(batch.mode.permissionMode as PermissionMode);
                     if (this.shouldExit) {
                         // Terminal teardown ran while mode-apply awaited: end
@@ -1229,7 +1242,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                             });
                             if (sent === false) {
                                 if (batch.items.some(item => !item.internal && item.localId)) {
-                                    this.history?.markSkippedInvokedPrompt();
+                                    this.history?.markSkippedInvokedPrompt(liveSessionId);
                                 }
                                 this.bridgingForEventId = null;
                                 this.bridgingSource = null;
@@ -1571,7 +1584,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.lastUserMessage = null;
                 this.lastAssistantText = null;
                 clearPostCloseGateForNewUserPrompt(this.postCloseHarnessGate);
-                this.history?.reset();
+                this.history?.reset(prepared.id);
                 this.preparedRewind = null;
                 this.historyGate?.resolve();
                 this.historyGate = null;
@@ -1770,8 +1783,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Leave plan/ask for an executable mode, then queue a continue prompt so
         // Yes means "keep going on the user task" (Claude ExitPlanMode parallel).
         session.setPermissionMode(executeMode);
-        void applyCursorAcpMode(backend, acpSessionId, executeMode).then(() => {
+        void applyCursorAcpMode(backend, acpSessionId, executeMode, this.rewindRequiresNativeSmartAuto).then(() => {
             this.applyDisplayMode(executeMode);
+        }).catch(error => {
+            logger.warn('[cursor-acp] Failed to confirm permission mode after plan approval', error);
         });
 
         session.queue.unshiftIsolated(CURSOR_PLAN_CONTINUE, {
@@ -2447,8 +2462,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.maybeQueueAutoReviewSlash(mode);
                 return;
             }
-            void applyCursorAcpMode(backend, acpSessionId, mode).then(() => {
+            void applyCursorAcpMode(backend, acpSessionId, mode, this.rewindRequiresNativeSmartAuto).then(() => {
                 this.applyDisplayMode(mode);
+            }).catch(error => {
+                logger.warn('[cursor-acp] Failed to confirm permission mode', error);
             });
             this.maybeQueueAutoReviewSlash(mode);
         };
@@ -2797,10 +2814,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Fresh ACP process — bookkeeping must reflect THIS spawn's flags, not
         // the prior process (e.g. started with --auto-review, relaunched without).
         this.spawnedWithAutoReview = autoReview;
-        if (autoReview) {
-            // `/auto-review` is a toggle; drop any *internal* queued slash that was
-            // meant for the old process so we do not turn Auto-review off on a
-            // spawn that already has --auto-review. Preserve user-sent commands.
+        this.rewindRequiresNativeSmartAuto = confirmedMode === 'autoReview';
+        if (autoReview || this.rewindRequiresNativeSmartAuto || cursorSmartAutoOption(backend.getConfigOptionByCategory(acpSessionId, 'mode'))) {
+            // Drop internal toggles for the old process when the replacement controls Smart Auto itself.
             this.session.queue.removeItemsMatching(
                 (item) => item.internal?.kind === 'control' && item.message.trim() === '/auto-review'
             );
@@ -2837,14 +2853,17 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     /**
-     * Mid-session Auto-review: ACP has no config option, so when the process was
-     * not spawned with `--auto-review`, queue an isolated `/auto-review` slash once.
+     * Older ACP catalogs need a one-time slash when the process lacks the startup flag.
      */
     private maybeQueueAutoReviewSlash(mode: PermissionMode): void {
         if (!isCursorAutoReviewMode(mode)) {
             return;
         }
-        if (this.spawnedWithAutoReview || this.autoReviewSlashQueued) {
+        const modeOption = this.acpSessionId && this.backend
+            ? this.backend.getConfigOptionByCategory(this.acpSessionId, 'mode')
+            : undefined;
+        if (this.rewindRequiresNativeSmartAuto || cursorSmartAutoOption(modeOption)
+            || this.spawnedWithAutoReview || this.autoReviewSlashQueued) {
             return;
         }
         this.autoReviewSlashQueued = true;

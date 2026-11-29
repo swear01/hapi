@@ -37,6 +37,7 @@ export type CursorCreatePlanAcceptedHandler = () => void;
 export class CursorExtensionAdapter {
     private readonly pending = new Map<string, PendingExtensionRequest>();
     private todoSessionId?: string;
+    private todoRevisionAtBind?: string;
     private todos: CursorTodoSnapshot = [];
 
     constructor(
@@ -52,8 +53,9 @@ export class CursorExtensionAdapter {
         this.todoSessionId = sessionId;
         const live = cursorTodosBySession.get(this.session);
         const stored = this.session.getAgentStateSnapshot?.();
+        this.todoRevisionAtBind = stored?.cursorTodoRevision;
         if (live?.revision === sessionId) this.todos = live.items;
-        else if (stored?.cursorTodoRevision === sessionId) this.todos = stored.cursorTodoSnapshot ?? [];
+        else this.todos = stored?.cursorTodoRevision === sessionId ? stored.cursorTodoSnapshot ?? [] : [];
     }
 
     handlePermissionResponse = async (response: PermissionResponseMessage): Promise<boolean> => {
@@ -219,7 +221,12 @@ export class CursorExtensionAdapter {
         const revision = this.todoSessionId;
         if (revision) {
             cursorTodosBySession.set(this.session, { revision, items: next });
-            this.session.updateAgentState(state => ({ ...state, cursorTodoRevision: revision, cursorTodoSnapshot: next }));
+            const revisionAtBind = this.todoRevisionAtBind;
+            this.session.updateAgentState(state => {
+                // A version retry after rewind receives a revision the source never bound to.
+                if (state.cursorTodoRevision !== revision && state.cursorTodoRevision !== revisionAtBind) return state;
+                return { ...state, cursorTodoRevision: revision, cursorTodoSnapshot: next };
+            });
         }
         const items: PlanItem[] = next.flatMap(todo => {
             const { status } = todo;

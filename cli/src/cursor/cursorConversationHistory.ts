@@ -29,7 +29,7 @@ export class CursorConversationHistory {
     private readonly points = new Map<string, string>()
     private materialized = false
     private latest: { localId: string; root: string } | undefined
-    private skippedInvokedPrompt = false
+    private skippedInvokedPromptSessionId: string | undefined
 
     constructor(private readonly session: CursorSession, private readonly store: HistoryStore | null) {}
 
@@ -51,7 +51,7 @@ export class CursorConversationHistory {
     }
 
     confirm(sessionId: string, localId: string, before: string, prompt: string): void {
-        if (!this.store) return
+        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return
         let result: ReturnType<HistoryStore['confirmCursorHistoryTurn']>
         try {
             result = this.store.confirmCursorHistoryTurn(homedir(), this.session.path, sessionId, before, prompt)
@@ -67,19 +67,22 @@ export class CursorConversationHistory {
     disable(): void {
         if (!this.materialized) return
         this.materialized = false
-        this.reset()
-    }
-
-    reset(): void {
         this.points.clear()
         this.latest = undefined
-        this.skippedInvokedPrompt = false
         this.publish()
     }
 
-    markSkippedInvokedPrompt(): void {
-        if (!this.store || this.skippedInvokedPrompt) return
-        this.skippedInvokedPrompt = true
+    reset(sessionId: string): void {
+        this.points.clear()
+        this.latest = undefined
+        const saved = this.session.client.getMetadata?.()?.cursorHistoryGapSessionId
+        this.skippedInvokedPromptSessionId = saved === sessionId ? saved : undefined
+        this.publish()
+    }
+
+    markSkippedInvokedPrompt(sessionId: string): void {
+        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return
+        this.skippedInvokedPromptSessionId = sessionId
         this.publish()
     }
 
@@ -91,11 +94,12 @@ export class CursorConversationHistory {
             capabilities: {
                 ...metadata.capabilities,
                 conversationHistory: {
-                    forkCurrent: enabled && this.latest !== undefined && !this.skippedInvokedPrompt,
+                    forkCurrent: enabled && this.latest !== undefined && !this.skippedInvokedPromptSessionId,
                     forkAtMessage: enabled,
                     rewindToMessage: enabled
                 }
             },
+            cursorHistoryGapSessionId: this.skippedInvokedPromptSessionId,
             conversationHistoryPoints: points
         }))
     }
@@ -104,7 +108,7 @@ export class CursorConversationHistory {
         if (!this.store || !hasVerifiedCursorBuild()) throw new Error('Unsupported Cursor history build')
         const root = localId === undefined ? undefined : this.points.get(localId)
         if (localId !== undefined && root === undefined) throw new Error('No verified Cursor history point for this message')
-        if (localId === undefined && (this.skippedInvokedPrompt
+        if (localId === undefined && (this.skippedInvokedPromptSessionId === id
             || !expectedLastLocalId || this.latest?.localId !== expectedLastLocalId)) {
             throw new Error('The latest Hub prompt has no verified Cursor history point')
         }
