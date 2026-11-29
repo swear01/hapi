@@ -9,19 +9,22 @@ const storedAttachmentsSchema = AttachmentMetadataSchema.array().optional();
 const legacyImageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export type HistoryAssistantText = { text: string; legacyText?: string };
+type HistoryMatchContext = {
+    followingReply?: HistoryAssistantText;
+    promptReply?: HistoryAssistantText;
+    repeatedPrompt?: boolean;
+    legacyAssistantText?: string;
+    clientId?: string;
+    nativeClientIds: ReadonlySet<string>;
+};
 
 export type MatchStoredHistory = (
     threadId: string, turnId: string | undefined, role: 'user' | 'agent', body: Record<string, unknown>,
-    context: {
-        followingReply?: HistoryAssistantText;
-        legacyAssistantText?: string;
-        clientId?: string;
-        nativeClientIds: ReadonlySet<string>;
-    }
+    context: HistoryMatchContext
 ) => boolean | string;
 
 type StoredItem = { key: string; order: number; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[]; compactionId?: string };
-type StoredPrompt = StoredItem & { text: string; invokedAt: number; localId?: string };
+type StoredPrompt = StoredItem & { text: string; invokedAt: number; localId?: string; storedLocalId?: string };
 type StoredReasoning = { key: string; items: StoredItem[] };
 type StoredSequence = {
     items: Array<StoredItem | StoredPrompt>;
@@ -108,13 +111,18 @@ function readStoredEntries(
     return entries;
 }
 
-function matchesLocalCommandReply(text: string, reply: string): boolean {
+function matchLocalCommandReply(text: string, reply: string): boolean | string {
     const command = /^\s*\/([a-z0-9:_-]+)(?:\s+([\s\S]*))?$/i.exec(text);
     if (!command) return false;
     const resolved = resolveCodexSlashCommand(text, { permissionMode: 'default', collaborationMode: 'default' });
+    const name = command[1]!.toLowerCase();
+    if (resolved.kind === 'replace') {
+        // The legacy built-in /plan handler recorded this note and sent
+        // only the prompt to the native turn.
+        return name === 'plan' && resolved.message === reply ? resolved.text : false;
+    }
     if (resolved.kind !== 'handled') return false;
 
-    const name = command[1]!.toLowerCase();
     const argument = command[2]?.trim() ?? '';
     // These two replies predate the permission mode rename.
     if (name === 'permissions' || name === 'permission') {
@@ -190,11 +198,20 @@ function nativeTranscript(
         if (entry.body.type !== 'message') continue;
         const reply = string(entry.body.message);
         let index = -1;
+        let forwardedText: string | undefined;
         if (reply && !entry.turnId && entry.row.localId == null) {
-            index = pendingCommands.findIndex(command => entry.status
+            index = pendingCommands.findIndex(command => {
+                const text = String(command.body.text);
                 // The legacy special-command handler emitted status after dequeue ACK.
-                ? entry.row.createdAt >= command.row.invokedAt! && matchesLocalCommandStatus(String(command.body.text), reply)
-                : matchesLocalCommandReply(String(command.body.text), reply));
+                const match = entry.status
+                    ? entry.row.createdAt >= command.row.invokedAt! && matchesLocalCommandStatus(text, reply)
+                    : matchLocalCommandReply(text, reply);
+                if (typeof match === 'string') {
+                    if (entry.row.createdAt > command.row.invokedAt!) return false;
+                    forwardedText = match;
+                }
+                return Boolean(match);
+            });
         }
         if (index < 0) {
             if (!entry.status) {
@@ -210,7 +227,12 @@ function nativeTranscript(
         if (entry.status && reply === 'Context was reset' && String(command.body.text).trim() === '/clear') {
             reset = { statusAt: entry.row.createdAt, statusSeq: entry.row.seq, commandSeq: command.row.seq };
         }
-        skipped.add(command);
+        if (forwardedText !== undefined) {
+            command.body = { ...command.body, text: forwardedText };
+            command.key = `user:${forwardedText}`;
+        } else {
+            skipped.add(command);
+        }
         skipped.add(entry);
     }
     return entries.filter(entry => {
@@ -235,10 +257,15 @@ function legacyReasoningKey(text: string): string {
     return titleEnd < 0 ? `reasoning:${text}` : titledReasoningKey(text.slice(2, titleEnd), text.slice(titleEnd + 2));
 }
 
+function matchesAssistantKey(key: string, reply: HistoryAssistantText): boolean {
+    return key === `message:${normalizeStoredAgentString(reply.text)}`
+        || (reply.legacyText !== undefined && key === `message:${normalizeStoredAgentString(reply.legacyText)}`);
+}
+
 function consumeStoredPrompt(
     sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
-    clientId: string | undefined, nativeClientIds: ReadonlySet<string>
-): number | undefined {
+    { clientId, nativeClientIds, repeatedPrompt, promptReply }: HistoryMatchContext
+): { end: number; storedLocalId?: string } | undefined {
     const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
         : turnId ? sequence.firstPromptByTurn.get(turnId) : undefined;
     const identifiedPosition = identity !== undefined && !sequence.items[identity]?.used ? identity : undefined;
@@ -267,8 +294,19 @@ function consumeStoredPrompt(
         }
     }
     if (identifiedPosition === undefined && end === position + 1 && first.text !== text) return;
+    if (identifiedPosition === undefined && repeatedPrompt) {
+        // A repeated prompt alone cannot tell an offline turn from one the
+        // Hub already has. Check the end of the same assistant segment.
+        let storedReply: StoredItem | undefined;
+        for (let replyIndex = end; replyIndex < sequence.items.length; replyIndex++) {
+            const candidate = sequence.items[replyIndex]!;
+            if ('text' in candidate || (candidate.turnId !== undefined && candidate.turnId !== turnId)) break;
+            if (!candidate.used && candidate.key.startsWith('message:')) storedReply = candidate;
+        }
+        if (!storedReply || !promptReply || !matchesAssistantKey(storedReply.key, promptReply)) return;
+    }
     for (let index = position; index < end; index++) sequence.items[index]!.used = true;
-    return end;
+    return { end, storedLocalId: first.storedLocalId };
 }
 
 /** Match each stored row at most once. Legacy output can carry native turn IDs
@@ -316,7 +354,7 @@ export function matchStoredHistory(
                     const attachments = storedAttachmentsSchema.safeParse(body.attachments);
                     sequence.items.push({
                         ...item, text: formatMessageWithAttachments(text, attachments.success ? attachments.data : undefined),
-                        invokedAt: row.invokedAt!, localId,
+                        invokedAt: row.invokedAt!, localId, storedLocalId: row.localId ?? undefined,
                     });
                 } else {
                     sequence.items.push(item);
@@ -344,7 +382,8 @@ export function matchStoredHistory(
             exactItems.set(identity, exact);
         }
     }
-    return (threadId, turnId, role, body, { followingReply, legacyAssistantText, clientId, nativeClientIds }) => {
+    return (threadId, turnId, role, body, context) => {
+        const { followingReply, legacyAssistantText } = context;
         const key = messageKey(role, body);
         if (!key) return false;
         if (body.type === 'generated-image') {
@@ -389,20 +428,19 @@ export function matchStoredHistory(
         let index = turn.index;
         while (sequence.items[index]?.used || sequence.items[index]?.key === 'context_compacted') index++;
         if (role === 'user' && typeof body.text === 'string') {
-            const end = consumeStoredPrompt(sequence, index, turnId, body.text, clientId, nativeClientIds);
-            turn.promptMatched = end !== undefined;
-            if (end === undefined) return false;
+            const matched = consumeStoredPrompt(sequence, index, turnId, body.text, context);
+            turn.promptMatched = matched !== undefined;
+            if (!matched) return false;
             // A known prompt can also recover its assistant segment when the
             // Hub's invocation order differs from the native turn order.
-            turn.index = end;
-            sequence.index = Math.max(sequence.index, end);
-            return true;
+            turn.index = matched.end;
+            sequence.index = Math.max(sequence.index, matched.end);
+            return matched.storedLocalId ?? true;
         }
         if (turn.promptMatched === false) return false;
         const next = sequence.items[index];
-        if (body.type === 'reasoning' && typeof body.message === 'string' && followingReply
-            && (next?.key === `message:${normalizeStoredAgentString(followingReply.text)}`
-                || (followingReply.legacyText !== undefined && next?.key === `message:${normalizeStoredAgentString(followingReply.legacyText)}`))
+        if (body.type === 'reasoning' && typeof body.message === 'string' && followingReply && next
+            && matchesAssistantKey(next.key, followingReply)
             && (next.turnId === undefined || next.turnId === turnId) && next.precedingReasoning) {
             const reasoningKey = legacyReasoningKey(body.message);
             const matched = next.precedingReasoning.find(candidate =>

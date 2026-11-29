@@ -325,6 +325,7 @@ export class SharedCodexRoot {
         for (const id of prior?.messageIds ?? []) this.historyBaseline.messageIds.add(id);
         if (prior?.compactionIds) this.historyBaseline.compactionIds = new Map(Object.entries(prior.compactionIds));
         if (prior?.imageIds) this.historyBaseline.imageIds = new Map(Object.entries(prior.imageIds));
+        if (prior?.promptIds) this.historyBaseline.promptIds = new Map(Object.entries(prior.promptIds));
         for (const id of prior?.pending ?? []) this.uncapturedChildren.add(id);
         this.capturingHistory = capturing;
         // Durable cutoff: a delayed capture never absorbs a turn HAPI has not stored.
@@ -384,6 +385,7 @@ export class SharedCodexRoot {
         const baseline = { turns: [...this.historyBaseline.turns], messageIds: [...this.historyBaseline.messageIds],
             ...(this.historyBaseline.compactionIds?.size ? { compactionIds: Object.fromEntries(this.historyBaseline.compactionIds) } : {}),
             ...(this.historyBaseline.imageIds?.size ? { imageIds: Object.fromEntries(this.historyBaseline.imageIds) } : {}),
+            ...(this.historyBaseline.promptIds?.size ? { promptIds: Object.fromEntries(this.historyBaseline.promptIds) } : {}),
             before: this.historyBaseline.before, pending: [...this.uncapturedChildren], capture: false };
         this.session.updateMetadata(metadata => ({ ...metadata, codexHistoryBaseline: baseline }));
     }
@@ -913,13 +915,23 @@ export class SharedCodexRoot {
             // (projection.ts), so naming one as the cut would make the hub
             // resolve a boundary row that does not exist.
             if (!first || !userMessageDisplayText(first)) continue;
-            const id = string(first.clientId ?? first.clientUserMessageId) ?? (first.id ? `codex:${this.threadId}:user:${string(first.id)}` : undefined);
+            const clientId = string(first.clientId ?? first.clientUserMessageId);
+            const itemId = string(first.id);
+            const id = clientId ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
+            if (!id) return {};
+            const preserved = this.historyBaseline.promptIds?.get(id);
+            if (preserved) return { cutBeforeLocalId: preserved };
+            // Omitting the cut would make the Hub preview the whole
+            // transcript, including the turn excluded by the native fork.
+            if (!clientId && this.historyBaseline.messageIds.has(id)) {
+                throw new Error('Cannot preview this fork because the stored legacy boundary has no local ID');
+            }
             // A batch submission's native client id is a synthetic
             // hapi-batch-* alias while the hub rows are keyed by the original
             // member ids, so resolve the same accepted boundary assertBoundary
             // does. An unproven batch version cannot name a hub row: fall back
             // to the caller's missing-cut behavior instead of the alias.
-            const boundaryId = id ? this.queue.originalBoundaryId(id, first.content) : undefined;
+            const boundaryId = this.queue.originalBoundaryId(id, first.content);
             if (boundaryId) return { cutBeforeLocalId: boundaryId };
             return {};
         }

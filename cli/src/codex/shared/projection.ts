@@ -53,6 +53,7 @@ export type HistoryBaseline = {
     before: number;
     compactionIds?: Map<string, string>;
     imageIds?: Map<string, string>;
+    promptIds?: Map<string, string>;
 };
 export type HistoryReplayScope = 'all' | 'latest' | 'none';
 type SuppressHistoryMessage = (
@@ -61,7 +62,7 @@ type SuppressHistoryMessage = (
 
 function storedHistoryMatch(baseline: HistoryBaseline | undefined, id: string): boolean | string {
     if (!baseline?.messageIds.has(id)) return false;
-    return baseline.compactionIds?.get(id) ?? baseline.imageIds?.get(id) ?? true;
+    return baseline.compactionIds?.get(id) ?? baseline.imageIds?.get(id) ?? baseline.promptIds?.get(id) ?? true;
 }
 
 /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
@@ -396,14 +397,22 @@ export class SharedCodexProjection {
         const turns = record(thread).turns;
         if (!Array.isArray(turns)) return;
         const nativeClientIds = new Set<string>();
+        const repeatedPrompts = new Set<string>();
         if (matchStored && !this.parentThreadId) {
-            for (const value of turns) {
+            const promptTurns = new Map<string, number>();
+            for (const [turnIndex, value] of turns.entries()) {
                 const items = record(value).items;
                 if (!Array.isArray(items)) continue;
                 for (const value of items) {
                     const item = record(value);
-                    const clientId = item.type === 'userMessage' && string(item.clientId ?? item.clientUserMessageId);
+                    if (item.type !== 'userMessage') continue;
+                    const clientId = string(item.clientId ?? item.clientUserMessageId);
                     if (clientId) nativeClientIds.add(clientId);
+                    const text = userMessageDisplayText(item);
+                    if (!text) continue;
+                    const previousTurn = promptTurns.get(text);
+                    if (previousTurn === undefined) promptTurns.set(text, turnIndex);
+                    else if (previousTurn !== turnIndex) repeatedPrompts.add(text);
                 }
             }
         }
@@ -418,12 +427,17 @@ export class SharedCodexProjection {
             const captureOnly = replay === 'none' || (replay === 'latest' && index < turns.length - 1);
             const followingReplies: Array<HistoryAssistantText | undefined> = [];
             const legacyReplies: Array<HistoryAssistantText | undefined> = [];
+            const promptReplies: Array<HistoryAssistantText | undefined> = [];
             if (matchStored && !skip) {
                 let reply: HistoryAssistantText | undefined;
+                let lastReply: HistoryAssistantText | undefined;
                 for (let itemIndex = turn.items.length - 1; itemIndex >= 0; itemIndex--) {
                     const item = record(turn.items[itemIndex]);
                     if (item.type === 'reasoning') followingReplies[itemIndex] = reply;
-                    else if (item.type === 'userMessage') reply = undefined;
+                    else if (item.type === 'userMessage') {
+                        promptReplies[itemIndex] = lastReply;
+                        reply = lastReply = undefined;
+                    }
                     else if (item.type === 'agentMessage') {
                         const text = string(item.id) && (turn.status !== 'inProgress' || item.status === 'completed')
                             && extractItemText(item);
@@ -436,6 +450,7 @@ export class SharedCodexProjection {
                                 reply.legacyText = text;
                                 legacyReplies[itemIndex] = reply;
                             }
+                            if (projected) lastReply ??= reply;
                         }
                     }
                 }
@@ -448,12 +463,15 @@ export class SharedCodexProjection {
                 const stored = matchStored(this.threadId, turnId, role, body, {
                     clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
                     legacyAssistantText: legacyReplies[itemIndex]?.legacyText,
+                    repeatedPrompt: role === 'user' && typeof body.text === 'string' && repeatedPrompts.has(body.text),
+                    promptReply: promptReplies[itemIndex],
                 });
                 if (!stored) return false;
                 baseline.messageIds.add(id);
-                if (typeof stored === 'string') {
-                    const aliases = body.type === 'generated-image'
-                        ? (baseline.imageIds ??= new Map()) : (baseline.compactionIds ??= new Map());
+                if (typeof stored === 'string' && (role !== 'user' || stored !== id)) {
+                    const aliases = role === 'user' ? (baseline.promptIds ??= new Map())
+                        : body.type === 'generated-image' ? (baseline.imageIds ??= new Map())
+                            : (baseline.compactionIds ??= new Map());
                     aliases.set(id, stored);
                 }
                 return stored;

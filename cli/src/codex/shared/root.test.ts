@@ -330,6 +330,30 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
+    it('finds the stored turn among repeated ID-less prompts with different final replies', async () => {
+        const turns = ['earlier-offline', 'stored', 'later-offline'].map(id => ({
+            id, status: 'completed', items: [
+                { id: `${id}-input`, type: 'userMessage', content: [{ type: 'text', text: 'same prompt' }] },
+                { id: `${id}-progress`, type: 'agentMessage', phase: 'commentary', text: 'Working…' },
+                { id: `${id}-final`, type: 'agentMessage', phase: 'final_answer', text: `${id} final` },
+            ],
+        }));
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+            storedUser(1, 'same prompt', 'legacy-prompt'), storedAgent(2, 'Working…'), storedAgent(3, 'stored final'),
+        ] });
+
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
+            'codex:thread:user:earlier-offline-input', 'codex:thread:user:later-offline-input',
+        ]));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            'codex:thread:earlier-offline:earlier-offline-progress:agent_message',
+            'codex:thread:earlier-offline:earlier-offline-final:agent_message',
+            'codex:thread:later-offline:later-offline-progress:agent_message',
+            'codex:thread:later-offline:later-offline-final:agent_message',
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({ 'codex:thread:user:stored-input': 'legacy-prompt' });
+    });
+
     it.each([true, false])('uses the first client ID and exact text for a legacy batch (shared ACK=%s)', async (sharedAck) => {
         const turn = (id: string, text: string, reply: string, clientId: string): NativeTurn => ({
             id, status: 'completed', items: [
@@ -474,6 +498,36 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:b:agent_message']);
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
             'codex:thread:user:user', 'codex:thread:stored:a:agent_message',
+        ]);
+    });
+
+    it.each([false, true])('matches the prompt forwarded by a legacy /plan with attachments=%s', async attached => {
+        const path = '/missing/legacy/design.md';
+        const prompt = 'Draft the migration';
+        const attachments = attached ? [{ id: 'design', filename: 'design.md', mimeType: 'text/markdown', size: 10, path }] : undefined;
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            { ...storedUser(1, `/plan ${prompt}`, 'legacy-plan'), createdAt: 10, invokedAt: 30,
+                content: { role: 'user', content: { type: 'text', text: `/plan ${prompt}`, attachments } } },
+            { ...storedAgent(2, 'Codex plan mode enabled'), createdAt: 20, invokedAt: null },
+            { ...storedAgent(3, 'the migration plan'), createdAt: 40, invokedAt: null },
+            { ...storedUser(4, 'ordinary follow-up', 'legacy-follow-up'), createdAt: 45, invokedAt: 50 },
+            { ...storedAgent(5, 'next reply'), createdAt: 60, invokedAt: null },
+        ], native: { turns: [
+            { id: 'plan', status: 'completed', items: [
+                { id: 'plan-input', type: 'userMessage', content: [{ type: 'text', text: attached ? `@${path}\n\n${prompt}` : prompt }] },
+                { id: 'plan-reply', type: 'agentMessage', text: 'the migration plan' },
+            ] },
+            { id: 'ordinary', status: 'completed', items: [
+                { id: 'ordinary-input', type: 'userMessage', content: [{ type: 'text', text: 'ordinary follow-up' }] },
+                { id: 'ordinary-reply', type: 'agentMessage', text: 'next reply' },
+            ] },
+        ] } });
+
+        expect(f.sendUser).not.toHaveBeenCalled();
+        expect(f.send).not.toHaveBeenCalled();
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:plan-input', 'codex:thread:plan:plan-reply:agent_message',
+            'codex:thread:user:ordinary-input', 'codex:thread:ordinary:ordinary-reply:agent_message',
         ]);
     });
 
@@ -824,6 +878,32 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.metadata().codexHistoryBaseline).toMatchObject({ capture: true });
         await expect(f.root.activate()).rejects.toThrow('Shared Codex connection unavailable during activation');
         expect(f.sessionReady).not.toHaveBeenCalled();
+    });
+
+    it.each(['legacy-excluded', null])('uses the preserved legacy fork preview boundary (%s)', async storedLocalId => {
+        const turns: NativeTurn[] = [
+            { id: 'latest-completed', status: 'completed', items: [
+                { type: 'userMessage', id: 'first', content: [{ type: 'text', text: 'done' }] },
+                { type: 'agentMessage', id: 'answer', text: 'completed reply' },
+            ] },
+            { id: 'partial', status: 'interrupted', items: [
+                { type: 'userMessage', id: 'excluded', content: [{ type: 'text', text: 'partial question' }] },
+            ] },
+        ];
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+            storedUser(1, 'done', 'legacy-first'), storedAgent(2, 'completed reply'),
+            storedUser(3, 'partial question', storedLocalId ?? undefined),
+        ] });
+        for (const current of [f, await fixture({ metadata: f.metadata(), native: { turns } })]) {
+            await current.root.activate();
+            const preview = current.rpc.get(RPC_METHODS.PreviewForkBoundary)!;
+            const response = preview({ mode: 'latestCompleted' });
+            if (storedLocalId) {
+                await expect(response).resolves.toEqual({ nativeTurnId: 'latest-completed', cutBeforeLocalId: storedLocalId });
+            } else {
+                await expect(response).rejects.toThrow('stored legacy boundary has no local ID');
+            }
+        }
     });
 
     it('never absorbs a child turn started after the bind into a delayed capture', async () => {
