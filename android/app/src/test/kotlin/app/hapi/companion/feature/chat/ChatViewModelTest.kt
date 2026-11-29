@@ -844,6 +844,8 @@ class ModelErrorRecoveryTest {
         f.store.failDetailLoad = true
         f.api.bridgeReply.completeExceptionally(java.io.IOException("bridge response lost"))
         runCurrent()
+        advanceTimeBy(3_000)
+        runCurrent()
         assertEquals("bridge response lost", f.recovery.state.value.failureReason)
         assertEquals(event.eventId, f.recovery.state.value.error?.eventId)
         assertEquals(1, f.api.bridges.size)
@@ -873,6 +875,44 @@ class ModelErrorRecoveryTest {
         runCurrent()
         assertTrue(!f.recovery.state.value.bridging)
         assertEquals(ModelErrorStatus.Recovered, f.recovery.state.value.error?.recoveryStatus)
+    }
+
+    @Test
+    fun `lost bridge response uses live running state when readback fails`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        val dispatched = event.copy(bridgeable = false)
+        f.store.failDetailLoad = true
+        f.api.bridgeReply.completeExceptionally(java.io.IOException("bridge response lost"))
+        runCurrent()
+        advanceTimeBy(500)
+        f.store.setDetail(session(dispatched, thinking = true))
+        runCurrent()
+
+        assertTrue(f.recovery.state.value.bridging)
+        assertEquals(null, f.recovery.state.value.failureReason)
+        f.store.setDetail(session(dispatched))
+        runCurrent()
+        assertTrue(f.recovery.state.value.bridging)
+        assertEquals(listOf(SESSION_ID to event.eventId), f.api.bridges)
+    }
+
+    @Test
+    fun `accepted bridge stays pending without an action error when readback fails`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        f.store.failDetailLoad = true
+        f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
+        runCurrent()
+
+        assertTrue(f.recovery.state.value.bridging)
+        assertEquals(null, f.recovery.state.value.failureReason)
+        assertEquals(null, f.recovery.state.value.fallbackResource)
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        assertEquals(listOf(SESSION_ID to event.eventId), f.api.bridges)
     }
 
     @Test

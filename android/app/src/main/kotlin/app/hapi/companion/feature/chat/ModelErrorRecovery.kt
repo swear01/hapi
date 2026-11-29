@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -173,31 +174,45 @@ internal class ModelErrorRecovery(
         }
         // A lost response can hide an accepted write; a stale-event rejection can
         // also mean a newer error replaced it. Refresh without sending the action again.
-        try {
+        val readbackError = try {
             store.scheduleRefresh()
-            val refreshed = withTimeoutOrNull(3_000) { withContext(io) { store.refreshSessionMetadata(sessionId) } }
-            val detail = store.currentDetail(sessionId)
-            val observed = detail?.metadata?.lastModelError
-            if (request === operation && observed?.eventId == eventId) {
-                if (bridgeResponseLost && refreshed != null &&
-                    detail?.active == true && detail.thinking && detail.metadata?.flavor == "cursor" &&
-                    observed.recoveryStatus == ModelErrorStatus.Unrecovered &&
-                    observed.supersededByUserTurn != true && observed.bridgeable == false
-                ) {
-                    // The replay gate was open when we submitted. Keep tracking once
-                    // refreshed metadata and the live turn show that it was consumed.
-                    operation.started = true
-                    pendingBridge = operation
-                    failure = null
-                } else if (!bridge && failure == null && observed.recoveryStatus != null) {
-                    fail(operation, null, R.string.model_error_ack_unconfirmed)
-                }
-            }
+            withTimeoutOrNull(3_000) { withContext(io) { store.refreshSessionMetadata(sessionId) } }
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (request === operation && failure == null) fail(operation, e.message)
+            e
         }
+        if (request !== operation) return
+        if (bridge) {
+            if (!bridgeResponseLost) return
+            if (!store.currentDetail(sessionId).showsRunningBridge(eventId)) {
+                withTimeoutOrNull(3_000) {
+                    store.sessionDetail(sessionId).first {
+                        request !== operation || it.showsRunningBridge(eventId)
+                    }
+                }
+            }
+            if (request === operation && store.currentDetail(sessionId).showsRunningBridge(eventId)) {
+                // Either SSE or readback can show that the previously open gate was consumed.
+                operation.started = true
+                pendingBridge = operation
+                failure = null
+            }
+        } else if (failure == null) {
+            val observed = store.currentDetail(sessionId)?.metadata?.lastModelError
+            if (readbackError != null) fail(operation, readbackError.message)
+            else if (observed?.eventId == eventId && observed.recoveryStatus != null) {
+                fail(operation, null, R.string.model_error_ack_unconfirmed)
+            }
+        }
+    }
+
+    private fun Session?.showsRunningBridge(eventId: String): Boolean {
+        val error = this?.metadata?.lastModelError
+        return this?.active == true && thinking && metadata?.flavor == "cursor" &&
+            error?.eventId == eventId && error.recoveryStatus == ModelErrorStatus.Unrecovered &&
+            error.supersededByUserTurn != true && error.bridgeable == false
     }
 
     private fun fail(request: Request, message: String?, @StringRes resource: Int = R.string.model_error_action_failed) {
