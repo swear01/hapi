@@ -4237,7 +4237,7 @@ export class SyncEngine {
         await this.sessionCache.markModelErrorNotified(sessionId, eventId)
     }
 
-    async bridgeModelError(sessionId: string, eventId: string): Promise<{ ok: boolean; reason?: string }> {
+    async bridgeModelError(sessionId: string, eventId: string, attemptId?: string): Promise<{ ok: boolean; reason?: string }> {
         const session = this.sessionCache.refreshSession(sessionId)
             ?? this.sessionCache.getSession(sessionId)
         if (!session) {
@@ -4271,6 +4271,7 @@ export class SyncEngine {
         // the bridge prompt actually succeeds.
         return await this.rpcGateway.bridgeModelError(sessionId, {
             eventId: err.eventId,
+            attemptId,
             atTs: err.atTs,
             kind: err.kind,
             rawSnippet: err.rawSnippet,

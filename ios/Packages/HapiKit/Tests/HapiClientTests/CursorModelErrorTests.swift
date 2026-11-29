@@ -68,6 +68,46 @@ struct CursorModelErrorTests {
         }
     }
 
+    @Test func onlyBridgeSendsTheAttemptId() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        let attemptId = UUID()
+        for action in [ModelErrorAction.bridge, .acknowledge] {
+            await harness.performer.enqueue(json: #"{"ok":true}"#)
+            try await harness.client.performModelErrorAction(action, sessionId: "s", eventId: "error-9", attemptId: attemptId)
+            let request = try #require(await harness.performer.requests.last)
+            let body = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
+            #expect(body["attemptId"] == (action == .bridge ? attemptId.uuidString : nil))
+        }
+    }
+
+    @MainActor @Test func remoteCancellationClearsOnlyTheMatchingBridgeAttempt() throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        let store = SessionListStore(api: harness.client)
+        var session = try makeSession()
+        let eventId = try #require(session.visibleCursorModelError?.eventId)
+        store.applySessionEvent(.sessionAdded(namespace: nil, sessionId: session.id, data: .session(session)))
+
+        let first = try #require(store.beginModelErrorRetry(sessionId: session.id, eventId: eventId))
+        session.metadata?.lastModelError?.cancelledBridgeAttemptId = first
+        session.metadataVersion += 1
+        store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .session(session)))
+        store.completeModelErrorRetry(sessionId: session.id, token: first, accepted: true)
+        #expect(store.acceptedModelErrorRetry(sessionId: session.id) == nil)
+
+        let second = try #require(store.beginModelErrorRetry(sessionId: session.id, eventId: eventId))
+        store.completeModelErrorRetry(sessionId: session.id, token: second, accepted: true)
+        session.metadataVersion += 1
+        session.metadata?.lastModelError?.bridgeable = false
+        store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .session(session)))
+        #expect(store.acceptedModelErrorRetry(sessionId: session.id) == eventId)
+
+        store.releaseDetail(session.id)
+        session.metadata?.lastModelError?.cancelledBridgeAttemptId = second
+        let patch = SessionPatch(metadata: .init(version: session.metadataVersion + 1, value: session.metadata))
+        store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .patch(patch)))
+        #expect(store.acceptedModelErrorRetry(sessionId: session.id) == nil)
+    }
+
     @MainActor @Test func acceptedRetrySurvivesClosingAndReopeningChatUntilTheEventSettles() throws {
         let harness = try makeHarness(jwt: freshJWT())
         let store = SessionListStore(api: harness.client)

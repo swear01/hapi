@@ -5513,8 +5513,10 @@ describe('cursorAcpRemoteLauncher', () => {
             (call) => call[0] === RPC_METHODS.BridgeModelError
         )?.[1] as ((payload: unknown) => Promise<{ ok: boolean; reason?: string }>) | undefined;
         const eventId = '55555555-5555-4555-8555-555555555555';
+        const attemptId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
         expect(await bridgeHandler!({
             eventId,
+            attemptId,
             kind: 'rate_limited',
             transient: true,
             rawSnippet: 'status 429',
@@ -5548,6 +5550,16 @@ describe('cursorAcpRemoteLauncher', () => {
             return err?.bridgedForEventId === eventId;
         });
         expect(wroteBridgedForEventId).toBe(false);
+        const initialMetadata = { lastModelError: { eventId, bridgeable: true } };
+        const metadata = client.updateMetadata.mock.calls.reduce(
+            (current, [update]) => update(current),
+            initialMetadata
+        );
+        expect(metadata.lastModelError).toMatchObject({
+            eventId,
+            bridgeable: false,
+            cancelledBridgeAttemptId: attemptId
+        });
     });
 
     it('closes Bridge replay after Abort once the bridge turn produced tool activity', async () => {

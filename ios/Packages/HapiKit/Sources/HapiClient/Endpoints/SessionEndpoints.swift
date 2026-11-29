@@ -19,14 +19,18 @@ extension APIClient {
         try await request(.put, "/api/sessions/\(encodePathComponent(id))/read-state", body: state)
     }
 
-    public func performModelErrorAction(_ action: ModelErrorAction, sessionId: String, eventId: String) async throws {
+    public func performModelErrorAction(
+        _ action: ModelErrorAction, sessionId: String, eventId: String, attemptId: UUID? = nil
+    ) async throws {
         struct Response: Decodable {
             let ok: Bool
             let reason: String?
         }
         let path = "/api/sessions/\(encodePathComponent(sessionId))/model-error/\(action.rawValue)"
         do {
-            let response: Response = try await request(.post, path, body: ["eventId": eventId])
+            var body = ["eventId": eventId]
+            if action == .bridge, let attemptId { body["attemptId"] = attemptId.uuidString }
+            let response: Response = try await request(.post, path, body: body)
             guard response.ok else { throw URLError(.badServerResponse) }
         } catch let error as APIError where error.status == 409 {
             // CLI refusals use {ok:false, reason} in place of the usual {error}.

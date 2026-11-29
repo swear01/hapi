@@ -66,6 +66,7 @@ function createApp(session: Session, opts?: {
     sessionExists?: boolean
     archiveSession?: (sessionId: string) => Promise<void>
     acknowledgeModelError?: (sessionId: string, eventId: string) => Promise<void>
+    bridgeModelError?: SyncEngine['bridgeModelError']
     getCursorChatStoreStatus?: SyncEngine['getCursorChatStoreStatus']
     setSessionExternalRefs?: SyncEngine['setSessionExternalRefs']
     mutateSessionExternalRefs?: SyncEngine['mutateSessionExternalRefs']
@@ -153,6 +154,7 @@ function createApp(session: Session, opts?: {
     const archiveSessionMock = opts?.archiveSession ?? (async () => {})
     const acknowledgeModelErrorMock = opts?.acknowledgeModelError ?? (async () => {})
     const engine = {
+        bridgeModelError: opts?.bridgeModelError,
         resolveSessionAccess: () => sessionExists
             ? { ok: true, sessionId: session.id, session }
             : { ok: false, reason: 'not-found' },
@@ -2693,6 +2695,29 @@ describe('sessions routes', () => {
     })
 
     describe('POST /sessions/:id/model-error/bridge', () => {
+        it('forwards the optional attempt identity for a Cursor bridge', async () => {
+            const calls: Array<[string, string, string | undefined]> = []
+            const { app } = createApp(createSession({
+                active: true,
+                metadata: { path: '/tmp/project', host: 'localhost', flavor: 'cursor' }
+            }), {
+                bridgeModelError: async (sessionId, eventId, attemptId) => {
+                    calls.push([sessionId, eventId, attemptId])
+                    return { ok: true }
+                }
+            })
+            const attemptId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+
+            const response = await app.request('/api/sessions/session-1/model-error/bridge', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ eventId: 'evt-1', attemptId })
+            })
+
+            expect(response.status).toBe(200)
+            expect(calls).toEqual([['session-1', 'evt-1', attemptId]])
+        })
+
         it('returns 409 session_inactive when the session is not active', async () => {
             const { app } = createApp(createSession({
                 active: false,

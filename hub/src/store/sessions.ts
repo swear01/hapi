@@ -210,6 +210,10 @@ function preserveModelErrorHubFields(
         preserved.bridgedForEventId = oldError.bridgedForEventId
         changed = true
     }
+    if (typeof oldError.cancelledBridgeAttemptId === 'string' && newError.cancelledBridgeAttemptId === undefined) {
+        preserved.cancelledBridgeAttemptId = oldError.cancelledBridgeAttemptId
+        changed = true
+    }
     if (oldError.retriedAndFailed === true && newError.retriedAndFailed !== true) {
         preserved.retriedAndFailed = true
         changed = true

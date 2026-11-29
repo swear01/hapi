@@ -1227,7 +1227,8 @@ export function createSessionsRoutes(
         try {
             const result = await engine.bridgeModelError(
                 sessionResult.sessionId,
-                parsed.data.eventId
+                parsed.data.eventId,
+                parsed.data.attemptId
             )
             if (!result.ok) {
                 return c.json({ ok: false, reason: result.reason ?? 'not_bridgeable' }, 409)

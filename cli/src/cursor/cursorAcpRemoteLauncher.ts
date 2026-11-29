@@ -191,6 +191,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     /** Enqueued but not yet started — must not attribute the current in-flight turn. */
     private pendingBridgeEventId: string | null = null;
     private pendingBridgeSource: 'auto' | 'manual' | null = null;
+    private bridgeAttempt: { eventId: string; id: string } | null = null;
     private lastRecordedModelError: {
         eventId: string;
         atTs: number;
@@ -2011,10 +2012,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             };
         }
 
-        return this.tryEnqueueModelErrorBridge('manual');
+        const attemptId = typeof record.attemptId === 'string' ? record.attemptId : undefined;
+        return this.tryEnqueueModelErrorBridge('manual', attemptId);
     }
 
-    private tryEnqueueModelErrorBridge(source: 'auto' | 'manual'): { ok: boolean; reason?: string } {
+    private tryEnqueueModelErrorBridge(source: 'auto' | 'manual', attemptId?: string): { ok: boolean; reason?: string } {
         const metadataError = this.lastRecordedModelError;
 
         if (!metadataError) {
@@ -2087,6 +2089,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Attribution arms when the bridge batch starts, not at enqueue.
         this.pendingBridgeEventId = bridgedEventId;
         this.pendingBridgeSource = source;
+        this.bridgeAttempt = attemptId ? { eventId: bridgedEventId, id: attemptId } : null;
 
         // Live session settings — not lastTurnMode from the failed batch.
         // Operator may have switched model/mode as recovery before Bridge.
@@ -2751,6 +2754,20 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // replay gate so a second Bridge cannot re-run completed shell/edit tools.
         this.closeBridgeReplayGateIfToolActivityDuringBridge();
         this.userAbortRequested = true;
+        const attempt = this.bridgeAttempt;
+        this.bridgeAttempt = null;
+        if (attempt && (
+            attempt.eventId === this.pendingBridgeEventId
+            || attempt.eventId === this.bridgingForEventId
+            || this.session.queue.queue.some((item) =>
+                item.internal?.kind === 'model-error-bridge' && item.internal.eventId === attempt.eventId)
+        )) {
+            this.session.client.updateMetadata((metadata) => {
+                const error = metadata.lastModelError;
+                if (error?.eventId !== attempt.eventId) return metadata;
+                return { ...metadata, lastModelError: { ...error, cancelledBridgeAttemptId: attempt.id } };
+            });
+        }
         this.cancelPendingBridge();
         this.bridgingForEventId = null;
         this.bridgingSource = null;

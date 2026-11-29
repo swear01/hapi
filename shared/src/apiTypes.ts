@@ -662,7 +662,8 @@ export type AcknowledgeModelErrorRequest = z.infer<typeof AcknowledgeModelErrorR
 
 /** Bridge & retry for the specific displayed model error (by eventId). */
 export const BridgeModelErrorRequestSchema = z.object({
-    eventId: z.string().min(1)
+    eventId: z.string().min(1),
+    attemptId: z.uuid().optional()
 })
 
 export type BridgeModelErrorRequest = z.infer<typeof BridgeModelErrorRequestSchema>

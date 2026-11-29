@@ -1,3 +1,5 @@
+import Foundation
+
 /// Operator-facing fields of the Hub's `metadata.lastModelError`. The replay
 /// prompt stays on the Hub and CLI. Historical transcript events have no action ID.
 public struct SessionModelError: Codable, Equatable, Sendable {
@@ -7,6 +9,7 @@ public struct SessionModelError: Codable, Equatable, Sendable {
     public var rawSnippet: String
     public var priorAssistantClaimsDone: Bool
     public var bridgedForEventId: String?
+    public var cancelledBridgeAttemptId: UUID?
     public var retriedAndFailed: Bool?
     public var supersededByUserTurn: Bool?
     public var bridgeable: Bool?

@@ -590,7 +590,7 @@ revert the rejected edit while preserving other session changes.
 
 Cursor chat shows the current model error from the Hub. Dismiss acknowledges the
 specific event. Bridge & retry queues a manual retry for eligible transient
-errors. The Hub reports the eventual recovery or failure.
+errors. The Hub reports recovery, failure, or cancellation of that retry.
 
 On regular-width windows the toolbar button anchors an iPad popover; compact windows adapt that
 same presenter to a medium/large sheet (large for accessibility text).

@@ -174,7 +174,7 @@ final class ChatModel {
         let token = action == .bridge ? store.beginModelErrorRetry(sessionId: sessionId, eventId: eventId) : nil
         if action == .bridge, token == nil { throw CancellationError() }
         do {
-            try await hub.api.performModelErrorAction(action, sessionId: sessionId, eventId: eventId)
+            try await hub.api.performModelErrorAction(action, sessionId: sessionId, eventId: eventId, attemptId: token)
             if let token {
                 store.completeModelErrorRetry(sessionId: sessionId, token: token, accepted: true)
             } else {

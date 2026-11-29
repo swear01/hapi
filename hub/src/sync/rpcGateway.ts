@@ -287,6 +287,7 @@ export class RpcGateway {
         sessionId: string,
         payload: {
             eventId: string
+            attemptId?: string
             atTs: number
             kind: string
             rawSnippet: string

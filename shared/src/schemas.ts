@@ -434,6 +434,7 @@ export const MetadataSchema = z.object({
         priorAssistantClaimsDone: z.boolean(),
         lastUserMessage: z.string().optional(),
         bridgedForEventId: z.string().optional(),
+        cancelledBridgeAttemptId: z.uuid().optional(),
         retriedAndFailed: z.boolean().optional(),
         /**
          * Set when a non-bridge user turn starts after this error was recorded.
