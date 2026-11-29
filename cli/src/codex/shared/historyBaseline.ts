@@ -413,6 +413,10 @@ function consumeStoredPrompt(
     }
     if (identifiedPosition === undefined && (repeatedPrompt || requiredEvidence) && !first.expansion) {
         const { storedReplies, nextPrompt } = storedAssistantSegment(sequence, end, turnId);
+        if (!storedReplies.length) {
+            if (repeatedPrompt && nextPrompt !== undefined) sequence.ambiguousPrompts.set(position, nextPrompt);
+            return;
+        }
         const complete = matchesAssistantSegment(storedReplies, promptEvidence?.replies);
         if (requiredEvidence && !complete) return;
         if (!complete || requiredEvidence === 'unique-complete' || sequence.ambiguousPrompts.has(position)) {

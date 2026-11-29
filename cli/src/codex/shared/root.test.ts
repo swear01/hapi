@@ -415,12 +415,14 @@ describe('legacy history baseline (#2086)', () => {
     });
 
     it.each([
-        { otherReply: 'Offline final', otherClientId: undefined, unique: true, followUp: 'Continued' },
-        { otherReply: 'Stored final', otherClientId: 'other-native-id', unique: true, followUp: 'Continued' },
-        { otherReply: 'Stored final', otherClientId: undefined, unique: false, followUp: 'Continued' },
-        { otherReply: 'Stored final', otherClientId: undefined, unique: false, followUp: 'Different reply' },
-    ])('reconciles independently proven turns around a repeated prompt ($otherReply, $otherClientId, $followUp)',
-        async ({ otherReply, otherClientId, unique, followUp }) => {
+        { otherReply: 'Offline final', otherClientId: undefined, hasStoredReply: true, unique: true, followUp: 'Continued' },
+        { otherReply: 'Stored final', otherClientId: 'other-native-id', hasStoredReply: true, unique: true, followUp: 'Continued' },
+        { otherReply: 'Stored final', otherClientId: undefined, hasStoredReply: true, unique: false, followUp: 'Continued' },
+        { otherReply: 'Stored final', otherClientId: undefined, hasStoredReply: true, unique: false, followUp: 'Different reply' },
+        { otherReply: 'Offline final', otherClientId: undefined, hasStoredReply: false, unique: false, followUp: 'Continued' },
+        { otherReply: 'Offline final', otherClientId: undefined, hasStoredReply: false, unique: false, followUp: 'Different reply' },
+    ])('reconciles independently proven turns around a repeated prompt ($otherReply, $otherClientId, stored reply=$hasStoredReply, $followUp)',
+        async ({ otherReply, otherClientId, hasStoredReply, unique, followUp }) => {
             const repeated = (id: string, reply: string, clientId?: string): NativeTurn => ({
                 id, status: 'completed', items: [
                     { id: `${id}-input`, type: 'userMessage', clientId, content: [{ type: 'text', text: 'repeat' }] },
@@ -435,7 +437,8 @@ describe('legacy history baseline (#2086)', () => {
                 ],
             }];
             const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
-                storedUser(1, 'repeat', 'legacy-prompt'), storedAgent(2, 'Stored final'),
+                storedUser(1, 'repeat', 'legacy-prompt'),
+                ...(hasStoredReply ? [storedAgent(2, 'Stored final')] : []),
                 storedUser(3, 'continue', 'legacy-follow-up'), storedAgent(4, 'Continued'),
             ] });
 
