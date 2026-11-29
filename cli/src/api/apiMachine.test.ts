@@ -862,6 +862,26 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
             client.shutdown()
         }
     })
+
+    it('forwards a definite pre-launch failure so the Hub can remove a reserved session', async () => {
+        const machine = makeMachine('machine-spawn-unavailable')
+        const client = new ApiMachineClient('cli-token', machine, [workspaceRoot])
+        const failure = {
+            type: 'error', errorMessage: 'Cursor is unavailable', code: 'agent_unavailable',
+            agent: 'cursor', childStarted: false
+        } as const
+        client.setRPCHandlers({
+            spawnSession: vi.fn(async () => failure),
+            stopSession: vi.fn(async () => 'stopped' as const),
+            requestShutdown: vi.fn()
+        })
+        try {
+            expect(await callSpawnHappySession(client, machine.id, { directory: workspaceRoot, agent: 'cursor' }))
+                .toEqual(failure)
+        } finally {
+            client.shutdown()
+        }
+    })
 })
 
 describe('ApiMachineClient keepAlive lifecycle', () => {

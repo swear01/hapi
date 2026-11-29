@@ -146,6 +146,30 @@ describe('portable branch lifecycle', () => {
             expect(spawned).toBe(1)
         } finally { engine.stop() }
     })
+    it.each(['Source checkout is missing', 'Cursor is unavailable'])(
+        'keeps a Cursor branch in the existing checkout and cleans up after %s',
+        async (message) => {
+            const { engine, source, rpc, store } = fixture()
+            const attempts: string[] = []
+            rpc.spawnSession = async (...args) => {
+                expect(args[1]).toBe('/tmp/work')
+                expect(args[2]).toBe('cursor')
+                expect(args[19]).toBe(false)
+                attempts.push(args[17]!)
+                return { type: 'error', message, childStarted: false }
+            }
+            const options = { ...request, agent: 'cursor', model: undefined, workspace: 'current' } as const
+            try {
+                await expect(engine.branchConversation(source.id, 'default', options)).resolves.toEqual({ type: 'error', message })
+                await expect(engine.branchConversation(source.id, 'default', options)).resolves.toEqual({ type: 'error', message })
+                expect(attempts).toHaveLength(2)
+                for (const child of attempts) {
+                    expect(engine.getSession(child)).toBeUndefined()
+                    expect(store.messages.getAllMessages(child)).toEqual([])
+                }
+            } finally { engine.stop() }
+        }
+    )
     it('keeps ambiguous children and never respawns an idempotent retry', async () => {
         const { store, engine, source, rpc } = fixture()
         let calls = 0
