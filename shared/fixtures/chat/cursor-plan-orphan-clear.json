@@ -1,0 +1,67 @@
+{
+    "description": "An empty Cursor plan replacement with its original card outside loaded history leaves the preceding reply visible.",
+    "expected": {
+        "blocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "msg-cursor-before-clear:0",
+                "kind": "agent-text",
+                "localId": null,
+                "text": "Finished."
+            }
+        ],
+        "hasReadyEvent": false,
+        "latestUsage": null,
+        "visibleBlocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "msg-cursor-before-clear:0",
+                "kind": "agent-text",
+                "localId": null,
+                "text": "Finished."
+            }
+        ]
+    },
+    "fixtureVersion": 1,
+    "input": {
+        "agentState": null,
+        "messages": [
+            {
+                "content": {
+                    "content": {
+                        "data": {
+                            "message": "Finished.",
+                            "type": "message"
+                        },
+                        "type": "codex"
+                    },
+                    "role": "agent"
+                },
+                "createdAt": 1755000000000,
+                "id": "msg-cursor-before-clear",
+                "localId": null,
+                "seq": 4
+            },
+            {
+                "content": {
+                    "content": {
+                        "data": {
+                            "entries": [],
+                            "type": "plan"
+                        },
+                        "type": "codex"
+                    },
+                    "role": "agent"
+                },
+                "createdAt": 1755000000100,
+                "id": "msg-cursor-orphan-clear",
+                "localId": null,
+                "seq": 5
+            }
+        ],
+        "options": {
+            "hasMoreMessages": false
+        }
+    },
+    "name": "cursor-plan-orphan-clear"
+}

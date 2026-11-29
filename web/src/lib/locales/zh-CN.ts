@@ -817,6 +817,7 @@ export default {
   'tool.multiedit': '多文件编辑',
   'tool.write': '写入',
   'tool.todo': '任务',
+  'tool.plan.incompleteList': '列表不完整',
   'tool.confirm': '确认',
   'tool.deny': '拒绝',
   'tool.abort': '中止',

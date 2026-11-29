@@ -1,3 +1,4 @@
+import { convertAgentMessage } from '@/agent/messageConverter';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -311,12 +312,19 @@ describe('CursorExtensionAdapter', () => {
         expect(getMessages().at(-1)).toMatchObject({ type: 'plan', items: retained.map(id => ({ id })) });
         expect(getAgentState().cursorTodoSnapshot?.at(-1)?.status).toBe('completed');
         expect(getAgentState().cursorTodoSnapshotPartial).toBe(unchanged ? undefined : true);
+        const event = getMessages().at(-1);
+        expect(event && convertAgentMessage(event)).toEqual({
+            type: 'plan',
+            entries: expect.any(Array),
+            ...(unchanged ? {} : { partial: true })
+        });
         await update({ merge: true, todos: [{ id: 'new', content: 'new' }] }, null);
         expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual([...retained, 'new']);
         expect(getAgentState().cursorTodoSnapshotPartial).toBe(unchanged ? undefined : true);
         await update({ merge: false, todos: [{ id: 'current', content: 'current' }] }, null);
         expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual(['current']);
         expect(getAgentState().cursorTodoSnapshotPartial).toBeUndefined();
+        expect(getMessages().at(-1)).not.toHaveProperty('partial');
     });
 
     it('maps cursor/update_todos to plan agent messages', async () => {

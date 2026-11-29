@@ -1209,7 +1209,9 @@ func normalizeAgentRecord(
             let plan = normalizePlanEntries(entries)
             if plan.isEmpty && entries.arrayValue?.isEmpty != true { return nil }
             let uuid = asString(data["id"]) ?? messageId
-            let planPayload: JSONValue = .object(["plan": .array(plan), "source": .string("cursor")])
+            var payload: [String: JSONValue] = ["plan": .array(plan), "source": .string("cursor")]
+            if data["partial"] == .bool(true) { payload["partial"] = .bool(true) }
+            let planPayload: JSONValue = .object(payload)
             return NormalizedMessage(
                 id: messageId,
                 localId: localId,

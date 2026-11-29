@@ -208,6 +208,12 @@ private func mcpTitle(_ toolName: String) -> String {
 
 // MARK: - Entry point
 
+func cursorTodoListStatus(_ tool: ChatToolCall) -> String? {
+    guard tool.name == "update_plan", case .object(let input)? = tool.input,
+          input["source"] == .string("cursor"), input["partial"] == .bool(true) else { return nil }
+    return String(localized: "Incomplete list")
+}
+
 func toolCardPresentation(_ tool: ChatToolCall, basePath: String?) -> ToolCardPresentation {
     let input = tool.input
     let name = toolPresentationName(tool.name)
@@ -428,7 +434,11 @@ func toolCardPresentation(_ tool: ChatToolCall, basePath: String?) -> ToolCardPr
         return ToolCardPresentation(icon: ToolIcon.idea, title: String(localized: "Todo list"), subtitle: nil)
 
     case "update_plan":
-        return ToolCardPresentation(icon: ToolIcon.plan, title: String(localized: "Plan"), subtitle: nil)
+        return ToolCardPresentation(
+            icon: ToolIcon.plan,
+            title: String(localized: "Plan"),
+            subtitle: cursorTodoListStatus(tool)
+        )
 
     case "ExitPlanMode", "exit_plan_mode", "CursorCreatePlan":
         return ToolCardPresentation(

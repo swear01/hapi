@@ -22,6 +22,7 @@ import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.chat.ToolPermission
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolCallBlock
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -85,6 +86,23 @@ class PlanProposalTest {
         compose.onNodeWithText("Plan failed to apply", substring = true).performScrollTo().assertIsDisplayed()
         // Let background Source/result producers finish before rule teardown.
         compose.waitForIdle()
+    }
+
+    @Test fun cursorTodoHeaderMarksOnlyIncompleteSnapshots() {
+        val preview = previewToolCall("cursor-plan-state", "update_plan")
+        val complete = JsonObject(mapOf(
+            "source" to JsonPrimitive("cursor"),
+            "plan" to JsonArray(emptyList()),
+        ))
+        val block = mutableStateOf(preview.withTool(preview.tool.copy(
+            input = JsonObject(complete + ("partial" to JsonPrimitive(true))),
+        )))
+        compose.setContent {
+            HapiTheme { ToolCallBlockView(block.value, null) }
+        }
+        compose.onNodeWithText("Incomplete list").assertIsDisplayed()
+        compose.runOnIdle { block.value = preview.withTool(preview.tool.copy(input = complete)) }
+        compose.onNodeWithText("Incomplete list").assertDoesNotExist()
     }
 
     @Test fun lowercaseProposalOpensWhenInputArrivesAndPrecedesApproval() {

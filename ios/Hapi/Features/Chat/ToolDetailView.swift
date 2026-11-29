@@ -257,6 +257,9 @@ struct ToolDetailHeader: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(presentation.title, systemImage: presentation.icon)
                 .font(.headline).textSelection(.enabled)
+            if let status = cursorTodoListStatus(block.tool) {
+                Text(status).font(.footnote).foregroundStyle(.secondary)
+            }
             if isQuestionDetailsTool(block.tool.name) {
                 let state = QuestionCardState(tool: block.tool, details: questionToolDetails(block.tool), override: nil)
                 Label(state.title, systemImage: state.icon)

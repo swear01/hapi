@@ -752,6 +752,19 @@ func reduceTimeline(_ messages: [NormalizedMessage], context: ReducerContext) ->
         }
 
         if case .agent(let contentItems) = msg.content {
+            // A Cursor plan clear updates an existing card in the loaded window.
+            if contentItems.count == 2,
+               case .toolCall(let call) = contentItems[0],
+               case .toolResult(let result) = contentItems[1],
+               call.id == "cursor-plan-state", result.toolUseId == call.id,
+               let input = call.input?.objectValue,
+               input["source"] == .string("cursor"),
+               input["plan"]?.arrayValue?.isEmpty == true,
+               input["partial"] != .bool(true),
+               toolBlocksById[call.id] == nil {
+                continue
+            }
+
             // Suppress a text block repeating the Task tool prompt (already
             // shown in the tool card) — only that exact prompt text.
             let taskToolCall: ToolUseContent? = contentItems.lazy.compactMap { item -> ToolUseContent? in

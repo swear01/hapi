@@ -774,6 +774,7 @@ export default {
   'tool.multiedit': '複数編集',
   'tool.write': '書き込み',
   'tool.todo': 'Todo',
+  'tool.plan.incompleteList': '未完のリスト',
   'tool.confirm': '確認',
   'tool.deny': '拒否',
   'tool.abort': '中止',

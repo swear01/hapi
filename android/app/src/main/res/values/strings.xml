@@ -534,6 +534,7 @@
     <string name="tool_delete_team">Delete Team</string>
     <string name="tool_todo_list">Todo list</string>
     <string name="tool_plan">Plan</string>
+    <string name="tool_plan_incomplete">Incomplete list</string>
     <string name="tool_plan_proposal">Plan proposal</string>
     <string name="chat_plan_implement">Implement plan</string>
     <string name="chat_plan_continue">Continue planning</string>

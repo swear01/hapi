@@ -208,7 +208,7 @@ export class CursorExtensionAdapter {
         this.session.updateAgentState(state => state.cursorTodoRevision === revision
             ? { ...state, cursorTodoSnapshot: items, cursorTodoSnapshotPartial: partial }
             : state);
-        this.onMessage({ type: 'plan', items });
+        this.onMessage({ type: 'plan', items, ...(partial && { partial }) });
     }
 
     private async handleTaskNotification(params: unknown): Promise<void> {

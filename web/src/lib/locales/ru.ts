@@ -691,6 +691,7 @@ export default {
   'tool.multiedit': 'Мультиправка',
   'tool.write': 'Запись',
   'tool.todo': 'Задачи',
+  'tool.plan.incompleteList': 'Неполный список',
   'tool.confirm': 'Подтвердить',
   'tool.deny': 'Отклонить',
   'tool.abort': 'Прервать',

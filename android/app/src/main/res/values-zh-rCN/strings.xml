@@ -534,6 +534,7 @@
     <string name="tool_delete_team">删除团队</string>
     <string name="tool_todo_list">任务清单</string>
     <string name="tool_plan">计划</string>
+    <string name="tool_plan_incomplete">列表不完整</string>
     <string name="tool_plan_proposal">计划提案</string>
     <string name="chat_plan_implement">执行计划</string>
     <string name="chat_plan_continue">继续规划</string>

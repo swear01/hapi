@@ -54,6 +54,24 @@ describe('reduceTimeline', () => {
         expect(filterConciseChatBlocks(blocks)).toEqual(blocks)
     })
 
+    it('keeps an incomplete Cursor plan until a full list arrives', () => {
+        const partial = normalizeAgentRecord('partial', null, 1_700_000_000_000, {
+            type: 'codex', data: { type: 'plan', entries: [], partial: true }
+        }) as TracedMessage
+        const full = normalizeAgentRecord('full', null, 1_700_000_000_001, {
+            type: 'codex', data: { type: 'plan', entries: [{ content: 'Full list task' }] }
+        }) as TracedMessage
+
+        const { blocks: initial } = reduceTimeline([partial], makeContext())
+        expect(initial).toMatchObject([{ kind: 'tool-call', tool: { input: { partial: true }, result: { partial: true } } }])
+        const { blocks: updated } = reduceTimeline([partial, full], makeContext())
+        expect(updated).toHaveLength(1)
+        if (updated[0]?.kind === 'tool-call') {
+            expect(updated[0].tool.input).not.toHaveProperty('partial')
+            expect(updated[0].tool.result).not.toHaveProperty('partial')
+        } else throw new Error('Expected a Cursor plan card')
+    })
+
     it('clears an existing Cursor plan card in place', () => {
         const plan = normalizeAgentRecord('plan', null, 1_700_000_000_000, {
             type: 'codex', data: { type: 'plan', entries: [{ content: 'Previous task' }] }

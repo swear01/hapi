@@ -502,7 +502,9 @@ export const knownTools: Record<string, {
     update_plan: {
         icon: () => <ClipboardIcon className={DEFAULT_ICON_CLASS} />,
         title: () => 'Plan',
-        subtitle: (opts) => formatChecklistCount(extractUpdatePlanChecklist(opts.input, opts.result), 'step'),
+        subtitle: (opts) => isObject(opts.input) && opts.input.source === 'cursor' && opts.input.partial === true
+            ? opts.t?.('tool.plan.incompleteList') ?? 'Incomplete list'
+            : formatChecklistCount(extractUpdatePlanChecklist(opts.input, opts.result), 'step'),
         minimal: (opts) => extractUpdatePlanChecklist(opts.input, opts.result).length === 0
     },
     Skill: {
@@ -742,7 +744,7 @@ export function getToolPresentation(
         return {
             icon: known.icon(opts),
             title: goalName && t ? t(`tool.goal.${goalName}`) : known.title({ ...opts, t }),
-            subtitle: known.subtitle ? known.subtitle(opts) : null,
+            subtitle: known.subtitle ? known.subtitle({ ...opts, t }) : null,
             minimal
         }
     }

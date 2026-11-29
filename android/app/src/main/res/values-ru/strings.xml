@@ -548,6 +548,7 @@
     <string name="tool_delete_team">Удалить команду</string>
     <string name="tool_todo_list">Список задач</string>
     <string name="tool_plan">План</string>
+    <string name="tool_plan_incomplete">Неполный список</string>
     <string name="tool_plan_proposal">Предложение плана</string>
     <string name="chat_plan_implement">Реализовать план</string>
     <string name="chat_plan_continue">Продолжить планирование</string>

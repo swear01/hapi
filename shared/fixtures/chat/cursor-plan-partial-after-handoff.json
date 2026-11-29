@@ -1,0 +1,141 @@
+{
+    "description": "A changed-store handoff clears the old list. A subsequent todo delta carries the incomplete status on the replacement card.",
+    "expected": {
+        "blocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "cursor-plan-state",
+                "kind": "tool-call",
+                "localId": null,
+                "tool": {
+                    "id": "cursor-plan-state",
+                    "input": {
+                        "partial": true,
+                        "plan": [
+                            {
+                                "status": "pending",
+                                "step": "Reported task"
+                            }
+                        ],
+                        "source": "cursor"
+                    },
+                    "name": "update_plan",
+                    "result": {
+                        "partial": true,
+                        "plan": [
+                            {
+                                "status": "pending",
+                                "step": "Reported task"
+                            }
+                        ],
+                        "source": "cursor"
+                    },
+                    "state": "completed"
+                }
+            }
+        ],
+        "hasReadyEvent": false,
+        "latestUsage": null,
+        "visibleBlocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "cursor-plan-state",
+                "kind": "tool-call",
+                "localId": null,
+                "tool": {
+                    "id": "cursor-plan-state",
+                    "input": {
+                        "partial": true,
+                        "plan": [
+                            {
+                                "status": "pending",
+                                "step": "Reported task"
+                            }
+                        ],
+                        "source": "cursor"
+                    },
+                    "name": "update_plan",
+                    "result": {
+                        "partial": true,
+                        "plan": [
+                            {
+                                "status": "pending",
+                                "step": "Reported task"
+                            }
+                        ],
+                        "source": "cursor"
+                    },
+                    "state": "completed"
+                }
+            }
+        ]
+    },
+    "fixtureVersion": 1,
+    "input": {
+        "agentState": null,
+        "messages": [
+            {
+                "content": {
+                    "content": {
+                        "data": {
+                            "entries": [
+                                {
+                                    "content": "Previous task"
+                                }
+                            ],
+                            "type": "plan"
+                        },
+                        "type": "codex"
+                    },
+                    "role": "agent"
+                },
+                "createdAt": 1755000000000,
+                "id": "msg-cursor-old-list",
+                "localId": null,
+                "seq": 1
+            },
+            {
+                "content": {
+                    "content": {
+                        "data": {
+                            "entries": [],
+                            "type": "plan"
+                        },
+                        "type": "codex"
+                    },
+                    "role": "agent"
+                },
+                "createdAt": 1755000000100,
+                "id": "msg-cursor-clear-list",
+                "localId": null,
+                "seq": 2
+            },
+            {
+                "content": {
+                    "content": {
+                        "data": {
+                            "entries": [
+                                {
+                                    "content": "Reported task",
+                                    "status": "pending"
+                                }
+                            ],
+                            "partial": true,
+                            "type": "plan"
+                        },
+                        "type": "codex"
+                    },
+                    "role": "agent"
+                },
+                "createdAt": 1755000000200,
+                "id": "msg-cursor-partial-list",
+                "localId": null,
+                "seq": 3
+            }
+        ],
+        "options": {
+            "hasMoreMessages": false
+        }
+    },
+    "name": "cursor-plan-partial-after-handoff"
+}

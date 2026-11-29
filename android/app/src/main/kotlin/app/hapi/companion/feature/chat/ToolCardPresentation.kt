@@ -353,7 +353,15 @@ fun toolCardPresentation(
 
         "TodoWrite" -> return ToolCardPresentation(ToolIcons.IDEA, res.getString(R.string.tool_todo_list), null)
 
-        "update_plan" -> return ToolCardPresentation(ToolIcons.PLAN, res.getString(R.string.tool_plan), null)
+        "update_plan" -> {
+            val plan = input as? JsonObject
+            val partial = plan?.get("source") == JsonPrimitive("cursor") && plan["partial"] == JsonPrimitive(true)
+            return ToolCardPresentation(
+                ToolIcons.PLAN,
+                res.getString(R.string.tool_plan),
+                if (partial) res.getString(R.string.tool_plan_incomplete) else null,
+            )
+        }
 
         "ExitPlanMode", "exit_plan_mode", "CursorCreatePlan" -> return ToolCardPresentation(
             ToolIcons.PLAN, res.getString(R.string.tool_plan_proposal),

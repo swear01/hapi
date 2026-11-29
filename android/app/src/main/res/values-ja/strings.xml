@@ -534,6 +534,7 @@
     <string name="tool_delete_team">チームを削除</string>
     <string name="tool_todo_list">ToDo リスト</string>
     <string name="tool_plan">プラン</string>
+    <string name="tool_plan_incomplete">未同期の項目あり</string>
     <string name="tool_plan_proposal">プランの提案</string>
     <string name="chat_plan_implement">プランを実装</string>
     <string name="chat_plan_continue">プランニングを続ける</string>

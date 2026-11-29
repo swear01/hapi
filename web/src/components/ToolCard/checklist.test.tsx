@@ -120,6 +120,19 @@ describe('update_plan tool presentation', () => {
         expect(presentation.minimal).toBe(false)
     })
 
+    it('shows a localized status on an incomplete Cursor list', () => {
+        const presentation = getToolPresentation({
+            toolName: 'update_plan',
+            input: { plan: [], source: 'cursor', partial: true },
+            result: undefined,
+            childrenCount: 0,
+            description: null,
+            metadata: null
+        }, key => key === 'tool.plan.incompleteList' ? 'Lista incompleta' : key)
+
+        expect(presentation.subtitle).toBe('Lista incompleta')
+    })
+
     it('stays minimal when there are no valid steps', () => {
         const presentation = getToolPresentation({
             toolName: 'update_plan',

@@ -44,5 +44,53 @@ export const cursorCases: FixtureCase[] = [
                 }
             })
         ]
+    },
+    {
+        name: 'cursor-plan-orphan-clear',
+        description: 'An empty Cursor plan replacement with its original card outside loaded history leaves the preceding reply visible.',
+        messages: [
+            wireMessage({
+                id: 'msg-cursor-before-clear',
+                seq: 4,
+                createdAt: T0,
+                content: { role: 'agent', content: { type: 'codex', data: { type: 'message', message: 'Finished.' } } }
+            }),
+            wireMessage({
+                id: 'msg-cursor-orphan-clear',
+                seq: 5,
+                createdAt: T0 + 100,
+                content: { role: 'agent', content: { type: 'codex', data: { type: 'plan', entries: [] } } }
+            })
+        ]
+    },
+    {
+        name: 'cursor-plan-partial-after-handoff',
+        description: 'A changed-store handoff clears the old list. A subsequent todo delta carries the incomplete status on the replacement card.',
+        messages: [
+            wireMessage({
+                id: 'msg-cursor-old-list',
+                seq: 1,
+                createdAt: T0,
+                content: { role: 'agent', content: { type: 'codex', data: { type: 'plan', entries: [{ content: 'Previous task' }] } } }
+            }),
+            wireMessage({
+                id: 'msg-cursor-clear-list',
+                seq: 2,
+                createdAt: T0 + 100,
+                content: { role: 'agent', content: { type: 'codex', data: { type: 'plan', entries: [] } } }
+            }),
+            wireMessage({
+                id: 'msg-cursor-partial-list',
+                seq: 3,
+                createdAt: T0 + 200,
+                content: {
+                    role: 'agent',
+                    content: {
+                        type: 'codex',
+                        data: { type: 'plan', entries: [{ content: 'Reported task', status: 'pending' }], partial: true }
+                    }
+                }
+            })
+        ]
     }
 ]

@@ -1045,7 +1045,11 @@ fun normalizeAgentRecord(
             val plan = normalizePlanEntries(entries)
             if (plan.isEmpty() && (entries as? JsonArray)?.isEmpty() != true) return null
             val uuid = asString(data["id"]) ?: messageId
-            val planJson = planToJson(plan)
+            val payload = buildJsonObject {
+                put("plan", planToJson(plan))
+                put("source", "cursor")
+                if (data["partial"] == JsonPrimitive(true)) put("partial", true)
+            }
             return NormalizedMessage.Agent(
                 id = messageId,
                 localId = localId,
@@ -1055,20 +1059,14 @@ fun normalizeAgentRecord(
                     NormalizedAgentContent.ToolUse(
                         id = "cursor-plan-state",
                         name = "update_plan",
-                        input = buildJsonObject {
-                            put("plan", planJson)
-                            put("source", "cursor")
-                        },
+                        input = payload,
                         description = null,
                         uuid = uuid,
                         parentUUID = null,
                     ),
                     NormalizedAgentContent.ToolResult(
                         toolUseId = "cursor-plan-state",
-                        content = buildJsonObject {
-                            put("plan", planJson)
-                            put("source", "cursor")
-                        },
+                        content = payload,
                         isError = false,
                         uuid = uuid,
                         parentUUID = null,

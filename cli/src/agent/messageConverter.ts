@@ -40,7 +40,7 @@ export type CodexMessage =
         output: unknown;
         is_error?: boolean;
     }
-    | { type: 'plan'; entries: PlanItem[] }
+    | { type: 'plan'; entries: PlanItem[]; partial?: boolean }
     | { type: 'error'; message: string }
     | {
         type: 'round-summary';
@@ -131,7 +131,8 @@ export function convertAgentMessage(message: AgentMessage, model?: string | null
         case 'plan':
             return {
                 type: 'plan',
-                entries: message.items
+                entries: message.items,
+                ...(message.partial && { partial: true })
             };
         case 'round_summary':
             return {

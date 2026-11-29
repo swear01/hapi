@@ -1,5 +1,6 @@
 package app.hapi.protocol.chat
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -871,6 +872,16 @@ fun reduceTimeline(
         }
 
         if (msg is NormalizedMessage.Agent) {
+            val first = msg.content.firstOrNull() as? NormalizedAgentContent.ToolUse
+            val second = msg.content.getOrNull(1) as? NormalizedAgentContent.ToolResult
+            val input = first?.input as? JsonObject
+            // A completed Cursor clear updates an existing card, including in a partial history window.
+            if (msg.content.size == 2 && first?.id == "cursor-plan-state" &&
+                second?.toolUseId == first.id && input?.get("source") == JsonPrimitive("cursor") &&
+                (input["plan"] as? JsonArray)?.isEmpty() == true && input["partial"] != JsonPrimitive(true) &&
+                !toolBlocksById.containsKey(first.id)
+            ) continue
+
             // Suppress only the exact Task-prompt text echoed before a subagent tool_use.
             val taskToolCall = msg.content.firstOrNull { c ->
                 c is NormalizedAgentContent.ToolUse && isSubagentToolName(c.name)

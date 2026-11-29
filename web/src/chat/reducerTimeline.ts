@@ -858,7 +858,7 @@ export function reduceTimeline(
             // A Cursor plan clear updates an existing card, including in a partial history window.
             if (msg.content.length === 2 && first?.type === 'tool-call' && first.id === 'cursor-plan-state'
                 && second?.type === 'tool-result' && second.tool_use_id === first.id
-                && isObject(first.input) && first.input.source === 'cursor'
+                && isObject(first.input) && first.input.source === 'cursor' && first.input.partial !== true
                 && Array.isArray(first.input.plan) && first.input.plan.length === 0
                 && !toolBlocksById.has(first.id)) continue
 

@@ -12,6 +12,16 @@ final class ToolContentPresentationTests: XCTestCase {
         ChatToolCall(id: "tool", name: name, state: state, input: input, createdAt: 0, result: result)
     }
 
+    func testOnlyPartialCursorTodosShowAnIncompleteListSubtitle() throws {
+        let partial = try json(#"{"source":"cursor","partial":true,"plan":[]}"#)
+        let full = try json(#"{"source":"cursor","plan":[]}"#)
+        let other = try json(#"{"source":"codex","partial":true,"plan":[]}"#)
+        XCTAssertEqual(toolCardPresentation(tool("update_plan", input: partial), basePath: nil).subtitle,
+                       String(localized: "Incomplete list"))
+        XCTAssertNil(toolCardPresentation(tool("update_plan", input: full), basePath: nil).subtitle)
+        XCTAssertNil(toolCardPresentation(tool("update_plan", input: other), basePath: nil).subtitle)
+    }
+
     func testAliasesAndFreeformInputsDoNotRewriteRecordedCalls() throws {
         let call = tool("functions.exec_command", input: try json(#"{"cmd":"printf 'hello\\n'","workdir":"/workspace"}"#))
         XCTAssertEqual(toolPresentationName(call.name), "Bash")

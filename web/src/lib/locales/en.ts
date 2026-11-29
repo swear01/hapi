@@ -819,6 +819,7 @@ export default {
   'tool.multiedit': 'Multi-edit',
   'tool.write': 'Write',
   'tool.todo': 'Todo',
+  'tool.plan.incompleteList': 'Incomplete list',
   'tool.confirm': 'Confirm',
   'tool.deny': 'Deny',
   'tool.abort': 'Abort',

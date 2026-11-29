@@ -1400,6 +1400,7 @@ export function normalizeAgentRecord(
         if (data.type === 'plan') {
             const entries = data.entries ?? data.items ?? data
             const plan = normalizePlanEntries(entries)
+            const payload = { plan, source: 'cursor', ...(data.partial === true && { partial: true }) }
             if (!plan.length && !(Array.isArray(entries) && entries.length === 0)) return null
             const uuid = asString(data.id) ?? messageId
             return {
@@ -1413,10 +1414,7 @@ export function normalizeAgentRecord(
                         type: 'tool-call',
                         id: 'cursor-plan-state',
                         name: 'update_plan',
-                        input: {
-                            plan,
-                            source: 'cursor'
-                        },
+                        input: payload,
                         description: null,
                         uuid,
                         parentUUID: null
@@ -1424,10 +1422,7 @@ export function normalizeAgentRecord(
                     {
                         type: 'tool-result',
                         tool_use_id: 'cursor-plan-state',
-                        content: {
-                            plan,
-                            source: 'cursor'
-                        },
+                        content: payload,
                         is_error: false,
                         uuid,
                         parentUUID: null
