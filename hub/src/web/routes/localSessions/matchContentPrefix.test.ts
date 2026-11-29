@@ -205,6 +205,32 @@ describe('contentPrefix match', () => {
         expect(result).toMatchObject({ status: 'ok', targetSessionId: 'hapi-1', deltaStartIndex: 2 })
     })
 
+    it('requires the stored native shell completion to match and compares other tool outputs', () => {
+        const toolResult = (callId: string, output: unknown, comparisonOnly = false) => ({
+            role: 'agent',
+            content: {
+                type: 'codex',
+                data: { type: 'tool-call-result', callId, output, codexImportedComparisonOnly: comparisonOnly }
+            }
+        })
+        const original = toolResult('exec-a', { type: 'exec_command_end', call_id: 'exec-a', stdout: 'ok' })
+        const other = toolResult('exec-b', { type: 'exec_command_end', call_id: 'exec-b' }, true)
+        const { candidates, getAllMessages } = harness([candidate()], {
+            'hapi-1': [storedMessage('native-result', original)]
+        })
+        const options = {
+            candidates,
+            transcript: codexTranscript([other]),
+            nativeIdKeys: KEYS,
+            compareKey: codexCompareKey,
+            isComparisonOnly: (content: unknown) => content === other,
+            getAllMessages
+        }
+        expect(matchContentPrefix(options)).toMatchObject({ status: 'ok', targetSessionId: null })
+        expect(codexCompareKey(toolResult('call-1', 'same id, original output')))
+            .not.toBe(codexCompareKey(toolResult('call-1', 'same id, changed output')))
+    })
+
     it('appends an identical tail turn instead of folding it away', () => {
         const { candidates, getAllMessages } = harness([candidate()], {
             'hapi-1': [storedMessage('codex-desktop:thread-1:0', userContent('hello'))]

@@ -17,7 +17,6 @@ import {
 import type {
     CodexLocalSessionSummary,
     CodexLocalSessionWithMessages,
-    LocalImportedMessageContent,
     LocalSessionFlavor,
     LocalTranscript,
     LocalTranscriptSummary
@@ -58,8 +57,10 @@ export type HubLocalSessionSource = {
         | {
             strategy: 'contentPrefix'
             compareKey?: (content: unknown) => string | null
-            /** Filters the delta appended to an existing session. */
-            shouldAppend?: (content: LocalImportedMessageContent) => boolean
+            /** Incoming markers can match stored rows without being persisted themselves. */
+            isComparisonOnly?: (content: unknown) => boolean
+            /** Identifies rows deduplicated separately from the prefix during an append. */
+            appendKey?: (content: unknown) => string | null
         }
     /** Lifecycle stamped on create. */
     lifecycleOnCreate: 'archived' | 'imported'
@@ -106,8 +107,61 @@ export function machineSupportsLocalSessionImport(source: HubLocalSessionSource,
     return machine?.metadata?.capabilities?.includes(capability) === true
 }
 
-function isCodexUsagePayload(data: unknown): boolean {
+function isCodexUsagePayload(data: unknown): data is Record<string, unknown> & { type: 'token_count' } {
     return isObject(data) && data.type === 'token_count'
+}
+
+function codexAgentPayload(content: unknown): unknown {
+    if (!isObject(content) || content.role !== 'agent' || !isObject(content.content)
+        || content.content.type !== AGENT_MESSAGE_PAYLOAD_TYPE) return null
+    return content.content.data
+}
+
+function isCodexComparisonOnly(content: unknown): boolean {
+    const data = codexAgentPayload(content)
+    return isObject(data) && data.codexImportedComparisonOnly === true
+        && codexShellEvent(data) === 'exec_command_end'
+}
+
+function codexUsageCounts(value: unknown) {
+    if (!isObject(value)) return null
+    const input = value.inputTokens ?? value.input_tokens
+    const output = value.outputTokens ?? value.output_tokens
+    if (typeof input !== 'number' || typeof output !== 'number') return null
+    return {
+        input,
+        output,
+        cacheRead: value.cachedInputTokens ?? value.cached_input_tokens ?? value.cacheReadInputTokens ?? value.cache_read_input_tokens ?? 0,
+        cacheWrite: value.cacheWriteInputTokens ?? value.cache_write_input_tokens ?? 0,
+        reasoningOutput: value.reasoningOutputTokens ?? value.reasoning_output_tokens ?? 0,
+        context: value.contextTokens ?? value.context_tokens ?? input
+    }
+}
+
+function codexUsageAppendKey(content: unknown): string | null {
+    const data = codexAgentPayload(content)
+    if (!isCodexUsagePayload(data)) return null
+    const info = data.info
+    if (!isObject(info)) return stableSerializeContent(info)
+    const total = codexUsageCounts(info.total ?? info.totalTokenUsage ?? info.total_token_usage)
+    const last = codexUsageCounts(info.last ?? info.lastTokenUsage ?? info.last_token_usage ?? info)
+    if (!total && !last) return stableSerializeContent(info)
+    return stableSerializeContent({
+        total,
+        last,
+        context: info.contextTokens ?? info.context_tokens ?? last?.context ?? total?.context,
+        contextWindow: info.modelContextWindow ?? info.model_context_window
+    })
+}
+
+function codexShellEvent(payload: Record<string, unknown>): 'exec_command_begin' | 'exec_command_end' | null {
+    const callId = payload.callId
+    if (typeof callId !== 'string' || callId.length === 0) return null
+    if (payload.type === 'tool-call' && payload.name === 'CodexBash' && isObject(payload.input)
+        && payload.input.type === 'exec_command_begin' && payload.input.call_id === callId) return 'exec_command_begin'
+    if (payload.type === 'tool-call-result' && isObject(payload.output)
+        && payload.output.type === 'exec_command_end' && payload.output.call_id === callId) return 'exec_command_end'
+    return null
 }
 
 /**
@@ -116,6 +170,8 @@ function isCodexUsagePayload(data: unknown): boolean {
  * ignore the generated id, and user text is trailing-whitespace insensitive.
  * Skip usage, reasoning, compaction, and turn-duration rows because history
  * imports may represent them differently or omit them entirely.
+ * Match native shell completions by execution id. Rollouts can omit shell
+ * starts and do not need to send command text or output for comparison.
  * Stored rows are truncated at ingest (contentCodec) while transcripts arrive
  * in full. Truncating both sides keeps the comparison consistent. The
  * matcher handles duplicate rows.
@@ -146,6 +202,11 @@ export function codexCompareKey(content: unknown): string | null {
             if (isCodexUsagePayload(payload) || payload.type === 'reasoning'
                 || payload.type === 'compact-summary' || payload.type === 'context_compacted'
                 || payload.type === 'turn_duration') return null
+            const shellEvent = codexShellEvent(payload)
+            if (shellEvent === 'exec_command_begin') return null
+            if (shellEvent === 'exec_command_end') {
+                return stableSerializeContent({ role: 'agent', data: { type: shellEvent, callId: payload.callId } })
+            }
             if (payload.type === 'message' && typeof payload.message === 'string') {
                 return stableSerializeContent({ role: 'agent', data: { type: payload.type, message: payload.message } })
             }
@@ -257,8 +318,8 @@ export const CODEX_LOCAL_SESSION_SOURCE: HubLocalSessionSource = {
     match: {
         strategy: 'contentPrefix',
         compareKey: codexCompareKey,
-        shouldAppend: (content) => content.role !== 'agent' || content.content.type !== AGENT_MESSAGE_PAYLOAD_TYPE
-            || !isCodexUsagePayload(content.content.data)
+        isComparisonOnly: isCodexComparisonOnly,
+        appendKey: codexUsageAppendKey
     },
     lifecycleOnCreate: 'imported',
     batch: 'stopOnFirstError',

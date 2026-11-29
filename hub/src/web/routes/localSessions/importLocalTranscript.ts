@@ -311,6 +311,7 @@ export function runLocalImportSync(options: {
                     nativeIdKeys: [...source.nativeIdKeys],
                     sourceMachineId: machine.id,
                     compareKey: source.match.compareKey,
+                    isComparisonOnly: source.match.isComparisonOnly,
                     getAllMessages: (sessionId) => store.messages.getAllMessages(sessionId)
                 })
                 if (result.status === 'session_active') {
@@ -327,12 +328,22 @@ export function runLocalImportSync(options: {
                 } else {
                     target = null
                 }
-                const rows = transcript.messages.slice(result.deltaStartIndex)
-                const shouldAppend = target ? source.match.shouldAppend : undefined
-                delta = withFreshPositionalIds(
-                    shouldAppend ? rows.filter((row) => shouldAppend(row.content)) : rows,
-                    target ? store.messages.getAllMessages(target.id) : []
-                )
+                const storedMessages = target ? store.messages.getAllMessages(target.id) : []
+                let rows = transcript.messages.slice(result.deltaStartIndex)
+                const isComparisonOnly = source.match.isComparisonOnly
+                if (isComparisonOnly) rows = rows.filter((row) => !isComparisonOnly(row.content))
+                const appendKey = target ? source.match.appendKey : undefined
+                if (appendKey) {
+                    const seen = new Set(storedMessages.map((row) => appendKey(row.content)))
+                    rows = rows.filter((row) => {
+                        const key = appendKey(row.content)
+                        if (key === null) return true
+                        if (seen.has(key)) return false
+                        seen.add(key)
+                        return true
+                    })
+                }
+                delta = withFreshPositionalIds(rows, storedMessages)
             } else {
                 const match = matchAnchored({
                     storedMessages: target ? store.messages.getAllMessages(target.id) : [],

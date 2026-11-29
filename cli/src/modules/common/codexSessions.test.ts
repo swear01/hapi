@@ -469,12 +469,13 @@ describe('listLocalCodexSessionSummaries', () => {
             row(2, 'response_item', { type: 'function_call_output', call_id: 'malformed', output: { content: 'invalid' } }),
             row(3, 'response_item', { type: 'function_call', name: 'shell', call_id: 'valid', arguments: '{"cmd":"pwd"}' }),
             row(4, 'response_item', { type: 'function_call_output', call_id: 'valid', output: [{ type: 'input_text', text: '/tmp' }] }),
+            row(5, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'exec-native', command: ['private command'], aggregated_output: 'private output' } }),
             ''
         ].join('\n')
         writeFileSync(join(sessionsDir, 'parent.jsonl'), prefix)
         writeFileSync(join(sessionsDir, 'fork.jsonl'), [
-            row(5, 'session_meta', { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 5, end_byte_offset: Buffer.byteLength(prefix) } }),
-            row(6, 'event_msg', { type: 'user_message', message: 'after the fork' })
+            row(6, 'session_meta', { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(prefix) } }),
+            row(7, 'event_msg', { type: 'user_message', message: 'after the fork' })
         ].join('\n'))
 
         try {
@@ -482,8 +483,15 @@ describe('listLocalCodexSessionSummaries', () => {
             expect(session).toMatchObject({ messages: [
                 { content: { data: { type: 'tool-call', callId: 'valid', input: { cmd: 'pwd' } } } },
                 { content: { data: { type: 'tool-call-result', callId: 'valid', output: [{ type: 'input_text', text: '/tmp' }] } } },
+                { content: { data: {
+                    type: 'tool-call-result',
+                    callId: 'exec-native',
+                    output: { type: 'exec_command_end', call_id: 'exec-native' },
+                    codexImportedComparisonOnly: true
+                } } },
                 { content: { text: 'after the fork' } }
             ] })
+            expect(JSON.stringify(session)).not.toMatch(/private command|private output/)
         } finally {
             rmSync(root, { recursive: true, force: true })
         }

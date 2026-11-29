@@ -11,9 +11,9 @@ import { stableSerializeContent } from './compare'
  * Codex's current behavior, with one tolerance for duplicate runs.
  *
  * Alignment rules (stored keys against transcript keys, left to right):
- * - Equal keys are consumed together. There are no other gaps: a stored key
- *   separated from its transcript twin by any other content does not match,
- *   so a rewritten middle or prepended history never passes as a prefix.
+ * - Equal keys are consumed together. The matcher skips a comparison-only
+ *   transcript marker when it differs from the next stored key. A rewritten
+ *   middle or prepended conversation still fails to match.
  * - Duplicate runs: runners from before the source-side dedupe change
  *   collapsed adjacent identical messages, so the same run can have a
  *   different length on each side. Inside the prefix, an extra copy of the
@@ -84,13 +84,17 @@ function defaultCompareKey(content: unknown): string | null {
     return stableSerializeContent(truncateOversizedMessageContent(content))
 }
 
-type KeyEntry = { key: string; messageIndex: number }
+type KeyEntry = { key: string; messageIndex: number; comparisonOnly: boolean }
 
-function comparableKeys(messages: Array<{ content: unknown }>, compareKey: (content: unknown) => string | null): KeyEntry[] {
+function comparableKeys(
+    messages: Array<{ content: unknown }>,
+    compareKey: (content: unknown) => string | null,
+    isComparisonOnly?: (content: unknown) => boolean
+): KeyEntry[] {
     const entries: KeyEntry[] = []
     messages.forEach((message, index) => {
         const key = compareKey(message.content)
-        if (key !== null) entries.push({ key, messageIndex: index })
+        if (key !== null) entries.push({ key, messageIndex: index, comparisonOnly: isComparisonOnly?.(message.content) ?? false })
     })
     return entries
 }
@@ -109,7 +113,7 @@ function alignStoredPrefix(stored: KeyEntry[], transcript: KeyEntry[]): number |
     while (storedIndex < stored.length) {
         const storedKey = stored[storedIndex]!.key
         if (transcriptIndex < transcript.length) {
-            const transcriptKey = transcript[transcriptIndex]!.key
+            const { key: transcriptKey, comparisonOnly } = transcript[transcriptIndex]!
             if (storedKey === transcriptKey) {
                 lastConsumed = transcriptIndex
                 lastKey = storedKey
@@ -117,7 +121,7 @@ function alignStoredPrefix(stored: KeyEntry[], transcript: KeyEntry[]): number |
                 transcriptIndex += 1
                 continue
             }
-            if (transcriptKey === lastKey) {
+            if (transcriptKey === lastKey || comparisonOnly) {
                 transcriptIndex += 1
                 continue
             }
@@ -137,6 +141,7 @@ export function matchContentPrefix(options: {
     nativeIdKeys: string[]
     sourceMachineId?: string | null
     compareKey?: (content: unknown) => string | null
+    isComparisonOnly?: (content: unknown) => boolean
     getAllMessages: (sessionId: string) => StoredMessage[]
 }): ContentPrefixMatchResult {
     const { candidates, transcript, nativeIdKeys, sourceMachineId } = options
@@ -163,7 +168,7 @@ export function matchContentPrefix(options: {
         }
     }
 
-    const transcriptKeys = comparableKeys(transcript.messages, compareKey)
+    const transcriptKeys = comparableKeys(transcript.messages, compareKey, options.isComparisonOnly)
 
     let bestSessionId: string | null = null
     let bestDeltaStart = -1

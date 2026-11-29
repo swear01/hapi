@@ -309,6 +309,14 @@ function buildImportedAgentMessage(data: unknown): CodexImportedMessageContent {
     return { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data }, meta: { sentFrom: 'cli' } }
 }
 
+function readCodexCompletedCommandId(record: Record<string, unknown>): string | null {
+    if (record.type !== 'event_msg') return null
+    const payload = asRecord(record.payload)
+    if (payload?.type !== 'item_completed') return null
+    const item = asRecord(payload.item)
+    return item?.type === 'CommandExecution' ? asString(item.id) : null
+}
+
 function convertCodexRecordToImportedMessage(record: Record<string, unknown>): CodexImportedMessageEntry | null {
     const type = asString(record.type)
     const payload = asRecord(record.payload)
@@ -575,7 +583,7 @@ function projectCodexRolloutRecords(
         }
         const mayBeSuppressed = (unvalidatedCutoffStart !== undefined && ordinal >= unvalidatedCutoffStart)
             || (ordinal < nextOrdinal && unvalidatedRanges.some((range) => range.start <= ordinal && ordinal < range.end))
-        if (mayBeSuppressed && convertCodexRecordToImportedMessage(record)) {
+        if (mayBeSuppressed && (readCodexCompletedCommandId(record) || convertCodexRecordToImportedMessage(record))) {
             throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in rollout ${rolloutId}`)
         }
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
@@ -692,9 +700,26 @@ async function loadCodexLocalMessages(
     } catch (error) {
         return { ...summary, loadError: error instanceof Error ? error.message : String(error) }
     }
+    const executionIds = new Set<string>()
     const messages = segments.flatMap((records) => {
         const entries: CodexImportedMessageEntry[] = []
         for (const record of records) {
+            const commandId = segments.length > 1 ? readCodexCompletedCommandId(record) : null
+            if (commandId) {
+                if (executionIds.has(commandId)) continue
+                executionIds.add(commandId)
+                // Native IDs join the live and persisted items. Keep raw executor output local.
+                entries.push({
+                    source: 'event_msg',
+                    message: buildImportedAgentMessage({
+                        type: 'tool-call-result',
+                        callId: commandId,
+                        output: { type: 'exec_command_end', call_id: commandId },
+                        codexImportedComparisonOnly: true
+                    })
+                })
+                continue
+            }
             const entry = convertCodexRecordToImportedMessage(record)
             if (entry) entries.push(entry)
         }
