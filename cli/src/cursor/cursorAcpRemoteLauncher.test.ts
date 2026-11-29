@@ -1,5 +1,9 @@
 import * as shutdown from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expectAcpKill } from '@/test/expectAcpKill';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import type { EnhancedMode } from './loop';
@@ -123,7 +127,8 @@ vi.mock('./cursorLegacyRemoteLauncher', () => ({
     cursorLegacyRemoteLauncher: legacyLauncher
 }));
 
-vi.mock('./utils/cursorAcpBackend', () => ({
+vi.mock('./utils/cursorAcpBackend', async (importOriginal) => ({
+    ...await importOriginal<typeof import('./utils/cursorAcpBackend')>(),
     CURSOR_ACP_REQUIRED_MESSAGE: 'Cursor ACP mode is required for new Cursor remote sessions.',
     createCursorAcpBackend: vi.fn((opts?: { model?: string | null; autoReview?: boolean }) => {
         const args = ['acp'];
@@ -424,14 +429,18 @@ import {
 } from '@/modules/common/cursorModelsSharedCache';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
 
-function makeSession(sessionId: string | null, opts?: { keepQueueOpen?: boolean }): CursorSession {
+function makeSession(
+    sessionId: string | null,
+    opts?: { keepQueueOpen?: boolean; path?: string; cursorWorktree?: string }
+): CursorSession {
     const queue = new MessageQueue2<EnhancedMode>(() => 'mode');
     const client = makeClient();
 
     const session = new CursorSession({
         api: {} as never,
         client,
-        path: '/tmp/project',
+        path: opts?.path ?? '/tmp/project',
+        cursorWorktree: opts?.cursorWorktree,
         logPath: '/tmp/log',
         sessionId,
         messageQueue: queue,
@@ -476,6 +485,71 @@ function makeClient() {
 }
 
 describe('cursorAcpRemoteLauncher', () => {
+    it('records a verified named Cursor worktree after native startup from a repository subdirectory', async () => {
+        const home = mkdtempSync(join(tmpdir(), 'hapi-cursor-worktree-'));
+        vi.stubEnv('HOME', home);
+        vi.stubEnv('USERPROFILE', home);
+        const ready = Promise.withResolvers<void>();
+        let running: ReturnType<typeof cursorAcpRemoteLauncher> | undefined;
+        try {
+            const repo = join(home, 'source-repo');
+            const cwd = join(repo, 'subdirectory');
+            const name = 'hapi-12345678';
+            const nativePath = join(home, '.cursor', 'worktrees', 'source-repo', name);
+            const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+            mkdirSync(cwd, { recursive: true });
+            mkdirSync(join(home, '.cursor', 'worktrees', 'source-repo'), { recursive: true });
+            git('init');
+            git('-c', 'user.name=HAPI Test', '-c', 'user.email=hapi-test@example.invalid', 'commit', '--allow-empty', '-m', 'Initial');
+            git('worktree', 'add', '-b', name, nativePath);
+            const session = makeSession(null, { path: cwd, cursorWorktree: name });
+            let metadata = { path: cwd, host: 'test' };
+            vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata); });
+            harness.deferNextInitialize = ready.promise;
+            running = cursorAcpRemoteLauncher(session);
+            await vi.waitFor(() => expect(harness.initializeAttempts).toBe(1));
+            expect(metadata).not.toHaveProperty('cursorWorkspaceKind');
+            expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            ready.resolve();
+            await running;
+            expect(metadata).toMatchObject({
+                cursorWorkspaceKind: 'nativeWorktree',
+                worktree: { basePath: realpathSync(repo), name, worktreePath: nativePath }
+            });
+            expect(session.client.emitSessionReady).toHaveBeenCalledOnce();
+        } finally {
+            ready.resolve();
+            await running?.catch(() => {});
+            vi.unstubAllEnvs();
+            rmSync(home, { recursive: true, force: true });
+        }
+    });
+
+    it('waits for initial native permission configuration before signaling readiness', async () => {
+        const session = makeSession(null);
+        const create = vi.mocked(createCursorAcpBackend);
+        const factory = create.getMockImplementation()!;
+        const mode = Promise.withResolvers<void>();
+        const setMode = vi.fn(() => mode.promise);
+        create.mockImplementationOnce((...args) => {
+            const backend = factory(...args);
+            vi.mocked(backend.getConfigOptionByCategory).mockReturnValue(undefined);
+            vi.mocked(backend.setMode).mockImplementation(setMode);
+            return backend;
+        });
+
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(setMode).toHaveBeenCalled());
+            expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            mode.resolve();
+            await running;
+            expect(session.client.emitSessionReady).toHaveBeenCalledOnce();
+        } finally {
+            mode.resolve();
+            await running.catch(() => {});
+        }
+    });
 
 
     it.each(['initialize', 'loadSession'] as const)('disconnects during a stalled %s', async (phase) => {

@@ -10,7 +10,7 @@ import { isAbsolute, resolve } from 'node:path';
  * initialize (see tiann/hapi#1085). HAPI skips `--cursor-worktree` in that case
  * and runs in the given directory instead.
  */
-export function isLinkedGitWorktree(directory: string): boolean {
+export function isLinkedGitWorktree(directory: string, repository?: string): boolean {
     try {
         const isInside = runGit(['rev-parse', '--is-inside-work-tree'], directory);
         if (isInside !== 'true') {
@@ -23,10 +23,21 @@ export function isLinkedGitWorktree(directory: string): boolean {
             return false;
         }
 
-        return normalizePath(gitDir, directory) !== normalizePath(gitCommonDir, directory);
+        const sharedDir = normalizePath(gitCommonDir, directory);
+        if (normalizePath(gitDir, directory) === sharedDir) return false;
+        if (!repository) return true;
+        const topLevel = resolveGitWorktreeTopLevel(directory);
+        if (!topLevel || topLevel !== normalizePath(resolve(directory), directory)) return false;
+        const repositoryCommonDir = runGit(['rev-parse', '--git-common-dir'], repository);
+        return Boolean(repositoryCommonDir && sharedDir === normalizePath(repositoryCommonDir, repository));
     } catch {
         return false;
     }
+}
+
+export function resolveGitWorktreeTopLevel(directory: string): string | null {
+    const topLevel = runGit(['rev-parse', '--show-toplevel'], directory);
+    return topLevel ? normalizePath(topLevel, directory) : null;
 }
 
 function runGit(args: string[], cwd: string): string | null {

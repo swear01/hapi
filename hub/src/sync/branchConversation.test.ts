@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { BranchConversationRequestSchema, CreateOrLoadSessionRequestSchema, type BranchConversationRequest } from '@hapi/protocol/apiTypes'
+import { BranchConversationRequestSchema, CreateOrLoadSessionRequestSchema, resolveBranchSourceDirectory, type BranchConversationRequest } from '@hapi/protocol/apiTypes'
 import { Store } from '../store'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { SyncEngine } from './syncEngine'
@@ -12,8 +12,13 @@ const request: BranchConversationRequest = {
 }
 function fixture(flavor: 'claude' | 'cursor' = 'claude') {
     const store = new Store(':memory:')
-    const io = { of: () => ({ to: () => ({ emit() {} }) }) }
+    const scheduledUpdates: string[] = []
+    const io = { of: () => ({ to: (room: string) => ({ emit(event: string) {
+        if (event === 'update') scheduledUpdates.push(room)
+    } }) }) }
     const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
+    engine.waitForSessionActive = async () => true
+    engine.waitForSessionReady = async () => 'ready'
     engine.getOrCreateMachine('machine', { host: 'test', platform: 'linux', happyCliVersion: 'test' }, null, 'default')
     engine.handleMachineAlive({ machineId: 'machine', time: Date.now() })
     const source = engine.getOrCreateSession('source', {
@@ -21,6 +26,7 @@ function fixture(flavor: 'claude' | 'cursor' = 'claude') {
         ...(flavor === 'cursor'
             ? {
                 cursorSessionId: 'private-cursor-id', cursorSessionProtocol: 'acp', preferredPermissionMode: 'yolo',
+                cursorWorkspaceKind: 'nativeWorktree',
                 worktree: { basePath: '/tmp/work', branch: 'cursor-branch', name: 'cursor-branch', worktreePath: '/tmp/cursor-worktree' }
             }
             : { claudeSessionId: 'private-native-id' })
@@ -33,12 +39,22 @@ function fixture(flavor: 'claude' | 'cursor' = 'claude') {
     const rpc = (engine as unknown as { rpcGateway: RpcGateway }).rpcGateway
     rpc.listCodexModelsForMachine = async () => ({ success: true, models: [{ id: 'target-model', displayName: 'Target', isDefault: true }] })
     rpc.listCursorModelsForMachine = async () => ({ success: true, availableModels: [{ modelId: 'cursor-model[fast=true]' }] })
-    return { store, engine, source, rpc }
+    return { store, engine, source, rpc, scheduledUpdates }
 }
 describe('portable branch lifecycle', () => {
     it('accepts one stored or local boundary identifier, but not both', () => {
         expect(BranchConversationRequestSchema.safeParse({ ...request, messageLocalId: undefined, messageId: 'stored' }).success).toBe(true)
         expect(BranchConversationRequestSchema.safeParse({ ...request, messageId: 'stored' }).success).toBe(false)
+    })
+
+    it('requires a known Cursor checkout or a verified worktree path', () => {
+        const base = { path: '/tmp/repo', host: 'test', flavor: 'cursor' } as const
+        const worktree = { basePath: '/tmp/repo', branch: 'hapi-12345678', name: 'hapi-12345678', worktreePath: '/tmp/native' }
+        expect(resolveBranchSourceDirectory(base)).toBeUndefined()
+        expect(resolveBranchSourceDirectory({ ...base, worktree })).toBeUndefined()
+        expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'nativeWorktree' })).toBeUndefined()
+        expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'checkout' })).toBe('/tmp/repo')
+        expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'nativeWorktree', worktree })).toBe('/tmp/native')
     })
     it('branches from a stored terminal message and retains its boundary provenance', async () => {
         const { store, engine, source, rpc } = fixture()
@@ -170,6 +186,42 @@ describe('portable branch lifecycle', () => {
             } finally { engine.stop() }
         }
     )
+    it.each([
+        ['ended', 'already_gone', false],
+        ['ended', 'unknown', false],
+        ['ended', 'already_gone', true],
+        ['timeout', 'unknown', false]
+    ] as const)('handles Cursor startup %s with runner status %s (input acknowledged: %s)', async (ready, runnerStatus, acknowledged) => {
+        const { engine, source, rpc, store, scheduledUpdates } = fixture()
+        let child: string | undefined
+        rpc.spawnSession = async (...args) => {
+            child = args[17]!
+            return { type: 'success', sessionId: child }
+        }
+        engine.waitForSessionReady = async () => {
+            ;(engine as unknown as { expireInactive(): void }).expireInactive()
+            expect(scheduledUpdates).not.toContain(`session:${child}`)
+            if (acknowledged) store.messages.markMessagesInvoked(child!, [`branch-${request.requestId}`], Date.now())
+            return ready
+        }
+        let stopCalls = 0
+        rpc.stopRunnerSession = async () => { stopCalls++; return runnerStatus }
+        const options = { ...request, agent: 'cursor', model: undefined, workspace: 'current' } as const
+        try {
+            const result = await engine.branchConversation(source.id, 'default', options)
+            expect(child).toBeDefined()
+            if (ready === 'ended' && runnerStatus === 'already_gone' && !acknowledged) {
+                expect(result).toEqual({ type: 'error', message: 'Cursor exited before it was ready' })
+                expect(store.sessions.getSession(child!)).toBeNull()
+            } else {
+                expect(result).toMatchObject({ type: 'success', warning: expect.stringContaining('startup not confirmed') })
+                expect(engine.getSession(child!)?.metadata?.conversationBranch?.state).toBe('uncertain')
+                expect(store.messages.getAllMessages(child!)).toHaveLength(1)
+            }
+            expect(stopCalls).toBe(ready === 'ended' && !acknowledged ? 1 : 0)
+        } finally { engine.stop() }
+    })
+
     it('keeps ambiguous children and never respawns an idempotent retry', async () => {
         const { store, engine, source, rpc } = fixture()
         let calls = 0

@@ -106,7 +106,7 @@ You can't rewind while the agent is working, while messages are queued, in local
 **Requirements and limits:**
 
 - The source must be a Claude Code, Codex or Cursor session, and its machine must be online.
-- For a Cursor source, confirm the directory shown in the dialog. HAPI uses the recorded worktree path when available and otherwise shows the session's launch directory.
+- For a Cursor source, confirm the directory shown in the dialog. Branching is available from a recorded checkout or verified worktree. HAPI assigns a name when it creates a Cursor worktree and you leave the name blank.
 - The source can't have a turn running or queued messages. Inactive sources can be branched.
 - The reference text must fit in 256 KiB. If it doesn't, pick an earlier boundary.
 

@@ -2,6 +2,7 @@ import React from 'react';
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
+import { isLinkedGitWorktree, resolveGitWorktreeTopLevel } from '@/utils/isLinkedGitWorktree';
 import { logger } from '@/ui/logger';
 import { AsyncLock } from '@/utils/lock';
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
@@ -319,7 +320,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             });
             this.backend = backend;
             registerAcpSessionTitleSync(backend, session.client, titleSync);
-            this.recordCursorNativeWorktreeMetadata();
 
             backend.setUsageUpdateListener((message) => this.handleAgentMessage(message));
             // Harness resume (notify_on_output / mid-idle ACP activity) may not
@@ -536,6 +536,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             throw new Error('Failed to establish Cursor ACP session');
         }
         this.acpSessionId = acpSessionId;
+        this.recordCursorWorkspaceMetadata(acpSessionId === resumeSessionId);
         this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
 
         if (acpSessionId !== resumeSessionId) {
@@ -553,8 +554,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 logger.warn(`[cursor-acp] cursorSessionId metadata write did not ACK within 5s; session may be unrecoverable if killed before the lock drains (acpSessionId=${acpSessionId})`);
             }
         }
-
-        session.client.emitSessionReady();
 
         syncCursorModelsFromAcp(backend, acpSessionId);
 
@@ -808,6 +807,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // the previous process. Hydrate before the queue loop so the first newer
         // normal turn can durably set supersededByUserTurn.
         this.hydrateLastRecordedModelErrorFromMetadata();
+        session.client.emitSessionReady();
 
         const sendReady = () => {
             if (this.turnHasModelError) {
@@ -2684,27 +2684,27 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.messageBuffer.addMessage(cursorPassThroughStatusMessage('auto-review'), 'status');
     }
 
-    private recordCursorNativeWorktreeMetadata(): void {
+    private recordCursorWorkspaceMetadata(resuming: boolean): void {
         const worktree = this.session.cursorWorktree;
         if (worktree === undefined || worktree === false) {
+            if (!resuming) {
+                this.session.client.updateMetadata(metadata => ({ ...metadata, cursorWorkspaceKind: 'checkout' }));
+            }
             return;
         }
         const name = typeof worktree === 'string' ? worktree.trim() : '';
-        if (!name) {
+        const root = resolveGitWorktreeTopLevel(this.session.path);
+        const candidate = name && root ? resolveCursorNativeWorktreePath(root, name) : undefined;
+        const worktreePath = candidate && root && isLinkedGitWorktree(candidate, root) ? candidate : undefined;
+        this.session.client.updateMetadata((metadata) => ({
+            ...metadata,
+            cursorWorkspaceKind: 'nativeWorktree',
+            worktree: name && root ? { basePath: root, branch: name, name, worktreePath, createdAt: Date.now() } : undefined
+        }));
+        if (!worktreePath) {
             this.messageBuffer.addMessage('Cursor native worktree enabled', 'status');
             return;
         }
-        const worktreePath = resolveCursorNativeWorktreePath(this.session.path, name);
-        this.session.client.updateMetadata((metadata) => ({
-            ...metadata,
-            worktree: {
-                basePath: this.session.path,
-                branch: name,
-                name,
-                worktreePath,
-                createdAt: Date.now()
-            }
-        }));
         this.messageBuffer.addMessage(`Cursor worktree: ${worktreePath}`, 'status');
     }
 

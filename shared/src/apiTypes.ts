@@ -821,10 +821,9 @@ export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>
 export const BranchConversationAgentSchema = z.enum(['claude', 'codex', 'cursor'])
 
 export function resolveBranchSourceDirectory(metadata: Session['metadata']): string | undefined {
-    if (metadata?.flavor === 'cursor' && metadata.worktree?.worktreePath) {
-        return metadata.worktree.worktreePath
-    }
-    return metadata?.path
+    if (metadata?.flavor !== 'cursor') return metadata?.path
+    if (metadata.cursorWorkspaceKind === 'nativeWorktree') return metadata.worktree?.worktreePath
+    return metadata.cursorWorkspaceKind === 'checkout' ? metadata.path : undefined
 }
 
 export const BranchConversationRequestSchema = z.object({

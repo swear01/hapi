@@ -264,6 +264,7 @@ export class SyncEngine {
     private readonly reopenTails = new Map<string, Promise<ReopenSessionResult>>()
     /** Serialize fork/rewind per session so concurrent native rollbacks cannot stack. */
     private readonly historyActionsInFlight = new Set<string>()
+    private readonly cursorBranchStartupIds = new Set<string>()
     /** Track Claude rewind RPCs in flight on this hub process so live metadata writes wait for the RPC outcome. */
     private readonly claudeRewindRpcsInFlight = new Map<string, string>()
     /** Pending #1489 wake retries after recoverable pre-delivery failures. */
@@ -1889,6 +1890,7 @@ export class SyncEngine {
         // Piggybacked on the inactivity tick; not a logical part of expireInactive
         // but shares its 5s cadence (avoids a second timer).
         const held = new Set(this.historyActionsInFlight)
+        for (const childId of this.cursorBranchStartupIds) held.add(childId)
         for (const session of this.sessionCache.getSessions()) if (this.openCodeRewindPending(session.id)) held.add(session.id)
         this.messageService.releaseMatureScheduledMessages(Date.now(), held)
         void this.reconcileOpenCodeClears()
@@ -2622,7 +2624,8 @@ export class SyncEngine {
             const machineId = source.metadata?.machineId
             const directory = resolveBranchSourceDirectory(source.metadata)
             const machine = machineId ? this.getMachineByNamespace(machineId, namespace) : undefined
-            if (!machineId || !directory || !machine?.active) throw new Error('Source machine must be online')
+            if (!machineId || !machine?.active) throw new Error('Source machine must be online')
+            if (!directory) throw new Error('Source workspace could not be verified')
             if (sourceAgent === 'cursor' && request.sourceDirectory !== directory) {
                 throw new Error('Confirm the Cursor source directory before branching')
             }
@@ -2670,10 +2673,19 @@ export class SyncEngine {
             // this same child without spawning.
             const localId = `branch-${request.requestId}`
             const scheduledAt = Date.now()
-            this.store.messages.addMessage(childId, {
+            const branchInput = this.store.messages.addMessage(childId, {
                 role: 'user', content: { type: 'text', text: reference.text },
                 meta: { sentFrom: 'webapp', deliveryMode: 'queue' }
             }, localId, scheduledAt)
+            const hasUntouchedBranchInput = (): boolean => {
+                const rows = this.store.messages.getAllMessages(childId)
+                const [row] = rows
+                return rows.length === 1 && row?.id === branchInput.id && row.contentRevision === branchInput.contentRevision
+                    && row.invokedAt == null && !row.deliveryPending && row.deliveryState == null
+            }
+            // Hold scheduled replay during launch. An unacknowledged prompt can
+            // still have run if it was already sent to the child.
+            if (request.agent === 'cursor') this.cursorBranchStartupIds.add(childId)
             let warning: string | undefined
             try {
                 const spawn = await this.rpcGateway.spawnSession(
@@ -2685,16 +2697,30 @@ export class SyncEngine {
                     sourceAgent === 'cursor' || request.agent === 'cursor' ? false : undefined
                 )
                 if (spawn.type !== 'success') {
-                    if (spawn.childStarted === false) {
+                    if (spawn.childStarted === false && hasUntouchedBranchInput()) {
                         await this.deleteSession(childId)
                         return { type: 'error', message: spawn.message }
                     }
                     throw new Error(spawn.message)
                 }
                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
+                if (request.agent === 'cursor') {
+                    if (!await this.waitForSessionActive(childId, 5_000)) throw new Error('Cursor startup not confirmed')
+                    const ready = await this.waitForSessionReady(childId, 20_000)
+                    if (ready === 'ended' && hasUntouchedBranchInput()) {
+                        const stopped = await this.rpcGateway.stopRunnerSession(machineId, childId, { timeoutMs: 5_000 })
+                        if ((stopped === 'stopped' || stopped === 'already_gone') && hasUntouchedBranchInput()) {
+                            await this.deleteSession(childId)
+                            return { type: 'error', message: 'Cursor exited before it was ready' }
+                        }
+                    }
+                    if (ready !== 'ready') throw new Error('Cursor startup not confirmed')
+                }
                 await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' })
             } catch (error) {
                 warning = `Launch outcome is uncertain. Inspect this child before retrying: ${error instanceof Error ? error.message : String(error)}`
+            } finally {
+                this.cursorBranchStartupIds.delete(childId)
             }
             // Merge with CLI metadata using version checks; never overwrite a native binding.
             for (let attempt = 0; attempt < 3; attempt++) {

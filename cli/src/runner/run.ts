@@ -2326,11 +2326,8 @@ export function buildCliArgs(
     // Nested Cursor --worktree inside an existing linked git worktree hangs ACP
     // initialize (banner ignored, but never reaches protocolVersion / cursorSessionId).
     if (!isLinkedGitWorktree(options.directory)) {
-      args.push('--cursor-worktree');
-      const name = options.worktreeName?.trim();
-      if (name) {
-        args.push(name);
-      }
+      const name = options.worktreeName?.trim() || `hapi-${crypto.randomUUID().slice(0, 8)}`;
+      args.push('--cursor-worktree', name);
     }
   }
   return args;

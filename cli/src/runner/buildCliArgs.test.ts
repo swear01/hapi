@@ -216,13 +216,13 @@ describe('buildCliArgs', () => {
         expect(args).toContain('feature-x')
     })
 
-    it('passes bare --cursor-worktree when name is omitted', () => {
+    it('chooses an identifiable Cursor worktree when the name is omitted', () => {
         const args = buildCliArgs('cursor', {
             directory: '/tmp/repo',
             sessionType: 'worktree',
         })
         expect(args).toContain('--cursor-worktree')
-        expect(args[args.length - 1]).toBe('--cursor-worktree')
+        expect(args[args.indexOf('--cursor-worktree') + 1]).toMatch(/^hapi-[0-9a-f]{8}$/)
     })
 
     it('skips --cursor-worktree when directory is already a linked git worktree', () => {

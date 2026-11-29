@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isLinkedGitWorktree } from './isLinkedGitWorktree';
+import { isLinkedGitWorktree, resolveGitWorktreeTopLevel } from './isLinkedGitWorktree';
 
 describe('isLinkedGitWorktree', () => {
     const temps: string[] = [];
@@ -60,6 +60,16 @@ describe('isLinkedGitWorktree', () => {
 
         expect(isLinkedGitWorktree(linked)).toBe(true);
         expect(isLinkedGitWorktree(repo)).toBe(false);
+        const nested = join(repo, 'nested');
+        mkdirSync(nested);
+        expect(resolveGitWorktreeTopLevel(nested)).toBe(realpathSync(repo));
+        expect(isLinkedGitWorktree(linked, nested)).toBe(true);
+        const otherRepo = tempDir('hapi-other-repo-');
+        git(otherRepo, ['init']);
+        expect(isLinkedGitWorktree(linked, otherRepo)).toBe(false);
+        const linkedNested = join(linked, 'nested');
+        mkdirSync(linkedNested);
+        expect(isLinkedGitWorktree(linkedNested, repo)).toBe(false);
     });
 
     it('returns false for a non-git directory', () => {
