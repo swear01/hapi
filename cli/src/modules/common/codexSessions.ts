@@ -317,14 +317,18 @@ function readCodexRolloutOrdinal(record: Record<string, unknown> | undefined): n
     return ordinal
 }
 
-function findCodexSessionMetadata(records: Iterable<Record<string, unknown>>): Record<string, unknown> | null {
-    let legacyMetadata: Record<string, unknown> | null = null
+type CodexSessionMetadata = { payload: Record<string, unknown>; ordinal: number | undefined }
+
+function findCodexSessionMetadata(records: Iterable<Record<string, unknown>>): CodexSessionMetadata | null {
+    let legacyMetadata: CodexSessionMetadata | null = null
     for (const record of records) {
         if (record.type !== 'session_meta') continue
         const payload = asRecord(record.payload)
-        const paginated = record.ordinal !== undefined || payload?.history_mode === 'paginated' || payload?.history_base != null
-        if (asString(payload?.id) && (!paginated || readCodexRolloutOrdinal(record) !== undefined)) return payload
-        legacyMetadata ??= payload
+        if (!payload) continue
+        const ordinal = readCodexRolloutOrdinal(record)
+        const paginated = record.ordinal !== undefined || payload.history_mode === 'paginated' || payload.history_base != null
+        if (asString(payload.id) && (!paginated || ordinal !== undefined)) return { payload, ordinal }
+        legacyMetadata ??= { payload, ordinal }
     }
     return legacyMetadata
 }
@@ -529,7 +533,8 @@ async function resolveCodexRolloutSegments(
     seen = new Set<string>(),
     cutoff?: CodexRolloutCutoff
 ): Promise<Record<string, unknown>[][]> {
-    const meta = findCodexSessionMetadata(records)
+    const metadata = findCodexSessionMetadata(records)
+    const meta = metadata?.payload
     const currentRollout = cutoff?.rolloutId ?? asString(meta?.id) ?? 'selected fork'
     if (meta?.history_base == null) {
         return [cutoff || meta?.history_mode === 'paginated' ? projectCodexRolloutRecords(records, currentRollout, 0, cutoff) : records]
@@ -542,12 +547,15 @@ async function resolveCodexRolloutSegments(
         || typeof endByteOffset !== 'number' || !Number.isSafeInteger(endByteOffset) || endByteOffset <= 0) {
         throw new Error('Codex fork history is incomplete: invalid history_base')
     }
+    if (metadata?.ordinal !== end) {
+        throw new Error(`Codex fork history is incomplete: session metadata does not start at the saved parent cutoff in rollout ${currentRollout}`)
+    }
     if (seen.has(rolloutId)) {
         throw new Error(`Codex fork history is incomplete: cycle at rollout ${rolloutId}`)
     }
     seen.add(rolloutId)
     const { threadId, records: parentRecords, boundaryOrdinal } = await readCodexAncestor(rolloutId, endByteOffset, end)
-    const parentMeta = findCodexSessionMetadata(parentRecords)
+    const parentMeta = findCodexSessionMetadata(parentRecords)?.payload
     if (parentMeta?.id !== threadId) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
     }
@@ -564,7 +572,7 @@ function readCodexLocalSession(
     let content: string
     try { content = readFileSync(filePath, 'utf-8') } catch { return null }
     const lines = content.split(/\r?\n/).filter(Boolean)
-    const metadata = findCodexSessionMetadata(parseCodexRecords(lines))
+    const metadata = findCodexSessionMetadata(parseCodexRecords(lines))?.payload
     if (isCodexSubagentSource(metadata?.source)) return null
     const sessionId = asString(metadata?.id) ?? inferSessionIdFromFileName(filePath)
     if (!sessionId) return null
@@ -655,7 +663,7 @@ export async function listLocalCodexSessionsWithMessagesByIds(
             const prefix = buffer.subarray(0, size).toString('utf8')
             const lines = prefix.split(/\r?\n/)
             if (size === buffer.length && !prefix.endsWith('\n')) lines.pop()
-            const metadata = findCodexSessionMetadata(parseCodexRecords(lines.filter(Boolean).slice(0, 200)))
+            const metadata = findCodexSessionMetadata(parseCodexRecords(lines.filter(Boolean).slice(0, 200)))?.payload
             if (isCodexSubagentSource(metadata?.source)) continue
             let identity = asString(metadata?.id)
             if (!identity) {

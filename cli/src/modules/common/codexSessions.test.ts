@@ -467,10 +467,10 @@ describe('listLocalCodexSessionSummaries', () => {
         ].join('\n')
         writeFileSync(parentFile, parentMeta)
         const forkFile = join(sessionsDir, 'fork.jsonl')
-        const writeFork = (savedPrefix: string) => writeFileSync(forkFile, [
-            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 3, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
+        const writeFork = (savedPrefix: string, startOrdinal = 3) => writeFileSync(forkFile, [
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: startOrdinal, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
                 history_base: { thread_id: parentId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(savedPrefix) } } }),
-            parentMessage(4, 'later')
+            parentMessage(startOrdinal + 1, 'later')
         ].join('\n'))
         writeFork(prefix)
 
@@ -486,6 +486,11 @@ describe('listLocalCodexSessionSummaries', () => {
         writeFileSync(parentFile, prefix + parentMessage(3, 'outside the fork') + '\n')
         expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
             messages: ['inherited', 'later'].map((text) => ({ content: { text } }))
+        })
+
+        writeFork(prefix, 4)
+        expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
+            loadError: expect.stringContaining('session metadata does not start at the saved parent cutoff')
         })
 
         for (const ordinal of [1, 2]) {
