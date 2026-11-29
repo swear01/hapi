@@ -5,6 +5,7 @@ import app.hapi.data.api.HapiApi
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.patch.applySessionDetailPatch
 import app.hapi.protocol.wire.HapiJson
+import app.hapi.protocol.wire.OptionalField
 import app.hapi.protocol.wire.ReopenSessionResponse
 import app.hapi.protocol.wire.Session
 import app.hapi.protocol.wire.SessionPatch
@@ -144,6 +145,12 @@ class SessionStore(
 
     private val _details = MutableStateFlow<Map<String, Session>>(emptyMap())
 
+    private class DetailReadback {
+        var model: OptionalField<String?> = OptionalField.Absent
+    }
+
+    private val detailReadbacks = mutableMapOf<String, MutableSet<DetailReadback>>()
+
     /** All cached details; per-id observation via [sessionDetail]. */
     val details: StateFlow<Map<String, Session>> = _details.asStateFlow()
 
@@ -167,21 +174,43 @@ class SessionStore(
     override fun currentDetail(sessionId: String): Session? = _details.value[sessionId]
 
     override suspend fun loadSessionDetail(sessionId: String): Session {
-        val session = api.getSession(sessionId).session
-        _details.update { current ->
-            val cached = current[sessionId]
-            val keepMetadata = cached != null && cached.metadataVersion > session.metadataVersion
-            val keepAgentState = cached != null && cached.agentStateVersion > session.agentStateVersion
-            current + (sessionId to session.copy(
-                metadata = if (keepMetadata) cached?.metadata else session.metadata,
-                metadataVersion = maxOf(cached?.metadataVersion ?: session.metadataVersion, session.metadataVersion),
-                agentState = if (keepAgentState) cached?.agentState else session.agentState,
-                agentStateVersion = maxOf(cached?.agentStateVersion ?: session.agentStateVersion, session.agentStateVersion),
-                contentRevision = listOfNotNull(cached?.contentRevision, session.contentRevision).maxOrNull(),
-                readState = SessionReadState.merge(cached?.readState, session.readState),
-            ))
+        val readback = DetailReadback()
+        synchronized(detailReadbacks) {
+            detailReadbacks.getOrPut(sessionId) { mutableSetOf() }.add(readback)
         }
-        return _details.value[sessionId] ?: session
+        try {
+            val session = api.getSession(sessionId).session
+            synchronized(detailReadbacks) {
+                // Hub config writes can leave updatedAt unchanged. Keep a model SSE
+                // observation received during this request, including an explicit reset.
+                val model = when (val observed = readback.model) {
+                    is OptionalField.Present -> observed.value
+                    OptionalField.Absent -> session.model
+                }
+                _details.update { current ->
+                    val cached = current[sessionId]
+                    val keepMetadata = cached != null && cached.metadataVersion > session.metadataVersion
+                    val keepAgentState = cached != null && cached.agentStateVersion > session.agentStateVersion
+                    current + (sessionId to session.copy(
+                        model = model,
+                        metadata = if (keepMetadata) cached?.metadata else session.metadata,
+                        metadataVersion = maxOf(cached?.metadataVersion ?: session.metadataVersion, session.metadataVersion),
+                        agentState = if (keepAgentState) cached?.agentState else session.agentState,
+                        agentStateVersion = maxOf(cached?.agentStateVersion ?: session.agentStateVersion, session.agentStateVersion),
+                        contentRevision = listOfNotNull(cached?.contentRevision, session.contentRevision).maxOrNull(),
+                        readState = SessionReadState.merge(cached?.readState, session.readState),
+                    ))
+                }
+                return _details.value[sessionId] ?: session
+            }
+        } finally {
+            synchronized(detailReadbacks) {
+                detailReadbacks[sessionId]?.let { pending ->
+                    pending.remove(readback)
+                    if (pending.isEmpty()) detailReadbacks.remove(sessionId)
+                }
+            }
+        }
     }
 
     override fun releaseDetail(sessionId: String) {
@@ -386,16 +415,27 @@ class SessionStore(
         // parse, then the REST fallback.
         val full = parseFullSession(data)?.takeIf { it.id == sessionId }
         if (full != null) {
-            _details.update { current -> current + (sessionId to full.copy(
-                contentRevision = listOfNotNull(current[sessionId]?.contentRevision, full.contentRevision).maxOrNull(),
-                readState = SessionReadState.merge(current[sessionId]?.readState, full.readState),
-            )) }
+            synchronized(detailReadbacks) {
+                val cached = _details.value[sessionId]
+                if (cached == null || cached.model != full.model) {
+                    detailReadbacks[sessionId]?.forEach { it.model = OptionalField.Present(full.model) }
+                }
+                _details.update { current -> current + (sessionId to full.copy(
+                    contentRevision = listOfNotNull(current[sessionId]?.contentRevision, full.contentRevision).maxOrNull(),
+                    readState = SessionReadState.merge(current[sessionId]?.readState, full.readState),
+                )) }
+            }
             upsertSummary(full)
             return
         }
         val patch = SessionPatches.parse(data)
         if (patch != null) {
-            patchDetail(sessionId, patch)
+            synchronized(detailReadbacks) {
+                if (patch.model is OptionalField.Present) {
+                    detailReadbacks[sessionId]?.forEach { it.model = patch.model }
+                }
+                patchDetail(sessionId, patch)
+            }
             val summaryPatched = patchSummary(sessionId, patch)
             if (!summaryPatched) {
                 // Row not in the list yet (fresh spawn raced the refetch).

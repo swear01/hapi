@@ -359,7 +359,6 @@ object NewSessionLogic {
                 base.permissionMode in allowedModes -> base.permissionMode
                 else -> "default"
             },
-            yolo = base.yolo && !legacyCursor,
             serviceTier = if (base.serviceTier == "fast") "fast" else "standard",
             collaborationMode = if (base.collaborationMode == "plan") "plan" else "default",
             copilotAgentMode = app.hapi.protocol.catalog.CopilotAgentMode.normalize(base.copilotAgentMode).wireId,

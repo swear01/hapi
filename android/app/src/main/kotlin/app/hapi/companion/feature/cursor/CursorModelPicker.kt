@@ -26,7 +26,11 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
         val skusByBase = catalog.cliModelSkus.orEmpty().map { parse(it.modelId, it.name ?: it.modelId) }
             .groupBy { advertisedBase(it.base) }
         groups = wiresByBase.mapValues { (base, wires) ->
-            val acceptsSkuVariants = !live && (catalog.parameterized == true || wires.any { '[' in it.id })
+            val acceptsSkuVariants = if (live) {
+                catalog.parameterized == true && wires.any { it.id == base }
+            } else {
+                catalog.parameterized == true || wires.any { '[' in it.id }
+            }
             val offers = if (live || acceptsSkuVariants) skusByBase[base].orEmpty() else emptyList()
             // Keep ACP combinations, then add only SKU choices not already
             // represented by a wire. Preserve the exact selected ID on readback.

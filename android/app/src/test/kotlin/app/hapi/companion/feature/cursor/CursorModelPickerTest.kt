@@ -69,10 +69,21 @@ class CursorModelPickerTest {
         )
         assertTrue(CursorModelPicker.contains(response, fast))
         assertFalse(CursorModelPicker.contains(response, "cursor-grok-4.5-low"))
-        val picker = CursorModelPicker(response, high)
-        assertEquals(listOf("auto", high), picker.models.map { it.value })
-        assertEquals(listOf(high, fast), picker.fields.getValue("fast").map { it.value })
-        assertTrue(CursorModelPicker(response, bare, live = true).fields.isEmpty())
+        for (live in listOf(false, true)) {
+            val picker = CursorModelPicker(response, high, live = live)
+            assertEquals(listOf("auto", high), picker.models.map { it.value })
+            assertEquals(listOf(high, fast), picker.fields.getValue("fast").map { it.value })
+        }
+
+        val composer = "composer-2.5"
+        val composerFast = "$composer-fast"
+        val liveCatalog = catalog(composer).copy(
+            parameterized = true,
+            cliModelSkus = listOf(CursorModelSummary(composerFast), CursorModelSummary("other-fast")),
+        )
+        val live = CursorModelPicker(liveCatalog, composer, live = true)
+        assertEquals(listOf(composer, composerFast), live.fields.getValue("fast").map { it.value })
+        assertTrue(CursorModelPicker(liveCatalog.copy(parameterized = false), composer, live = true).fields.isEmpty())
     }
 
     @Test fun bareOnlyRunnerAndExplicitAccountDefault() {

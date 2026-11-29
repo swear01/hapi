@@ -1159,6 +1159,18 @@ class NewSessionViewModelTest {
     }
 
     @Test
+    fun legacyCursorDraftRetainsTheSharedYoloToggle() = runTest {
+        val prefs = FakePrefs(draft = NewSessionForm(machineId = "m1", agent = "cursor", yolo = true))
+        val vm = buildViewModel(FakeGateway(), FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+        assertEquals("yolo", vm.uiState.value.form.permissionMode)
+
+        vm.setAgent("antigravity")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.form.yolo)
+    }
+
+    @Test
     fun cursorOpensACPCatalogAndSpawnsTheSelectedWireAndMode() = runTest {
         val wire = "grok-4.7[reasoning_effort=high,fast=true]"
         val gateway = FakeGateway().apply {
