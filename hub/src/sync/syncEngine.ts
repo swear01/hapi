@@ -7,7 +7,7 @@
  * - No E2E encryption; data is stored as JSON in SQLite
  */
 
-import { type SessionReadStateRequest, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+import { type SessionReadStateRequest, CURSOR_AUTO_MODEL_ID, isCursorAutoModelId, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
 import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
@@ -5638,11 +5638,16 @@ export class SyncEngine {
                 this.sessionReadyIds.delete(access.sessionId)
                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
             }
+            const recordedModel = session.model ?? undefined
+            // Omit --model for Cursor's reported account default. Only a
+            // recorded CLI Auto selection should resume with --model auto.
+            const usesCursorAccountDefault = flavor === 'cursor' && isCursorAutoModelId(recordedModel)
+                && recordedModel?.trim().toLowerCase() !== CURSOR_AUTO_MODEL_ID
             const spawnResult = await this.rpcGateway.spawnSession(
                 targetMachine.id,
                 directory,
                 flavor,
-                session.model ?? undefined,
+                usesCursorAccountDefault ? undefined : recordedModel,
                 session.modelReasoningEffort ?? undefined,
                 undefined,
                 undefined,

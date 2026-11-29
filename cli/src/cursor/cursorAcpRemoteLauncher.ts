@@ -2365,24 +2365,27 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             // session under `--model auto` + session/load (#1908).
             if (!appliedLive && !this.spawnedWithCliAuto) {
                 try {
-                    await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID, rollbackSpawnModel);
-                } catch (error) {
-                    logger.warn('[cursor-acp] In-place Auto relaunch failed', error);
-                    if (this.backend && this.backend !== backend && this.acpSessionId) {
+                    await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID, rollbackSpawnModel, async () => {
                         const restoredBackend = this.backend;
                         const restoredSessionId = this.acpSessionId;
+                        if (!restoredBackend || !restoredSessionId) return;
                         const restored = previousModel && !isCursorAutoModelId(previousModel)
                             ? await applyCursorAcpModel(restoredBackend, restoredSessionId, previousModel)
                             : null;
+                        const confirmedModel = restored?.resolvedWireId ?? restored?.partiallyAppliedWireId;
+                        const reportedModel = restoredBackend.getSessionModelsMetadata(restoredSessionId)?.currentModelId;
+                        if (confirmedModel || (reportedModel && !isCursorAutoModelId(reportedModel))) {
+                            this.spawnedWithCliAuto = false;
+                        }
                         this.currentBackendModel = previousModel && restored?.resolvedWireId
                             ? wireIdForCursorSessionState(previousModel, restored.resolvedWireId)
-                            : restored?.partiallyAppliedWireId
-                                ?? restoredBackend.getSessionModelsMetadata(restoredSessionId)?.currentModelId
-                                ?? previousModel;
+                            : confirmedModel ?? reportedModel ?? previousModel;
                         previousSetModel(this.currentBackendModel);
                         this.session.pushKeepAlive();
                         syncCursorModelsFromAcp(restoredBackend, restoredSessionId);
-                    }
+                    });
+                } catch (error) {
+                    logger.warn('[cursor-acp] In-place Auto relaunch failed', error);
                     if (options.throwOnFailure) {
                         const detail = error instanceof Error ? error.message : String(error);
                         throw new Error(
@@ -2466,7 +2469,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
      */
     private async relaunchAcpWithSpawnModel(
         spawnModel: string,
-        rollbackSpawnModel: string | null | undefined
+        rollbackSpawnModel: string | null | undefined,
+        restoreModel: () => Promise<void>
     ): Promise<void> {
         if (this.acpRelaunchPromise) {
             await this.acpRelaunchPromise;
@@ -2482,7 +2486,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.acpRelaunchPromise = relaunchDone;
 
         try {
-            await this.relaunchAcpWithSpawnModelLocked(spawnModel, rollbackSpawnModel);
+            await this.relaunchAcpWithSpawnModelLocked(spawnModel, rollbackSpawnModel, restoreModel);
         } finally {
             settleRelaunch();
             if (this.acpRelaunchPromise === relaunchDone) {
@@ -2493,7 +2497,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
     private async relaunchAcpWithSpawnModelLocked(
         spawnModel: string,
-        rollbackSpawnModel: string | null | undefined
+        rollbackSpawnModel: string | null | undefined,
+        restoreModel: () => Promise<void>
     ): Promise<void> {
         const session = this.session;
         const resumeSessionId = this.acpSessionId ?? session.sessionId;
@@ -2549,6 +2554,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.spawnedWithAutoReview = rollbackAutoReview;
                 this.spawnModel = rollbackSpawnModel;
                 this.spawnedWithCliAuto = cursorSpawnModelId(rollbackSpawnModel) === CURSOR_AUTO_MODEL_ID;
+                await restoreModel();
             } catch (restoreError) {
                 logger.warn('[cursor-acp] Prior-spawn restore after failed relaunch also failed', restoreError);
             }

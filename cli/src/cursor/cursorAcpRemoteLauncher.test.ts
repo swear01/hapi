@@ -4226,6 +4226,45 @@ describe('cursorAcpRemoteLauncher', () => {
         await runPromise;
     });
 
+    it('holds queued work through concrete restore and retries CLI Auto after rollback', async () => {
+        const concrete = 'composer-2.5[fast=false]';
+        const session = makeSession(null, { keepQueueOpen: true });
+        session.setModel('auto');
+        const run = cursorAcpRemoteLauncher(session);
+        let releaseRestore!: () => void;
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            await session.applyModelConfig(concrete);
+            expect(session.model).toBe(concrete);
+            harness.failNextInitialize = new Error('first Auto launch refused');
+            harness.deferSetConfigOption = new Promise<void>((resolve) => { releaseRestore = resolve; });
+            const relaunch = expect(session.applyModelConfig('auto')).rejects.toThrow('first Auto launch refused');
+
+            await vi.waitFor(() => expect(harness.setConfigOptionWaiting).toBe(1));
+            const backends = vi.mocked(createCursorAcpBackend).mock.calls;
+            expect(backends.at(0)?.[0]?.model).toBe('auto');
+            expect(backends.at(-1)?.[0]?.model).toBe('auto');
+            session.queue.push('wait for the concrete model', { permissionMode: 'default' }, 'after-rollback');
+            await vi.waitFor(() => expect(session.queue.size()).toBe(0));
+            expect(harness.promptCalls).toBe(0);
+
+            harness.deferSetConfigOption = null;
+            releaseRestore();
+            await relaunch;
+            await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
+            expect(session.model).toBe(concrete);
+
+            const beforeRetry = backends.length;
+            await expect(session.applyModelConfig('auto')).resolves.toBe('auto');
+            expect(backends).toHaveLength(beforeRetry + 1);
+        } finally {
+            harness.deferSetConfigOption = null;
+            releaseRestore?.();
+            session.queue.close();
+            await run;
+        }
+    });
+
     it('requeues a pending message when Auto relaunch and restore both fail', async () => {
         const queue = new MessageQueue2<EnhancedMode>((mode) => mode.permissionMode);
         const emitMessagesConsumed = vi.fn();

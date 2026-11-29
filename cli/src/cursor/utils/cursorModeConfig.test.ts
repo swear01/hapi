@@ -301,6 +301,32 @@ describe('applyCursorAcpModel', () => {
         }
     });
 
+    it.each(['wire', 'config'] as const)('uses same-base wire readback with %s parameter confirmation', async (readback) => {
+        const options = separateOptions();
+        const setConfigOption = vi.fn()
+            .mockResolvedValueOnce({ currentModelId: 'agent-model[fast=true,reasoning=low]' })
+            .mockResolvedValueOnce({ currentModelId: 'agent-model[fast=false,reasoning=low]' })
+            .mockResolvedValueOnce({
+                currentModelId: 'agent-model[fast=false,reasoning=high]',
+                ...readback === 'config' && {
+                    options: [{ ...options[3], currentValue: 'low' }]
+                }
+            });
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => undefined,
+            getSessionConfigOptions: () => options,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+        const requested = 'agent-model[fast=false,effort=high]';
+        expect(await applyCursorAcpModel(backend, 's', requested)).toEqual(readback === 'config'
+            ? { applied: false, partiallyAppliedWireId: 'agent-model[fast=false,effort=low]' }
+            : { applied: true, requestedWireId: requested, resolvedWireId: 'agent-model[fast=false,reasoning=high]' });
+        expect(setConfigOption.mock.calls).toEqual([
+            ['s', 'model', 'agent-model'], ['s', 'fast', 'false'], ['s', 'effort', 'high']
+        ]);
+    });
+
     it.each(['context=2m', 'effort=unsupported'])('keeps reported settings when explicit dimension %s is unavailable', async (param) => {
         const options = separateOptions();
         const setConfigOption = vi.fn(async () => ({ options }));

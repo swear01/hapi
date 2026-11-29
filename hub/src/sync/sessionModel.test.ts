@@ -4189,6 +4189,51 @@ describe('session model', () => {
         }
     })
 
+    it.each([
+        { reported: 'default', spawnModel: undefined },
+        { reported: 'default[]', spawnModel: undefined },
+        { reported: 'auto', spawnModel: 'auto' },
+        { reported: 'composer-2.5[fast=true]', spawnModel: 'composer-2.5[fast=true]' }
+    ])('keeps Cursor $reported semantics when reopening after stop', async ({ reported, spawnModel }) => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession(
+                'cursor-reopen-model',
+                {
+                    path: '/tmp/project', host: 'cursor-host', machineId: 'cursor-machine',
+                    flavor: 'cursor', cursorSessionId: 'cursor-thread', cursorSessionProtocol: 'acp'
+                },
+                null,
+                'default'
+            )
+            engine.getOrCreateMachine(
+                'cursor-machine', { host: 'cursor-host', platform: 'linux', happyCliVersion: '0.1.0' },
+                null, 'default'
+            )
+            engine.handleMachineAlive({ machineId: 'cursor-machine', time: Date.now() })
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), model: reported })
+            engine.handleSessionEnd({ sid: session.id, time: Date.now() })
+
+            let spawnArgs: unknown[] | undefined
+            ;(engine as any).rpcGateway.getCursorChatStoreStatus = async () => ({ onDisk: true, store: 'acp' })
+            ;(engine as any).rpcGateway.spawnSession = async (...args: unknown[]) => {
+                spawnArgs = args
+                engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                return { type: 'success', sessionId: session.id }
+            }
+
+            expect(await engine.reopenSession(session.id, 'default')).toMatchObject({
+                type: 'success', sessionId: session.id, resumed: true
+            })
+            expect(spawnArgs?.slice(2, 4)).toEqual(['cursor', spawnModel])
+            expect(spawnArgs?.[8]).toBe('cursor-thread')
+            expect(store.sessions.getSession(session.id)?.model).toBe(reported)
+        } finally {
+            engine.stop()
+        }
+    })
+
     it('resumeSession fresh-spawns when inactive cursor session has no agent id and no user messages', async () => {
         const store = new Store(':memory:')
         const engine = new SyncEngine(
