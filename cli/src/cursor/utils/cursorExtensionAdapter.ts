@@ -232,7 +232,7 @@ export class CursorExtensionAdapter {
             const { status } = todo;
             return status === 'cancelled' ? [] : [{ ...todo, status }];
         });
-        this.onMessage({ type: 'plan', items });
+        this.onMessage({ type: 'plan', items, cursorTodoSnapshot: next });
     }
 
     private handleTaskNotification(params: unknown): void {

@@ -413,6 +413,8 @@ vi.mock('@/ui/logger', () => ({
 import { classifyCursorAcpLoadError, cursorAcpRemoteLauncher } from './cursorAcpRemoteLauncher';
 import { cursorTodosBySession } from './utils/cursorTodoSnapshot';
 import { CursorConversationHistory } from './cursorConversationHistory';
+import * as cursorConversationHistory from './cursorConversationHistory';
+import type { Metadata } from '@/api/types';
 import { createCursorAcpBackend } from './utils/cursorAcpBackend';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { CursorSession } from './session';
@@ -744,6 +746,83 @@ describe('cursorAcpRemoteLauncher', () => {
             await vi.waitFor(() => expect(harness.promptSends).toBe(1));
             expect(vi.mocked(source.prompt).mock.calls.at(-1)?.[0]).toBe('new-acp-session');
             expect(session.onSessionFoundWithProtocol).not.toHaveBeenCalledWith('loaded-acp-session', 'acp');
+        } finally {
+            await session.kill();
+            await running;
+            fork.mockRestore();
+            cleanup.mockRestore();
+        }
+    });
+
+    it('keeps earlier history points when an invoked prompt has no verifiable native turn', async () => {
+        const confirmCursorHistoryTurn = vi.fn((_home: string, _cwd: string, _session: string, _root: string, prompt: string) => {
+            if (prompt === 'rejected input') throw new Error('No native turn');
+            return { anchor: 'checkpoint', current: 'head' };
+        });
+        const store = { confirmCursorHistoryTurn } as unknown as NonNullable<Awaited<ReturnType<typeof cursorConversationHistory.loadCursorHistoryStore>>>;
+        const load = vi.spyOn(cursorConversationHistory, 'loadCursorHistoryStore').mockResolvedValue(store);
+        const root = vi.spyOn(CursorConversationHistory.prototype, 'root').mockReturnValue('prior-native-root');
+        const session = makeSession(null, { keepQueueOpen: true });
+        let metadata: Metadata = { path: session.path, host: 'localhost' };
+        vi.mocked(session.client.getMetadata).mockImplementation(() => metadata);
+        vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata) });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            session.queue.push('earlier input', { permissionMode: 'default' }, 'earlier');
+            await vi.waitFor(() => expect(metadata.conversationHistoryPoints).toEqual({ earlier: true }));
+            harness.promptErrors.push(new Error('Prompt rejected before it was recorded'));
+            session.queue.push('rejected input', { permissionMode: 'default' }, 'rejected');
+            await vi.waitFor(() => expect(metadata.cursorHistoryGapSessionId).toBe('new-acp-session'));
+            session.queue.push('later input', { permissionMode: 'default' }, 'later');
+            await vi.waitFor(() => {
+                expect(harness.promptSends).toBe(3);
+                expect(session.thinking).toBe(false);
+            });
+            expect(confirmCursorHistoryTurn.mock.calls.map(call => call[4])).toEqual(['earlier input', 'rejected input']);
+            expect(metadata.conversationHistoryPoints).toEqual({ earlier: true });
+            expect(metadata.capabilities?.conversationHistory?.forkCurrent).toBe(false);
+        } finally {
+            await session.kill();
+            await running;
+            root.mockRestore();
+            load.mockRestore();
+        }
+    });
+
+    it.each(['cancel', 'commit'] as const)('%s settles buffered source output in order', async action => {
+        const fork = vi.spyOn(CursorConversationHistory.prototype, 'fork').mockReturnValue('loaded-acp-session');
+        const cleanup = vi.spyOn(CursorConversationHistory.prototype, 'removeCopy').mockImplementation(() => {});
+        const session = makeSession(null, { keepQueueOpen: true });
+        const { handlers } = session.client.rpcHandlerManager as unknown as {
+            handlers: Map<string, (payload: unknown) => Promise<unknown>>
+        };
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            session.queue.push('source input', { permissionMode: 'default' }, 'source');
+            await vi.waitFor(() => {
+                expect(harness.lastPromptOnUpdate).not.toBeNull();
+                expect(session.thinking).toBe(false);
+            });
+            const rewind = handlers.get(RPC_METHODS.RewindConversation)!;
+            const messageLocalId = 'synthetic-turn';
+            await rewind({ messageLocalId, cursorSourceSessionId: 'new-acp-session', cursorPrepareOperationId: 'prepare' });
+            const output = vi.mocked(session.client.sendAgentMessage);
+            output.mockClear();
+            harness.lastPromptOnUpdate!({ type: 'tool_result', id: 'first', output: 'completed', status: 'completed' });
+            harness.stderrErrorHandler!({ type: 'unknown', message: 'Late source diagnostic', raw: 'Late source diagnostic' });
+            harness.lastPromptOnUpdate!({ type: 'tool_result', id: 'second', output: 'completed', status: 'completed' });
+            expect(output).not.toHaveBeenCalled();
+            if (action === 'cancel') {
+                await rewind({ messageLocalId, cursorAbortOperationId: 'prepare' });
+                expect(output.mock.calls.map(([message]) => message)).toEqual([
+                    expect.objectContaining({ type: 'tool-call-result', callId: 'first' }),
+                    { type: 'error', message: 'Late source diagnostic' },
+                    expect.objectContaining({ type: 'tool-call-result', callId: 'second' })
+                ]);
+            } else {
+                await rewind({ messageLocalId, cursorCommittedSessionId: 'loaded-acp-session', cursorTodoSnapshot: [] });
+                expect(output).not.toHaveBeenCalled();
+            }
         } finally {
             await session.kill();
             await running;

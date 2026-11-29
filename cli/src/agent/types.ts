@@ -1,4 +1,5 @@
 import type { AgentFlavor } from '@hapi/protocol';
+import type { CursorTodoSnapshot } from '@hapi/protocol/schemas';
 import type { InlineMediaSource } from '@/modules/common/inlineMediaSource';
 
 export type McpEnvVar = {
@@ -89,7 +90,7 @@ export type AgentMessage =
         contextTokens?: number;
         contextWindow?: number;
     }
-    | { type: 'plan'; items: PlanItem[] }
+    | { type: 'plan'; items: PlanItem[]; cursorTodoSnapshot?: CursorTodoSnapshot }
     | { type: 'generated_image'; imageId: string; fileName: string; mimeType: string; source?: InlineMediaSource }
     | { type: 'turn_complete'; stopReason: string; numTurns?: number }
     | { type: 'round_summary'; summary: AgentRoundSummary }

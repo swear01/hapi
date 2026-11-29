@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { AgentState } from '@/api/types';
 import type { AgentMessage } from '@/agent/types';
+import { convertAgentMessage } from '@/agent/messageConverter';
 import { AcpSdkBackend } from '@/agent/backends/acp';
 import { clearGeneratedImages, getGeneratedImage } from '@/modules/common/generatedImages';
 import { CursorExtensionAdapter } from './cursorExtensionAdapter';
@@ -255,15 +256,11 @@ describe('CursorExtensionAdapter', () => {
             ]
         }, null);
 
-        expect(getMessages()).toEqual([
-            {
-                type: 'plan',
-                items: [
-                    { content: 'Step one', priority: 'medium', status: 'in_progress' },
-                    { content: 'Step two', priority: 'medium', status: 'completed' }
-                ]
-            }
-        ]);
+        const items = [
+            { content: 'Step one', priority: 'medium', status: 'in_progress' },
+            { content: 'Step two', priority: 'medium', status: 'completed' }
+        ];
+        expect(getMessages()).toEqual([{ type: 'plan', items, cursorTodoSnapshot: items }]);
     });
 
     it('merges a partial todo update into the restored snapshot for the native session', async () => {
@@ -277,7 +274,7 @@ describe('CursorExtensionAdapter', () => {
         adapter.bindTodoSession('native-id');
         await handlers.get('cursor/update_todos')!({ todos: [{ id: 'change', status: 'completed' }] }, null);
         const next = [retained[0], { ...retained[1], status: 'completed' }];
-        expect(getMessages()).toEqual([{ type: 'plan', items: next }]);
+        expect(getMessages()).toEqual([{ type: 'plan', items: next, cursorTodoSnapshot: next }]);
         expect(getAgentState()).toMatchObject({ cursorTodoRevision: 'native-id', cursorTodoSnapshot: next });
     });
 
@@ -291,7 +288,25 @@ describe('CursorExtensionAdapter', () => {
         const resumed = createHarness({ priorState: source.getAgentState() });
         resumed.adapter.bindTodoSession('replacement');
         await resumed.handlers.get('cursor/update_todos')!({ todos: [{ id: 'keep', status: 'completed' }] }, null);
-        expect(resumed.getMessages()).toEqual([{ type: 'plan', items: [{ ...retained[0], status: 'completed' }] }]);
+        const completed = [{ ...retained[0], status: 'completed' }];
+        expect(resumed.getMessages()).toEqual([{ type: 'plan', items: completed, cursorTodoSnapshot: completed }]);
+    });
+
+    it('keeps cancelled todo data off the visible plan and can reopen it from the transcript snapshot', async () => {
+        const source = createHarness();
+        const cancelled = { id: 'reopen', content: 'Reopen me', priority: 'medium', status: 'cancelled' };
+        await source.handlers.get('cursor/update_todos')!({ todos: [cancelled] }, null);
+        const plan = convertAgentMessage(source.getMessages()[0]);
+        expect(plan).toEqual({ type: 'plan', entries: [], cursorTodoSnapshot: [cancelled] });
+        if (plan?.type !== 'plan') throw new Error('Expected a plan transcript update');
+
+        const resumed = createHarness({
+            priorState: { cursorTodoRevision: 'forked', cursorTodoSnapshot: plan.cursorTodoSnapshot }
+        });
+        resumed.adapter.bindTodoSession('forked');
+        await resumed.handlers.get('cursor/update_todos')!({ todos: [{ id: 'reopen', status: 'pending' }] }, null);
+        const reopened = [{ ...cancelled, status: 'pending' }];
+        expect(resumed.getMessages()).toEqual([{ type: 'plan', items: reopened, cursorTodoSnapshot: reopened }]);
     });
 
     it('starts a fresh checklist when a new native session replaces the old one', async () => {

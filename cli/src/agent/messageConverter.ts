@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { INCLUSIVE_INPUT_TOKEN_USAGE_MARKER, type InclusiveInputTokenUsageMarker } from '@hapi/protocol/usage';
 import type { AgentMessage, PlanItem } from './types';
+import type { CursorTodoSnapshot } from '@hapi/protocol/schemas';
 import type { InlineMediaSource } from '@/modules/common/inlineMediaSource';
 
 export type CodexMessage =
@@ -40,7 +41,7 @@ export type CodexMessage =
         output: unknown;
         is_error?: boolean;
     }
-    | { type: 'plan'; entries: PlanItem[] }
+    | { type: 'plan'; entries: PlanItem[]; cursorTodoSnapshot?: CursorTodoSnapshot }
     | { type: 'error'; message: string }
     | {
         type: 'round-summary';
@@ -131,7 +132,8 @@ export function convertAgentMessage(message: AgentMessage, model?: string | null
         case 'plan':
             return {
                 type: 'plan',
-                entries: message.items
+                entries: message.items,
+                ...(message.cursorTodoSnapshot ? { cursorTodoSnapshot: message.cursorTodoSnapshot } : {})
             };
         case 'round_summary':
             return {

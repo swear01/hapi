@@ -50,18 +50,19 @@ export class CursorConversationHistory {
         }
     }
 
-    confirm(sessionId: string, localId: string, before: string, prompt: string): void {
-        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return
+    confirm(sessionId: string, localId: string, before: string, prompt: string): boolean {
+        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return false
         let result: ReturnType<HistoryStore['confirmCursorHistoryTurn']>
         try {
             result = this.store.confirmCursorHistoryTurn(homedir(), this.session.path, sessionId, before, prompt)
         } catch {
-            return
+            return false
         }
         this.points.set(localId, result.anchor)
         this.latest = { localId, root: result.current }
         this.materialized = true
         this.publish()
+        return true
     }
 
     disable(): void {

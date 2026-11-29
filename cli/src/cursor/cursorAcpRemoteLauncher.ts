@@ -172,7 +172,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private history: CursorConversationHistory | null = null;
     private processingBatch = false;
     private historyGate: ReturnType<typeof Promise.withResolvers<void>> | null = null;
-    private preparedRewind: { operationId?: string; id: string; localId: string; backend: AcpSdkBackend; mode: PermissionMode } | null = null;
+    private preparedRewind: {
+        operationId?: string;
+        id: string;
+        localId: string;
+        backend: AcpSdkBackend;
+        mode: PermissionMode;
+        sourceOutput: Array<() => void>;
+    } | null = null;
     /**
      * Set in handleAbort before session/cancel. Cursor often rejects the
      * in-flight prompt as `Error: T: [canceled] Operation aborted`, which the
@@ -1194,6 +1201,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         text: batch.message
                     }];
 
+                    const item = batch.items.length === 1 ? batch.items[0] : undefined;
+                    const pointId = !item?.internal && !batch.message.trimStart().startsWith('/') ? item?.localId : undefined;
+                    const historyBefore = pointId !== undefined ? this.history?.root(liveSessionId) : undefined;
+                    let originalPromptCompleted = false;
+
                     // One auto-Continue after post-tool interrupt (#1724) — not a full
                     // prompt replay (duplicate tool risk). Matches operator "Continue".
                     let postToolAutoContinueUsed = false;
@@ -1220,10 +1232,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                             // runs against the same shared failure state.
                             this.activePromptGenerationAtStart = generationAtPromptStart;
                             let reopenedSpeechForThisPrompt = false;
-                            const item = batch.items.length === 1 ? batch.items[0] : undefined;
-                            const pointId = retryAttempt === 0 && !item?.internal && !batch.message.trimStart().startsWith('/')
-                                ? item?.localId : undefined;
-                            const before = pointId ? this.history?.root(liveSessionId) : undefined;
                             const sent = await liveBackend.prompt(liveSessionId, promptContent, (message) => {
                                 if (
                                     !reopenedSpeechForThisPrompt
@@ -1241,19 +1249,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                         && this.session.queue.hasPendingNonBridgeTurn())
                             });
                             if (sent === false) {
-                                if (batch.items.some(item => !item.internal && item.localId)) {
-                                    this.history?.markSkippedInvokedPrompt(liveSessionId);
-                                }
                                 this.bridgingForEventId = null;
                                 this.bridgingSource = null;
                                 this.markModelErrorSupersededByUserTurn();
                                 break;
                             }
                             if (this.userAbortRequested) break;
-                            if (pointId && before !== undefined && !this.turnHasSteeredInput) {
-                                this.history?.confirm(liveSessionId, pointId, before, batch.message);
-                            }
-                            this.history?.refresh(liveSessionId);
                             if (turnCompleted && this.pendingRetryableFromStderr && !this.pendingInlineRetryableError) {
                                 this.pendingRetryableError = null;
                             }
@@ -1293,6 +1294,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                     );
                                     if (!bridgeQueued) this.stampBlockedFooter(settledMessage);
                                 }
+                                originalPromptCompleted = !settled && retryAttempt === 0 && !postToolAutoContinueUsed;
                                 this.pendingStderrFailure = null;
                                 this.pendingTextFailure = null;
                                 void liveBackend.refreshSessionInfo(liveSessionId, session.path);
@@ -1432,6 +1434,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                             if (!bridgeQueued) this.stampBlockedFooter(message);
                         }
                     }
+
+                    // A failure may still have written the prompt. Prove it against the
+                    // original root after retries settle, before accepting another boundary.
+                    const verified = pointId !== undefined && historyBefore !== undefined && !this.turnHasSteeredInput
+                        && this.history?.confirm(liveSessionId, pointId, historyBefore, batch.message);
+                    if (!originalPromptCompleted && !verified && batch.items.some(item => !item.internal && item.localId)) {
+                        this.history?.markSkippedInvokedPrompt(liveSessionId);
+                    }
+                    this.history?.refresh(liveSessionId);
                 }
             } finally {
                 this.activePromptGenerationAtStart = null;
@@ -1552,12 +1563,16 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         await this.disconnectBackend(prepared.backend);
                         this.history?.removeCopy(prepared.id);
                     } finally {
-                        if (this.backend && !this.sessionTeardownStarted) {
-                            registerAcpSessionTitleSync(this.backend, this.session.client, this.titleSync);
-                        }
                         this.preparedRewind = null;
-                        this.historyGate?.resolve();
-                        this.historyGate = null;
+                        try {
+                            if (this.backend && !this.sessionTeardownStarted) {
+                                registerAcpSessionTitleSync(this.backend, this.session.client, this.titleSync);
+                                for (const publish of prepared.sourceOutput) publish();
+                            }
+                        } finally {
+                            this.historyGate?.resolve();
+                            this.historyGate = null;
+                        }
                     }
                 }
                 return { success: true };
@@ -1621,7 +1636,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 if (this.shouldExit || this.sessionTeardownStarted) throw new Error('Cursor session ended during rewind');
                 // No more source-side title rows after the Hub begins its cut.
                 this.backend?.setSessionInfoUpdateListener(null);
-                this.preparedRewind = { id, operationId: params.cursorPrepareOperationId, localId: messageLocalId, backend: candidate, mode };
+                this.preparedRewind = {
+                    id, operationId: params.cursorPrepareOperationId, localId: messageLocalId, backend: candidate, mode, sourceOutput: []
+                };
                 return { success: true, nativeSessionId: id, truncateFromLocalId: messageLocalId, messages: [] };
             } catch (error) {
                 try {
@@ -1716,8 +1733,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     ): void {
         const session = this.session;
         const messageBuffer = this.messageBuffer;
-        backend.onStderrError((error: AcpStderrError) => {
-            if (this.preparedRewind) return;
+        const onStderrError = (error: AcpStderrError): void => {
+            if (this.preparedRewind) {
+                this.preparedRewind.sourceOutput.push(() => onStderrError(error));
+                return;
+            }
             logger.debug('[cursor-acp] stderr error', error);
             const hint = error.raw || error.message;
             onHint(hint);
@@ -1763,7 +1783,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     this.recordModelError(failure, { bridgeable: false });
                 }
             }
-        });
+        };
+        backend.onStderrError(onStderrError);
     }
 
     private handleCreatePlanAccepted(): void {
@@ -1859,7 +1880,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     private handleAgentMessage(message: AgentMessage): void {
-        if (this.preparedRewind) return;
+        if (this.preparedRewind) {
+            this.preparedRewind.sourceOutput.push(() => this.handleAgentMessage(message));
+            return;
+        }
         // Attribute late output to the turn that produced it, not the one that
         // happens to be starting.
         const previousTurnDrain = this.isPreviousTurnDrain();

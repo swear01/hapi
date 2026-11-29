@@ -105,7 +105,7 @@ export function cursorTodoSnapshotAfterCut(rows: ReadonlyArray<{ content: unknow
         if (!record || (record.role !== 'agent' && record.role !== 'assistant') || !isObject(record.content) || record.content.type !== 'codex') continue
         const data = record.content.data
         if (!isObject(data) || data.type !== 'plan') continue
-        const result = CursorTodoSnapshotSchema.safeParse(data.entries)
+        const result = CursorTodoSnapshotSchema.safeParse(data.cursorTodoSnapshot ?? data.entries)
         if (result.success) return result.data
     }
     return []

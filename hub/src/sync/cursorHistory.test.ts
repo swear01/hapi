@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { ForkBoundarySchema } from '@hapi/protocol/forkBoundary'
+import type { CursorTodoSnapshot } from '@hapi/protocol/schemas'
 import type { WebAppEnv } from '../web/middleware/auth'
 import { createSessionsRoutes } from '../web/routes/sessions'
 import { Store } from '../store'
@@ -10,7 +11,7 @@ import { SyncEngine } from './syncEngine'
 
 const previewSchema = z.object({ boundary: ForkBoundarySchema })
 
-function fixture(plans?: { retained: unknown[]; discarded: unknown[] }) {
+function fixture(plans?: { retained: CursorTodoSnapshot; discarded: CursorTodoSnapshot }) {
     const store = new Store(':memory:')
     const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
     const source = engine.getOrCreateSession('cursor-history', {
@@ -25,8 +26,11 @@ function fixture(plans?: { retained: unknown[]; discarded: unknown[] }) {
         store.messages.addMessage(source.id, { role: 'user', content: localId }, localId)
         store.messages.markMessagesInvoked(source.id, [localId], Date.now())
         if (plans) {
-            const entries = localId === 'first' ? plans.retained : plans.discarded
-            store.messages.addMessage(source.id, { role: 'agent', content: { type: 'codex', data: { type: 'plan', entries } } })
+            const cursorTodoSnapshot = localId === 'first' ? plans.retained : plans.discarded
+            const entries = cursorTodoSnapshot.filter(todo => todo.status !== 'cancelled')
+            store.messages.addMessage(source.id, {
+                role: 'agent', content: { type: 'codex', data: { type: 'plan', entries, cursorTodoSnapshot } }
+            })
         }
     }
     const app = new Hono<WebAppEnv>()
@@ -52,8 +56,8 @@ describe('Cursor native history', () => {
     afterEach(() => f.engine.stop())
 
     it.each([false, true])('restores only retained todo entries for activation and cold resume (empty: %s)', async empty => {
-        const retained: import('@hapi/protocol/schemas').CursorTodoSnapshot = empty ? [] : [{ id: 'keep', content: 'Retained', priority: 'medium', status: 'cancelled' }]
-        const discarded = [{ id: 'later', content: 'Discarded', priority: 'medium', status: 'completed' }]
+        const retained: CursorTodoSnapshot = empty ? [] : [{ id: 'keep', content: 'Retained', priority: 'medium', status: 'cancelled' }]
+        const discarded: CursorTodoSnapshot = [{ id: 'later', content: 'Discarded', priority: 'medium', status: 'completed' }]
         f = fixture({ retained, discarded })
         const saved = f.store.sessions.getSession(f.id)!
         f.store.sessions.updateSessionAgentState(f.id, { controlledByUser: true, cursorTodoSnapshot: discarded }, saved.agentStateVersion, 'default')
@@ -69,7 +73,7 @@ describe('Cursor native history', () => {
     })
 
     it('spawns an ACP child with the exclusive transcript prefix and fresh history points', async () => {
-        const retained = [{ id: 'keep', content: 'Retained', priority: 'medium', status: 'pending' }]
+        const retained: CursorTodoSnapshot = [{ id: 'keep', content: 'Retained', priority: 'medium', status: 'pending' }]
         f = fixture({ retained, discarded: [{ id: 'later', content: 'Discarded', priority: 'medium', status: 'completed' }] })
         f.rpc.forkConversation = async () => ({ nativeSessionId: 'copy' })
         f.rpc.spawnSession = async (...args) => {
