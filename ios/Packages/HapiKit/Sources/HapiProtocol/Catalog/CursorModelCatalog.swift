@@ -15,7 +15,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
     }
 
     public let options: [AgentModelSummary]
-    private let familiesWithCLI: Set<String>
+    private let cliWires: Set<String>
     private let byFamily: [String: [AgentModelSummary]]
     private let currentAliases: [String: String]
     public let families: [String]
@@ -23,7 +23,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
     public init(response: AgentModelsResponse?, live: Bool = false) {
         var groups: [String: [AgentModelSummary]] = [:]
         var rows: [AgentModelSummary] = []
-        var cliFamilies = Set<String>()
+        var skuIDs = Set<String>()
         var aliases: [String: String] = [:]
         var seen = Set<String>()
         func add(_ row: AgentModelSummary, family: String) {
@@ -59,16 +59,16 @@ public struct CursorModelCatalog: Equatable, Sendable {
                             && Self.matchingSKU(for: wire.modelId, cli: [row]) == id
                     }
                     if matches.count == 1, let wire = matches.first?.modelId,
-                       response.currentModelId == wire || Self.parameters(wire)["context"] == nil {
+                       response.currentModelId == wire {
                         aliases[id] = wire
                     }
                     continue
                 }
-                cliFamilies.insert(family)
+                if !seen.contains(id) { skuIDs.insert(id) }
                 add(row, family: family)
             }
         }
-        familiesWithCLI = cliFamilies
+        cliWires = skuIDs
         currentAliases = aliases
         options = rows
         byFamily = groups
@@ -141,9 +141,8 @@ public struct CursorModelCatalog: Equatable, Sendable {
     /// changing one parameter at a time. Otherwise expose each complete variant.
     public func fields(for wire: String) -> [Field] {
         guard let family = family(for: wire), let all = byFamily[family], all.count > 1 else { return [] }
-        let cli = all.filter { !$0.modelId.contains("[") }
-        let usesSKUParameters = familiesWithCLI.contains(family)
-        if usesSKUParameters, cli.count < all.count {
+        let skuCount = all.filter { cliWires.contains($0.modelId) }.count
+        if skuCount > 0, skuCount < all.count {
             // SKU suffixes do not encode all settings, including context. List
             // complete choices so a parameter edit never substitutes a SKU.
             return Self.variantMenu(all)
@@ -152,7 +151,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
         let params = all.map { row in
             // A bare ACP base publishes no parameters. Only the CLI SKU naming
             // convention gives the absence of "-fast" an explicit false value.
-            usesSKUParameters || row.modelId.contains("[") ? Self.parameters(row.modelId) : [:]
+            cliWires.contains(row.modelId) || row.modelId.contains("[") ? Self.parameters(row.modelId) : [:]
         }
         let keys = Set(params.flatMap(\.keys)).filter { key in params.contains { $0[key] != params[0][key] } }
         let axes = Self.axes.filter { keys.contains($0.0) }

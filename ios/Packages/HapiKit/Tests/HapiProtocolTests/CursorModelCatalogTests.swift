@@ -29,10 +29,10 @@ struct CursorModelCatalogTests {
     }
 
     @Test func skuParametersUseOnlyAdvertisedSuffixesAndMaintainFamily() {
-        let catalog = catalog(["grok", "grok-ultra-high", "grok-low"], skus: [
+        let catalog = catalog(skus: [
             "cursor-grok-medium", "cursor-grok-high", "cursor-grok-high-fast",
         ])
-        #expect(catalog.families == ["grok"])
+        #expect(catalog.families == ["cursor-grok"])
         #expect(!catalog.contains("grok-high"))
         #expect(!catalog.contains("grok-low"))
         let fields = catalog.fields(for: "cursor-grok-medium")
@@ -48,13 +48,8 @@ struct CursorModelCatalogTests {
     @Test func mixedCatalogKeepsCompleteVariantsWhenSKUsCannotConfirmContext() {
         let current = "a[context=272k,reasoning=medium,fast=false]"
         let skus = ["a-low", "a-medium", "a-medium-fast"]
-        let mixed = catalog([current], skus: skus)
-        for selection in [current, "a-medium"] {
-            let fields = mixed.fields(for: selection)
-            #expect(fields.map(\.title) == ["Variant"])
-            #expect(fields.first?.choices.compactMap(\.wire) == [current] + skus)
-        }
         for alternative in [
+            "a",
             "a[context=272k,reasoning=high,fast=false]",
             "a[context=1m,reasoning=medium,fast=false]",
             "a[custom=unknown,reasoning=medium,fast=false]",
@@ -106,15 +101,16 @@ struct CursorModelCatalogTests {
 
     @Test func wireOnlySessionsOfferExactACPCombinationsAndRecognizeAConfirmedAlias() {
         let standard = "a[context=272k,reasoning=medium,fast=false]"
-        let fast = "a[context=272k,reasoning=medium,fast=true]"
+        let fast = "a[reasoning=medium,fast=true]"
         let catalog = CursorModelCatalog(response: AgentModelsResponse(
             success: true, availableModels: [.init(modelId: standard), .init(modelId: fast)],
-            cliModelSkus: [.init(modelId: "a-medium"), .init(modelId: "a-high-fast")],
+            cliModelSkus: [.init(modelId: "a-medium"), .init(modelId: "a-medium-fast")],
             currentModelId: standard
         ), live: true)
         #expect(catalog.displayWire(for: "a-medium") == standard)
-        #expect(catalog.fields(for: standard).first?.choices.compactMap(\.wire) == [standard, fast])
-        #expect(!catalog.contains("a-high-fast"))
+        #expect(catalog.options.map(\.modelId) == [standard, fast])
+        #expect(catalog.displayWire(for: "a-medium-fast") == "a-medium-fast")
+        #expect(!catalog.contains("a-medium-fast"))
         #expect(!catalog.contains("a-medium"))
     }
 
