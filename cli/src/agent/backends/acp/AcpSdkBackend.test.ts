@@ -354,7 +354,10 @@ describe('AcpSdkBackend', () => {
         expect(backend.getSessionConfigOptions('s1')).toMatchObject([{ ...fast, currentValue: 'true' }, thinking]);
     });
 
-    it('moves an empty Cursor family switch to the new model and waits for its parameter options', async () => {
+    it.each([
+        ['empty', {}],
+        ['model-only', { models: { currentModelId: 'gpt-5.5[effort=high]' } }]
+    ])('reconciles a %s Cursor family switch and waits for its parameter options', async (_case, reply) => {
         const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
         const previous = 'composer-2.5';
         const next = 'gpt-5.5';
@@ -372,7 +375,7 @@ describe('AcpSdkBackend', () => {
         const newSpeed = { ...oldOptions[0], currentValue: 'false' };
         const sendRequest = vi.fn()
             .mockResolvedValueOnce({ configOptions: [model, mode, ...oldOptions] })
-            .mockResolvedValueOnce({})
+            .mockResolvedValueOnce(reply)
             .mockResolvedValueOnce({ configOptions: [newModel, mode, newSpeed] });
         Object.assign(backend, { transport: { sendRequest } });
         await backend.setConfigOption('s1', 'mode', 'agent');
@@ -395,6 +398,49 @@ describe('AcpSdkBackend', () => {
             modelId: next, fast: 'false'
         });
     });
+
+    it.each(['reply', 'notification', 'contradiction'] as const)(
+        'preserves Cursor model options when the family switch has a %s',
+        async (source) => {
+            const backend = new AcpSdkBackend({
+                command: 'cursor-agent', flavor: 'cursor', configOptionUpdates: true
+            });
+            const previous = 'composer-2.5';
+            const next = 'gpt-5.5';
+            const model = {
+                id: 'model', currentValue: previous, options: [{ value: previous }, { value: next }]
+            };
+            const speed = {
+                id: 'fast', currentValue: 'true', options: [{ value: 'false' }, { value: 'true' }]
+            };
+            const nextOptions = [{ ...model, currentValue: next }, { ...speed, currentValue: 'false' }];
+            const sendRequest = vi.fn()
+                .mockResolvedValueOnce({ configOptions: [model, speed] })
+                .mockImplementationOnce(async () => {
+                    if (source === 'notification') {
+                        const backendInternal = backend as unknown as { handleSessionUpdate(params: unknown): void };
+                        backendInternal.handleSessionUpdate({
+                            sessionId: 's1',
+                            update: { sessionUpdate: 'config_option_update', configOptions: nextOptions }
+                        });
+                    }
+                    return {
+                        models: { currentModelId: source === 'contradiction' ? previous : next },
+                        ...(source === 'reply' ? { configOptions: nextOptions } : {})
+                    };
+                });
+            Object.assign(backend, { transport: { sendRequest } });
+            await backend.setConfigOption('s1', model.id, previous);
+            const receipt = await backend.setConfigOption('s1', model.id, next);
+
+            const expectedModel = source === 'contradiction' ? previous : next;
+            expect(receipt?.currentModelId).toBe(expectedModel);
+            expect(buildCursorModelsSnapshotFromAcp(backend, 's1')).toMatchObject({
+                currentModelId: expectedModel,
+                activeModelParameters: { modelId: expectedModel, fast: source === 'contradiction' ? 'true' : 'false' }
+            });
+        }
+    );
 
     it('restores Cursor context and thought_level, edits thinking, and restores the resulting wire', async () => {
         const base = 'claude-opus';

@@ -318,7 +318,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 model: spawnModel,
                 autoReview,
                 worktree: session.cursorWorktree,
-                addDirs: session.cursorAddDirs
+                addDirs: session.cursorAddDirs,
+                onConfigOptionsUpdate: this.handleConfigOptionsUpdate
             });
             this.backend = backend;
             registerAcpSessionTitleSync(backend, session.client, titleSync);
@@ -437,7 +438,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                             model: spawnModel,
                             autoReview,
                             worktree: session.cursorWorktree,
-                            addDirs: session.cursorAddDirs
+                            addDirs: session.cursorAddDirs,
+                            onConfigOptionsUpdate: this.handleConfigOptionsUpdate
                         });
                         this.backend = backend;
                         registerAcpSessionTitleSync(backend, session.client, titleSync);
@@ -499,7 +501,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                             model: spawnModel,
                             autoReview,
                             worktree: session.cursorWorktree,
-                            addDirs: session.cursorAddDirs
+                            addDirs: session.cursorAddDirs,
+                            onConfigOptionsUpdate: this.handleConfigOptionsUpdate
                         });
                         this.backend = backend;
                         registerAcpSessionTitleSync(backend, session.client, titleSync);
@@ -2309,6 +2312,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         };
     }
 
+    private readonly handleConfigOptionsUpdate = (backend: AcpSdkBackend, sessionId: string): void => {
+        if (backend !== this.backend || sessionId !== this.acpSessionId) return;
+
+        // A model write may receive the notification before its acknowledgement.
+        // Publish after that write settles and only if this backend is still bound.
+        void this.modelApplyLock.inLock(() => {
+            if (backend === this.backend && sessionId === this.acpSessionId && !this.sessionTeardownStarted) {
+                syncCursorModelsFromAcp(backend, sessionId);
+            }
+        }).catch(error => logger.debug('[cursor-acp] Failed to sync updated model options', error));
+    };
+
     private async applyLiveModel(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
@@ -2541,7 +2556,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             model: args.spawnModel,
             autoReview: args.autoReview,
             worktree: session.cursorWorktree,
-            addDirs: session.cursorAddDirs
+            addDirs: session.cursorAddDirs,
+            onConfigOptionsUpdate: this.handleConfigOptionsUpdate
         });
         this.replacementBackend = backend;
         try {

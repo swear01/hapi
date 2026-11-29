@@ -411,6 +411,7 @@ vi.mock('@/ui/logger', () => ({
 
 import { classifyCursorAcpLoadError, cursorAcpRemoteLauncher } from './cursorAcpRemoteLauncher';
 import { createCursorAcpBackend } from './utils/cursorAcpBackend';
+import { getCursorAcpModelsSnapshot } from './utils/cursorAcpModelsBridge';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { CursorSession } from './session';
 import { ApiSessionClient } from '@/api/apiSession';
@@ -4011,6 +4012,39 @@ describe('cursorAcpRemoteLauncher', () => {
 
         queue.close();
         await runPromise;
+    });
+
+    it('publishes ACP parameter updates only for the currently bound backend and session', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            const factory = vi.mocked(createCursorAcpBackend);
+            const backend: ReturnType<typeof createCursorAcpBackend> = factory.mock.results.at(-1)!.value;
+            const onUpdate = factory.mock.calls.at(-1)![0].onConfigOptionsUpdate!;
+            const before = getCursorAcpModelsSnapshot();
+            const model = 'composer-2.5';
+            vi.mocked(backend.getConfigOptionByCategory).mockImplementation((_id, category) => {
+                if (category === 'model') return { id: 'model-opt', currentValue: model, options: [{ value: model }] };
+                if (category === 'fast') return {
+                    id: 'speed', category: 'fast', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }]
+                };
+                return undefined;
+            });
+
+            onUpdate(backend, 'previous-session');
+            onUpdate(Object.create(backend), 'new-acp-session');
+            await Promise.resolve();
+            expect(getCursorAcpModelsSnapshot()).toBe(before);
+
+            onUpdate(backend, 'new-acp-session');
+            await vi.waitFor(() => expect(getCursorAcpModelsSnapshot()?.activeModelParameters).toMatchObject({
+                modelId: model, fast: 'false'
+            }));
+        } finally {
+            session.queue.close();
+            await run;
+        }
     });
 
     it('relaunches via setModel Auto when ACP has no auto option', async () => {

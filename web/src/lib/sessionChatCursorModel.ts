@@ -1,4 +1,4 @@
-import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, parseCursorSkuParamHints, parseCursorWireParams, sameCursorVariant } from '@hapi/protocol'
+import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, sameCursorVariant } from '@hapi/protocol'
 import type { CursorParameterEdit } from '@hapi/protocol/apiTypes'
 import { buildCursorModelCatalog, resolveDefaultCursorVariantWire } from '@/lib/cursorModelOptions'
 import type { CursorModelsResponse, CursorModelSummary } from '@/types/api'
@@ -149,9 +149,13 @@ export function buildSessionCursorPickerState(args: {
     const catalog = buildCursorModelCatalog(liveRows)
     if (currentWireId && !catalog.wireToBase.has(currentWireId) && currentWireId !== 'auto') {
         const live = args.sessionCurrentModelId
-        const candidate = live && !isCursorAcpWireModelId(currentWireId)
+        // A saved wire can omit settings filled in when Cursor restored it.
+        // Only trust the fuller readback if it preserves every saved parameter.
+        const compatibleLive = live
             && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))
-            ? live : currentWireId
+            && (!isCursorAcpWireModelId(currentWireId)
+                || (isCursorAcpWireModelId(live) && matchCliSkuToAcpWireId(currentWireId, [{ modelId: live }]) === live))
+        const candidate = compatibleLive ? live : currentWireId
         const advertised = [...catalog.wireToBase.keys()]
             .filter(value => isCursorAcpWireModelId(value) || value === candidate)
             .map(value => ({ value }))

@@ -127,6 +127,42 @@ describe('in-session cursor catalog with CLI skus', () => {
         })
     })
 
+    it('uses compatible full readback for a saved partial wire after resume', () => {
+        const saved = 'composer-2.5[fast=true]'
+        const active = 'composer-2.5[effort=medium,fast=true]'
+        const target = 'composer-2.5[effort=high,fast=true]'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [active, target].map(modelId => ({ modelId })),
+            selectableModelIds: [active, target],
+            sessionModel: saved,
+            sessionCurrentModelId: 'composer-2.5[fast=true,reasoning=medium]'
+        })
+        expect(picker.wireId).toBe(active)
+        expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
+            expectedModelId: 'composer-2.5',
+            variant: { expectedWireId: active, targetWireId: target }
+        })
+    })
+
+    it.each(['composer-2.5[effort=medium,fast=false]', 'other[effort=medium,fast=true]'])(
+        'does not use conflicting live readback %s as a variant edit guard',
+        (live) => {
+            const saved = 'composer-2.5[fast=true]'
+            const target = 'composer-2.5[effort=high,fast=true]'
+            const picker = buildSessionCursorPickerState({
+                sessionModels: [live, target].map(modelId => ({ modelId })),
+                selectableModelIds: [live, target],
+                sessionModel: saved,
+                sessionCurrentModelId: live
+            })
+            expect(picker.wireId).toBe(saved)
+            expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
+                expectedModelId: 'composer-2.5',
+                variant: { expectedWireId: saved, targetWireId: target }
+            })
+        }
+    )
+
     it('does not guess a selected row when multiple variants are equivalent', () => {
         const confirmed = 'grok[reasoning=xhigh,fast=false]'
         const picker = buildSessionCursorPickerState({

@@ -1,6 +1,6 @@
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
-import { cursorSpawnModelId } from '@hapi/protocol';
+import { cursorSpawnModelId, isObject } from '@hapi/protocol';
 import { AcpSdkBackend } from '@/agent/backends/acp';
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
 
@@ -26,6 +26,7 @@ export type CursorAcpBackendOptions = {
     worktree?: boolean | string;
     /** Extra workspace roots (`--add-dir`, repeatable). */
     addDirs?: readonly string[];
+    onConfigOptionsUpdate?: (backend: AcpSdkBackend, sessionId: string) => void;
 };
 
 /** Build `agent … acp` argv (global flags before the `acp` subcommand). */
@@ -75,12 +76,19 @@ export function resolveCursorNativeWorktreePath(repoPath: string, worktreeName: 
 }
 
 export function createCursorAcpBackend(opts: CursorAcpBackendOptions): AcpSdkBackend {
-    return new AcpSdkBackend({
+    const backend: AcpSdkBackend = new AcpSdkBackend({
         command: getAgentLaunchCommand('cursor'),
         args: buildCursorAcpArgs(opts),
         env: filterEnv(process.env),
         flavor: 'cursor',
+        configOptionUpdates: true,
+        onSessionUpdate: (sessionId, update) => {
+            if (isObject(update) && update.sessionUpdate === 'config_option_update') {
+                opts.onConfigOptionsUpdate?.(backend, sessionId);
+            }
+        },
     });
+    return backend;
 }
 
 export const CURSOR_ACP_REQUIRED_MESSAGE =

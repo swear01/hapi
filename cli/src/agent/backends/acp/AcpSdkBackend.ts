@@ -722,32 +722,34 @@ export class AcpSdkBackend implements AgentBackend {
         });
         const previousOptions = this.sessionConfigOptions.get(sessionId);
         this.captureSessionMetadata(sessionId, response);
-        if (!isObject(response) || Object.keys(response).length === 0) {
-            const model = previousOptions?.find(option =>
-                option.id === configId && (option.id === 'model' || option.category === 'model'));
-            if (this.options.flavor === 'cursor' && previousOptions && model && !value.includes('[')
-                && !cursorModelBaseMatches(cursorModelBaseId(model.currentValue ?? ''), value)) {
-                // The acknowledgement selects the new family but doesn't advertise
-                // its options yet. Never apply the previous family's options to it.
-                const next = previousOptions.filter(option => !this.cursorModelParameterAxis(option));
-                this.sessionConfigOptions.set(sessionId, next.map(option => option === model
-                    ? { ...option, currentValue: value }
-                    : option));
-                this.updateCurrentModelOptimistic(sessionId, value);
-            } else if (assumeValueOnEmpty && previousOptions) {
-                this.sessionConfigOptions.set(sessionId, previousOptions.map(option => option.id === configId
-                    ? { ...option, currentValue: value }
-                    : option));
-            }
-            return undefined;
+        const options = this.sessionConfigOptions.get(sessionId);
+        const freshOptions = options !== previousOptions ? options : undefined;
+        const reply = isObject(response) && Object.keys(response).length > 0 ? response : undefined;
+        const rawModels = reply?.models;
+        const models = isObject(rawModels) ? rawModels : null;
+        const currentModelId = asString(reply?.currentModelId) ?? asString(models?.currentModelId) ?? undefined;
+        const confirmedBase = !reply || (currentModelId && cursorModelBaseMatches(cursorModelBaseId(currentModelId), value));
+        const model = previousOptions?.find(option =>
+            option.id === configId && (option.id === 'model' || option.category === 'model'));
+        if (this.options.flavor === 'cursor' && previousOptions && model && !freshOptions && !value.includes('[')
+            && confirmedBase && !cursorModelBaseMatches(cursorModelBaseId(model.currentValue ?? ''), value)) {
+            // The acknowledgement selects the new family but doesn't advertise
+            // its options yet. Never apply the previous family's options to it.
+            const next = previousOptions.filter(option => option === model || !this.cursorModelParameterAxis(option));
+            this.sessionConfigOptions.set(sessionId, next.map(option => option === model
+                ? { ...option, currentValue: value }
+                : option));
+            if (!reply) this.updateCurrentModelOptimistic(sessionId, value);
+        } else if (!reply && assumeValueOnEmpty && previousOptions) {
+            this.sessionConfigOptions.set(sessionId, previousOptions.map(option => option.id === configId
+                ? { ...option, currentValue: value }
+                : option));
         }
 
-        const options = this.sessionConfigOptions.get(sessionId);
-        const models = isObject(response.models) ? response.models : null;
-        const currentModelId = asString(response.currentModelId) ?? asString(models?.currentModelId) ?? undefined;
-        const freshOptions = options !== previousOptions ? options : undefined;
-        if (this.options.flavor === 'cursor' && assumeValueOnEmpty && currentModelId && options) {
-            this.syncCursorParameterOptions(sessionId, currentModelId, options, Boolean(freshOptions));
+        if (!reply) return undefined;
+        if (this.options.flavor === 'cursor' && assumeValueOnEmpty && currentModelId) {
+            const activeOptions = this.sessionConfigOptions.get(sessionId);
+            if (activeOptions) this.syncCursorParameterOptions(sessionId, currentModelId, activeOptions, Boolean(freshOptions));
         }
         return { options: freshOptions, currentModelId };
     }
