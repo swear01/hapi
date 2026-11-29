@@ -34,6 +34,33 @@ const CODEX_EVENT_REQUIRED_TEXT = new Map([
 ])
 const CodexImageDetailSchema = z.enum(['auto', 'low', 'high', 'original'])
 const CodexMessagePhaseSchema = z.enum(['commentary', 'partial_answer', 'final_answer'])
+const CodexRetainedSourceSchema = z.object({
+    id: z.object({ message_id: z.string(), turn_id: z.string(), role: z.enum(['user', 'assistant']) }),
+    revision: z.string(),
+    complete: z.boolean()
+})
+const CodexHarnessMetadataSchema = z.object({
+    guardian_sources: z.array(CodexRetainedSourceSchema).optional(),
+    guardian_review_ids: z.array(z.string()).optional(),
+    guardian_source_order_guidance: z.boolean().optional(),
+    guardian_retained_omissions: z.object({ user_instructions: z.boolean(), assistant_context: z.boolean() }).nullish(),
+    retained_source: CodexRetainedSourceSchema.nullish(),
+    client_authored: z.boolean().optional(),
+    fallback_token_limit_override: z.int().nonnegative().nullish(),
+    delivered_assistant_message: z.string().nullish(),
+    harness_authored_configuration: z.boolean().optional(),
+    compaction_model_hash: z.string().nullish(),
+    user_input_order: z.int().nonnegative().nullish(),
+    compaction_output: z.boolean().optional(),
+    inherited_user_message: z.boolean().optional(),
+    // Codex normalizes unreadable MCP attribution without discarding the record.
+    mcp_attribution: z.unknown().optional(),
+    sender_user_messages: z.object({
+        receiver_turn_id: z.string(),
+        receiver_message_id: z.string(),
+        text: z.string()
+    }).nullish()
+}).passthrough().nullish()
 const CodexUserMessageEventSchema = z.object({
     type: z.literal('user_message'),
     client_id: z.string().nullish(),
@@ -380,15 +407,15 @@ function decodeCodexRolloutOrdinal(
     if (type === 'session_meta') return typeof payload.id === 'string' ? { ordinal, validatedMessage: false } : undefined
     // A malformed payload leaves its ordinal available for a retry.
     if (type === 'response_item') {
-        const metadata = asRecord(record?.metadata)
-        if (record?.metadata != null && !metadata) return undefined
+        const metadata = CodexHarnessMetadataSchema.safeParse(record?.metadata)
+        if (!metadata.success) return undefined
         if (typeof payload.type !== 'string') return undefined
         if (payload.type === 'message') {
             if (typeof payload.role !== 'string' || !Array.isArray(payload.content)
                 || !payload.content.every(isCodexMessageContentItem)) return undefined
             if (payload.phase != null && !CodexMessagePhaseSchema.safeParse(payload.phase).success) return undefined
             // Fields in the harness metadata may carry version-specific nested data.
-            const validatedMessage = (!metadata || Object.keys(metadata).length === 0)
+            const validatedMessage = (!metadata.data || Object.keys(metadata.data).length === 0)
                 && Object.keys(payload).every((key) => ['type', 'role', 'content', 'phase'].includes(key))
             return { ordinal, validatedMessage }
         }

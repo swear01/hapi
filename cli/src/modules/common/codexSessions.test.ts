@@ -280,7 +280,10 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一',
                 images: ['https://example.invalid/image.png'], image_details: ['low'], image_order: ['inline'], text_elements: [] } }),
             user(1, 'duplicate inside fork'),
-            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 2, type: 'future_item', payload: {} }), user(3, 'root two'), ''
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 2, type: 'future_item', payload: {} }),
+            user(2, 'response with invalid metadata field', { client_authored: 'invalid' }),
+            user(3, 'root two', { client_authored: false, user_input_order: 2 }),
+            ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootFileId}.jsonl.zst`),
             zstdCompressSync(rootPrefix + user(3, 'regressed ordinal after fork')))
