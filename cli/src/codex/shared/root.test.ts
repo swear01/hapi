@@ -399,11 +399,12 @@ describe('legacy history baseline (#2086)', () => {
     });
 
     it.each([
-        { otherReply: 'Offline final', otherClientId: undefined, unique: true },
-        { otherReply: 'Stored final', otherClientId: 'other-native-id', unique: true },
-        { otherReply: 'Stored final', otherClientId: undefined, unique: false },
-    ])('matches a partial stored reply sequence only for a unique eligible repeated prompt ($otherReply, $otherClientId)',
-        async ({ otherReply, otherClientId, unique }) => {
+        { otherReply: 'Offline final', otherClientId: undefined, unique: true, followUp: 'Continued' },
+        { otherReply: 'Stored final', otherClientId: 'other-native-id', unique: true, followUp: 'Continued' },
+        { otherReply: 'Stored final', otherClientId: undefined, unique: false, followUp: 'Continued' },
+        { otherReply: 'Stored final', otherClientId: undefined, unique: false, followUp: 'Different reply' },
+    ])('reconciles independently proven turns around a repeated prompt ($otherReply, $otherClientId, $followUp)',
+        async ({ otherReply, otherClientId, unique, followUp }) => {
             const repeated = (id: string, reply: string, clientId?: string): NativeTurn => ({
                 id, status: 'completed', items: [
                     { id: `${id}-input`, type: 'userMessage', clientId, content: [{ type: 'text', text: 'repeat' }] },
@@ -414,7 +415,7 @@ describe('legacy history baseline (#2086)', () => {
             const turns: NativeTurn[] = [repeated('stored', 'Stored final'), repeated('other', otherReply, otherClientId), {
                 id: 'follow-up', status: 'completed', items: [
                     { id: 'follow-up-input', type: 'userMessage', content: [{ type: 'text', text: 'continue' }] },
-                    { id: 'follow-up-reply', type: 'agentMessage', text: 'Continued' },
+                    { id: 'follow-up-reply', type: 'agentMessage', text: followUp },
                 ],
             }];
             const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
@@ -422,21 +423,22 @@ describe('legacy history baseline (#2086)', () => {
                 storedUser(3, 'continue', 'legacy-follow-up'), storedAgent(4, 'Continued'),
             ] });
 
+            const preserveFollowUp = followUp === 'Continued';
             expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
                 ...(unique ? [] : ['codex:thread:user:stored-input']),
                 otherClientId ?? 'codex:thread:user:other-input',
-                ...(unique ? [] : ['codex:thread:user:follow-up-input']),
+                ...(preserveFollowUp ? [] : ['codex:thread:user:follow-up-input']),
             ]));
             expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
                 'codex:thread:stored:stored-progress:agent_message',
                 ...(unique ? [] : ['codex:thread:stored:stored-reply:agent_message']),
                 'codex:thread:other:other-progress:agent_message',
                 'codex:thread:other:other-reply:agent_message',
-                ...(unique ? [] : ['codex:thread:follow-up:follow-up-reply:agent_message']),
+                ...(preserveFollowUp ? [] : ['codex:thread:follow-up:follow-up-reply:agent_message']),
             ]);
-            expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual(unique ? {
-                'codex:thread:user:stored-input': 'legacy-prompt',
-                'codex:thread:user:follow-up-input': 'legacy-follow-up',
+            expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual(unique || preserveFollowUp ? {
+                ...(unique ? { 'codex:thread:user:stored-input': 'legacy-prompt' } : {}),
+                ...(preserveFollowUp ? { 'codex:thread:user:follow-up-input': 'legacy-follow-up' } : {}),
             } : undefined);
         });
 

@@ -41,6 +41,7 @@ type StoredSequence = {
     index: number;
     promptPositions: Map<string, number>;
     firstPromptByTurn: Map<string, number>;
+    ambiguousPrompts: Map<number, number | undefined>;
     turn?: { id?: string; index: number; promptMatched?: boolean };
     reasoning: StoredReasoning[];
     reasoningCalls: Map<string, { title: string; item: StoredItem }>;
@@ -298,14 +299,15 @@ function mentionInput(input: unknown): { text: string; parts: string } | undefin
     };
 }
 
-function storedAssistantSegment(sequence: StoredSequence, end: number, turnId: string | undefined): string[] {
+function storedAssistantSegment(sequence: StoredSequence, end: number, turnId: string | undefined) {
     const storedReplies: string[] = [];
     for (let index = end; index < sequence.items.length; index++) {
         const item = sequence.items[index]!;
-        if ('text' in item || item.key === legacyStartFailure || (item.turnId !== undefined && item.turnId !== turnId)) break;
+        if ('text' in item) return { storedReplies, nextPrompt: index };
+        if (item.key === legacyStartFailure || (item.turnId !== undefined && item.turnId !== turnId)) break;
         if (!item.used && item.key.startsWith('message:')) storedReplies.push(item.key);
     }
-    return storedReplies;
+    return { storedReplies, nextPrompt: undefined };
 }
 
 function matchesAssistantSegment(
@@ -348,7 +350,7 @@ function afterFailedSubmission(sequence: StoredSequence, index: number, nativeCl
 function consumeStoredPrompt(
     sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
     { clientId, nativeClientIds, repeatedPrompt, promptEvidence, nativePrompts, nativeInput }: HistoryMatchContext,
-    requireReply = false
+    requiredEvidence?: 'complete' | 'unique-complete'
 ): { end: number; storedLocalId?: string } | undefined {
     const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
         : turnId ? sequence.firstPromptByTurn.get(turnId) : undefined;
@@ -366,7 +368,7 @@ function consumeStoredPrompt(
     if (identifiedPosition === undefined && first.expansion) {
         const expansion = first.expansion;
         if (!matchesExpansion(text, expansion)) return;
-        const storedReplies = storedAssistantSegment(sequence, end, turnId);
+        const { storedReplies } = storedAssistantSegment(sequence, end, turnId);
         if (!matchesAssistantSegment(storedReplies, promptEvidence?.replies)) return;
         let candidates = 0;
         for (const candidate of nativePrompts ?? []) {
@@ -401,10 +403,12 @@ function consumeStoredPrompt(
             }
         }
     }
-    if (identifiedPosition === undefined && (repeatedPrompt || requireReply) && !first.expansion) {
-        const storedReplies = storedAssistantSegment(sequence, end, turnId);
-        if (!matchesAssistantSegment(storedReplies, promptEvidence?.replies)) {
-            if (requireReply || !promptEvidence || !nativePrompts) return;
+    if (identifiedPosition === undefined && (repeatedPrompt || requiredEvidence) && !first.expansion) {
+        const { storedReplies, nextPrompt } = storedAssistantSegment(sequence, end, turnId);
+        const complete = matchesAssistantSegment(storedReplies, promptEvidence?.replies);
+        if (requiredEvidence && !complete) return;
+        if (!complete || requiredEvidence === 'unique-complete' || sequence.ambiguousPrompts.has(position)) {
+            if (!promptEvidence || !nativePrompts) return;
             // Extra native output may be missing from the Hub. Only use the
             // partial sequence when no other unreserved prompt can explain it.
             const couldMatch = (candidate: HistoryPromptEvidence) => {
@@ -417,7 +421,11 @@ function consumeStoredPrompt(
                 return mentionInput(candidate.input)?.parts === mention?.parts
                     && matchesAssistantSegment(storedReplies, candidate.replies, true);
             };
-            if (!couldMatch(promptEvidence) || nativePrompts.some(candidate => candidate !== promptEvidence && couldMatch(candidate))) return;
+            if (!couldMatch(promptEvidence)) return;
+            if (nativePrompts.some(candidate => candidate !== promptEvidence && couldMatch(candidate))) {
+                sequence.ambiguousPrompts.set(position, nextPrompt);
+                return;
+            }
         }
     }
     for (let index = position; index < end; index++) sequence.items[index]!.used = true;
@@ -455,7 +463,7 @@ export function matchStoredHistory(
             let sequence = sequences.get(threadId);
             if (!sequence) sequences.set(threadId, sequence = {
                 items: [], index: 0, promptPositions: new Map(), firstPromptByTurn: new Map(),
-                reasoning: [], reasoningCalls: new Map(),
+                ambiguousPrompts: new Map(), reasoning: [], reasoningCalls: new Map(),
             });
             if (role === 'user' || body.type === 'message') {
                 if (body.type === 'message' && sequence.reasoning.length) item.precedingReasoning = sequence.reasoning;
@@ -557,8 +565,15 @@ export function matchStoredHistory(
             // A transport failure can also follow native acceptance. Only
             // move past its submission with independent prompt/reply proof.
             const recovered = recoveryIndex === index ? undefined
-                : consumeStoredPrompt(sequence, recoveryIndex, turnId, body.text, context, true);
-            const matched = recovered ?? consumeStoredPrompt(sequence, index, turnId, body.text, context);
+                : consumeStoredPrompt(sequence, recoveryIndex, turnId, body.text, context, 'complete');
+            let matched = recovered ?? consumeStoredPrompt(sequence, index, turnId, body.text, context);
+            // Leave ambiguous rows unclaimed. An independently proven
+            // later prompt can still resume the ordered comparison.
+            let nextPrompt = sequence.ambiguousPrompts.get(index);
+            while (!matched && nextPrompt !== undefined) {
+                matched = consumeStoredPrompt(sequence, nextPrompt, turnId, body.text, context, 'unique-complete');
+                nextPrompt = sequence.ambiguousPrompts.get(nextPrompt);
+            }
             turn.promptMatched = matched !== undefined;
             if (!matched) return false;
             // A known prompt can also recover its assistant segment when the
