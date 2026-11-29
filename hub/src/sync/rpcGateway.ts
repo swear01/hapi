@@ -1,5 +1,5 @@
 import type { AgentFlavor, CodexCollaborationMode, CopilotAgentMode, PermissionMode } from '@hapi/protocol/types'
-import { DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
+import { CURSOR_LEGACY_PREPARE_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import {
     UsageQueryResultSchema,
     UsageQuerySettingsResponseSchema,
@@ -503,12 +503,14 @@ export class RpcGateway {
         machineId: string,
         workspacePath: string,
         cursorSessionId: string,
-        homeDir?: string
+        homeDir?: string,
+        timeoutMs?: number
     ): Promise<RpcCursorChatStoreStatus> {
         const result = await this.machineRpc(
             machineId,
             RPC_METHODS.CursorChatStoreStatus,
-            { workspacePath, cursorSessionId, homeDir }
+            { workspacePath, cursorSessionId, homeDir },
+            timeoutMs
         )
         return CursorChatStoreStatusSchema.parse(result)
     }
@@ -682,20 +684,25 @@ export class RpcGateway {
         machineId: string,
         uuid: string,
         workspacePath?: string | null,
-        legacyResume?: { namespace: string; knownMessageCount: number }
+        legacyResume?: { namespace: string; knownMessageCount: number; attemptId: string; deadlineAt: number }
     ): Promise<PrepareCursorImportRpcResponse> {
-        // ACP verify can take tens of seconds; reuse the long list timeout.
         const result = legacyResume
             ? await this.owningRunnerRpc(
                 machineId, legacyResume.namespace, RPC_METHODS.PrepareCursorImport,
-                { legacyResume: { uuid, workspacePath, knownMessageCount: legacyResume.knownMessageCount } },
-                MODEL_LIST_RPC_TIMEOUT_MS
+                { legacyResumeV2: { uuid, workspacePath, knownMessageCount: legacyResume.knownMessageCount, attemptId: legacyResume.attemptId, deadlineAt: legacyResume.deadlineAt } },
+                CURSOR_LEGACY_PREPARE_TIMEOUT_MS
             )
             : await this.machineRpc(
                 machineId, RPC_METHODS.PrepareCursorImport, { uuid, workspacePath: workspacePath ?? null },
                 MODEL_LIST_RPC_TIMEOUT_MS
             )
         return PrepareCursorImportRpcResponseSchema.parse(result)
+    }
+
+    async rollbackCursorLegacyResumeForMachine(machineId: string, namespace: string, attemptId: string): Promise<boolean> {
+        return await this.owningRunnerRpc(
+            machineId, namespace, RPC_METHODS.RollbackCursorLegacyResume, { attemptId }, 1_500
+        ) === true
     }
 
     async listCursorModelsForSession(sessionId: string): Promise<RpcListCursorModelsResponse> {

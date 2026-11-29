@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { Server, Socket } from 'socket.io'
-import { getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS } from '@hapi/protocol/rpcMethods'
+import { CURSOR_LEGACY_PREPARE_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { PermissionRequestNotFoundError, RpcGateway, RpcTargetMissingError } from './rpcGateway'
 
@@ -61,34 +61,43 @@ describe('RpcGateway remote Cursor resume', () => {
         const members = new Set<string>()
         const sockets = new Map<string, Socket>()
         const method = `machine-1:${RPC_METHODS.PrepareCursorImport}`
+        const rollbackMethod = `machine-1:${RPC_METHODS.RollbackCursorLegacyResume}`
+        const attemptId = 'd92b5979-552d-4c5f-8348-55c9e354a986'
+        const deadlineAt = Date.now() + CURSOR_LEGACY_PREPARE_TIMEOUT_MS
         const room = new Map([['machine:machine-1', members]])
         const response = {
             success: true, uuid: 'thread', workspacePath: '/project', hostName: 'owner',
-            title: '', durationMs: 1, sourceFormat: 'legacy', verifiedLegacyCopy: true
+            title: '', durationMs: 1, sourceFormat: 'legacy', verifiedLegacyCopy: true, preparedAttemptId: attemptId
         } as const
         const writes: string[] = []
+        const calls: Array<{ timeoutMs: number; method: string; params: unknown }> = []
         function connect(id: string, namespace: string, member: boolean, registered = true) {
             const socket = {
                 id,
                 connected: true,
                 data: { namespace },
-                timeout: () => ({
-                    async emitWithAck() {
+                timeout: (timeoutMs: number) => ({
+                    async emitWithAck(_event: string, payload: { method: string; params: string }) {
                         writes.push(id)
-                        return JSON.stringify(response)
+                        calls.push({ timeoutMs, method: payload.method, params: JSON.parse(payload.params) })
+                        return JSON.stringify(payload.method === rollbackMethod ? true : response)
                     }
                 })
             } as unknown as Socket
             sockets.set(id, socket)
             if (member) members.add(id)
-            if (registered) registry.register(socket, method)
+            if (registered) {
+                registry.register(socket, method)
+                registry.register(socket, rollbackMethod)
+            }
         }
         const io = { of: () => ({ sockets, adapter: { rooms: room } }) } as unknown as Server
         const gateway = new RpcGateway(io, registry)
         const prepare = () => gateway.prepareCursorImportForMachine('machine-1', 'thread', '/project', {
-            namespace: 'team', knownMessageCount: 1
+            namespace: 'team', knownMessageCount: 1, attemptId, deadlineAt
         })
-        return { connect, prepare, response, writes }
+        const rollback = () => gateway.rollbackCursorLegacyResumeForMachine('machine-1', 'team', attemptId)
+        return { connect, prepare, rollback, response, writes, calls, attemptId, deadlineAt }
     }
 
     it('uses a registered socket for the owning machine and namespace', async () => {
@@ -96,7 +105,15 @@ describe('RpcGateway remote Cursor resume', () => {
         f.connect('owner', 'team', true)
         f.connect('other-machine', 'team', false)
         expect(await f.prepare()).toEqual(f.response)
-        expect(f.writes).toEqual(['owner'])
+        expect(await f.rollback()).toBe(true)
+        expect(f.writes).toEqual(['owner', 'owner'])
+        expect(f.calls).toEqual([
+            {
+                timeoutMs: CURSOR_LEGACY_PREPARE_TIMEOUT_MS, method: 'machine-1:prepareCursorImport',
+                params: { legacyResumeV2: { uuid: 'thread', workspacePath: '/project', knownMessageCount: 1, attemptId: f.attemptId, deadlineAt: f.deadlineAt } }
+            },
+            { timeoutMs: 1_500, method: 'machine-1:rollbackCursorLegacyResume', params: { attemptId: f.attemptId } }
+        ])
     })
 
     it('leaves legacy resume available when there is no eligible runner', async () => {
@@ -104,6 +121,7 @@ describe('RpcGateway remote Cursor resume', () => {
         f.connect('runner-without-handler', 'team', true, false)
         f.connect('runner-outside-namespace', 'other', true)
         await expect(f.prepare()).rejects.toBeInstanceOf(RpcTargetMissingError)
+        await expect(f.rollback()).rejects.toBeInstanceOf(RpcTargetMissingError)
         expect(f.writes).toEqual([])
     })
 })

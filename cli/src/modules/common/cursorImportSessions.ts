@@ -17,8 +17,11 @@ import {
     readFileSync,
     readdirSync,
     rmSync,
+    rmdirSync,
     statSync,
-    writeFileSync
+    unlinkSync,
+    writeFileSync,
+    type BigIntStats
 } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative } from 'node:path'
@@ -73,6 +76,7 @@ export interface CursorImportSessionsDeps {
     now?: () => number
     createProbe?: (env: NodeJS.ProcessEnv, agentLookupHome: string) => AcpVerifyProbe
     verifyTimeoutMs?: number
+    link?: typeof linkSync
     logger?: {
         debug: (msg: string, ctx?: unknown) => void
         info: (msg: string, ctx?: unknown) => void
@@ -364,10 +368,14 @@ async function verifyCursorStore(args: {
     cwd: string
     sourceHome: string
     knownMessageCount?: number
+    deadlineAt?: number
     deps: CursorImportSessionsDeps
 }): Promise<{ kind: 'ok'; verifiedStoreHash?: string } | { kind: 'init_failed'; message: string } | { kind: 'load_failed'; message: string } | { kind: 'timeout'; message: string } | { kind: 'spawn_failed'; message: string }> {
     const tmpDir = args.deps.tmpDir ?? (() => tmpdir())
+    const now = args.deps.now ?? (() => Date.now())
     const verifyTimeoutMs = args.deps.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS
+    const cutoff = args.deadlineAt ?? Infinity
+    const timeout = { kind: 'timeout', message: 'Cursor import verification deadline expired' } as const
     const tmpRoot = mkdtempSync(join(tmpDir(), `hapi-cursor-import-verify-${args.uuid.slice(0, 8)}-`))
     const fakeAcpSessionDir = join(tmpRoot, '.cursor', 'acp-sessions', args.uuid)
     try {
@@ -429,6 +437,7 @@ async function verifyCursorStore(args: {
             }
             return new AcpVerifyProbe(opts)
         })
+        if (now() >= cutoff) return timeout
         const probe = probeFactory(env, args.sourceHome)
 
         try {
@@ -438,21 +447,28 @@ async function verifyCursorStore(args: {
                 const msg = err instanceof Error ? err.message : String(err)
                 return { kind: 'spawn_failed', message: msg }
             }
-            const deadline = Date.now() + verifyTimeoutMs
-            const initTimeout = Math.max(1_000, Math.min(DEFAULT_INIT_TIMEOUT_MS, deadline - Date.now()))
+            const deadline = Math.min(now() + verifyTimeoutMs, cutoff)
+            const initTimeout = Math.max(1, Math.min(DEFAULT_INIT_TIMEOUT_MS, deadline - now()))
             const initResp = await probe.initialize(initTimeout)
             if (!initResp.ok) {
                 const msg = initResp.error.message
                 if (/^timeout /.test(msg)) return { kind: 'timeout', message: msg }
                 return { kind: 'init_failed', message: msg }
             }
-            const loadTimeout = Math.max(1_000, Math.min(DEFAULT_LOAD_TIMEOUT_MS, deadline - Date.now()))
+            const remaining = deadline - now()
+            if (remaining <= 0) return timeout
+            const replayDrain = args.deadlineAt === undefined
+                ? DEFAULT_REPLAY_DRAIN_MS
+                : Math.min(DEFAULT_REPLAY_DRAIN_MS, Math.floor(remaining / 2))
+            const loadTimeout = Math.max(1, Math.min(DEFAULT_LOAD_TIMEOUT_MS, remaining))
+                - (args.deadlineAt === undefined ? 0 : replayDrain)
             if (verifiedStoreHash) probe.clearNotifications()
             const loadOut = await probe.loadSession(
                 { sessionId: args.uuid, cwd: args.cwd, mcpServers: [] },
-                DEFAULT_REPLAY_DRAIN_MS,
+                replayDrain,
                 loadTimeout
             )
+            if (now() >= cutoff) return timeout
             if (!loadOut.response.ok) {
                 const msg = loadOut.response.error.message
                 if (/^timeout /.test(msg)) return { kind: 'timeout', message: msg }
@@ -551,10 +567,62 @@ function prepareLegacyStoreForImport(storeDbPath: string): { ok: true; fingerpri
     return { ok: true, fingerprint: fingerprintSqliteStoreFamily(storeDbPath) }
 }
 
+type OwnedPath = { path: string; identity: BigIntStats }
+type LegacyResumeCopy = { home: string; directory: OwnedPath; files: OwnedPath[] }
+
+const legacyResumeCopies = new Map<string, LegacyResumeCopy>()
+
+function samePathIdentity(current: BigIntStats, original: BigIntStats): boolean {
+    return current.dev === original.dev && current.ino === original.ino
+}
+
+function sameLinkedFile(current: BigIntStats, original: BigIntStats): boolean {
+    return current.isFile() && samePathIdentity(current, original)
+        && current.size === original.size && current.mtimeNs === original.mtimeNs
+}
+
+function matchesOwnedFile(owned: OwnedPath, complete: boolean): boolean {
+    const current = lstatSync(owned.path, { bigint: true, throwIfNoEntry: false })
+    return !!current && sameLinkedFile(current, owned.identity) && (!complete || current.ctimeNs === owned.identity.ctimeNs)
+}
+
+function removeLegacyResumeCopy(copy: LegacyResumeCopy, complete: boolean): boolean {
+    try {
+        if (hasStoreSymlink(copy.home, copy.directory.path, copy.directory.path)) return false
+        const directory = lstatSync(copy.directory.path, { bigint: true, throwIfNoEntry: false })
+        if (!directory?.isDirectory() || !samePathIdentity(directory, copy.directory.identity)) return false
+        // A complete copy can have become native. Leave it alone if it has changed
+        // or if Cursor has added any files, including SQLite sidecars.
+        if (complete && (
+            readdirSync(copy.directory.path).length !== copy.files.length
+            || !copy.files.every(file => matchesOwnedFile(file, true))
+        )) return false
+        for (const file of copy.files) {
+            if (matchesOwnedFile(file, complete)) unlinkSync(file.path)
+        }
+        const after = lstatSync(copy.directory.path, { bigint: true, throwIfNoEntry: false })
+        if (!after?.isDirectory() || !samePathIdentity(after, copy.directory.identity)) return false
+        rmdirSync(copy.directory.path)
+        return true
+    } catch {
+        return false
+    }
+}
+
+export function rollbackCursorLegacyResume(attemptId: string): boolean {
+    const copy = legacyResumeCopies.get(attemptId)
+    if (!copy) return false
+    if (!removeLegacyResumeCopy(copy, true)) return false
+    legacyResumeCopies.delete(attemptId)
+    return true
+}
+
 export async function prepareCursorImportOnDisk(options: {
     uuid: string
     workspacePath?: string | null
     knownMessageCount?: number
+    attemptId?: string
+    deadlineAt?: number
     home: string
     deps?: CursorImportSessionsDeps
 }): Promise<PrepareCursorImportRpcResponse> {
@@ -571,7 +639,10 @@ export async function prepareCursorImportOnDisk(options: {
         message,
         durationMs: now() - start
     })
+    const expired = () => options.deadlineAt !== undefined && now() >= options.deadlineAt
+    const timeout = () => failure('verify_timeout', 'Cursor legacy preparation deadline expired')
 
+    if (expired()) return timeout()
     if (!CURSOR_SESSION_ID_RE.test(options.uuid) || options.uuid === '.' || options.uuid === '..') {
         return failure('missing_on_disk_store', `cursor uuid '${options.uuid}' fails basename validation`)
     }
@@ -663,8 +734,10 @@ export async function prepareCursorImportOnDisk(options: {
         cwd: verifyCwd,
         sourceHome: options.home,
         knownMessageCount: options.knownMessageCount,
+        deadlineAt: options.deadlineAt,
         deps
     })
+    if (expired()) return timeout()
     if (verifyOut.kind === 'spawn_failed') {
         if (/ENOENT|not found|could not be spawned/i.test(verifyOut.message)) {
             return failure('agent_binary_not_found', verifyOut.message)
@@ -681,9 +754,11 @@ export async function prepareCursorImportOnDisk(options: {
         return failure('verify_timeout', verifyOut.message)
     }
 
+    let strictTitle: string | null = null
     if (sourceFormat === 'legacy') {
         let stage: string | undefined
         let createdDestination = false
+        let ownedCopy: LegacyResumeCopy | undefined
         try {
             if (strict && hasStoreSymlink(options.home, sourceStorePath, acpSessionDir)) {
                 return failure('missing_on_disk_store', 'Cursor store path changed during verification')
@@ -713,6 +788,7 @@ export async function prepareCursorImportOnDisk(options: {
             }
             try { chmodSync(outputStore, 0o600) } catch {}
             const titleFromMeta = readMetaTitleSafe(outputStore)
+            if (strict) strictTitle = titleFromMeta
             const sidecar: Record<string, unknown> = {
                 schemaVersion: 1,
                 cwd: resolvedWorkspacePath
@@ -721,28 +797,61 @@ export async function prepareCursorImportOnDisk(options: {
             const outputMeta = join(outputDir, 'meta.json')
             writeFileSync(outputMeta, JSON.stringify(sidecar), { mode: 0o600, flag: 'wx' })
             if (stage) {
+                if (expired()) return timeout()
                 reserveDestination()
-                linkSync(outputMeta, acpMetaPath)
-                linkSync(outputStore, acpStorePath)
+                const directory = { path: acpSessionDir, identity: lstatSync(acpSessionDir, { bigint: true }) }
+                ownedCopy = { home: options.home, directory, files: [] }
+                const link = deps.link ?? linkSync
+                for (const [source, path] of [[outputMeta, acpMetaPath], [outputStore, acpStorePath]]) {
+                    const identity = lstatSync(source, { bigint: true })
+                    link(source, path)
+                    ownedCopy.files.push({ path, identity })
+                }
+                if (expired()) {
+                    removeLegacyResumeCopy(ownedCopy, false)
+                    return timeout()
+                }
             }
-            log.info('[cursor-import] transplanted legacy store to ACP location', { uuid: options.uuid, acpStorePath })
         } catch (err) {
             if (!createdDestination && (err as NodeJS.ErrnoException).code === 'EEXIST') {
                 return failure('target_already_exists', 'ACP destination already exists; refusing to overwrite')
             }
-            if (!strict && createdDestination) rmtreeSafe(acpSessionDir)
+            if (ownedCopy) removeLegacyResumeCopy(ownedCopy, false)
+            else if (!strict && createdDestination) rmtreeSafe(acpSessionDir)
             return failure('internal_error', `failed to place ACP session dir: ${err instanceof Error ? err.message : String(err)}`)
         } finally {
             if (stage) rmtreeSafe(stage)
         }
+        if (ownedCopy && options.attemptId) {
+            try {
+                if (expired()) {
+                    removeLegacyResumeCopy(ownedCopy, false)
+                    return timeout()
+                }
+                // Removing staging links changes ctime, so record the final identities here.
+                ownedCopy.files = ownedCopy.files.map(file => {
+                    const identity = lstatSync(file.path, { bigint: true })
+                    if (!sameLinkedFile(identity, file.identity)) throw new Error('ACP copy changed during publication')
+                    return { path: file.path, identity }
+                })
+                const attemptId = options.attemptId
+                legacyResumeCopies.set(attemptId, ownedCopy)
+                setTimeout(() => legacyResumeCopies.delete(attemptId), 60_000).unref()
+            } catch {
+                removeLegacyResumeCopy(ownedCopy, false)
+                return failure('internal_error', 'Could not verify ownership of the prepared ACP copy')
+            }
+        }
+        log.info('[cursor-import] transplanted legacy store to ACP location', { uuid: options.uuid, acpStorePath })
     }
 
-    const title = readMetaTitleSafe(join(acpSessionDir, 'store.db')) ?? readMetaTitleSafe(sourceStorePath) ?? `cursor:${options.uuid.slice(0, 8)}`
+    const title = (strict ? strictTitle : readMetaTitleSafe(join(acpSessionDir, 'store.db')) ?? readMetaTitleSafe(sourceStorePath))
+        ?? `cursor:${options.uuid.slice(0, 8)}`
     return {
         success: true,
         uuid: options.uuid,
         sourceFormat,
-        ...(strict ? { verifiedLegacyCopy: true as const } : {}),
+        ...(strict ? { verifiedLegacyCopy: true as const, preparedAttemptId: options.attemptId } : {}),
         workspacePath: resolvedWorkspacePath,
         title,
         hostName: hostNameFn(),

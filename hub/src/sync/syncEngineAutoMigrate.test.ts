@@ -206,7 +206,10 @@ describe('SyncEngine.maybeAutoMigrateLegacyCursorSession', () => {
             engine.handleMachineAlive({ machineId, time: Date.now() })
 
             const gateway = (engine as unknown as { rpcGateway: RpcGateway }).rpcGateway
-            const prepare = spyOn(gateway, 'prepareCursorImportForMachine').mockResolvedValue(verified)
+            const prepare = spyOn(gateway, 'prepareCursorImportForMachine').mockImplementation(async (_owner, _uuid, _path, request) => ({
+                ...verified, preparedAttemptId: request?.attemptId
+            }))
+            const rollback = spyOn(gateway, 'rollbackCursorLegacyResumeForMachine').mockResolvedValue(true)
             spyOn(gateway, 'getCursorChatStoreStatus').mockResolvedValue({ onDisk: true, store: 'legacy' })
             const protocol = () => engine.getSession(session.id)?.metadata?.cursorSessionProtocol
             let protocolAtSpawn: ReturnType<typeof protocol>
@@ -216,31 +219,70 @@ describe('SyncEngine.maybeAutoMigrateLegacyCursorSession', () => {
             })
             spyOn(engine, 'waitForSessionActive').mockResolvedValue(true)
             const resume = () => engine.resumeSession(session.id, 'default')
-            return { session, prepare, spawn, resume, protocol, protocolAtSpawn: () => protocolAtSpawn }
+            return { session, prepare, rollback, spawn, resume, protocol, protocolAtSpawn: () => protocolAtSpawn }
         }
 
         it('resumes the same native thread on its owner with ACP after verifying the copy', async () => {
             const f = setup()
             expect(await f.resume()).toEqual({ type: 'success', sessionId: f.session.id })
-            expect(f.prepare.mock.calls).toEqual([[machineId, uuid, workspacePath, { namespace: 'default', knownMessageCount: 1 }]])
+            expect(f.prepare.mock.calls).toEqual([[machineId, uuid, workspacePath, {
+                namespace: 'default', knownMessageCount: 1, attemptId: expect.any(String), deadlineAt: expect.any(Number)
+            }]])
+            expect(f.rollback).not.toHaveBeenCalled()
             expect(f.protocolAtSpawn()).toBe('acp')
             const [args] = f.spawn.mock.calls
             expect([args?.[0], args?.[1], args?.[8], args?.[12]]).toEqual([machineId, workspacePath, uuid, f.session.id])
         })
 
         it.each([
-            ['old runner response', { verifiedLegacyCopy: undefined }],
+            ['old runner response', { preparedAttemptId: undefined }],
+            ['unverified runner response', { verifiedLegacyCopy: undefined }],
             ['existing ACP destination', { sourceFormat: 'acp' as const }],
             ['different native thread', { uuid: 'other-thread' }],
             ['different workspace', { workspacePath: '/other' }],
             ['different host', { hostName: 'other.example.invalid' }]
         ] as const)('resumes with stream-json for %s', async (_label, change) => {
             const f = setup()
-            f.prepare.mockResolvedValue({ ...verified, ...change })
+            f.prepare.mockImplementation(async (_owner, _uuid, _path, request) => ({
+                ...verified, preparedAttemptId: request?.attemptId, ...change
+            }))
             expect((await f.resume()).type).toBe('success')
             expect(f.prepare).toHaveBeenCalledTimes(1)
             expect(f.protocolAtSpawn()).toBe('stream-json')
             expect(engine.getSession(f.session.id)?.metadata?.cursorMigrationState).toBeUndefined()
+        })
+
+        it('rolls back a prepared copy after the metadata version changes and retries', async () => {
+            const f = setup()
+            let publishedAttempt: string | undefined
+            f.prepare.mockImplementation(async (_owner, _uuid, _path, request) => {
+                if (publishedAttempt) {
+                    return { success: false, uuid, durationMs: 1, reason: 'target_already_exists', message: 'existing copy' }
+                }
+                publishedAttempt = request?.attemptId
+                if (f.prepare.mock.calls.length === 1) {
+                    await engine.renameSession(f.session.id, 'Renamed')
+                }
+                return { ...verified, preparedAttemptId: publishedAttempt }
+            })
+            f.rollback.mockImplementation(async (_owner, _namespace, attemptId) => {
+                if (attemptId !== publishedAttempt) return false
+                publishedAttempt = undefined
+                return true
+            })
+
+            expect((await f.resume()).type).toBe('success')
+            const firstAttemptId = f.prepare.mock.calls[0]?.[3]?.attemptId
+            expect(f.rollback).toHaveBeenCalledWith(machineId, 'default', firstAttemptId)
+            expect(f.protocolAtSpawn()).toBe('stream-json')
+            expect(engine.getSession(f.session.id)?.metadata?.name).toBe('Renamed')
+
+            engine.handleSessionEnd({ sid: f.session.id, time: Date.now() })
+            expect((await f.resume()).type).toBe('success')
+            expect(f.prepare).toHaveBeenCalledTimes(2)
+            expect(f.prepare.mock.calls[1]?.[3]?.attemptId).not.toBe(firstAttemptId)
+            expect(f.rollback).toHaveBeenCalledTimes(1)
+            expect(f.protocolAtSpawn()).toBe('acp')
         })
 
         it('can resume on an old runner without the prepare handler', async () => {
@@ -274,9 +316,9 @@ describe('SyncEngine.maybeAutoMigrateLegacyCursorSession', () => {
 
         it('skips the flip and spawn if the session becomes active during prepare', async () => {
             const f = setup()
-            f.prepare.mockImplementation(async () => {
+            f.prepare.mockImplementation(async (_owner, _uuid, _path, request) => {
                 engine.handleSessionAlive({ sid: f.session.id, time: Date.now() })
-                return verified
+                return { ...verified, preparedAttemptId: request?.attemptId }
             })
             expect((await f.resume()).type).toBe('success')
             expect(f.prepare).toHaveBeenCalledTimes(1)

@@ -16,7 +16,7 @@ import type { AbortChunkedUploadResponse, CursorChatStoreStatus, CursorMigrateOu
 import { FORK_PREVIEW_TAIL_ROWS, type ForkBoundary, type ForkBoundaryErrorCode, type ForkPreviewRequest, type ForkPreviewResponse, type ForkPreviewRow } from '@hapi/protocol/forkBoundary'
 import type { UsageQueryAgent, UsageQueryAgentSettings, UsageQueryResult, UsageQuerySettingsResponse, UsageQueryTemplate } from '@hapi/protocol/usageQuery'
 import type { SteerQueuedMessageResponse } from '@hapi/protocol/schemas'
-import type { SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
+import { CURSOR_LEGACY_PREPARE_TIMEOUT_MS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
 import type { CopilotReasoningEffortResponse, ImplementCodexPlanResult, KimiReasoningEffortResponse } from '@hapi/protocol/apiTypes'
 import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SyncEvent } from '@hapi/protocol/types'
@@ -5128,18 +5128,35 @@ export class SyncEngine {
             || (md.homeDir && owner.metadata.homeDir !== md.homeDir)) return false
 
         const knownMessageCount = this.store.messages.countMessages(session.id)
-        const copy = await this.rpcGateway.prepareCursorImportForMachine(
-            owner.id, md.cursorSessionId, md.path, { namespace, knownMessageCount }
-        )
-        if (!copy.success || copy.sourceFormat !== 'legacy' || copy.verifiedLegacyCopy !== true
-            || copy.uuid !== md.cursorSessionId || copy.workspacePath !== md.path || copy.hostName !== md.host) {
-            return false
+        const attemptId = randomUUID()
+        const deadlineAt = Date.now() + CURSOR_LEGACY_PREPARE_TIMEOUT_MS
+        let mayHavePublished = true
+        let committed = false
+        try {
+            const copy = await this.rpcGateway.prepareCursorImportForMachine(
+                owner.id, md.cursorSessionId, md.path, { namespace, knownMessageCount, attemptId, deadlineAt }
+            )
+            mayHavePublished = copy.success
+            if (!copy.success || copy.sourceFormat !== 'legacy' || copy.verifiedLegacyCopy !== true
+                || copy.preparedAttemptId !== attemptId || Date.now() >= deadlineAt
+                || copy.uuid !== md.cursorSessionId || copy.workspacePath !== md.path || copy.hostName !== md.host) {
+                return false
+            }
+            const current = this.sessionCache.getSessionByNamespace(session.id, namespace)
+            if (!current || current.activeAt !== activeAt || this.store.messages.countMessages(session.id) !== knownMessageCount) {
+                return false
+            }
+            committed = this.flipCursorSessionProtocolToAcp(session.id, namespace, null, metadataVersion).result === 'success'
+            return committed
+        } finally {
+            if (!committed && mayHavePublished) {
+                try {
+                    await this.rpcGateway.rollbackCursorLegacyResumeForMachine(owner.id, namespace, attemptId)
+                } catch (error) {
+                    console.warn('[auto-migrate] could not roll back Cursor preparation', { sessionId: session.id, error })
+                }
+            }
         }
-        const current = this.sessionCache.getSessionByNamespace(session.id, namespace)
-        if (!current || current.activeAt !== activeAt || this.store.messages.countMessages(session.id) !== knownMessageCount) {
-            return false
-        }
-        return this.flipCursorSessionProtocolToAcp(session.id, namespace, null, metadataVersion).result === 'success'
     }
 
     /**
@@ -5595,7 +5612,9 @@ export class SyncEngine {
                     targetMachine.id,
                     directory,
                     resumeToken,
-                    metadata.homeDir
+                    metadata.homeDir,
+                    // Keep room for the 30s spawn and 15s activation waits after legacy preparation.
+                    initialSession.metadata?.cursorSessionProtocol === 'acp' ? undefined : 4_000
                 )
                 if (!chatStatus.onDisk) {
                     return {

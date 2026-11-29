@@ -419,18 +419,20 @@ const cursorImportRequest = z.object({
     workspacePath: z.string().nullable().optional()
 })
 
-// A nested request has no top-level UUID, so older runners reject it
-// before their generic import handler can select or copy an unrelated store.
+// A distinct wrapper makes older runners reject the request before any disk writes.
 export const PrepareCursorImportRpcRequestSchema = z.union([
     z.object({
-        legacyResume: z.object({
-            uuid: z.string().min(1),
+        legacyResumeV2: cursorImportRequest.extend({
             workspacePath: z.string().min(1),
-            knownMessageCount: z.number().int().nonnegative()
+            knownMessageCount: z.number().int().nonnegative(),
+            attemptId: z.string().uuid(),
+            deadlineAt: z.number().int().positive().safe()
         })
-    }).transform(({ legacyResume }) => legacyResume),
+    }).transform(({ legacyResumeV2 }) => legacyResumeV2),
     cursorImportRequest
 ])
+
+export const RollbackCursorLegacyResumeRpcRequestSchema = z.object({ attemptId: z.string().uuid() })
 
 export const PrepareCursorImportRpcResponseSchema = z.union([
     z.object({
@@ -438,6 +440,7 @@ export const PrepareCursorImportRpcResponseSchema = z.union([
         uuid: z.string().min(1),
         sourceFormat: z.enum(['acp', 'legacy']),
         verifiedLegacyCopy: z.literal(true).optional(),
+        preparedAttemptId: z.string().uuid().optional(),
         workspacePath: z.string().min(1),
         title: z.string(),
         hostName: z.string(),

@@ -15,6 +15,7 @@ import {
     ListOpencodeSessionsRpcRequestSchema,
     ListPiSessionsRpcRequestSchema,
     PrepareCursorImportRpcRequestSchema,
+    RollbackCursorLegacyResumeRpcRequestSchema,
     type ArchiveCodexSessionRpcResponse,
     type AgentAvailabilityResponse,
     type AgentQuotasRequest,
@@ -27,7 +28,7 @@ import {
     type PathExistsResponse,
     type PrepareCursorImportRpcResponse
 } from '@hapi/protocol/apiTypes'
-import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+import { CURSOR_LEGACY_PREPARE_TIMEOUT_MS, RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { RUNNER_CAPABILITIES } from '@hapi/protocol'
 import type { RunnerState, Machine, MachineMetadata } from './types'
 import { RunnerStateSchema, MachineMetadataSchema } from './types'
@@ -586,6 +587,8 @@ export class ApiMachineClient {
                         durationMs: 0
                     }
                 }
+                const legacy = 'attemptId' in parsed.data ? parsed.data : undefined
+                const deadlineAt = legacy && Math.min(legacy.deadlineAt, Date.now() + CURSOR_LEGACY_PREPARE_TIMEOUT_MS)
                 const workspacePath = typeof parsed.data.workspacePath === 'string' ? parsed.data.workspacePath.trim() : ''
                 if (workspacePath) {
                     const resolvedCwd = await this.pathPolicy.resolveForCheck(workspacePath)
@@ -600,23 +603,27 @@ export class ApiMachineClient {
                     }
                 }
                 // Dynamic import: cursorImportSessions pulls bun:sqlite off the apiMachine hot path.
-                const { prepareCursorImportOnDisk } = await import('../modules/common/cursorImportSessions')
+                const { prepareCursorImportOnDisk, rollbackCursorLegacyResume } = await import('../modules/common/cursorImportSessions')
                 const prepared = await prepareCursorImportOnDisk({
                     uuid: parsed.data.uuid.trim(),
                     workspacePath: parsed.data.workspacePath ?? null,
-                    knownMessageCount: 'knownMessageCount' in parsed.data ? parsed.data.knownMessageCount : undefined,
+                    knownMessageCount: legacy?.knownMessageCount,
+                    attemptId: legacy?.attemptId,
+                    deadlineAt,
                     home: homedir()
                 })
                 // Prepare may resolve cwd from ACP meta when the request omitted
                 // workspacePath — re-gate the final path against spawn roots.
                 if (prepared.success === true) {
                     const resolvedCwd = await this.pathPolicy.resolveForCheck(prepared.workspacePath)
-                    if (!this.pathPolicy.isWithinSpawnRoots(resolvedCwd)) {
+                    const expired = deadlineAt !== undefined && Date.now() >= deadlineAt
+                    if (expired || !this.pathPolicy.isWithinSpawnRoots(resolvedCwd)) {
+                        if (legacy) rollbackCursorLegacyResume(legacy.attemptId)
                         return {
                             success: false,
                             uuid: prepared.uuid,
-                            reason: 'internal_error',
-                            message: 'Path is outside workspace roots',
+                            reason: expired ? 'verify_timeout' : 'internal_error',
+                            message: expired ? 'Cursor legacy preparation deadline expired' : 'Path is outside workspace roots',
                             durationMs: prepared.durationMs
                         }
                     }
@@ -624,6 +631,11 @@ export class ApiMachineClient {
                 return prepared
             }
         )
+        this.rpcHandlerManager.registerHandler(RPC_METHODS.RollbackCursorLegacyResume, async (params: unknown) => {
+            const { attemptId } = RollbackCursorLegacyResumeRpcRequestSchema.parse(params)
+            const { rollbackCursorLegacyResume } = await import('../modules/common/cursorImportSessions')
+            return rollbackCursorLegacyResume(attemptId)
+        })
     }
 
     private async isLocalSessionWithinWorkspaceRoots(session: { cwd?: string | null }): Promise<boolean> {
