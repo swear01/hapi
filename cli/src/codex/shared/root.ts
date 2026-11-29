@@ -9,7 +9,7 @@ import { logger } from '@/ui/logger';
 import { listSlashCommands } from '@/modules/common/slashCommands';
 import { normalizeCodexModel } from '@/modules/common/codexModels';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
-import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol';
+import type { CliMessagesResponse } from '@hapi/protocol';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { ImplementCodexPlanRequestSchema, type ImplementCodexPlanResult } from '@hapi/protocol/apiTypes';
 import { CodexAppServerClient, isIndeterminateError } from '../codexAppServerClient';
@@ -21,7 +21,8 @@ import { parseReasoningEffortValue } from '../utils/reasoningEffort';
 import { SharedCodexPermissions } from './permissions';
 import { SharedCodexAsyncQuestions } from './asyncQuestions';
 import { SharedCodexQueue } from './queue';
-import { captureImportedTurns, SharedCodexProjection, inputText, userMessageDisplayText, type HistoryBaseline } from './projection';
+import { SharedCodexProjection, inputText, userMessageDisplayText, type HistoryBaseline } from './projection';
+import { matchStoredHistory, type MatchStoredHistory } from './historyBaseline';
 import { getCodexSystemPrompt } from '../utils/systemPrompt';
 import { record, string } from './gateway';
 import { initializeSharedClient, type SharedLaunchOptions } from './launch';
@@ -66,7 +67,10 @@ export class SharedCodexRoot {
     private queue!: SharedCodexQueue;
     private projection!: SharedCodexProjection;
     private readonly children = new Map<string, SharedCodexProjection>();
-    private readonly historyBaseline: HistoryBaseline = { turns: new Set(), capture: false, before: 0 };
+    private readonly historyBaseline: HistoryBaseline = { turns: new Set(), messageIds: new Set(), before: 0 };
+    private capturingHistory = false;
+    private bindingReady = false;
+    private pendingHubReplay = false;
     /** Legacy children whose history could not be read yet; captured on a later read. */
     private readonly uncapturedChildren = new Set<string>();
     private readonly ancestry = new Map<string, string | null>();
@@ -189,23 +193,23 @@ export class SharedCodexRoot {
         });
         this.session.onReconnect(() => {
             if (!this.threadId || this.closed || this.stopping) return;
-            const wasActivated = Boolean(this.heartbeat);
-            // An emitted socket packet is not a durable hub acknowledgement.
-            // Replay final native history with stable IDs after every reconnect.
-            // The native turn keeps running across a hub-only reconnect, so the
-            // active generation ledger must survive it.
-            this.projection?.resetAfterHubReconnect();
-            this.steeringActive = undefined;
-            this.publishedPlanId = undefined;
-            this.publishedCompactionIds = undefined;
-            void this.refresh().then(() => this.refreshChildren(false)).then(() => this.queue.replay())
-                .then(() => {
-                    // Hub restart loses its ephemeral readiness fence. Replay
-                    // it only after native revalidation and completed activation.
-                    if (wasActivated && this.heartbeat && !this.closed && !this.stopping && this.client.isInitialized()) this.session.emitSessionReady();
-                })
-                .catch(error => { logger.debug('[Codex shared] hub resync', error); this.failAttached(); });
+            if (!this.bindingReady) { this.pendingHubReplay = true; return; }
+            this.replayAfterHubReconnect();
         });
+    }
+
+    private replayAfterHubReconnect(): void {
+        const wasActivated = Boolean(this.heartbeat);
+        // Hub-only reconnect replays durable history and keeps the live generation ledger.
+        this.projection.resetAfterHubReconnect();
+        this.steeringActive = undefined;
+        this.publishedPlanId = undefined;
+        this.publishedCompactionIds = undefined;
+        void this.refresh().then(() => this.refreshChildren(false)).then(() => this.queue.replay())
+            .then(() => {
+                if (wasActivated && this.heartbeat && !this.closed && !this.stopping && this.client.isInitialized()) this.session.emitSessionReady();
+            })
+            .catch(error => { logger.debug('[Codex shared] hub resync', error); this.failAttached(); });
     }
 
     /** The host's approval hooks: a wait for the user is not generation time. */
@@ -251,10 +255,10 @@ export class SharedCodexRoot {
         this.controls.add(operation);
         try { await operation; } finally { this.controls.delete(operation); }
     }
-    private async projectHistory(projection: SharedCodexProjection, thread: unknown, baseline = this.historyBaseline): Promise<void> {
+    private async projectHistory(projection: SharedCodexProjection, thread: unknown, matchStored?: MatchStoredHistory): Promise<void> {
         await this.host.validateHistory?.(projection.threadId, thread);
         this.asyncQuestions.history(projection.threadId, thread);
-        await projection.history(thread, baseline);
+        await projection.history(thread, this.historyBaseline, matchStored);
     }
     private async receiveRequest(request: { id: string | number; method: string; params: unknown }): Promise<void> {
         await this.bound;
@@ -311,8 +315,9 @@ export class SharedCodexRoot {
         const capturing = bootstrapped?.codexHistoryBaseline?.capture === true && bootstrapped.codexSessionId === threadId;
         const prior = capturing || !bootstrapped?.codexHistoryBaseline?.capture ? bootstrapped?.codexHistoryBaseline : undefined;
         for (const turn of prior?.turns ?? []) this.historyBaseline.turns.add(turn);
+        for (const id of prior?.messageIds ?? []) this.historyBaseline.messageIds.add(id);
         for (const id of prior?.pending ?? []) this.uncapturedChildren.add(id);
-        this.historyBaseline.capture = capturing;
+        this.capturingHistory = capturing;
         // Durable cutoff: a delayed capture never absorbs a turn HAPI has not stored.
         this.historyBaseline.before = prior?.before ?? Math.floor(Date.now() / 1000);
         // A fresh binding records its empty baseline atomically with the
@@ -335,43 +340,38 @@ export class SharedCodexRoot {
             response = record(await this.client.request('thread/resume', { threadId }));
         }
         this.acceptSettings(response); this.acceptSettings(this.host.settingsFor(threadId) ?? {});
-        if (capturing && bootstrapped?.codexImportedAt != null) {
+        let matchStored: MatchStoredHistory | undefined;
+        if (capturing) {
             const thread = await this.readThread(threadId, true);
-            await this.captureImportedHistory(thread);
-            this.historyBaseline.capture = false;
-            await this.projectHistory(this.projection, thread);
+            matchStored = await this.readStoredHistory();
+            await this.projectHistory(this.projection, thread, matchStored);
         } else if (!this.host.attached) {
             await this.projectHistory(this.projection, response.thread);
         }
-        await this.refresh(); await this.refreshChildren(true);
-        this.historyBaseline.capture = false;
+        await this.refresh(); await this.refreshChildren(true, matchStored);
+        this.capturingHistory = false;
         if (capturing) this.persistBaseline();
+        this.bindingReady = true;
+        if (this.pendingHubReplay) {
+            this.pendingHubReplay = false;
+            this.replayAfterHubReconnect();
+        }
     }
-    private async captureImportedHistory(thread: unknown): Promise<void> {
-        const messages: Array<{ role: 'user' | 'agent'; text: string }> = [];
+    private async readStoredHistory(): Promise<MatchStoredHistory> {
+        const messages: CliMessagesResponse['messages'] = [];
         const limit = 200;
         let cursor = 0;
         while (true) {
             const page = await this.bootstrap.api.getSessionMessages(this.session.sessionId, cursor, limit);
-            for (const row of page) {
-                if (row.localId?.startsWith('codex:')) continue;
-                const message = record(row.content);
-                const role = message.role;
-                const content = record(message.content);
-                const data = record(content.data);
-                const text = role === 'user' && content.type === 'text' && row.invokedAt != null
-                    ? string(content.text)
-                    : role === 'agent' && content.type === AGENT_MESSAGE_PAYLOAD_TYPE && data.type === 'message'
-                        ? string(data.message) : undefined;
-                if (text && (role === 'user' || role === 'agent')) messages.push({ role, text });
-            }
+            messages.push(...page);
             if (page.length < limit) break;
             cursor = page[page.length - 1]!.seq;
         }
-        captureImportedTurns(thread, messages, this.historyBaseline);
+        return matchStoredHistory(this.threadId, messages);
     }
     private persistBaseline(): void {
-        const baseline = { turns: [...this.historyBaseline.turns], before: this.historyBaseline.before, pending: [...this.uncapturedChildren], capture: false };
+        const baseline = { turns: [...this.historyBaseline.turns], messageIds: [...this.historyBaseline.messageIds],
+            before: this.historyBaseline.before, pending: [...this.uncapturedChildren], capture: false };
         this.session.updateMetadata(metadata => ({ ...metadata, codexHistoryBaseline: baseline }));
     }
     async activate(options: SharedLaunchOptions = {}): Promise<void> {
@@ -501,7 +501,7 @@ export class SharedCodexRoot {
         void this.host.end(this, false, 'unavailable').catch(error => logger.debug('[Codex attached] validation failed', error));
     }
     private lazyHistory(): boolean {
-        if (this.host.attached || this.historyBaseline.capture) return false;
+        if (this.host.attached || this.capturingHistory) return false;
         return !!this.threadId && (process.env.HAPI_CODEX_LAZY_HISTORY_IDS ?? '')
             .split(',').map(id => id.trim()).includes(this.threadId);
     }
@@ -556,7 +556,7 @@ export class SharedCodexRoot {
         }
         await this.projectHistory(this.projection, thread); await this.queue.reconcile(); this.alive();
     }
-    private async refreshChildren(subscribe: boolean): Promise<void> {
+    private async refreshChildren(subscribe: boolean, matchStored?: MatchStoredHistory): Promise<void> {
         // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
         const replayHistory = !this.lazyHistory();
         let cursor: string | undefined;
@@ -581,7 +581,7 @@ export class SharedCodexRoot {
         } while (cursor);
         const pending = this.uncapturedChildren.size;
         for (const [id, projection] of this.children) {
-            const capture = this.historyBaseline.capture || this.uncapturedChildren.has(id);
+            const capture = this.capturingHistory || this.uncapturedChildren.has(id);
             // Replaying a completed/unloaded child must not start its engine.
             try {
                 if (subscribe && loaded.has(id)) {
@@ -590,7 +590,9 @@ export class SharedCodexRoot {
                 }
                 if (replayHistory || capture) {
                     projection.reset();
-                    await this.projectHistory(projection, await this.readThread(id), { ...this.historyBaseline, capture });
+                    const thread = await this.readThread(id);
+                    if (capture) matchStored ??= await this.readStoredHistory();
+                    await this.projectHistory(projection, thread, capture ? matchStored : undefined);
                     this.uncapturedChildren.delete(id);
                 }
             } catch (error) {
@@ -613,7 +615,7 @@ export class SharedCodexRoot {
         } }] : [];
     }
     private async reconnect(): Promise<void> {
-        if (this.closed || this.stopping || this.reconnecting || !this.threadId) return;
+        if (this.closed || this.stopping || this.reconnecting || !this.bindingReady) return;
         this.reconnecting = true;
         this.dequeuedInputs.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
         this.publishSteering(); this.publishPlan(); this.permissions.close();

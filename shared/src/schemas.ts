@@ -307,6 +307,15 @@ export const MetadataSchema = z.object({
     // sit quiet indefinitely (operator holding pens, sessions owning work the
     // hub cannot see). Never reconciled to 'idle' while true.
     idleReconcileExempt: z.boolean().optional(),
+    // Externally blocked work distinct from turn-scoped `thinking` (#2020):
+    // waiting on CI, a vendor, or a peer reply. Hub-visible so keepalive-idle
+    // reconcile (and any future destroy-state callers) cannot treat the row as
+    // an idle ghost between polls. Set/clear via MCP `session_waiting` or
+    // CLI update-metadata (`ApiSession.setWaiting` / `clearWaiting`).
+    waiting: z.object({
+        since: z.number(),
+        reason: z.string().optional(),
+    }).nullable().optional(),
     archivedBy: z.string().optional(),
     archiveReason: z.string().optional(),
     // Set only after a completed fresh-session clear. The source row remains
@@ -353,11 +362,12 @@ export const MetadataSchema = z.object({
     opencodeRewind: OpenCodeRewindSchema.optional(),
     // Codex localId → turnId mapping (durable across runner relaunches).
     conversationHistoryTurns: z.record(z.string(), z.string().min(1)).optional(),
-    // Codex turns stored before stable replay ids. History replay skips them.
-    // `before` (unix seconds) bounds capture; `pending` children are not captured
-    // yet; `capture` marks a legacy session whose first capture has not committed.
+    // Codex history already stored before stable replay ids. Message ids record
+    // individually matched rows. `before` (unix seconds) bounds matching;
+    // `pending` children have not matched; `capture` marks an unfinished bind.
     codexHistoryBaseline: z.object({
         turns: z.array(z.string()),
+        messageIds: z.array(z.string()).optional(),
         before: z.number(),
         pending: z.array(z.string()),
         capture: z.boolean().optional()
@@ -901,7 +911,12 @@ export const MachineHealthSchema = z.object({
     load1m: z.number().nonnegative().optional(),
     cpuPercent: z.number().min(0).max(100).optional(),
     memoryPercent: z.number().min(0).max(100).optional(),
-    uptimeSeconds: z.number().nonnegative().optional()
+    uptimeSeconds: z.number().nonnegative().optional(),
+    /** Filesystem holding the runner user's home (where workspaces/uploads live), like `df`. */
+    diskTotalBytes: z.number().nonnegative().optional(),
+    diskUsedBytes: z.number().nonnegative().optional(),
+    /** Space available to unprivileged users (`df` "Avail"). */
+    diskAvailableBytes: z.number().nonnegative().optional()
 }).strict()
 
 export type MachineHealth = z.infer<typeof MachineHealthSchema>

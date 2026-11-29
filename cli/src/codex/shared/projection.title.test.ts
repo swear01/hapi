@@ -125,7 +125,7 @@ describe('shared Codex titles', () => {
             const { name: _ignored, ...rest } = metadata;
             return rest as Metadata;
         });
-        await f.projection.history(history(titleItem('title', 'Legacy')), { turns: new Set(['turn']), capture: false, before: 0 });
+        await f.projection.history(history(titleItem('title', 'Legacy')), { turns: new Set(['turn']), messageIds: new Set(), before: 0 });
         expect(f.metadata().name).toBe('Legacy');
         expect(f.send).not.toHaveBeenCalled();
     });

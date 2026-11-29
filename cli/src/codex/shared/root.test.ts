@@ -82,13 +82,14 @@ afterEach(async () => {
 });
 
 type NativeSetup = { turns?: NativeTurn[]; children?: Record<string, NativeTurn[]>; failReads?: boolean; failChildren?: boolean };
+type StoredMessages = Awaited<ReturnType<ApiClient['getSessionMessages']>>;
 /** What bootstrapping a pre-shared launcher row produces. */
 const legacy = (): Partial<Metadata> => ({ codexSessionId: 'thread', ...legacyHistoryCapture({ path: '/repo', host: 'test', codexSessionId: 'thread' }) });
 
 async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'];
     attached?: boolean; beforeSubscribe?: RootHost['beforeSubscribe']; validateHistory?: RootHost['validateHistory']; initialState?: AgentState;
     resumeSettings?: Record<string, unknown>; metadata?: Partial<Metadata>; native?: NativeSetup; bindMayFail?: boolean;
-    storedMessages?: Awaited<ReturnType<ApiClient['getSessionMessages']>> }) {
+    storedMessages?: StoredMessages; duringStoredRead?: (reconnect: () => void) => Promise<void> }) {
     const directory = await mkdtemp(join(tmpdir(), 'hapi-shared-root-'));
     let state: AgentState = opts?.initialState ?? { steeringActive: true };
     let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', ...opts?.metadata };
@@ -123,7 +124,10 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         sendSessionDeath() {}, async flush() {}, close() {}
     } as unknown as ApiSessionClient;
     const end = opts?.end ?? (async () => { throw new Error('Unexpected root archive'); });
-    const api = { getSessionMessages: async () => opts?.storedMessages ?? [] } as unknown as ApiClient;
+    const api = { getSessionMessages: async () => {
+        await opts?.duringStoredRead?.(() => reconnect?.());
+        return opts?.storedMessages ?? [];
+    } } as unknown as ApiClient;
     const root = new SharedCodexRoot({ session, api, sessionInfo: { agentState: state }, workingDirectory: directory, metadata } as SessionBootstrapResult, {
         directory, generation: 'test', endpoint: 'mock', settingsFor: () => undefined,
         create: opts?.create ?? (async () => { throw new Error('Unexpected root creation'); }),
@@ -184,32 +188,74 @@ describe('shared root startup collaboration mode', () => {
 });
 
 describe('legacy history baseline (#2086)', () => {
+    function storedUser(seq: number, text: string, localId?: string): StoredMessages[number] {
+        return { id: String(seq), seq, createdAt: 1, invokedAt: 1, localId,
+            content: { role: 'user', content: { type: 'text', text } } };
+    }
+
+    function storedAgent(seq: number, text: string, options: { localId?: string; turnId?: string; childId?: string } = {}): StoredMessages[number] {
+        const message = { type: 'message', message: text, turn_id: options.turnId };
+        const data = options.childId ? { type: 'agent-run-trace', agentId: options.childId, message } : message;
+        return { id: String(seq), seq, createdAt: 1, invokedAt: 1, localId: options.localId ?? null,
+            content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data } } };
+    }
+
     it('does not replay turns stored before stable ids, then replays a later turn with the same text', async () => {
         const text = 'stored without local id';
         const old = { id: 'old', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text }] };
-        const f = await fixture({ metadata: legacy(), native: { turns: [old] } });
-        expect(f.send).not.toHaveBeenCalled();
-        expect(f.metadata().codexHistoryBaseline).toMatchObject({ turns: ['old'], pending: [] });
-        f.native.thread.turns.push({ id: 'new', status: 'completed', items: [{ id: 'b', type: 'agentMessage', text }] });
+        const offline = { id: 'offline', status: 'completed', items: [{ id: 'b', type: 'agentMessage', text }] };
+        const f = await fixture({ metadata: legacy(), native: { turns: [old, offline] },
+            storedMessages: [storedAgent(1, text, { turnId: 'old' })] });
+        expect(f.send.mock.calls.map(([, localId]) => localId)).toEqual(['codex:thread:offline:b:agent_message']);
+        expect(f.metadata().codexHistoryBaseline).toMatchObject({ messageIds: ['codex:thread:old:a:agent_message'], pending: [] });
+        f.native.thread.turns.push({ id: 'new', status: 'completed', items: [{ id: 'c', type: 'agentMessage', text }] });
         await f.root.refresh();
-        expect(f.send.mock.calls.map(([body]) => body.message)).toEqual([text]);
+        expect(f.send.mock.calls.map(([body]) => body.message)).toEqual([text, text]);
     });
 
-    it('replays a native turn appended after import, even if it repeats the imported turn', async () => {
+    it.each([undefined, null, 1])('replays a repeated native suffix with import label %s during reconnect', async (codexImportedAt) => {
         const turns = ['imported', 'native'].map(id => ({ id, status: 'completed', items: [
             { id: `${id}-user`, type: 'userMessage', content: [{ type: 'text', text: 'again' }] },
             { id: `${id}-agent`, type: 'agentMessage', text: 'same reply' }
         ] }));
         const storedMessages = [
-            { id: '1', seq: 1, createdAt: 1, invokedAt: 1, localId: 'codex-desktop:thread:0',
-                content: { role: 'user', content: { type: 'text', text: 'again' } } },
-            { id: '2', seq: 2, createdAt: 1, invokedAt: 1, localId: 'codex-desktop:thread:1',
-                content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: { type: 'message', message: 'same reply' } } } }
+            storedUser(1, 'again', 'codex-desktop:thread:0'),
+            storedAgent(2, 'same reply', { localId: 'codex-desktop:thread:1' })
         ];
-        const f = await fixture({ metadata: { ...legacy(), codexImportedAt: 1 }, native: { turns }, storedMessages });
-        expect(f.metadata().codexHistoryBaseline).toMatchObject({ turns: ['imported'], pending: [] });
+        const f = await fixture({ metadata: { ...legacy(), codexImportedAt }, native: { turns }, storedMessages,
+            duringStoredRead: async (reconnect) => { reconnect(); await new Promise<void>(resolve => setImmediate(resolve)); } });
+        expect(f.metadata().codexHistoryBaseline).toMatchObject({
+            messageIds: ['codex:thread:user:imported-user', 'codex:thread:imported:imported-agent:agent_message'], pending: []
+        });
         expect(new Set(f.sendUser.mock.calls.map(([, , localId]) => localId))).toEqual(new Set(['codex:thread:user:native-user']));
-        expect(f.send.mock.calls.map(([, localId]) => localId)).toEqual(['codex:thread:native:native-agent:agent_message']);
+        expect(new Set(f.send.mock.calls.map(([, localId]) => localId))).toEqual(new Set(['codex:thread:native:native-agent:agent_message']));
+    });
+
+    it('matches imported rows on both sides of an interrupted turn and replays its unmatched output', async () => {
+        const turns: NativeTurn[] = [
+            { id: 'stopped', status: 'interrupted', items: [
+                { id: 'stopped-user', type: 'userMessage', content: [{ type: 'text', text: 'before' }] },
+                { id: 'stored', type: 'agentMessage', text: 'stored answer' },
+                { id: 'missing', type: 'agentMessage', text: 'not stored' }
+            ] },
+            { id: 'later', status: 'completed', items: [
+                { id: 'later-user', type: 'userMessage', content: [{ type: 'text', text: 'after' }] },
+                { id: 'later-agent', type: 'agentMessage', text: 'later answer' }
+            ] }
+        ];
+        const storedMessages = [
+            storedUser(1, 'before', 'codex-desktop:thread:0'),
+            storedAgent(2, 'stored answer', { localId: 'codex-desktop:thread:1' }),
+            storedUser(3, 'after', 'codex-desktop:thread:2'),
+            storedAgent(4, 'later answer', { localId: 'codex-desktop:thread:3' })
+        ];
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages });
+        expect(f.sendUser).not.toHaveBeenCalled();
+        expect(f.send.mock.calls.map(([, localId]) => localId)).toEqual(['codex:thread:stopped:missing:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:stopped-user', 'codex:thread:stopped:stored:agent_message',
+            'codex:thread:user:later-user', 'codex:thread:later:later-agent:agent_message'
+        ]);
     });
 
     it('imports native history into a newly bound session', async () => {
@@ -235,27 +281,30 @@ describe('legacy history baseline (#2086)', () => {
         const old = { id: 'old', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'stored without local id' }] };
         const first = await fixture({ metadata: legacy(), native: { turns: [old], failReads: true }, bindMayFail: true });
         expect(first.metadata().codexHistoryBaseline).toMatchObject({ capture: true });
-        const restarted = await fixture({ metadata: first.metadata(), native: { turns: [old] } });
+        const restarted = await fixture({ metadata: first.metadata(), native: { turns: [old] },
+            storedMessages: [storedAgent(1, 'stored without local id', { turnId: 'old' })] });
         expect(restarted.send).not.toHaveBeenCalled();
-        expect(restarted.metadata().codexHistoryBaseline).toMatchObject({ turns: ['old'], capture: false });
+        expect(restarted.metadata().codexHistoryBaseline).toMatchObject({ messageIds: ['codex:thread:old:a:agent_message'], capture: false });
     });
 
     it('keeps capturing a legacy child whose history read failed', async () => {
         const childTurns = [{ id: 'child-turn', status: 'completed', items: [{ id: 'c', type: 'agentMessage', text: 'stored child' }] }];
-        const f = await fixture({ metadata: legacy(), native: { children: { child: childTurns }, failChildren: true } });
+        const f = await fixture({ metadata: legacy(), native: { children: { child: childTurns }, failChildren: true },
+            storedMessages: [storedAgent(1, 'stored child', { childId: 'child' })] });
         expect(f.metadata().codexHistoryBaseline).toMatchObject({ turns: [], pending: ['child'] });
         f.native.failChildren = false; f.native.initialized = false; f.native.abandoned();
-        await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({ turns: ['child-turn'], pending: [] }));
+        await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({ messageIds: ['codex:child:child-turn:c:agent_message'], pending: [] }));
         expect(f.send).not.toHaveBeenCalled();
     });
 
     it('never absorbs a child turn started after the bind into a delayed capture', async () => {
         const childTurns = [{ id: 'child-turn', status: 'completed', items: [{ id: 'c', type: 'agentMessage', text: 'stored child' }] }];
-        const f = await fixture({ metadata: legacy(), native: { children: { child: childTurns }, failChildren: true } });
+        const f = await fixture({ metadata: legacy(), native: { children: { child: childTurns }, failChildren: true },
+            storedMessages: [storedAgent(1, 'stored child', { childId: 'child' })] });
         f.native.children.child.push({ id: 'missed', status: 'completed', startedAt: Math.floor(Date.now() / 1000) + 1,
             items: [{ id: 'm', type: 'agentMessage', text: 'during gap' }] });
         f.native.failChildren = false; f.native.initialized = false; f.native.abandoned();
-        await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({ turns: ['child-turn'], pending: [] }));
+        await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({ messageIds: ['codex:child:child-turn:c:agent_message'], pending: [] }));
         expect(f.send.mock.calls.map(([body]) => body.message.message)).toEqual(['during gap']);
     });
 
@@ -264,8 +313,10 @@ describe('legacy history baseline (#2086)', () => {
         const first = await fixture({ metadata: legacy(), native: { children: { child: childTurns }, failChildren: true } });
         const baseline = first.metadata().codexHistoryBaseline!;
         const restarted = await fixture({ metadata: { codexSessionId: 'thread', codexHistoryBaseline: baseline }, native: { children: { child: [...childTurns,
-            { id: 'missed', status: 'completed', startedAt: baseline.before + 1, items: [{ id: 'm', type: 'agentMessage', text: 'during gap' }] }] } } });
-        expect(restarted.metadata().codexHistoryBaseline).toEqual({ turns: ['child-turn'], before: baseline.before, pending: [], capture: false });
+            { id: 'missed', status: 'completed', startedAt: baseline.before + 1, items: [{ id: 'm', type: 'agentMessage', text: 'during gap' }] }] } },
+            storedMessages: [storedAgent(1, 'stored child', { childId: 'child' })] });
+        expect(restarted.metadata().codexHistoryBaseline).toEqual({ turns: [], messageIds: ['codex:child:child-turn:c:agent_message'],
+            before: baseline.before, pending: [], capture: false });
         expect(restarted.send.mock.calls.map(([body]) => body.message.message)).toEqual(['during gap']);
     });
 });
