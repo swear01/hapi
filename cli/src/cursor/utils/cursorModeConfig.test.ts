@@ -380,9 +380,10 @@ describe('applyCursorAcpModel', () => {
         ]);
     });
 
-    it('does not assume strict restore settings from an empty whole-model acknowledgement', async () => {
+    it.each([false, true])('uses an empty strict restore ACK only for an exact advertised wire (%s)', async (exact) => {
         const requested = 'agent-model[fast=false,quota=standard]';
-        const model = { id: 'model', options: [{ value: requested }] };
+        const target = exact ? requested : 'agent-model[quota=standard,fast=false]';
+        const model = { id: 'model', options: [{ value: target }] };
         const setConfigOption = vi.fn(async () => undefined);
         const backend = mockModelBackend({
             getSessionModelsMetadata: () => undefined,
@@ -393,9 +394,36 @@ describe('applyCursorAcpModel', () => {
         await expect(applyCursorAcpModel(backend, 's', requested, {
             restoreStoredModel: true,
             requireStoredParameters: true
-        })).resolves.toEqual({ applied: false });
-        expect(backend.pinSessionModelWireId).not.toHaveBeenCalled();
-        expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', requested);
+        })).resolves.toEqual(exact
+            ? { applied: true, resolvedWireId: requested, requestedWireId: requested }
+            : { applied: false });
+        if (exact) expect(backend.pinSessionModelWireId).toHaveBeenCalledExactlyOnceWith('s', requested);
+        else expect(backend.pinSessionModelWireId).not.toHaveBeenCalled();
+        expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', target);
+    });
+
+    it('does not use pre-write opaque settings to confirm strict replay', async () => {
+        const base = 'agent-model';
+        const options = separateOptions();
+        const setConfigOption = vi.fn()
+            .mockResolvedValueOnce({ currentModelId: base })
+            .mockResolvedValueOnce({ currentModelId: `${base}[fast=false]` });
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => ({
+                availableModels: [{ modelId: base }], currentModelId: `${base}[fast=true,quota=standard]`
+            }),
+            getSessionConfigOptions: () => options,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+
+        await expect(applyCursorAcpModel(backend, 's', `${base}[fast=false,quota=standard]`, {
+            restoreStoredModel: true,
+            requireStoredParameters: true
+        })).resolves.toEqual({
+            applied: false, partiallyAppliedWireId: `${base}[fast=false]`, incompleteReadback: true
+        });
+        expect(setConfigOption.mock.calls).toEqual([['s', 'model', base], ['s', 'fast', 'false']]);
     });
 
     it('rejects an unknown model dimension before changing the base', async () => {

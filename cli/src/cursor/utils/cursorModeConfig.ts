@@ -365,7 +365,8 @@ async function applyParameterizedCursorModel(
 
     if (!restoreStoredModel && Object.keys(params).some((key) => !MODEL_PARAMETER_KEYS.has(key))) return 'failed';
 
-    const loadedModel = restoreStoredModel ? backend.getSessionModelsMetadata(sessionId)?.currentModelId : null;
+    const loadedModel = restoreStoredModel && !requireStoredParameters
+        ? backend.getSessionModelsMetadata(sessionId)?.currentModelId : null;
 
     let partiallyAppliedWireId: string | undefined;
     try {
@@ -416,11 +417,14 @@ async function applyParameterizedCursorModel(
             // acknowledgement is the only case that can fill in the requested value.
             if (receipt) {
                 const reportedParams = reportedModelParameters(confirmedWire, receipt.options);
-                if (restoreStoredModel && !readback?.conflicted && cursorModelBaseMatches(confirmedBase, baseModel)) {
+                if (restoreStoredModel && !requireStoredParameters
+                    && !readback?.conflicted && cursorModelBaseMatches(confirmedBase, baseModel)) {
                     keepOpaqueModelParameters(confirmedParams, reportedParams);
                 }
                 confirmedParams = reportedParams;
-            } else if (!requireStoredParameters) {
+            } else if (requireStoredParameters) {
+                confirmedParams = new Map();
+            } else {
                 setReportedParameter(confirmedParams, parameter, value);
             }
             if (readback?.conflicted || !cursorModelBaseMatches(confirmedBase, baseModel)) {
@@ -506,10 +510,11 @@ export async function applyCursorAcpModel(
 
     if (!modelOption || !backend.setConfigOption) return { applied: false };
 
+    const exactAdvertisedWire = resolved === trimmed && optionHasValue(modelOption, trimmed);
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
             const { wireId: actual, conflicted } = await setCursorModelOption(backend, sessionId, modelOption, resolved, {
-                requireReadback: requireStoredParameters
+                requireReadback: requireStoredParameters && !exactAdvertisedWire
             });
             if (!actual) return { applied: false };
             backend.pinSessionModelWireId(sessionId, actual);
