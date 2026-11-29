@@ -274,6 +274,10 @@ function reportedModelParameters(wireId: string, options: readonly ConfigOption[
     return params;
 }
 
+function hasReportedModelParameter(params: ReadonlyMap<string, string>, key: string): boolean {
+    return params.has(key) || (isEffortParameter(key) && EFFORT_OPTION_IDS.some(alias => params.has(alias)));
+}
+
 function confirmsModelParameter(params: ReadonlyMap<string, string>, key: string, value: string): boolean {
     if (!isEffortParameter(key)) return params.get(key) === value;
     const reported = params.get(key) ?? EFFORT_OPTION_IDS.map(alias => params.get(alias)).find(Boolean);
@@ -392,6 +396,7 @@ async function applyParameterizedCursorModel(
             ['thinking', params.thinking], ['context', params.context], ['fast', params.fast], ['effort', effort]
         ];
         const appliedParams = new Map<string, string>();
+        const confirmedWrites = new Map<string, string>();
         for (const [key, wanted] of dimensions) {
             if (wanted === undefined) continue;
             const choice = key === 'effort' ? findEffortConfigOption(backend, sessionId, wanted) : null;
@@ -417,13 +422,23 @@ async function applyParameterizedCursorModel(
             // acknowledgement is the only case that can fill in the requested value.
             if (receipt) {
                 const reportedParams = reportedModelParameters(confirmedWire, receipt.options);
-                if (restoreStoredModel && !requireStoredParameters
-                    && !readback?.conflicted && cursorModelBaseMatches(confirmedBase, baseModel)) {
-                    keepOpaqueModelParameters(confirmedParams, reportedParams);
+                if (!readback?.conflicted && cursorModelBaseMatches(confirmedBase, baseModel)) {
+                    if (requireStoredParameters) {
+                        for (const [writtenKey, writtenValue] of confirmedWrites) {
+                            if (!hasReportedModelParameter(reportedParams, writtenKey)) {
+                                setReportedParameter(reportedParams, writtenKey, writtenValue);
+                            }
+                        }
+                    } else if (restoreStoredModel) {
+                        keepOpaqueModelParameters(confirmedParams, reportedParams);
+                    }
                 }
                 confirmedParams = reportedParams;
             } else if (requireStoredParameters) {
-                confirmedParams = new Map();
+                // Only an advertised value actually written during this replay
+                // can use a legacy empty ACK. Opaque fields need fresh readback.
+                confirmedParams = new Map(confirmedWrites);
+                setReportedParameter(confirmedParams, parameter, value);
             } else {
                 setReportedParameter(confirmedParams, parameter, value);
             }
@@ -437,6 +452,7 @@ async function applyParameterizedCursorModel(
             )) {
                 throw new Error(`Cursor did not confirm the requested parameters: ${partiallyAppliedWireId}`);
             }
+            if (requireStoredParameters) setReportedParameter(confirmedWrites, parameter, value);
         }
         if (requireStoredParameters && Object.entries(params).some(([key, value]) =>
             !confirmsModelParameter(confirmedParams, key, value)

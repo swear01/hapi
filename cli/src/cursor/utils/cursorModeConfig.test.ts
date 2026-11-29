@@ -402,12 +402,12 @@ describe('applyCursorAcpModel', () => {
         expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', target);
     });
 
-    it('does not use pre-write opaque settings to confirm strict replay', async () => {
+    it.each([false, true])('does not use pre-write opaque settings to confirm strict replay (empty ACK: %s)', async (empty) => {
         const base = 'agent-model';
         const options = separateOptions();
         const setConfigOption = vi.fn()
             .mockResolvedValueOnce({ currentModelId: base })
-            .mockResolvedValueOnce({ currentModelId: `${base}[fast=false]` });
+            .mockResolvedValueOnce(empty ? undefined : { currentModelId: `${base}[fast=false]` });
         const backend = mockModelBackend({
             setConfigOption,
             getSessionModelsMetadata: () => ({

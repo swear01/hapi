@@ -3465,6 +3465,39 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('restores a separate advertised setting on legacy empty acknowledgements', async () => {
+        const base = 'composer-2.5';
+        const saved = `${base}[fast=false]`;
+        const reportedAtLoad = `${base}[fast=true]`;
+        harness.modelOptionValues = [base];
+        let releaseLoad!: () => void;
+        harness.deferLoadSession = new Promise(resolve => { releaseLoad = resolve; });
+        const session = makeSession('composer-thread');
+        session.setModel(saved);
+        const launch = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.loadSessionCalled).toBe(true));
+            const backend: ReturnType<typeof createCursorAcpBackend> = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            const lookup = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
+            vi.mocked(backend.getSessionModelsMetadata).mockReturnValue({
+                availableModels: [{ modelId: base }], currentModelId: reportedAtLoad
+            });
+            vi.mocked(backend.getConfigOptionByCategory).mockImplementation((id, key) =>
+                key === 'fast' ? { id: 'fast', currentValue: 'true', options: [{ value: 'false' }, { value: 'true' }] }
+                    : lookup(id, key)
+            );
+            releaseLoad();
+            await launch;
+            expect(session.model).toBe(saved);
+            expect(harness.setConfigOptionCalls).toContainEqual({
+                sessionId: 'loaded-acp-session', configId: 'fast', value: 'false'
+            });
+        } finally {
+            releaseLoad();
+            await launch;
+        }
+    });
+
     it('loads a session with a bare spawn and restores parameters from a partial wire without a catalog', async () => {
         harness.modelOptionValues = ['grok-4.6'];
         const session = makeSession('grok-thread');
