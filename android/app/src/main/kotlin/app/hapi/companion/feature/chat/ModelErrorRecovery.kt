@@ -11,6 +11,7 @@ import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.store.SessionDetailStore
 import app.hapi.protocol.wire.ModelError
 import app.hapi.protocol.wire.Session
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -151,6 +152,7 @@ internal class ModelErrorRecovery(
     private suspend fun perform(operation: Request) {
         val eventId = operation.eventId
         val bridge = operation.bridge
+        var bridgeResponseLost = false
         try {
             if (bridge) {
                 val result = withContext(io) { api.bridgeModelError(sessionId, eventId) }
@@ -166,17 +168,31 @@ internal class ModelErrorRecovery(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            bridgeResponseLost = bridge && e is IOException
             if (request === operation) fail(operation, e.message)
         }
         // A lost response can hide an accepted write; a stale-event rejection can
         // also mean a newer error replaced it. Refresh without sending the action again.
         try {
             store.scheduleRefresh()
-            withTimeoutOrNull(3_000) { withContext(io) { store.refreshSessionMetadata(sessionId) } }
-            val observed = store.currentDetail(sessionId)?.metadata?.lastModelError
-            if (!bridge && request === operation && failure == null &&
-                observed?.eventId == eventId && observed.recoveryStatus != null
-            ) fail(operation, null, R.string.model_error_ack_unconfirmed)
+            val refreshed = withTimeoutOrNull(3_000) { withContext(io) { store.refreshSessionMetadata(sessionId) } }
+            val detail = store.currentDetail(sessionId)
+            val observed = detail?.metadata?.lastModelError
+            if (request === operation && observed?.eventId == eventId) {
+                if (bridgeResponseLost && refreshed != null &&
+                    detail?.active == true && detail.thinking && detail.metadata?.flavor == "cursor" &&
+                    observed.recoveryStatus == ModelErrorStatus.Unrecovered &&
+                    observed.supersededByUserTurn != true && observed.bridgeable == false
+                ) {
+                    // The replay gate was open when we submitted. Keep tracking once
+                    // refreshed metadata and the live turn show that it was consumed.
+                    operation.started = true
+                    pendingBridge = operation
+                    failure = null
+                } else if (!bridge && failure == null && observed.recoveryStatus != null) {
+                    fail(operation, null, R.string.model_error_ack_unconfirmed)
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

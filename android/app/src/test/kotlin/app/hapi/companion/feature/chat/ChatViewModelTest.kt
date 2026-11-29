@@ -856,6 +856,26 @@ class ModelErrorRecoveryTest {
     }
 
     @Test
+    fun `lost bridge response keeps tracking a confirmed running retry`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        f.store.setDetail(session(thinking = true))
+        f.store.detailToLoad = session(event.copy(bridgeable = false))
+        f.api.bridgeReply.completeExceptionally(java.io.IOException("bridge response lost"))
+        runCurrent()
+
+        assertTrue(f.recovery.state.value.bridging)
+        assertEquals(null, f.recovery.state.value.failureReason)
+        assertEquals(listOf(SESSION_ID to event.eventId), f.api.bridges)
+
+        f.store.setDetail(session(event.copy(bridgeable = false, bridgedForEventId = event.eventId)))
+        runCurrent()
+        assertTrue(!f.recovery.state.value.bridging)
+        assertEquals(ModelErrorStatus.Recovered, f.recovery.state.value.error?.recoveryStatus)
+    }
+
+    @Test
     fun `duplicate taps submit one bridge and admission waits for readback`() = runTest {
         val f = Fixture(this, session())
         runCurrent()
