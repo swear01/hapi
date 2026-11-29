@@ -1644,7 +1644,7 @@ class ChatViewModelInteractionTest {
 
         harness.viewModel.setModel("auto")
         harness.viewModel.setPermissionMode(PermissionMode.Plan)
-        testScheduler.advanceUntilIdle()
+        testScheduler.runCurrent()
         assertEquals(listOf("mode:plan"), harness.api.configCalls.value)
     }
 
