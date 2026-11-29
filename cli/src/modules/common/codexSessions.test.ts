@@ -264,23 +264,27 @@ describe('listLocalCodexSessionSummaries', () => {
 
         // The saved offset counts decoded bytes, including multibyte text.
         const rootPrefix = [
-            meta(0, rootId), JSON.stringify({ ordinal: 1, type: 'future_item', payload: {} }),
+            '{}', meta(0, rootId), JSON.stringify({ ordinal: 1, type: 'future_item', payload: {} }),
             JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user' } }),
             JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text' }] } }),
             JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message' } }),
+            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'invalid images', images: 'not an array' } }),
             JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'task_started' } }),
-            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一' } }),
+            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一',
+                images: ['https://example.invalid/image.png'], image_details: ['low'], image_order: ['inline'], text_elements: [] } }),
             user(1, 'duplicate inside fork'),
             JSON.stringify({ ordinal: 2, type: 'future_item', payload: {} }), user(3, 'root two'), ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootFileId}.jsonl.zst`),
             zstdCompressSync(rootPrefix + user(3, 'regressed ordinal after fork')))
         const parentPrefix = [
+            '{}',
             meta(4, parentId, { thread_id: rootRolloutId, end_ordinal_exclusive: 4, end_byte_offset: Buffer.byteLength(rootPrefix) }),
             user(5, 'parent one'), ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(6, 'parent after fork'))
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl`), [
+            '{}',
             meta(6, childId, { thread_id: parentId, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(parentPrefix) }),
             user(7, 'child one')
         ].join('\n'))

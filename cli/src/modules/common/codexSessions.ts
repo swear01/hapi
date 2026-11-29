@@ -5,6 +5,7 @@ import { basename, dirname, join, relative } from 'node:path'
 import { homedir } from 'node:os'
 import { pipeline } from 'node:stream/promises'
 import { createZstdDecompress } from 'node:zlib'
+import { z } from 'zod'
 import {
     AGENT_MESSAGE_PAYLOAD_TYPE,
     deduplicateCodexTranscriptMessages,
@@ -27,11 +28,32 @@ const CODEX_ROLLOUT_RECORD_TYPES = new Set([
     'security_risk_score', 'event_msg', 'realtime_item'
 ])
 const CODEX_EVENT_REQUIRED_TEXT = new Map([
-    ['user_message', 'message'], ['agent_message', 'message'],
     ['agent_reasoning', 'text'], ['agent_reasoning_raw_content', 'text'],
     ['task_started', 'turn_id'], ['turn_started', 'turn_id'],
     ['task_complete', 'turn_id'], ['turn_complete', 'turn_id']
 ])
+const CodexImageDetailSchema = z.enum(['auto', 'low', 'high', 'original'])
+const CodexMessagePhaseSchema = z.enum(['commentary', 'partial_answer', 'final_answer'])
+const CodexUserMessageEventSchema = z.object({
+    type: z.literal('user_message'),
+    client_id: z.string().nullish(),
+    message: z.string(),
+    images: z.array(z.string()).nullish(),
+    file_ids: z.array(z.string()).nullish(),
+    audio: z.array(z.string()).nullish(),
+    image_order: z.array(z.enum(['inline', 'file'])).optional(),
+    local_images: z.array(z.string()).optional(),
+    local_audio: z.array(z.string()).optional(),
+    image_details: z.array(CodexImageDetailSchema.nullable()).optional(),
+    file_id_details: z.array(CodexImageDetailSchema.nullable()).optional(),
+    local_image_details: z.array(CodexImageDetailSchema.nullable()).optional(),
+    text_elements: z.array(z.unknown()).optional()
+})
+const CodexAgentMessageEventSchema = z.object({
+    type: z.literal('agent_message'),
+    message: z.string(),
+    phase: CodexMessagePhaseSchema.nullish()
+})
 
 type CodexSessionIndexTitle = {
     threadName: string
@@ -279,15 +301,24 @@ function convertCodexRecordToImportedMessage(record: Record<string, unknown>): C
     return null
 }
 
-function parseCodexRecords(lines: string[]): Record<string, unknown>[] {
-    const records: Record<string, unknown>[] = []
+function* parseCodexRecords(lines: Iterable<string>): Generator<Record<string, unknown>, void> {
     for (const line of lines) {
         try {
             const record = asRecord(JSON.parse(line))
-            if (record) records.push(record)
+            if (record) yield record
         } catch { continue }
     }
-    return records
+}
+
+function findCodexSessionMetadata(records: Iterable<Record<string, unknown>>): Record<string, unknown> | null {
+    let legacyMetadata: Record<string, unknown> | null = null
+    for (const record of records) {
+        if (record.type !== 'session_meta') continue
+        const payload = asRecord(record.payload)
+        if (asString(payload?.id)) return payload
+        legacyMetadata ??= payload
+    }
+    return legacyMetadata
 }
 
 function findCodexRolloutFile(rolloutId: string): { file: string; threadId: string } | null {
@@ -317,8 +348,7 @@ function isCodexMessageContentItem(value: unknown): boolean {
             return typeof item.text === 'string'
         case 'input_image':
             return (typeof item.image_url === 'string' || typeof item.file_id === 'string')
-                && (item.detail == null || (typeof item.detail === 'string'
-                    && ['auto', 'low', 'high', 'original'].includes(item.detail)))
+                && (item.detail == null || CodexImageDetailSchema.safeParse(item.detail).success)
         case 'input_audio':
             return typeof item.audio_url === 'string'
         default:
@@ -339,15 +369,25 @@ function decodeCodexRolloutOrdinal(
     if (type === 'response_item') {
         if (typeof payload.type !== 'string') return undefined
         if (payload.type === 'message') {
-            return typeof payload.role === 'string' && Array.isArray(payload.content)
-                && payload.content.every(isCodexMessageContentItem) ? { ordinal, validatedMessage: true } : undefined
+            if (typeof payload.role !== 'string' || !Array.isArray(payload.content)
+                || !payload.content.every(isCodexMessageContentItem)) return undefined
+            if (payload.phase != null && !CodexMessagePhaseSchema.safeParse(payload.phase).success) return undefined
+            return { ordinal, validatedMessage: Object.keys(payload).every((key) => ['type', 'role', 'content', 'phase'].includes(key)) }
         }
     }
     if (type === 'event_msg') {
         if (typeof payload.type !== 'string') return undefined
+        if (payload.type === 'user_message' || payload.type === 'agent_message') {
+            const schema = payload.type === 'user_message' ? CodexUserMessageEventSchema : CodexAgentMessageEventSchema
+            const parsed = schema.safeParse(payload)
+            if (!parsed.success) return undefined
+            // Only discard competing messages once we know how to validate the full payload.
+            return { ordinal, validatedMessage: Object.keys(parsed.data).length === Object.keys(payload).length
+                && (!Array.isArray(payload.text_elements) || payload.text_elements.length === 0) }
+        }
         const requiredField = CODEX_EVENT_REQUIRED_TEXT.get(payload.type)
         if (requiredField) return typeof payload[requiredField] === 'string'
-            ? { ordinal, validatedMessage: requiredField === 'message' } : undefined
+            ? { ordinal, validatedMessage: false } : undefined
     }
     return { ordinal, validatedMessage: false }
 }
@@ -385,7 +425,7 @@ async function readCodexRolloutChunks(
             prefix.push(chunkPrefix)
             remaining -= chunkPrefix.length
             if (remaining > 0) continue
-            records = parseCodexRecords(Buffer.concat(prefix).toString('utf-8').split(/\r?\n/).filter(Boolean))
+            records = [...parseCodexRecords(Buffer.concat(prefix).toString('utf-8').split(/\r?\n/))]
             prefix.length = 0
             if (chunkPrefix[chunkPrefix.length - 1] !== 0x0a
                 || records.some((record) => decodeCodexRolloutOrdinal(record)?.ordinal === endOrdinal - 1)) return { records }
@@ -398,7 +438,8 @@ async function readCodexRolloutChunks(
     }
     if (!records) throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
     const line = Buffer.concat(boundary).toString('utf-8')
-    const boundaryRecord = decodeCodexRolloutOrdinal(parseCodexRecords([line])[0])
+    const [record] = parseCodexRecords([line])
+    const boundaryRecord = decodeCodexRolloutOrdinal(record)
     return { records, boundaryOrdinal: boundaryRecord?.ordinal }
 }
 
@@ -443,7 +484,7 @@ async function resolveCodexForkRecords(
     ancestorCwds: Array<string | null> | undefined,
     seen = new Set<string>()
 ): Promise<Record<string, unknown>[]> {
-    const meta = records[0]?.type === 'session_meta' ? asRecord(records[0].payload) : null
+    const meta = findCodexSessionMetadata(records)
     if (meta?.history_base == null) return records
     const base = asRecord(meta.history_base)
     const rolloutId = asString(base?.thread_id)
@@ -458,7 +499,7 @@ async function resolveCodexForkRecords(
     }
     seen.add(rolloutId)
     const { threadId, records: parentRecords, boundaryOrdinal } = await readCodexAncestor(rolloutId, endByteOffset, end)
-    const parentMeta = parentRecords[0]?.type === 'session_meta' ? asRecord(parentRecords[0].payload) : null
+    const parentMeta = findCodexSessionMetadata(parentRecords)
     if (parentMeta?.id !== threadId) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
     }
@@ -497,43 +538,23 @@ function readCodexLocalSession(
     let content: string
     try { content = readFileSync(filePath, 'utf-8') } catch { return null }
     const lines = content.split(/\r?\n/).filter(Boolean)
-    const headLines = lines.slice(0, 200)
-    let sessionId: string | null = null
-    let cwd: string | null = null
-    let originator: string | null = null
-    let cliVersion: string | null = null
-    let source: string | null = null
-    let threadSource: string | null = null
-    let forkedFromId: string | null = null
+    const metadata = findCodexSessionMetadata(parseCodexRecords(lines))
+    if (isCodexSubagentSource(metadata?.source)) return null
+    const sessionId = asString(metadata?.id) ?? inferSessionIdFromFileName(filePath)
+    if (!sessionId) return null
+    const cwd = asString(metadata?.cwd)
     let firstUserMessage: string | null = null
 
-    for (const line of headLines) {
-        try {
-            const record = asRecord(JSON.parse(line))
-            if (!record) continue
-            if (record.type === 'session_meta') {
-                const payload = asRecord(record.payload)
-                if (isCodexSubagentSource(payload?.source)) return null
-                if (!sessionId && typeof payload?.id === 'string') sessionId = payload.id
-                if (!cwd && typeof payload?.cwd === 'string') cwd = payload.cwd
-                if (!originator && typeof payload?.originator === 'string') originator = payload.originator
-                if (!cliVersion && typeof payload?.cli_version === 'string') cliVersion = payload.cli_version
-                if (!source && typeof payload?.source === 'string') source = payload.source
-                if (!threadSource && typeof payload?.thread_source === 'string') threadSource = payload.thread_source
-                if (!forkedFromId && typeof payload?.forked_from_id === 'string') forkedFromId = payload.forked_from_id
-            }
-            if (!firstUserMessage && record.type === 'response_item') {
-                const payload = asRecord(record.payload)
-                if (payload?.type === 'message' && payload.role === 'user') {
-                    const text = extractCodexText(payload.content)
-                    if (text && !shouldIgnoreInjectedResponseUserMessage(text)) firstUserMessage = text
-                }
-            }
-        } catch { continue }
+    for (const record of parseCodexRecords(lines.slice(0, 200))) {
+        if (record.type !== 'response_item') continue
+        const payload = asRecord(record.payload)
+        if (payload?.type !== 'message' || payload.role !== 'user') continue
+        const text = extractCodexText(payload.content)
+        if (!text || shouldIgnoreInjectedResponseUserMessage(text)) continue
+        firstUserMessage = text
+        break
     }
 
-    sessionId = sessionId ?? inferSessionIdFromFileName(filePath)
-    if (!sessionId) return null
     const sessionIndexTitle = sessionIndexTitles.get(sessionId)?.threadName ?? null
     const changedTitle = getLatestCodexChangedTitle(lines)
     const lastUserMessage = getLatestCodexUserMessage(lines)
@@ -546,11 +567,11 @@ function readCodexLocalSession(
         cwd,
         file: filePath,
         modifiedAt,
-        originator,
-        cliVersion,
-        source,
-        threadSource,
-        forkedFromId
+        originator: asString(metadata?.originator),
+        cliVersion: asString(metadata?.cli_version),
+        source: asString(metadata?.source),
+        threadSource: asString(metadata?.thread_source),
+        forkedFromId: asString(metadata?.forked_from_id)
     }
     return { summary, lines }
 }
@@ -560,7 +581,7 @@ async function loadCodexLocalMessages(
 ): Promise<LocalCodexSessionWithMessages | LocalCodexSessionSummary> {
     let records: Record<string, unknown>[]
     try {
-        records = await resolveCodexForkRecords(parseCodexRecords(lines), ancestorCwds)
+        records = await resolveCodexForkRecords([...parseCodexRecords(lines)], ancestorCwds)
     } catch (error) {
         return { ...summary, loadError: error instanceof Error ? error.message : String(error) }
     }
@@ -597,8 +618,6 @@ export async function listLocalCodexSessionsWithMessagesByIds(
     const candidates = new Map<string, Array<{ file: string; modifiedAt: number }>>()
     for (const file of files) {
         let fd: number | undefined
-        let identity: string | null = null
-        let rejected = false
         try {
             // 先读取有限的元数据，再完整加载被选中的会话记录。
             fd = openSync(file, 'r')
@@ -607,21 +626,15 @@ export async function listLocalCodexSessionsWithMessagesByIds(
             const prefix = buffer.subarray(0, size).toString('utf8')
             const lines = prefix.split(/\r?\n/)
             if (size === buffer.length && !prefix.endsWith('\n')) lines.pop()
-            for (const line of lines.filter(Boolean).slice(0, 200)) {
-                try {
-                    const record = asRecord(JSON.parse(line))
-                    if (record?.type !== 'session_meta') continue
-                    const payload = asRecord(record.payload)
-                    if (isCodexSubagentSource(payload?.source)) { rejected = true; break }
-                    if (!identity && typeof payload?.id === 'string') identity = payload.id
-                } catch { continue }
-            }
-            if (!identity && !rejected) {
+            const metadata = findCodexSessionMetadata(parseCodexRecords(lines.filter(Boolean).slice(0, 200)))
+            if (isCodexSubagentSource(metadata?.source)) continue
+            let identity = asString(metadata?.id)
+            if (!identity) {
                 // 对异常或过大的文件头保留原有解析行为。
                 const fallback = readCodexLocalSession(file, sessionIndexTitles)
                 identity = fallback?.summary.id ?? null
             }
-            if (!identity || rejected || !ids.has(identity)) continue
+            if (!identity || !ids.has(identity)) continue
             const entries = candidates.get(identity) ?? []
             entries.push({ file, modifiedAt: statSync(file).mtimeMs })
             candidates.set(identity, entries)
