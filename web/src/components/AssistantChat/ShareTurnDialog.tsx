@@ -1,7 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useTranslation } from '@/lib/use-translation'
 import { AgentFlavorIcon } from '@/components/AgentFlavorIcon'
+import { userPromptPreviewSelector } from '@/components/AssistantChat/messages/UserMessage'
+import { UserBubbleContent } from '@/components/AssistantChat/messages/user-bubble'
 import { ZoomableLightbox } from '@/components/ZoomableLightbox'
 import { safeCopyToClipboard } from '@/lib/clipboard'
 import type { ShareTurnMetadataItem } from '@/lib/shareTurnMetadata'
@@ -704,13 +707,13 @@ async function shareImageBlob(blob: Blob, fileName: string): Promise<void> {
 export function ShareTurnDialog(props: ShareTurnDialogProps) {
     const { t } = useTranslation()
     const captureRef = useRef<HTMLDivElement | null>(null)
-    const bodyRef = useRef<HTMLDivElement | null>(null)
+    const [body, setBody] = useState<HTMLDivElement | null>(null)
     const previewMediaUrlsRef = useRef<Set<string>>(new Set())
     const [busy, setBusy] = useState<'copy' | 'download' | 'share' | null>(null)
     const [error, setError] = useState<string | null>(null)
     const [copied, setCopied] = useState(false)
-    const [restoreTick, setRestoreTick] = useState(0)
     const [ready, setReady] = useState(false)
+    const [userPrompts, setUserPrompts] = useState<Array<{ text: string; target: HTMLElement }>>([])
     const [preparedBlob, setPreparedBlob] = useState<Blob | null>(null)
     const [previewRevision, setPreviewRevision] = useState(0)
     const [previewImage, setPreviewImage] = useState<{
@@ -734,17 +737,15 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
     useLayoutEffect(() => {
         revokePreviewMediaUrls(previewMediaUrlsRef.current)
         setReady(false)
-        if (!props.isOpen) return undefined
-        const body = bodyRef.current
-        if (!body) {
-            const frame = window.requestAnimationFrame(() => {
-                setRestoreTick((tick) => tick + 1)
-            })
-            return () => window.cancelAnimationFrame(frame)
+        if (!props.isOpen) {
+            setUserPrompts([])
+            return undefined
         }
+        if (!body) return undefined
         body.replaceChildren()
 
         const fragment = document.createDocumentFragment()
+        const prompts: typeof userPrompts = []
         let textLength = 0
         for (const snapshot of props.sourceSnapshots) {
             const isTextOnlySnapshot = snapshot.html.trim().length === 0
@@ -759,6 +760,11 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                 if (node.matches('[data-hapi-share-exclude="true"]')) continue
                 stripCaptureOnlyControls(node)
                 if ((node.innerText || node.textContent || '').trim().length === 0 && node.querySelector('img, video, canvas, svg') == null) continue
+                const prompt = node.querySelector<HTMLElement>(userPromptPreviewSelector)
+                if (prompt) {
+                    prompt.replaceChildren()
+                    prompts.push({ text: snapshot.text, target: prompt })
+                }
                 fragment.appendChild(node)
                 appendedSnapshot = true
             }
@@ -771,13 +777,14 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                 if (snapshot.html.trim().length === 0) appendTextFallback(body, snapshot)
             }
         }
+        setUserPrompts(prompts)
         setReady(true)
 
         setError(null)
         setCopied(false)
         setPreviewImage(null)
         return undefined
-    }, [props.isOpen, props.sourceSnapshots, restoreTick])
+    }, [props.isOpen, props.sourceSnapshots, body])
 
     useEffect(() => {
         return () => revokePreviewMediaUrls(previewMediaUrlsRef.current)
@@ -800,7 +807,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
         return () => {
             cancelled = true
         }
-    }, [props.isOpen, props.title, props.sourceSnapshots, props.metadataItems, ready, restoreTick, previewRevision, exportWidth, preserveSourceLayout])
+    }, [props.isOpen, props.title, props.sourceSnapshots, props.metadataItems, ready, body, previewRevision, exportWidth, preserveSourceLayout])
 
     const handlePreviewClick = (event: ReactMouseEvent<HTMLElement>) => {
         const target = event.target
@@ -899,6 +906,12 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                 naturalWidth: image.naturalWidth || image.width,
                 naturalHeight: image.naturalHeight || image.height
             })
+            return
+        }
+
+        if (target.closest('a')) {
+            event.preventDefault()
+            event.stopPropagation()
         }
     }
 
@@ -973,7 +986,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                 <div className="mt-3 max-h-[58vh] overflow-auto rounded-2xl border border-[var(--app-border)] bg-[var(--app-bg)] p-2 sm:max-h-[65vh] sm:p-3">
                     <div
                         ref={captureRef}
-                        onClick={handlePreviewClick}
+                        onClickCapture={handlePreviewClick}
                         onKeyDown={handlePreviewKeyDown}
                         className="hapi-share-preview-root mx-auto w-[720px] max-w-full rounded-[28px] bg-[var(--app-bg)] p-4 text-[var(--app-fg)] sm:p-5"
                     >
@@ -1018,7 +1031,10 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                                 ) : null}
                             </div>
                         </div>
-                        <div ref={bodyRef} data-hapi-share-body="true" className="flex flex-col gap-3" />
+                        <div ref={setBody} data-hapi-share-body="true" className="flex flex-col gap-3" />
+                        {userPrompts.map(({ text, target }, index) =>
+                            createPortal(<UserBubbleContent text={text} standalone />, target, index)
+                        )}
                         <div className="mt-4 border-t border-[var(--app-divider)] pt-3 text-right text-[10px] text-[var(--app-hint)]">
                             {t('shareTurn.generated')}
                         </div>

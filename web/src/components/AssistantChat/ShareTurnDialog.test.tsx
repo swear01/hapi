@@ -45,6 +45,32 @@ afterEach(() => {
     vi.unstubAllGlobals()
 })
 
+it('renders full collapsed prompts with the same code block and directive structure as expanded prompts', async () => {
+    const text = '$plan\n\n' + '```typescript\nconst answer = 42\n```\n\n' + 'long prompt '.repeat(500)
+    render(
+        <I18nProvider>
+            <ShareTurnDialog
+                isOpen
+                title="Collapsed prompt"
+                metadataItems={[]}
+                sourceSnapshots={[{
+                    html: '<div data-hapi-message-role="user"><div data-hapi-user-prompt-preview="true">Prompt preview</div></div>',
+                    text,
+                }]}
+                onClose={vi.fn()}
+            />
+        </I18nProvider>
+    )
+
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => {
+        const prompt = dialog.querySelector('[data-hapi-user-prompt-preview="true"]')
+        expect(prompt?.querySelector('pre [data-code-cell]')).toHaveTextContent('const answer = 42')
+        expect(prompt?.querySelector('[aria-label="$plan"]')).toBeInTheDocument()
+        expect(prompt?.textContent).toContain('long prompt '.repeat(499))
+    }, { timeout: 5000 })
+}, 15_000)
+
 describe('ShareTurnDialog generated-file lifecycle', () => {
     it('ignores a generated-file response after the preview closes', async () => {
         let resolveBlob: ((blob: Blob) => void) | undefined

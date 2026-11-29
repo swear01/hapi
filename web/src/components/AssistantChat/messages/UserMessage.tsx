@@ -13,18 +13,17 @@ import { useTranslation } from '@/lib/use-translation'
 import { MessageTimestamp } from '@/components/AssistantChat/messages/MessageTimestamp'
 
 const collapsedUserPrompts = new WeakMap<HTMLElement, string>()
-const promptPreviewSelector = '[data-hapi-user-prompt-preview="true"]'
+export const userPromptPreviewSelector = '[data-hapi-user-prompt-preview="true"]'
 
 export function snapshotCollapsedUserPrompt(message: HTMLElement): { html: string; text: string } | null {
-    const preview = message.querySelector<HTMLElement>(promptPreviewSelector)
+    const preview = message.querySelector<HTMLElement>(userPromptPreviewSelector)
     const text = preview && collapsedUserPrompts.get(preview)
     if (!text) return null
 
     const clone = message.cloneNode(true) as HTMLElement
-    const clonedPreview = clone.querySelector<HTMLElement>(promptPreviewSelector)!
+    const clonedPreview = clone.querySelector<HTMLElement>(userPromptPreviewSelector)!
     clonedPreview.textContent = text
-    clonedPreview.classList.remove('line-clamp-10')
-    clonedPreview.removeAttribute('data-hapi-user-prompt-preview')
+    clonedPreview.classList.remove('line-clamp-10', 'whitespace-pre-wrap', '[overflow-wrap:anywhere]')
     return { html: clone.outerHTML, text }
 }
 

@@ -102,7 +102,7 @@ function processChildrenForRainbow(children: React.ReactNode): React.ReactNode {
     })
 }
 
-export function LazyRainbowText(props: { text: string; inline?: boolean; preserveSingleLineBreaks?: boolean }) {
+export function LazyRainbowText(props: { text: string; inline?: boolean; preserveSingleLineBreaks?: boolean; standalone?: boolean }) {
     const text = props.text
     const ref = useRef<HTMLElement>(null)
     const [hasBeenVisible, setHasBeenVisible] = useState(false)
@@ -147,6 +147,7 @@ export function LazyRainbowText(props: { text: string; inline?: boolean; preserv
     const content = (
         <MarkdownRenderer
             content={text}
+            standalone={props.standalone}
             className={props.inline ? 'inline' : undefined}
             preserveSingleLineBreaks={props.preserveSingleLineBreaks}
             components={
