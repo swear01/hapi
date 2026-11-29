@@ -312,6 +312,30 @@ describe('applyCursorAcpModel', () => {
         }
     });
 
+    it('rejects strict replay when a fresh options list drops a previously written value', async () => {
+        const options = separateOptions();
+        const setConfigOption = vi.fn(async (_session: string, id: string, value: string) => {
+            options.find(option => option.id === id)!.currentValue = value;
+            return { options: id === 'effort' ? options.filter(option => option.id !== 'context') : options };
+        });
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => undefined,
+            getSessionConfigOptions: () => options,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+
+        await expect(applyCursorAcpModel(backend, 's', 'agent-model[context=1m,effort=high]', {
+            restoreStoredModel: true,
+            requireStoredParameters: true
+        })).resolves.toEqual({
+            applied: false, partiallyAppliedWireId: 'agent-model[thinking=true,fast=true,effort=high]', incompleteReadback: true
+        });
+        expect(setConfigOption.mock.calls.map(([, id, value]) => [id, value])).toEqual([
+            ['model', 'agent-model'], ['context', '1m'], ['effort', 'high']
+        ]);
+    });
+
     it.each(['wire', 'config'] as const)('uses same-base wire readback with %s parameter confirmation', async (readback) => {
         const options = separateOptions();
         const setConfigOption = vi.fn()
