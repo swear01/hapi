@@ -55,6 +55,7 @@ import {
 } from './utils/cursorNotifyRuleOverlay';
 import {
     isCursorAccountDefaultModel,
+    knownCursorModelWireCompleteness,
     resolveCursorResumeSpawnModel,
     resolveCursorSpawnModel,
     tryRemapCursorSpawnModelFromConnectError
@@ -2374,7 +2375,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     } else if (actual) {
                         this.spawnedWithCliAuto = false;
                         contradictedModel = actual;
-                        contradictedModelIsPartial = synthesizedParameters === true;
+                        contradictedModelIsPartial = synthesizedParameters === true
+                            && knownCursorModelWireCompleteness(actual) !== true;
                     }
                 } catch (error) {
                     logger.debug('[cursor-acp] Failed to set auto model via ACP', error);

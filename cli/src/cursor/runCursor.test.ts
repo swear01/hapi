@@ -13,6 +13,7 @@ const harness = vi.hoisted(() => ({
     bootstrapArgs: [] as Array<Record<string, unknown>>,
     loopArgs: [] as Array<Record<string, unknown>>,
     loopError: null as Error | null,
+    recordedModel: undefined as string | undefined,
     session: {
         onUserMessage: vi.fn(),
         onCancelQueuedMessage: vi.fn(),
@@ -39,7 +40,8 @@ vi.mock('@/agent/sessionFactory', () => ({
         return {
             api: {},
             session: harness.session,
-            metadata: harness.metadata
+            metadata: harness.metadata,
+            sessionInfo: { model: harness.recordedModel }
         };
     })
 }));
@@ -100,6 +102,8 @@ describe('runCursor', () => {
         harness.bootstrapArgs.length = 0;
         harness.loopArgs.length = 0;
         harness.loopError = null;
+        harness.recordedModel = undefined;
+        mockCursorSession.setModel.mockClear();
         harness.session.onUserMessage.mockReset();
         harness.session.onCancelQueuedMessage.mockReset();
         harness.session.sendSessionEvent.mockReset();
@@ -127,6 +131,21 @@ describe('runCursor', () => {
         expect(lifecycleMock.markCrash).toHaveBeenCalledWith(harness.loopError);
         expect(lifecycleMock.setSessionEndReason).not.toHaveBeenCalledWith('completed');
         expect(lifecycleMock.cleanupAndExit).toHaveBeenCalled();
+    });
+
+    it.each([
+        { model: 'default', launch: undefined, expected: 'default' },
+        { model: 'default[]', launch: undefined, expected: 'default[]' },
+        { model: 'default[]', launch: 'auto', expected: 'auto' },
+        { model: 'composer-2.5', launch: undefined, expected: undefined }
+    ])('keeps the recorded account-default selection on an unpinned reopen ($model, $launch)', async ({ model, launch, expected }) => {
+        harness.recordedModel = model;
+        await runCursor({
+            startedBy: 'runner', existingSessionId: 'hapi-session-1', resumeSessionId: 'cursor-thread', model: launch
+        });
+
+        expect(harness.loopArgs).toEqual([expect.objectContaining({ model: expected, resumeSessionId: 'cursor-thread' })]);
+        expect(mockCursorSession.setModel).toHaveBeenCalledWith(expected);
     });
 
     it('queues user turns with the live session model after startup remap', async () => {

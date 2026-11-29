@@ -17,6 +17,7 @@ import { getInvokedCwd } from '@/utils/invokedCwd';
 import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
+import { isCursorAccountDefaultModel } from './utils/cursorStaleModelRemap';
 
 const formatFailureReason = (message: string): string => {
     const maxLength = 200;
@@ -62,7 +63,11 @@ export async function runCursor(opts: {
             model: opts.model,
             reservedSessionId: opts.reservedSessionId
         });
-    const { api, session } = bootstrap;
+    const { api, session, sessionInfo } = bootstrap;
+    const recordedModel = opts.existingSessionId && opts.resumeSessionId ? sessionInfo.model : undefined;
+    // Hub omits the account-default launch flag. Recover the selection for
+    // this wrapper from the existing session so a later rollback can keep it.
+    const startupModel = opts.model ?? (isCursorAccountDefaultModel(recordedModel) ? recordedModel ?? undefined : undefined);
 
     const startingMode: 'local' | 'remote' = startedBy === 'runner' ? 'remote' : 'local';
 
@@ -78,7 +83,7 @@ export async function runCursor(opts: {
     const sessionWrapperRef: { current: CursorSession | null } = { current: null };
 
     let currentPermissionMode: PermissionMode = opts.permissionMode ?? 'default';
-    let currentModel = opts.model;
+    let currentModel = startupModel;
 
     let shuttingDown = false;
     const lifecycle = createRunnerLifecycle({
@@ -200,7 +205,7 @@ export async function runCursor(opts: {
             startedBy,
             permissionMode: currentPermissionMode,
             resumeSessionId: opts.resumeSessionId,
-            model: opts.model,
+            model: startupModel,
             sessionMetadata: bootstrap.metadata,
             onModeChange: createModeChangeHandler(session),
             onPermissionModeChanged: (permissionMode) => {

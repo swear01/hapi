@@ -61,6 +61,20 @@ export function isCursorAccountDefaultModel(model: string | null | undefined): b
     return normalized === 'default' || normalized === 'default[]';
 }
 
+/** Some Cursor families have known requirements even without an ACP catalog. */
+export function knownCursorModelWireCompleteness(
+    model: string,
+    params = parseCursorWireParams(model)
+): boolean | undefined {
+    const base = cursorModelBaseId(model);
+    const hasSpeed = params.fast === 'true' || params.fast === 'false';
+    if (base === 'composer-2.5') return hasSpeed;
+    if (cursorModelBaseMatches(base, 'grok-4.6') || cursorModelBaseMatches(base, 'grok-4.5')) {
+        return hasSpeed && Boolean(params.effort ?? params.reasoning ?? params.reasoning_effort);
+    }
+    return undefined;
+}
+
 function cursorParameterDimensions(params: Record<string, string>): Set<string> {
     return new Set(Object.keys(params).map(key =>
         ['reasoning', 'reasoning_effort', 'thought_level'].includes(key) ? 'effort' : key));
@@ -83,10 +97,7 @@ export function resolveCursorResumeSpawnModel(
     const snapshot = readSharedCursorModelsCache();
     // Terminal has no ACP session to replay settings against, so preserve the
     // original wire unless we know it is incomplete. ACP can replay settings.
-    const hasSpeed = params.fast === 'true' || params.fast === 'false';
-    const hasEffort = Boolean(params.effort ?? params.reasoning ?? params.reasoning_effort);
-    const grokRequiresEffort = cursorModelBaseMatches(base, 'grok-4.6')
-        || cursorModelBaseMatches(base, 'grok-4.5');
+    const knownCompleteness = knownCursorModelWireCompleteness(model, params);
     const advertisedWires = snapshot?.availableModels?.filter(entry => isCursorAcpWireModelId(entry.modelId)
         && cursorModelBaseMatches(cursorModelBaseId(entry.modelId), base)) ?? [];
     const dimensions = cursorParameterDimensions(params);
@@ -96,12 +107,10 @@ export function resolveCursorResumeSpawnModel(
     const lacksAdvertisedCoverage = matchingCoverage.length > 0
         && matchingCoverage.every(coverage => coverage.size > dimensions.size);
     const knownIncomplete = model === partialModelId || dimensions.size === 0 || lacksAdvertisedCoverage
-        || (grokRequiresEffort && !(hasEffort && hasSpeed));
-    const knownComplete = (grokRequiresEffort && hasEffort && hasSpeed)
-        || (base === 'composer-2.5' && hasSpeed);
+        || knownCompleteness === false;
     const advertisedWire = dimensions.size > 0 && snapshot?.parameterized !== true
         && advertisedWires.some(entry => entry.modelId === model);
-    if (advertisedWire || (!knownIncomplete && (transport === 'terminal' || knownComplete))) return model;
+    if (advertisedWire || (!knownIncomplete && (transport === 'terminal' || knownCompleteness))) return model;
 
     // Partial ACP readbacks are suitable for display and replay, but may not spawn.
     const catalog = catalogEntriesFromCursorModelsResponse(snapshot)

@@ -116,9 +116,10 @@ export function wireIdForCursorSessionState(requested: string, resolved: string)
         if (legacyBase !== cursorModelBaseId(trimmedRequested)) {
             return trimmedResolved || trimmedRequested;
         }
-        const actualParams = parseCursorWireParams(trimmedResolved);
-        const requestedParams = Object.entries(parseCursorWireParams(trimmedRequested));
-        return requestedParams.every(([key, value]) => actualParams[key] === value)
+        // Preserve the user's spelling only if it describes the same variant.
+        // A confirmed superset contains settings needed to reopen in the CLI.
+        return confirmsCursorWire(trimmedResolved, trimmedRequested)
+            && confirmsCursorWire(trimmedRequested, trimmedResolved)
             ? trimmedRequested : trimmedResolved || trimmedRequested;
     }
 

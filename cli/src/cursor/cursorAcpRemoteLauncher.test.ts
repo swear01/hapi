@@ -4078,6 +4078,38 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('hands off a confirmed full variant to the terminal when the model request was only a subset', async () => {
+        const requested = 'claude-opus-4-8[fast=false]';
+        const confirmed = 'claude-opus-4-8[thinking=true,context=300k,effort=high,fast=false]';
+        const session = makeSession('cursor-thread', { keepQueueOpen: true });
+        const handlers = (session.client as unknown as {
+            rpcHandlerManager: { handlers: Map<string, (payload?: unknown) => Promise<unknown>> };
+        }).rpcHandlerManager.handlers;
+        harness.modelOptionValues = [confirmed];
+
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            await expect(session.applyModelConfig(requested)).resolves.toBe(confirmed);
+            expect(session.model).toBe(confirmed);
+            expect(session.partialModelId).toBeUndefined();
+            await handlers.get(RPC_METHODS.Switch)!();
+            await expect(run).resolves.toBe('switch');
+            _resetSharedCursorModelsCacheForTests();
+
+            vi.mocked(spawnWithTerminalGuard).mockImplementationOnce(async () => {
+                void handlers.get(RPC_METHODS.Switch)!();
+            });
+            await expect(cursorLocalLauncher(session)).resolves.toBe('switch');
+            expect(spawnWithTerminalGuard).toHaveBeenLastCalledWith(expect.objectContaining({
+                args: ['--resume', 'cursor-thread', '--model', confirmed]
+            }));
+        } finally {
+            session.queue.close();
+            await run;
+        }
+    });
+
     it.each(['default', 'default[]'])('preserves %s through a remote-local-remote handoff after rejected Auto', async (accountDefault) => {
         const session = makeSession('cursor-thread', { keepQueueOpen: true });
         const handlers = (session.client as unknown as {
@@ -5138,11 +5170,17 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('publishes fresh separate parameters when rejected Auto cannot use session/load', async () => {
-        const base = 'grok-4.6';
+    it.each([
+        { base: 'grok-4.6', isComplete: false },
+        { base: 'composer-2.5', isComplete: true }
+    ])('keeps confirmed $base speed on rejected Auto and resolves terminal launch appropriately', async ({ base, isComplete }) => {
         harness.modelOptionValues = ['auto', base];
         harness.supportsLoadSession = false;
         const session = makeSession(null, { keepQueueOpen: true });
+        session.onSessionFoundWithProtocol = vi.fn((id: string) => { session.sessionId = id; });
+        const handlers = (session.client as unknown as {
+            rpcHandlerManager: { handlers: Map<string, (payload?: unknown) => Promise<unknown>> };
+        }).rpcHandlerManager.handlers;
         const run = cursorAcpRemoteLauncher(session);
         try {
             await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
@@ -5157,8 +5195,42 @@ describe('cursorAcpRemoteLauncher', () => {
             await expect(session.applyModelConfig('auto')).rejects.toThrow(/does not support session\/load/);
             const actual = `${base}[fast=true]`;
             expect(session.model).toBe(actual);
+            expect(session.partialModelId).toBe(isComplete ? undefined : actual);
             expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('new-acp-session', actual);
             expect(backend.disconnect).not.toHaveBeenCalled();
+
+            await handlers.get(RPC_METHODS.Switch)!();
+            await expect(run).resolves.toBe('switch');
+            _resetSharedCursorModelsCacheForTests();
+            vi.mocked(spawnWithTerminalGuard).mockImplementationOnce(async () => {
+                void handlers.get(RPC_METHODS.Switch)!();
+            });
+            await expect(cursorLocalLauncher(session)).resolves.toBe('switch');
+            expect(spawnWithTerminalGuard).toHaveBeenCalledWith(expect.objectContaining({
+                args: ['--resume', 'new-acp-session', '--model', isComplete ? actual : base]
+            }));
+        } finally {
+            session.queue.close();
+            await run;
+        }
+    });
+
+    it('keeps a reopened account-default selection after a failed Auto retry with concrete ACP readback', async () => {
+        const session = makeSession('cursor-thread', { keepQueueOpen: true });
+        session.setModel('default[]');
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            const factory = vi.mocked(createCursorAcpBackend);
+            const initialBackend = factory.mock.results[0]!.value!;
+            expect(initialBackend.getSessionModelsMetadata('loaded-acp-session')?.currentModelId)
+                .toBe('composer-2.5[fast=true]');
+            expect(factory.mock.calls[0]?.[0]?.model).toBeUndefined();
+            harness.failNextInitialize = new Error('auto spawn refused');
+
+            await expect(session.applyModelConfig('auto')).rejects.toThrow(/auto spawn refused/);
+            expect(factory.mock.calls.at(-1)?.[0]?.model).toBeUndefined();
+            expect(session.model).toBe('default[]');
         } finally {
             session.queue.close();
             await run;

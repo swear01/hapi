@@ -130,6 +130,15 @@ describe('wireIdForCursorSessionState', () => {
         ).toBe('composer-2.5[fast=true]');
     });
 
+    it('stores the confirmed full wire when a bracketed request supplies only some parameters', () => {
+        const requested = 'claude-opus-4-8[fast=false]';
+        const confirmed = 'claude-opus-4-8[thinking=true,context=300k,reasoning=high,fast=false]';
+        expect(wireIdForCursorSessionState(requested, confirmed)).toBe(confirmed);
+        expect(wireIdForCursorSessionState(
+            'claude-opus-4-8[fast=false,effort=high,context=300k,thinking=true]', confirmed
+        )).toBe('claude-opus-4-8[fast=false,effort=high,context=300k,thinking=true]');
+    });
+
     it('stores remapped catalog ids when a legacy wire base was upgraded', () => {
         expect(
             wireIdForCursorSessionState(
