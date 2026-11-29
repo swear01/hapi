@@ -12,7 +12,7 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
 
 The Hub owner can choose **Queue** or **Steer** under **Settings → Chat → Input → Follow-up default**. The setting applies to new and existing sessions across Web, iOS and Android. A new Hub starts with Steer. A saved Queue preference continues to apply.
 
-To choose how to send just one message, right-click **Send** on desktop Web or long-press it on a touchscreen. On desktop Web, **Alt/Option+Enter** sends that message with the other mode. Your next ordinary send follows the Hub default again.
+To choose how to send just one message, right-click **Send** on desktop Web or long-press it on a touchscreen. On desktop Web, **Alt/Option+Enter** sends that message with the other mode. The choice applies only to that send.
 
 ### Queue
 
@@ -44,9 +44,9 @@ If HAPI cannot confirm whether a steer reached the agent, the row says so and of
 
 ### Steer when sending
 
-Updated Claude remote, Codex, Pi, OpenCode, Cursor ACP and Antigravity ACP runners advertise the turn that can accept follow-ups. Ordinary text goes to that turn at the provider’s next opportunity. While a decision is pending, the Hub keeps the message queued and can offer it when the decision clears in the same turn. If that turn ends first, the message stays queued for the next one. Scheduled sends, commands and ordinary sends with attachments use the queue.
+Updated Claude remote, Codex, Pi, OpenCode, Cursor ACP and Antigravity ACP runners advertise the turn that can accept follow-ups. Ordinary text goes to that turn at the provider’s next opportunity. While a decision is pending, Codex sends join the queue in order. With the other runners, the Hub can offer a queued message when the decision clears in the same turn. If that turn ends first, the message stays queued for the next one. Codex messages recovered after a missed delivery or reconnect also join the queue.
 
-On iOS and Android, long-press **Send** to pick a mode for the draft. An ordinary tap uses the Hub default, just as it does on Web. Older Pi runners also offer an explicit Steer choice while a turn is running.
+On iOS and Android, long-press **Send** to pick a mode for the draft. An ordinary tap uses the Hub default, just as it does on Web. Drafts with attachments default to Queue and still offer explicit Steer when the running turn supports it. Scheduled sends and commands use the queue. Older Pi runners also offer an explicit Steer choice while a turn is running.
 
 ## Scheduled send
 

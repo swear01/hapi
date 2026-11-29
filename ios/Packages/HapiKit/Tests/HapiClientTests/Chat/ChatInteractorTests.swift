@@ -399,6 +399,26 @@ struct ChatInteractorTests {
         #expect(sends == [#"{"expectedFollowUpTurnId":"pi-turn","followUpIntent":"default","localId":"local-1","text":"update"}"#])
     }
 
+    @Test func attachmentDefaultsToQueueWithExplicitSteerStillAvailable() async throws {
+        let state = AgentState(followUpSteerTurnId: "active-turn")
+        let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))
+        harness.interactor.followUpDefault = .steer
+        #expect(harness.interactor.effectiveFollowUpDefault == .steer)
+        harness.interactor.attachments.add(preparedShot())
+        #expect(await eventually { harness.interactor.attachments.allReady })
+        #expect(harness.interactor.effectiveFollowUpDefault == .queue)
+        #expect(harness.interactor.canChooseFollowUpMode)
+
+        harness.interactor.sendMessage(followUpIntent: .steer)
+        #expect(await eventually { await harness.row(localId: "local-1")?.status == .queued })
+        let sends = await harness.performer.bodies("POST", pathSuffix: "/api/sessions/sess-1/messages")
+        let body = try #require(sends.first)
+        let json = try #require(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        #expect(json["followUpIntent"] as? String == "steer")
+        #expect(json["expectedFollowUpTurnId"] as? String == "active-turn")
+        #expect((json["attachments"] as? [[String: Any]])?.first?["filename"] as? String == "shot.jpg")
+    }
+
     @Test func pendingApprovalStillAllowsAnExplicitQueueFollowUp() async throws {
         let state = AgentState(requests: ["request": bashRequest()], followUpSteerTurnId: "active-turn")
         let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))

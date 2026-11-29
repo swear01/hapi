@@ -99,37 +99,32 @@ async function fixture() {
     return { queue, consumed, uncertain, mirror, directory, ...server };
 }
 
-it.each(['single', 'batch'])('keeps a guarded %s admission pending until the original client ID appears in native history', async shape => {
+it('keeps a guarded admission pending until the original client ID appears in native history', async () => {
     const f = await fixture();
-    const batchKey = shape === 'batch' ? 'same-mode' : undefined;
-    await f.queue.enqueue('correction', text('fix'), false, batchKey);
-    if (batchKey) await f.queue.enqueue('sibling', text('later'), false, batchKey);
-    await expect(f.queue.steer('correction', 'observed-turn', undefined, () => null)).resolves.toEqual({ steered: true });
+    await expect(f.queue.steer('correction', 'observed-turn', text('fix'), () => null)).resolves.toEqual({ steered: true });
     await f.queue.reconcile();
     expect(f.consumed).not.toHaveBeenCalled();
     expect(f.queue.state('correction')).toBe('awaitingPickup');
     await expect(f.queue.steer('correction', 'observed-turn', undefined, () => null)).resolves.toEqual({ steered: true });
     await expect(f.queue.cancel('correction')).resolves.toBe('indeterminate');
-    await f.queue.enqueue('correction', text('fix'), false, batchKey);
-    expect(f.native).toHaveLength(batchKey ? 1 : 0);
-    if (batchKey) expect(f.native[0].input).toEqual(text('later'));
+    await f.queue.enqueue('correction', text('fix'));
+    expect(f.native).toHaveLength(0);
 
     const reloaded = new SharedCodexQueue(f.client, 'thread', join(f.directory, 'ledger.json'), f.consumed, f.uncertain);
     await reloaded.load();
     await reloaded.reconcile();
     expect(reloaded.state('correction')).toBe('unknown');
     expect(f.uncertain).toHaveBeenCalledWith(['correction']);
-    await reloaded.enqueue('correction', text('fix'), false, batchKey);
+    await reloaded.enqueue('correction', text('fix'));
     expect(f.calls.filter(call => call.method === 'turn/steer')).toHaveLength(1);
-    expect(f.native).toHaveLength(batchKey ? 1 : 0);
+    expect(f.native).toHaveLength(0);
     await reloaded.committed('correction', text('fix'), 'observed-turn');
     expect(f.consumed).toHaveBeenCalledWith(['correction'], true);
 });
 
 it('holds admission without pickup for resolution after the target ends and accepts a later native receipt', async () => {
     const f = await fixture();
-    await f.queue.enqueue('correction', text('fix'));
-    await f.queue.steer('correction', 'target', undefined, () => null);
+    await f.queue.steer('correction', 'target', text('fix'), () => null);
     await f.queue.finishUnconfirmedSteers(id => id === 'earlier');
     expect(f.queue.state('correction')).toBe('awaitingPickup');
     expect(await f.queue.cancel('correction')).toBe('indeterminate');
@@ -149,12 +144,11 @@ it('holds admission without pickup for resolution after the target ends and acce
 
 it('preserves a native pickup that races a lost guarded steer response', async () => {
     const f = await fixture();
-    await f.queue.enqueue('correction', text('fix'));
     f.overrides.set('turn/steer', async () => {
         await f.queue.committed('correction', text('fix'), 'target');
         throw lost('ack lost');
     });
-    await expect(f.queue.steer('correction', 'target', undefined, () => null)).resolves.toEqual({ steered: true });
+    await expect(f.queue.steer('correction', 'target', text('fix'), () => null)).resolves.toEqual({ steered: true });
     expect(f.queue.state('correction')).toBe('consumed');
     expect(f.consumed).toHaveBeenCalledExactlyOnceWith(['correction'], true);
     expect(f.uncertain).not.toHaveBeenCalled();

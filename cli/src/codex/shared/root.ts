@@ -161,7 +161,18 @@ export class SharedCodexRoot {
                     allowedTools: message.meta?.allowedTools ?? null,
                     disallowedTools: message.meta?.disallowedTools ?? null
                 });
-                await this.queue.enqueue(id, buildUserInputFromMessage(resolved), this.interrupted,
+                const input = buildUserInputFromMessage(resolved);
+                const expectedTurnId = message.meta?.expectedFollowUpTurnId;
+                if (expectedTurnId && localId && !this.queue.owns(id)) {
+                    const result = await this.queue.steer(id, expectedTurnId, input, () => this.followUpRefusal(expectedTurnId));
+                    if (result.steered || result.indeterminate) return;
+                    if (this.queue.state(id) === 'rejected' && !await this.session.setSteerDeliveryState([id], 'queued')) {
+                        this.session.emitSteerIndeterminate([id]);
+                        return;
+                    }
+                }
+                // A definite refusal falls back here before later HAPI submissions.
+                await this.queue.enqueue(id, input, this.interrupted,
                     text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
         });
@@ -326,6 +337,11 @@ export class SharedCodexRoot {
     private steerableTurnId(): string | null {
         if (this.stopping || this.closed || this.reconnecting || !this.client.isInitialized()) return null;
         return this.currentTurn ?? null;
+    }
+    private followUpRefusal(expectedTurnId: string): string | null {
+        if (expectedTurnId !== this.steerableTurnId()) return 'Active turn changed';
+        if (this.permissions.hasPendingRequests(this.threadId, expectedTurnId)) return 'Waiting for a user decision';
+        return null;
     }
     private publishSteering(): void {
         this.publishCompaction();
@@ -723,18 +739,8 @@ export class SharedCodexRoot {
                 localId: z.string().min(1),
                 expectedFollowUpTurnId: z.string().min(1)
             }).parse(raw);
-            if (expectedFollowUpTurnId !== this.steerableTurnId()) return { steered: false, error: 'Active turn changed' };
-            // The preceding socket message enqueues asynchronously; let it reach the native queue.
             await this.work;
-            const result = await this.queue.steer(localId, expectedFollowUpTurnId, undefined, () => {
-                if (expectedFollowUpTurnId !== this.steerableTurnId()) return 'Active turn changed';
-                if (this.permissions.hasPendingRequests(this.threadId, expectedFollowUpTurnId)) return 'Waiting for a user decision';
-                return null;
-            });
-            if (!result.steered && !result.indeterminate && this.queue.state(localId) === 'queued') {
-                await this.session.setSteerDeliveryState([localId], 'queued');
-            }
-            return result;
+            return this.queue.steer(localId, expectedFollowUpTurnId, undefined, () => this.followUpRefusal(expectedFollowUpTurnId));
         });
         rpc.registerHandler(RPC_METHODS.ClearConversation, async () => {
             const child = await this.newConversation(); return { sessionId: child.session.sessionId };

@@ -747,7 +747,10 @@ export class SharedCodexQueue {
                 if (guard && entry.state === 'awaitingPickup' && entry.followUpTurnId === expectedTurnId) return { steered: true };
                 return { steered: false, indeterminate: true };
             }
-            if (entry?.batchId) return this.steerBatchMember(entry, id, expectedTurnId, freshInput, guard);
+            // Native FIFO entries stay in place when a guarded follow-up arrives late.
+            // Codex cannot atomically promote a queued submission into the running turn.
+            if (guard && entry) return { steered: false, error: 'Message is already in the Codex queue' };
+            if (entry?.batchId) return this.steerBatchMember(entry, id, expectedTurnId);
             if (entry) {
                 try { await this.reconcileLocked(); }
                 catch { this.uncertain([id]); return { steered: false, indeterminate: true }; }
@@ -786,7 +789,7 @@ export class SharedCodexQueue {
             }
         });
     }
-    private async steerBatchMember(entry: Entry, id: string, expectedTurnId: string, freshInput?: QueueInput, guard?: () => string | null): Promise<{ steered: boolean; indeterminate?: boolean; error?: string }> {
+    private async steerBatchMember(entry: Entry, id: string, expectedTurnId: string): Promise<{ steered: boolean; indeterminate?: boolean; error?: string }> {
         const batch = this.batches[entry.batchId!];
         if (!batch) return { steered: false, error: 'Message not queued' };
         try { await this.reconcileLocked(); }
@@ -834,7 +837,7 @@ export class SharedCodexQueue {
         // The confirmed shrink/delete separates this request from its siblings.
         entry.detachedSteer = true; await this.save();
         try {
-            await this.dispatchSteer(id, expectedTurnId, entry, input, guard);
+            await this.dispatchSteer(id, expectedTurnId, entry, input);
             return { steered: true };
         } catch (error) {
             if (this.state(id) === 'consumed') return { steered: true };

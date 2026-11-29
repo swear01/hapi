@@ -137,8 +137,11 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
 session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
         retry: (id: string) => retryMessage?.(id),
-        submit: (text: string, id: string) => userMessage?.({ role: 'user', content: { type: 'text', text } }, id), metadata: () => metadata, state: () => state, updateState,
+        submit: (text: string, id: string, meta?: Parameters<NonNullable<typeof userMessage>>[0]['meta']) =>
+            userMessage?.({ role: 'user', content: { type: 'text', text }, meta }, id),
+        metadata: () => metadata, state: () => state, updateState,
         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
+        drainWork: () => (root as unknown as { work: Promise<void> }).work,
         reconnect: () => reconnect?.(),
         emitHubArchived: () => { for (const listener of hubArchivedListeners) listener(); },
         hubArchivedListenerCount: () => hubArchivedListeners.length,
@@ -876,65 +879,93 @@ describe('shared steering availability', () => {
         expect(f.state().followUpSteerTurnId).toBe(null);
     });
 
-    it('steers a composer follow-up after the message reaches the native queue', async () => {
+    it('steers a fresh composer follow-up before native FIFO admission and waits for pickup', async () => {
         const f = await fixture();
         await f.root.activate();
         const request = vi.spyOn(f.root.client, 'request');
         f.native.thread.turns = [{ id: 'turn', status: 'inProgress', items: [] }];
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
-        f.submit('Also lint', 'follow-up');
+        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' });
+        await f.drainWork();
 
-        const rpc = f.rpc.get(RPC_METHODS.SteerFollowUpMessage)!;
-        await expect(rpc({ localId: 'follow-up', expectedFollowUpTurnId: 'turn' })).resolves.toEqual({ steered: true });
+        expect(f.session.setSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'dispatching');
         expect(request).toHaveBeenCalledWith('turn/steer', expect.objectContaining({ expectedTurnId: 'turn' }));
-        expect(f.consumed).not.toHaveBeenCalledWith(['follow-up'], { steered: true });
-        expect(f.native.queue).toHaveLength(0);
+        expect(request).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
+        expect(f.consumed).not.toHaveBeenCalled();
         f.native.notify('item/started', { threadId: 'thread', turnId: 'turn', item: {
             type: 'userMessage', id: 'native-follow-up', clientId: 'follow-up', content: [{ type: 'text', text: 'Also lint' }]
         } });
         await vi.waitFor(() => expect(f.consumed).toHaveBeenCalledWith(['follow-up'], { steered: true }));
     });
 
-    it('keeps a queued follow-up out of a newer turn that started while it waited for the queue', async () => {
+    it('queues a fresh follow-up if the turn changed before native admission', async () => {
         const f = await fixture();
         await f.root.activate();
         const request = vi.spyOn(f.root.client, 'request');
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
-        f.submit('Also lint', 'follow-up');
-        const rpc = f.rpc.get(RPC_METHODS.SteerFollowUpMessage)!;
-        const pending = rpc({ localId: 'follow-up', expectedFollowUpTurnId: 'turn' });
+        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' });
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'next' } });
+        await f.drainWork();
 
-        await expect(pending).resolves.toEqual({ steered: false, error: 'Active turn changed' });
         expect(f.state().followUpSteerTurnId).toBe('next');
+        expect(f.session.setSteerDeliveryState).not.toHaveBeenCalled();
         expect(request).not.toHaveBeenCalledWith('turn/steer', expect.anything());
         expect(f.native.queue).toHaveLength(1);
     });
 
-    it('restores the follow-up if a Codex question appears during native queue removal', async () => {
+    it('settles a definite late steer refusal before admitting it and a later HAPI prompt in order', async () => {
         const f = await fixture();
         await f.root.activate();
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
         const request = f.root.client.request.bind(f.root.client);
+        const refuseSteer = Promise.withResolvers<void>();
+        const restoreQueue = Promise.withResolvers<boolean>();
+        vi.mocked(f.session.setSteerDeliveryState)
+            .mockResolvedValueOnce(true)
+            .mockReturnValueOnce(restoreQueue.promise);
         const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
-            const response = await request(method, params);
-            if (method === 'thread/queue/delete') {
-                f.native.serverRequest({ id: 'native-question', method: 'item/tool/requestUserInput', params: {
-                    threadId: 'thread', turnId: 'turn', itemId: 'question',
-                    questions: [{ id: 'choice', header: 'Choose', question: 'Which?', options: [{ label: 'A', description: 'A' }] }]
-                } });
-                await vi.waitFor(() => expect(Object.keys(f.state().requests ?? {})).toHaveLength(1));
+            if (method === 'turn/steer') {
+                await refuseSteer.promise;
+                throw new Error('Native turn no longer accepts steering');
             }
-            return response;
+            return request(method, params);
         });
-        f.submit('Also lint', 'follow-up');
+        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' });
+        await vi.waitFor(() => expect(spy).toHaveBeenCalledWith('turn/steer', expect.anything()));
+
+        f.submit('Later prompt', 'later', { fallbackModel: 'other' });
+        refuseSteer.resolve();
+        await vi.waitFor(() => expect(f.session.setSteerDeliveryState).toHaveBeenNthCalledWith(2, ['follow-up'], 'queued'));
+        expect(spy).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
+        restoreQueue.resolve(true);
+        await f.drainWork();
+
+        expect(f.native.queue.map(item => item.input)).toEqual([
+            [expect.objectContaining({ text: 'Also lint' })],
+            [expect.objectContaining({ text: 'Later prompt' })]
+        ]);
+        expect(f.consumed).not.toHaveBeenCalled();
+        expect(f.uncertain).not.toHaveBeenCalled();
+    });
+
+    it('leaves a previously native-queued follow-up in place without deleting or re-adding it', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+        f.submit('Already queued', 'follow-up');
+        f.submit('Next in FIFO', 'later', { fallbackModel: 'other' });
+        await f.drainWork();
+        const nativeQueue = structuredClone(f.native.queue);
+        const request = vi.spyOn(f.root.client, 'request');
 
         const rpc = f.rpc.get(RPC_METHODS.SteerFollowUpMessage)!;
-        await expect(rpc({ localId: 'follow-up', expectedFollowUpTurnId: 'turn' }))
-            .resolves.toEqual({ steered: false, error: 'Waiting for a user decision' });
-        expect(spy).not.toHaveBeenCalledWith('turn/steer', expect.anything());
-        expect(f.native.queue).toHaveLength(1);
-        expect(f.native.responses).toEqual([]);
+        await expect(rpc({ localId: 'follow-up', expectedFollowUpTurnId: 'turn' })).resolves.toEqual({
+            steered: false, error: 'Message is already in the Codex queue'
+        });
+        expect(nativeQueue).toHaveLength(2);
+        expect(f.native.queue).toEqual(nativeQueue);
+        expect(request).not.toHaveBeenCalled();
+        expect(f.session.setSteerDeliveryState).not.toHaveBeenCalled();
     });
 
     it('reconciles native and Hub reconnects without publishing on every refresh', async () => {

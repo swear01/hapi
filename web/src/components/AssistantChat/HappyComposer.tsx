@@ -752,7 +752,7 @@ export function HappyComposer(props: {
     const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled
     const followUpDefault = canSend && pendingSchedule == null && !props.scratchlistMode && !sendError && props.followUpTurnId
         && !trimmed.startsWith('/') && effectiveVoiceStatus !== 'connected' && effectiveVoiceStatus !== 'connecting'
-        ? props.followUpDefault
+        ? (hasAnyAttachments && props.followUpDefault === 'steer' ? 'queue' : props.followUpDefault)
         : undefined
 
     useEffect(() => {

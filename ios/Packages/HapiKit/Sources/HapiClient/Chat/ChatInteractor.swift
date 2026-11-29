@@ -269,7 +269,8 @@ public final class ChatInteractor {
     public var followUpDefault: MessageDeliveryMode = .queue
 
     public var effectiveFollowUpDefault: MessageDeliveryMode {
-        currentFlavor() == "pi" && followUpSteerTurnId == nil ? .queue : followUpDefault
+        if !attachments.items.isEmpty { return .queue }
+        return currentFlavor() == "pi" && followUpSteerTurnId == nil ? .queue : followUpDefault
     }
 
     public var followUpSteerTurnId: String? {

@@ -218,11 +218,8 @@ export class MessageService {
     /** One scheduled-matured SSE per localId per hub process (cleared on cancel/consume paths here). */
     private readonly scheduledMatureNotifiedLocalIds = new Set<string>()
     private readonly activeIndeterminateRetries = new Set<string>()
-    /**
-     * Per-session send chain used while input translation is on, so a slow
-     * translation cannot let a later prompt overtake an earlier one.
-     */
-    private readonly translationSendChains = new Map<string, Promise<unknown>>()
+    /** Keep prompts ordered while translation or follow-up eligibility is resolved. */
+    private readonly sendChains = new Map<string, Promise<unknown>>()
 
     constructor(
         private readonly store: Store,
@@ -974,8 +971,9 @@ export class MessageService {
             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
-        }
-    ): Promise<{ actualSessionId: string; createdAt: number; insertedMessageId?: string }> {
+        },
+        resolveLiveFollowUpTurn?: () => Promise<string | undefined>
+    ): Promise<{ actualSessionId: string; createdAt: number; insertedMessageId?: string; liveFollowUp?: true }> {
         const metadata = this.store.sessions.getSession(sessionId)?.metadata
         // An explicit per-session choice wins; otherwise the hub-wide default
         // decides (read inside the chain so it cannot reorder prompts).
@@ -984,30 +982,32 @@ export class MessageService {
             : undefined
         const mayTranslate = explicit
             ?? (this.inputTranslation?.available === true && this.readTranslateInputDefault !== undefined)
-        if (!mayTranslate && !this.translationSendChains.has(sessionId)) {
+        if (!mayTranslate && !resolveLiveFollowUpTurn && !this.sendChains.has(sessionId)) {
             return await this.sendMessageNow(sessionId, payload)
         }
 
-        const previous = this.translationSendChains.get(sessionId) ?? Promise.resolve()
+        const previous = this.sendChains.get(sessionId) ?? Promise.resolve()
         const run = previous.catch(() => undefined).then(async () => {
             const translateInput = explicit ?? (mayTranslate && await this.resolveTranslateInputDefault())
             const translation = translateInput && this.shouldTranslate(payload)
                 ? await this.inputTranslation!.translate(payload.text, payload.localId ? `${sessionId}:${payload.localId}` : null)
                 : null
+            const liveFollowUpTurnId = await resolveLiveFollowUpTurn?.()
             return await this.sendMessageNow(
                 sessionId,
                 translation?.translated ? { ...payload, text: translation.text } : payload,
                 translation?.translated
                     ? { translatedFrom: translation.original }
-                    : translation?.reason !== undefined ? { translationFailed: true } : undefined
+                    : translation?.reason !== undefined ? { translationFailed: true } : undefined,
+                liveFollowUpTurnId
             )
         })
-        this.translationSendChains.set(sessionId, run)
+        this.sendChains.set(sessionId, run)
         try {
             return await run
         } finally {
-            if (this.translationSendChains.get(sessionId) === run) {
-                this.translationSendChains.delete(sessionId)
+            if (this.sendChains.get(sessionId) === run) {
+                this.sendChains.delete(sessionId)
             }
         }
     }
@@ -1039,8 +1039,9 @@ export class MessageService {
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
         },
-        translation?: { translatedFrom: string } | { translationFailed: true }
-    ): Promise<{ actualSessionId: string; createdAt: number; insertedMessageId?: string }> {
+        translation?: { translatedFrom: string } | { translationFailed: true },
+        liveFollowUpTurnId?: string
+    ): Promise<{ actualSessionId: string; createdAt: number; insertedMessageId?: string; liveFollowUp?: true }> {
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
         // internal callers).  Attachment paths live under the CLI session's
         // upload directory which `cleanupUploadDir` purges on session end; a
@@ -1092,9 +1093,6 @@ export class MessageService {
         // original Pi turn still exists. Its stored row may retain steer
         // provenance from a POST whose response was lost, so deliver the
         // duplicate through the same turn-safe deferred view as reconnect.
-        const cliContent = inserted.inserted
-            ? msg.content
-            : contentForDeferredDelivery(msg.content)
         const shouldEmitToCli = msg.deliveryState !== 'indeterminate'
         this.onSessionActivity?.(actualSessionId, msg.createdAt)
 
@@ -1105,7 +1103,18 @@ export class MessageService {
         // the pre-insert `now` capture could misclassify a borderline scheduledAt
         // as future when it has already become past by the time we check.
         const isFutureScheduled = msg.scheduledAt !== null && msg.scheduledAt > Date.now()
+        let liveFollowUp: true | undefined
         if (shouldEmitToCli && !isFutureScheduled && !this.store.isOpenCodeClearDeliveryGated(actualSessionId)) {
+            // The native runner can try a guarded steer before native FIFO admission.
+            // Keep the hint off the durable row and never repeat it on retry or replay.
+            const expectedFollowUpTurnId = inserted.inserted && actualSessionId === sessionId
+                ? liveFollowUpTurnId
+                : undefined
+            const liveContent = expectedFollowUpTurnId && isObject(msg.content) && isObject(msg.content.meta)
+                ? { ...msg.content, meta: { ...msg.content.meta, expectedFollowUpTurnId } }
+                : undefined
+            const cliContent = liveContent ?? (inserted.inserted ? msg.content : contentForDeferredDelivery(msg.content))
+            if (liveContent) liveFollowUp = true
             const update = {
                 id: msg.id,
                 seq: msg.seq,
@@ -1144,7 +1153,8 @@ export class MessageService {
         return {
             actualSessionId,
             createdAt: msg.createdAt,
-            ...(inserted.inserted ? { insertedMessageId: msg.id } : {})
+            ...(inserted.inserted ? { insertedMessageId: msg.id } : {}),
+            ...(liveFollowUp ? { liveFollowUp } : {})
         }
     }
 

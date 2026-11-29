@@ -135,40 +135,45 @@ vi.mock('@/components/AssistantChat/StatusBar', () => ({ StatusBar: () => null }
 vi.mock('@/components/AssistantChat/SortableComposerAttachments', () => ({
     SortableComposerAttachments: () => null,
 }))
-vi.mock('@/components/AssistantChat/ComposerButtons', () => ({
-    ComposerButtons: (props: {
-        onSend: () => void
-        onAbort: () => void
-        abortDisabled: boolean
-        onSchedule: (pending: PendingSchedule) => void
-        onClearSchedule: () => void
-        pendingSchedule: PendingSchedule | null
-        expanded: boolean
-        onExpandedToggle: () => void
-        modelValueLabel?: string
-        modelValueDisabled?: boolean
-        onModelValueToggle?: () => void
-    }) => (
-        <div>
-            <button type="button" disabled={props.abortDisabled} onClick={props.onAbort}>Abort</button>
-            <button type="button" onClick={props.onExpandedToggle}>
-                {props.expanded ? 'collapse' : 'expand'}
-            </button>
-            <button type="button" onClick={() => props.onSchedule({ type: 'absolute', ms: 9000 })}>select schedule</button>
-            <button type="button" onClick={props.onClearSchedule}>clear schedule</button>
-            {props.modelValueLabel ? (
-                <button type="button" disabled={props.modelValueDisabled} onClick={props.onModelValueToggle}>{props.modelValueLabel}</button>
-            ) : null}
-            <output data-testid="pending-schedule">{JSON.stringify(props.pendingSchedule)}</output>
-        </div>
-    ),
-    // HappyComposer places UnifiedButton beside the card (omitPrimaryButton).
-    UnifiedButton: (props: { onSend: () => void; dictationCanDirectSend?: boolean; voiceLabel?: string }) => (
-        <button type="button" title={props.voiceLabel} data-direct-send={props.dictationCanDirectSend} onClick={() => props.onSend()}>send</button>
-    ),
-    DictationButton: () => null,
-    isComposerPrimaryFillHeight: () => true,
-}))
+vi.mock('@/components/AssistantChat/ComposerButtons', async (importOriginal) => {
+    const { UnifiedButton } = await importOriginal<typeof import('./ComposerButtons')>()
+    return {
+        ComposerButtons: (props: {
+            onSend: () => void
+            onAbort: () => void
+            abortDisabled: boolean
+            onSchedule: (pending: PendingSchedule) => void
+            onClearSchedule: () => void
+            pendingSchedule: PendingSchedule | null
+            expanded: boolean
+            onExpandedToggle: () => void
+            modelValueLabel?: string
+            modelValueDisabled?: boolean
+            onModelValueToggle?: () => void
+        }) => (
+            <div>
+                <button type="button" disabled={props.abortDisabled} onClick={props.onAbort}>Abort</button>
+                <button type="button" onClick={props.onExpandedToggle}>
+                    {props.expanded ? 'collapse' : 'expand'}
+                </button>
+                <button type="button" onClick={() => props.onSchedule({ type: 'absolute', ms: 9000 })}>select schedule</button>
+                <button type="button" onClick={props.onClearSchedule}>clear schedule</button>
+                {props.modelValueLabel ? (
+                    <button type="button" disabled={props.modelValueDisabled} onClick={props.onModelValueToggle}>{props.modelValueLabel}</button>
+                ) : null}
+                <output data-testid="pending-schedule">{JSON.stringify(props.pendingSchedule)}</output>
+            </div>
+        ),
+        // HappyComposer places UnifiedButton beside the card (omitPrimaryButton).
+        UnifiedButton: (props: ComponentProps<typeof UnifiedButton>) => props.followUpDefault ? (
+            <UnifiedButton {...props} />
+        ) : (
+            <button type="button" title={props.voiceLabel} data-direct-send={props.dictationCanDirectSend} onClick={() => props.onSend('default')}>send</button>
+        ),
+        DictationButton: () => null,
+        isComposerPrimaryFillHeight: () => true,
+    }
+})
 
 type HarnessControls = {
     setError: (error: ComposerSendError | null) => void
@@ -777,6 +782,18 @@ describe('HappyComposer send intent gestures', () => {
             expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
         },
     )
+
+    it('marks Queue as the attachment default and still offers explicit Steer', async () => {
+        const controls = renderComposer('', null, true, 'newline', 'steer')
+        act(() => controls.current!.addAttachment())
+
+        fireEvent.contextMenu(screen.getByRole('button', { name: 'Send' }))
+        expect(await screen.findByRole('menuitem', { name: /queue.*default/i })).toBeInTheDocument()
+        fireEvent.click(screen.getByRole('menuitem', { name: /^steer$/i }))
+
+        expect(runtime.sentIntents).toEqual(['steer'])
+        expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])
+    })
 
     it('binds ordinary Enter to the turn visible at submit', () => {
         renderComposer('correction', null, true, 'send', 'steer')

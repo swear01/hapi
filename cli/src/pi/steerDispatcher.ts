@@ -15,6 +15,7 @@ type ActiveSteer = {
     cancelled: boolean;
     nativeSent: boolean;
     claiming?: boolean;
+    settled?: boolean;
 };
 
 /**
@@ -76,9 +77,17 @@ export class PiSteerDispatcher {
 
     /** Stop all local work; never turn a shutdown race into a queued prompt. */
     stop(): void {
+        if (this.stopped) return;
         this.stopped = true;
         this.entries.length = 0;
-        if (this.active && !this.active.nativeSent && !this.active.claiming) this.active.cancelled = true;
+        const active = this.active;
+        if (active) {
+            if (!active.nativeSent && !active.claiming) active.cancelled = true;
+            const { localId, expectedFollowUpTurnId } = active.entry;
+            if (active.nativeSent && !active.settled && localId && expectedFollowUpTurnId !== undefined) {
+                this.options.session.client.emitSteerIndeterminate([localId]);
+            }
+        }
         // Shutdown must never wake the ordinary prompt pump: transport error
         // handlers call stop() before cleanup marks the runner terminal.
     }
@@ -92,7 +101,7 @@ export class PiSteerDispatcher {
             if (this.active !== active) return;
             this.active = null;
             this.pump();
-            this.options.onPendingStateChange?.();
+            if (!this.stopped) this.options.onPendingStateChange?.();
         });
     }
 
@@ -152,7 +161,8 @@ export class PiSteerDispatcher {
                     ...(active.entry.images.length > 0 ? { images: active.entry.images } : {}),
                 });
 
-                if (this.stopped) return;
+                active.settled = true;
+                if (this.stopped && !guarded) return;
                 if (localId) {
                     // Pi correlates the RPC ACK, but gives history entries its own
                     // IDs. This receipt means native acceptance, not model pickup.
@@ -166,7 +176,8 @@ export class PiSteerDispatcher {
             // Transport teardown rejects outstanding RPCs. Its cleanup owns the
             // session terminal state, so do not emit an error/consume event or
             // degrade this steer into the prompt queue afterwards.
-            if (this.stopped || active.cancelled || !active.nativeSent) return;
+            if (this.stopped || active.cancelled || !active.nativeSent || active.settled) return;
+            active.settled = true;
 
             const detail = error instanceof Error ? error.message : String(error);
             this.options.conversationHistory.rejectPendingEntry(active.entry.localId);

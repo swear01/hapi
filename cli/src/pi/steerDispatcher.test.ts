@@ -274,6 +274,32 @@ describe('PiSteerDispatcher', () => {
         expect(h.enqueuePrompt).not.toHaveBeenCalled();
     });
 
+    it.each(['no receipt', 'accepted'] as const)('holds a guarded native send across owner exit: %s', async outcome => {
+        const h = createHarness();
+        h.dispatcher.enqueue({
+            message: 'correct the parser', localId: 'follow', images: [], outboundSequence: 1,
+            expectedFollowUpTurnId: 'target', targetStreamingGeneration: h.session.currentStreamingGeneration,
+        });
+        await vi.waitFor(() => expect(steerCommands(h.transport)).toHaveLength(1));
+        h.onPendingStateChange.mockClear();
+        if (outcome === 'accepted') resolveSteer(h.session, steerCommands(h.transport)[0]!);
+
+        h.dispatcher.stop();
+        h.dispatcher.stop();
+        h.session.rpcResolver!.rejectAll(new Error('Pi transport closed'));
+        await h.session.runRuntimeMutation(async () => {});
+
+        expect(h.client.setSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow'], 'dispatching');
+        expect(h.client.emitSteerIndeterminate).toHaveBeenCalledExactlyOnceWith(['follow']);
+        if (outcome === 'accepted') {
+            expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['follow'], { steered: true });
+        } else {
+            expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
+        }
+        expect(h.enqueuePrompt).not.toHaveBeenCalled();
+        expect(h.onPendingStateChange).not.toHaveBeenCalled();
+    });
+
     it('stops local steers during transport cleanup without falling back to prompts', async () => {
         const h = createHarness();
         h.session.updateThinkingState(false);

@@ -356,7 +356,8 @@ internal fun ChatScreen(
                     val presentedSteerTurn = composerState.followUpSteerTurnId
                     ChatComposer(
                         state = composerState,
-                        followUpDefaultIsSteer = presentedSteerTurn != null && hubSettings.followUpDefault == "steer",
+                        followUpDefaultIsSteer = presentedSteerTurn != null &&
+                            attachmentItems.isEmpty() && hubSettings.followUpDefault == "steer",
                         onTextChange = viewModel::onComposerChange,
                         onSend = { intent -> viewModel.sendMessage(intent, presentedSteerTurn) },
                         onAbort = viewModel::abortSession,

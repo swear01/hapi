@@ -1034,7 +1034,7 @@ export class SyncEngine {
 
     private reconcileSteerDeliveryOwner(before: Session['metadata'], after: Session | undefined): void {
         const current = after?.metadata
-        if ((before?.flavor !== 'opencode' && before?.flavor !== 'claude')
+        if ((before?.flavor !== 'opencode' && before?.flavor !== 'claude' && before?.flavor !== 'pi')
             || current?.flavor !== before.flavor) return
         // Steer admission closes before an existing request finishes draining.
         // Only replacement of the owning worker ends its confirmation lease.
@@ -1047,7 +1047,8 @@ export class SyncEngine {
     private markSteerDispatchesUncertain(session: Session | undefined): void {
         // These launchers own confirmation through a single worker. Shared-client
         // runtimes have separate delivery ownership and are not fenced here.
-        if (session?.metadata?.flavor !== 'opencode' && session?.metadata?.flavor !== 'claude') return
+        const flavor = session?.metadata?.flavor
+        if (!session || (flavor !== 'opencode' && flavor !== 'claude' && flavor !== 'pi')) return
         const localIds = this.store.messages.markDispatchingMessagesIndeterminate(session.id)
         if (localIds.length > 0) {
             this.eventPublisher.emit({ type: 'messages-indeterminate', sessionId: session.id, localIds })
@@ -2075,9 +2076,23 @@ export class SyncEngine {
         if (!session?.thinking) {
             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
         }
-        const { actualSessionId, createdAt: activeTurnStartedAt, insertedMessageId } = await this.messageService.sendMessage(
+        const shouldSteer = async () => payload.followUpIntent === 'steer'
+            || (payload.followUpIntent === 'alternate' && Boolean(payload.attachments?.length))
+            || await this.matchesFollowUpDefault(payload.followUpIntent === 'alternate' ? 'queue' : 'steer')
+        const usesLiveFollowUp = session?.metadata?.flavor === 'codex'
+        const resolveLiveFollowUpTurn = usesLiveFollowUp && expectedFollowUpTurnId ? async () => {
+            if (!await shouldSteer()) return undefined
+            const current = this.getSession(sessionId)
+            if (current?.active && current.metadata?.flavor === 'codex'
+                && current.agentState?.followUpSteerTurnId === expectedFollowUpTurnId
+                && (!current.agentState.controlledByUser || current.metadata.capabilities?.concurrentClients)
+                && !this.hasBlockingDecision(current)) return expectedFollowUpTurnId
+            return undefined
+        } : undefined
+        const { actualSessionId, createdAt: activeTurnStartedAt, insertedMessageId, liveFollowUp } = await this.messageService.sendMessage(
             sessionId,
-            payload.followUpIntent === undefined ? payload : { ...payload, deliveryMode: 'queue' }
+            payload.followUpIntent === undefined ? payload : { ...payload, deliveryMode: 'queue' },
+            resolveLiveFollowUpTurn
         )
         const current = this.store.sessions.getSession(actualSessionId)
         const metadata = current?.metadata as Record<string, unknown> | null | undefined
@@ -2090,15 +2105,16 @@ export class SyncEngine {
         this.sessionCache.markMessageQueued(actualSessionId, Date.now(), activeTurnStartedAt)
         this.sessionCache.recordSessionActivity(actualSessionId, Date.now())
         const guardedSteer = payload.followUpIntent === 'steer' && payload.expectedFollowUpTurnId !== undefined
-        if (insertedMessageId && expectedFollowUpTurnId && actualSessionId === sessionId
-            && (payload.followUpIntent === 'steer'
-                || await this.matchesFollowUpDefault(payload.followUpIntent === 'alternate' ? 'queue' : 'steer'))) {
+        if (liveFollowUp) return guardedSteer ? 'requested' : undefined
+        if (!usesLiveFollowUp && insertedMessageId && expectedFollowUpTurnId && actualSessionId === sessionId
+            && await shouldSteer()) {
             // The durable send is complete even if the runner takes time to confirm steering.
             const disposition = this.deliverFollowUpWhenReady(sessionId, insertedMessageId, expectedFollowUpTurnId)
             return guardedSteer ? disposition : undefined
         }
         if (guardedSteer && insertedMessageId) {
-            return !session?.active || activeTurnId !== payload.expectedFollowUpTurnId
+            const current = this.getSession(sessionId)
+            return !current?.active || current.agentState?.followUpSteerTurnId !== payload.expectedFollowUpTurnId
                 ? 'queued_turn_changed'
                 : 'queued_unavailable'
         }
