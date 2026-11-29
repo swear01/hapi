@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { AgentQuotaBucket, AgentQuotasResponse } from '@hapi/protocol/apiTypes'
 import * as Popover from '@radix-ui/react-popover'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAppContext } from '@/lib/app-context'
 import { queryKeys } from '@/lib/query-keys'
 import { useTranslation } from '@/lib/use-translation'
@@ -95,16 +95,30 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
     const { api } = useAppContext()
     const { t, locale } = useTranslation()
     const now = useNow(COUNTDOWN_TICK_MS)
+    const queryClient = useQueryClient()
+    const queryKey = queryKeys.machineAgentQuotas(props.machineId)
+    const refresh = useMutation({
+        mutationFn: (machineId: string) => api.getMachineAgentQuotas(machineId, true),
+        onSuccess: async (response, machineId) => {
+            const key = queryKeys.machineAgentQuotas(machineId)
+            await queryClient.cancelQueries({ queryKey: key, exact: true })
+            queryClient.setQueryData(key, response)
+        }
+    })
     const query = useQuery({
-        queryKey: queryKeys.machineAgentQuotas(props.machineId),
+        queryKey,
         queryFn: async () => await api.getMachineAgentQuotas(props.machineId),
         staleTime: 60_000,
-        refetchInterval: QUOTA_REFRESH_INTERVAL_MS,
+        refetchInterval: refresh.isPending ? false : QUOTA_REFRESH_INTERVAL_MS,
         retry: false
     })
     // A failed refetch keeps the previous data; hide it rather than show stale numbers.
     const buckets = query.isError ? [] : selectComposerQuotaBuckets(query.data, props.agentFlavor)
-    if (buckets.length === 0) return null
+    const cursorAccount = !query.isError && props.agentFlavor === 'cursor'
+        ? query.data?.accounts.find((entry) => entry.agent === 'cursor' && entry.available)
+        : undefined
+    const canRefresh = cursorAccount?.status === 'unavailable'
+    if (buckets.length === 0 && !canRefresh) return null
 
     const parts = buckets.map((bucket) => {
         const period = props.agentFlavor === 'cursor' ? t('settings.usage.quotas.billingCycle') : WINDOW_SHORT_LABELS[bucket.window ?? '']
@@ -116,8 +130,8 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
                 : head
         }
     })
-    const summary = parts.map((part) => part.text).join(' · ')
-    const minRemaining = Math.min(...buckets.map((bucket) => bucket.remainingPercent))
+    const summary = parts.map((part) => part.text).join(' · ') || t('settings.usage.quotas.status.error')
+    const minRemaining = buckets.reduce((min, bucket) => Math.min(min, bucket.remainingPercent), 100)
 
     return (
         <Popover.Root>
@@ -136,6 +150,7 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
                     <span className="sm:inline-flex sm:items-center">
                         <span aria-hidden="true" className="hidden h-1 w-0 sm:block" />
                         {/* Narrow status bars only have room for the first (5h) window; the rest stay in the popover. */}
+                        {canRefresh && summary}
                         {parts.map((part, index) => (
                             <span key={part.id} className={index === 0 ? undefined : 'hidden sm:inline'}>
                                 {index === 0 ? part.text : `\u00a0·\u00a0${part.text}`}
@@ -153,6 +168,20 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
                     className="z-50 w-[min(18rem,calc(100vw-1rem))] rounded-md border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 shadow-lg"
                 >
                     <div className="flex flex-col gap-3 text-xs leading-tight text-[var(--app-fg)]">
+                        {canRefresh && (
+                            <div className="flex flex-col items-start gap-2">
+                                {cursorAccount.note && <p>{cursorAccount.note}</p>}
+                                <button
+                                    type="button"
+                                    disabled={refresh.isPending}
+                                    onClick={() => refresh.mutate(props.machineId)}
+                                    className="rounded-sm font-medium text-[var(--app-link)] hover:underline focus-visible:ring-1 focus-visible:ring-[var(--app-link)] disabled:opacity-60"
+                                >
+                                    {t(refresh.isPending ? 'settings.usage.quotas.refreshing' : 'settings.usage.quotas.refresh')}
+                                </button>
+                                {refresh.isError && <p role="alert">{t('settings.usage.quotas.status.error')}</p>}
+                            </div>
+                        )}
                         {buckets.map((bucket) => (
                             <div key={bucket.id} className="flex flex-col gap-1">
                                 <div className="flex items-baseline justify-between gap-2">

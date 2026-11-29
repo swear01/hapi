@@ -8,16 +8,26 @@ import type { AgentQuotaAccount, AgentQuotaBucket } from '@hapi/protocol/apiType
 import { getAgentAvailability } from './agentAvailability'
 import { windowsSystemTool } from '@/utils/windowsSystemTools'
 
-const dashboard = 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage'
+const dashboard = 'https://api2.cursor.sh/aiserver.v1.DashboardService'
 const execFileAsync = promisify(execFile)
 const storedLoginSchema = z.object({
     accessToken: z.string().trim().optional(),
     storedIn: z.string().optional()
 })
 let linuxLogin: { path: string; modified: number; token: Promise<string | null> } | undefined
+const timestampSchema = z.union([z.string(), z.number()]).optional().catch(undefined)
+const planInfoSchema = z.object({
+    isMerged: z.boolean().optional(),
+    planInfo: z.object({
+        includedUsagePeriod: z.string().optional(),
+        includedUsageResetsAt: timestampSchema,
+    }).optional(),
+})
 const usageSchema = z.object({
-    billingCycleEnd: z.union([z.string(), z.number()]).optional(),
+    billingCycleEnd: timestampSchema,
+    isMerged: z.boolean().optional(),
     planUsage: z.object({
+        isMerged: z.boolean().optional(),
         totalPercentUsed: z.number().nonnegative().optional(),
         autoPercentUsed: z.number().nonnegative().optional(),
         apiPercentUsed: z.number().nonnegative().optional(),
@@ -26,21 +36,34 @@ const usageSchema = z.object({
     }).optional(),
 })
 
-export function cursorQuotaBuckets(response: unknown): AgentQuotaBucket[] {
-    const { billingCycleEnd, planUsage } = usageSchema.parse(response)
+function resetTime(value: string | number | undefined): number | null {
+    const milliseconds = Number(value)
+    const timestamp = Number.isNaN(milliseconds) && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)
+        ? Date.parse(value)
+        : milliseconds
+    return Number.isSafeInteger(timestamp) && timestamp > 0 && timestamp <= 8.64e15 ? timestamp : null
+}
+
+export function cursorQuotaBuckets(response: unknown, planResponse?: unknown): AgentQuotaBucket[] {
+    const { billingCycleEnd, isMerged, planUsage } = usageSchema.parse(response)
     if (!planUsage) return []
-    const end = Number(billingCycleEnd)
-    const resetsAt = Number.isSafeInteger(end) && end > 0 ? end : null
-    const total = planUsage.totalPercentUsed ?? (planUsage.limit
+    const metadata = planInfoSchema.safeParse(planResponse).data
+    const period = metadata?.planInfo?.includedUsagePeriod?.toUpperCase()
+    const weekly = period === 'WEEKLY' || period === 'INCLUDED_USAGE_PERIOD_WEEKLY'
+    const monthly = period === 'MONTHLY' || period === 'INCLUDED_USAGE_PERIOD_MONTHLY'
+    const merged = planUsage.isMerged ?? isMerged ?? metadata?.isMerged
+    const unified = weekly || (merged ?? (planUsage.autoPercentUsed !== undefined
+        && planUsage.autoPercentUsed === planUsage.totalPercentUsed && planUsage.apiPercentUsed === undefined))
+    const billingReset = resetTime(billingCycleEnd)
+    const includedReset = resetTime(metadata?.planInfo?.includedUsageResetsAt)
+        ?? (monthly || (!weekly && !unified) ? billingReset : null)
+    const total = planUsage.totalPercentUsed ?? (unified ? planUsage.autoPercentUsed : undefined) ?? (planUsage.limit
         ? 100 * (planUsage.includedSpend ?? 0) / planUsage.limit : undefined)
-    // Unified plans repeat the same reported utilization and omit the API pool.
-    const unified = planUsage.autoPercentUsed !== undefined
-        && planUsage.autoPercentUsed === planUsage.totalPercentUsed && planUsage.apiPercentUsed === undefined
     const buckets: AgentQuotaBucket[] = []
-    for (const [id, label, percent] of [
-        ['included', 'Included plan usage', total],
-        ['auto', 'Auto', unified ? undefined : planUsage.autoPercentUsed],
-        ['api', 'API', planUsage.apiPercentUsed],
+    for (const [id, label, percent, resetsAt] of [
+        ['included', 'Included plan usage', total, includedReset],
+        ['auto', 'Auto', unified ? undefined : planUsage.autoPercentUsed, billingReset],
+        ['api', 'API', unified ? undefined : planUsage.apiPercentUsed, billingReset],
     ] as const) {
         if (percent === undefined) continue
         const usedPercent = Math.min(100, percent)
@@ -52,7 +75,7 @@ export function cursorQuotaBuckets(response: unknown): AgentQuotaBucket[] {
 async function readLinuxKeyringLogin(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
     try {
         const { stdout } = await execFileAsync('secret-tool', [
-            'search', 'service', 'cursor-credentials', 'account', 'cursor-user'
+            'search', '--unlock', 'service', 'cursor-credentials', 'account', 'cursor-user'
         ], { env, timeout: timeoutMs, maxBuffer: 32_768 })
         const secret = /^secret = (.*)$/m.exec(stdout)?.[1].trim()
         if (!secret) return null
@@ -110,7 +133,7 @@ async function readLogin(env: NodeJS.ProcessEnv, timeoutMs: number, refresh: boo
             if (refresh) {
                 linuxLogin = { path: authPath, modified, token: readLinuxKeyringLogin(env, timeoutMs) }
             }
-            // Some Secret Service providers prompt even when search doesn't request an unlock.
+            // An explicit refresh may prompt the runner user to unlock the keyring.
             return linuxLogin?.path === authPath && linuxLogin.modified === modified ? await linuxLogin.token : null
         }
         if (process.platform === 'win32' && storedIn === 'os-secret-store') {
@@ -130,22 +153,27 @@ export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number
     }
     const token = await readLogin(env, timeoutMs, refresh)
     if (token === null) return { ...account, note: process.platform === 'linux'
-        ? 'Refresh quotas to read your Cursor Linux keyring.'
+        ? (refresh
+            ? 'Unlock the Cursor keyring on the runner, then refresh quotas.'
+            : 'Cursor uses the runner’s Linux keyring.')
         : 'Cursor’s Windows credential store is unavailable to this runner.' }
     if (!token) return { ...account, status: 'unauthenticated' }
     try {
-        const res = await fetch(dashboard, {
-            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+        const signal = AbortSignal.timeout(timeoutMs)
+        const request = (method: 'GetCurrentPeriodUsage' | 'GetPlanInfo') => fetch(`${dashboard}/${method}`, {
+            method: 'POST', redirect: 'error', signal,
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'connect-protocol-version': '1' },
             body: '{}',
         })
+        const plan = request('GetPlanInfo').then(res => res.ok ? res.json() : undefined).catch(() => undefined)
+        const res = await request('GetCurrentPeriodUsage')
         if (res.status === 401) {
             const cached = linuxLogin
             if (cached && await cached.token === token && linuxLogin === cached) linuxLogin = undefined
             return { ...account, status: 'unauthenticated' }
         }
         if (!res.ok) return { ...account, status: 'error', note: `Cursor usage service returned HTTP ${res.status}.` }
-        const buckets = cursorQuotaBuckets(await res.json())
+        const buckets = cursorQuotaBuckets(await res.json(), await plan)
         return buckets.length ? { ...account, status: 'ok', buckets }
             : { ...account, note: 'Cursor did not report included quota for this plan.' }
     } catch {

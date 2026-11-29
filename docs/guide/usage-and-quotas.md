@@ -82,7 +82,7 @@ On Android, open **Settings → Usage → CLI account quotas** and tap **Refresh
 |-------|--------|-------|
 | Claude Code | Reads the plan's 5-hour and 7-day windows on demand from Claude Code (the same data as its `/usage` command), plus `rate_limit` events observed during Claude turns | Expired login shows **Not signed in**. A custom endpoint or API key with no plan window shows **Custom endpoint / API key** |
 | Codex | Asks the Codex app-server for the account and its rate limits, plus rate-limit updates observed during Codex turns | Shows plan and credits; additional named limits appear as separate groups. API-key accounts without plan windows show **Custom endpoint / API key** |
-| Cursor | Reads the current billing period through the same Dashboard service as Cursor CLI using the runner's existing Cursor login | Shows one pool for unified allowances and separate Auto and API pools when reported. Use **Refresh quotas** to read a Linux keyring sign-in. On Windows, a DPAPI sign-in requires the runner to run under the same account. |
+| Cursor | Reads included usage through the same Dashboard service as Cursor CLI using the runner's existing Cursor login | Shows one pool for unified allowances and separate Auto and API pools when reported. Use **Refresh quotas** to read a Linux keyring sign-in, and unlock the keyring on the runner if prompted. On Windows, a DPAPI sign-in requires the runner to run under the same account. |
 | Antigravity | Runs Antigravity's `/usage` command headlessly | Windows are grouped by model group |
 
 Other agents do not report account quotas. Agents that are not installed on a machine are hidden from the list.
@@ -95,7 +95,7 @@ In a web chat, a compact chip next to the context meter shows the current agent'
 
 - The chip turns amber at 20% remaining or less, and red at 5% or less.
 - It refreshes every 2 minutes and hides itself if a read fails rather than show stale numbers.
-- Claude Code and Codex show account-wide 5-hour and weekly windows when reported. Cursor shows the included pool for its current billing cycle. Antigravity's per-model-group windows stay in Settings.
+- Claude Code and Codex show account-wide 5-hour and weekly windows when reported. Cursor shows the current included pool and its reset time when Cursor reports one. If a Cursor quota is unavailable, open the chip and choose **Refresh quotas** to retry on that session’s machine. Antigravity's per-model-group windows stay in Settings.
 - It needs a runner with quota support on the session's machine.
 
 ## Related

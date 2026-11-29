@@ -10,7 +10,7 @@ import {
     selectComposerQuotaBuckets
 } from './AgentQuotaStatus'
 
-const getMachineAgentQuotasMock = vi.fn<(machineId: string) => Promise<AgentQuotasResponse>>()
+const getMachineAgentQuotasMock = vi.fn<(machineId: string, refresh?: boolean) => Promise<AgentQuotasResponse>>()
 
 vi.mock('@/lib/app-context', () => ({
     useAppContext: () => ({
@@ -159,6 +159,26 @@ describe('AgentQuotaStatus', () => {
         expect(screen.getByText(/Resets in 2 days 14 hours/)).toBeTruthy()
         expect(screen.getByText('12% used')).toBeTruthy()
         expect(screen.getByText('40% used')).toBeTruthy()
+    })
+
+    it('refreshes only the session machine when Cursor quota is unavailable', async () => {
+        const account = {
+            agent: 'cursor', available: true, status: 'unavailable', buckets: [], updatedAt: 1,
+            note: 'Cursor uses the runner’s Linux keyring.'
+        } as const
+        getMachineAgentQuotasMock
+            .mockResolvedValueOnce({ fetchedAt: 1, accounts: [{ ...account, buckets: [] }] })
+            .mockResolvedValueOnce({ fetchedAt: 2, accounts: [{
+                ...account, status: 'ok', buckets: [bucket({ id: 'included', usedPercent: 12, remainingPercent: 88 })]
+            }] })
+        renderStatus('cursor')
+        fireEvent.click(await screen.findByRole('button', { name: 'Quota unavailable' }))
+        expect(screen.getByText(account.note)).toBeTruthy()
+        expect(getMachineAgentQuotasMock.mock.calls).toEqual([['machine-1']])
+
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }))
+        expect(await screen.findByRole('button', { name: 'Plan 12%' })).toBeTruthy()
+        expect(getMachineAgentQuotasMock.mock.calls).toEqual([['machine-1'], ['machine-1', true]])
     })
 
     it('hides previously loaded quotas once a refetch fails', async () => {
