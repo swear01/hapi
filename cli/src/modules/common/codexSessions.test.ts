@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync, unlinkSync, utimesSync } from 'node:fs'
+import { createReadStream, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync, unlinkSync, utimesSync, type ReadStream } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
@@ -8,7 +10,12 @@ import { archiveLocalCodexSession, listLocalCodexSessionSummaries, listLocalCode
 
 vi.mock('node:fs', async (importOriginal) => {
     const actual = await importOriginal<typeof import('node:fs')>()
-    return { ...actual, readFileSync: vi.fn(actual.readFileSync) }
+    return { ...actual, createReadStream: vi.fn(actual.createReadStream), readFileSync: vi.fn(actual.readFileSync) }
+})
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('node:fs/promises')>()
+    return { ...actual, open: vi.fn(actual.open) }
 })
 
 describe('archiveLocalCodexSession', () => {
@@ -260,7 +267,9 @@ describe('listLocalCodexSessionSummaries', () => {
             meta(0, rootId), JSON.stringify({ ordinal: 1, type: 'future_item', payload: {} }),
             JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user' } }),
             JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text' }] } }),
-            user(1, 'root 一'), user(1, 'duplicate inside fork'),
+            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message' } }),
+            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一' } }),
+            user(1, 'duplicate inside fork'),
             JSON.stringify({ ordinal: 2, type: 'future_item', payload: {} }), user(3, 'root two'), ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootFileId}.jsonl.zst`),
@@ -354,8 +363,11 @@ describe('listLocalCodexSessionSummaries', () => {
     it('reads the compressed sibling when an ancestor changes representation during the read', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
-        const read = vi.mocked(readFileSync)
-        const originalRead = read.getMockImplementation()!
+        const openFile = vi.mocked(open)
+        const originalOpen = openFile.getMockImplementation()!
+        const readStream = vi.mocked(createReadStream)
+        const originalReadStream = readStream.getMockImplementation()!
+        let ancestorStream: ReadStream | undefined
         try {
             const sessions = join(root, 'sessions')
             const archived = join(root, 'archived_sessions')
@@ -367,24 +379,32 @@ describe('listLocalCodexSessionSummaries', () => {
                 JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'inherited' } }),
                 ''
             ].join('\n')
+            const compressed = Buffer.concat([zstdCompressSync(prefix), zstdCompressSync(randomBytes(1024 * 1024))])
             writeFileSync(parent, prefix)
             writeFileSync(join(sessions, 'fork.jsonl'), JSON.stringify({
                 ordinal: 2, type: 'session_meta', payload: { id: 'fork',
                     history_base: { thread_id: 'parent', end_ordinal_exclusive: 2, end_byte_offset: Buffer.byteLength(prefix) } }
             }))
-            read.mockImplementation((path, options) => {
+            openFile.mockImplementation((path, flags, mode) => {
                 if (path === parent) {
-                    writeFileSync(`${parent}.zst`, zstdCompressSync(prefix))
+                    writeFileSync(`${parent}.zst`, compressed)
                     unlinkSync(parent)
                 }
-                return originalRead(path, options)
+                return originalOpen(path, flags, mode)
+            })
+            readStream.mockImplementation((path, options) => {
+                const stream = originalReadStream(path, options)
+                if (path === `${parent}.zst`) ancestorStream = stream
+                return stream
             })
 
             expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork'])))[0]).toMatchObject({
                 messages: [{ content: { text: 'inherited' } }]
             })
+            expect(ancestorStream?.bytesRead).toBeLessThan(compressed.length)
         } finally {
-            read.mockImplementation(originalRead)
+            openFile.mockImplementation(originalOpen)
+            readStream.mockImplementation(originalReadStream)
             rmSync(root, { recursive: true, force: true })
         }
     })

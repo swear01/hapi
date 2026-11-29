@@ -1,8 +1,10 @@
-import { closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs'
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join, relative } from 'node:path'
 import { homedir } from 'node:os'
-import { zstdDecompressSync } from 'node:zlib'
+import { pipeline } from 'node:stream/promises'
+import { createZstdDecompress } from 'node:zlib'
 import {
     AGENT_MESSAGE_PAYLOAD_TYPE,
     deduplicateCodexTranscriptMessages,
@@ -328,26 +330,81 @@ function getCodexRolloutOrdinal(record: Record<string, unknown> | undefined): nu
     if (type === 'response_item' && payload.type === 'message'
         && (typeof payload.role !== 'string' || !Array.isArray(payload.content)
             || !payload.content.every(isCodexMessageContentItem))) return undefined
+    if (type === 'event_msg') {
+        if (typeof payload.type !== 'string') return undefined
+        if ((payload.type === 'user_message' || payload.type === 'agent_message')
+            && typeof payload.message !== 'string') return undefined
+    }
     return ordinal
 }
 
 type CodexRolloutPrefix = { records: Record<string, unknown>[]; boundaryOrdinal?: number }
 
-function readCodexRolloutPrefix(filePath: string, endByteOffset: number): CodexRolloutPrefix {
-    const raw = readFileSync(filePath)
-    const decoded = filePath.toLowerCase().endsWith('.zst') ? zstdDecompressSync(raw) : raw
-    if (endByteOffset > decoded.length) {
-        throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
+async function* readPlainRolloutChunks(filePath: string, endByteOffset: number): AsyncGenerator<Buffer> {
+    const file = await open(filePath, 'r')
+    try {
+        let position = 0
+        const chunkSize = 64 * 1024
+        for (;;) {
+            const length = position < endByteOffset ? Math.min(chunkSize, endByteOffset - position) : chunkSize
+            const { buffer, bytesRead } = await file.read(Buffer.allocUnsafe(length), 0, length, position)
+            if (!bytesRead) break
+            yield buffer.subarray(0, bytesRead)
+            position += bytesRead
+        }
+    } finally {
+        await file.close()
     }
-    const records = parseCodexRecords(decoded.subarray(0, endByteOffset).toString('utf-8').split(/\r?\n/).filter(Boolean))
-    if (endByteOffset === decoded.length || decoded[endByteOffset - 1] !== 0x0a) return { records }
-    // A before-turn fork points to the start of the first excluded record.
-    const boundaryLineEnd = decoded.indexOf(0x0a, endByteOffset)
-    const boundaryLine = decoded.toString('utf-8', endByteOffset, boundaryLineEnd === -1 ? decoded.length : boundaryLineEnd)
-    return { records, boundaryOrdinal: getCodexRolloutOrdinal(parseCodexRecords([boundaryLine])[0]) }
 }
 
-function readCodexAncestor(rolloutId: string, endByteOffset: number): CodexRolloutPrefix & { threadId: string } {
+async function readCodexRolloutChunks(
+    source: AsyncIterable<Buffer>, endByteOffset: number, endOrdinal: number
+): Promise<CodexRolloutPrefix> {
+    const prefix: Buffer[] = []
+    const boundary: Buffer[] = []
+    let remaining = endByteOffset
+    let records: CodexRolloutPrefix['records'] | undefined
+    for await (const chunk of source) {
+        let tail = chunk
+        if (!records) {
+            const chunkPrefix = chunk.subarray(0, remaining)
+            prefix.push(chunkPrefix)
+            remaining -= chunkPrefix.length
+            if (remaining > 0) continue
+            records = parseCodexRecords(Buffer.concat(prefix).toString('utf-8').split(/\r?\n/).filter(Boolean))
+            prefix.length = 0
+            if (chunkPrefix[chunkPrefix.length - 1] !== 0x0a
+                || records.some((record) => getCodexRolloutOrdinal(record) === endOrdinal - 1)) return { records }
+            // A before-turn fork can point to the first excluded record after a gap.
+            tail = chunk.subarray(chunkPrefix.length)
+        }
+        const newline = tail.indexOf(0x0a)
+        boundary.push(newline === -1 ? tail : tail.subarray(0, newline))
+        if (newline !== -1) break
+    }
+    if (!records) throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
+    const line = Buffer.concat(boundary).toString('utf-8')
+    return { records, boundaryOrdinal: getCodexRolloutOrdinal(parseCodexRecords([line])[0]) }
+}
+
+async function readCodexRolloutPrefix(filePath: string, endByteOffset: number, endOrdinal: number): Promise<CodexRolloutPrefix> {
+    if (!filePath.toLowerCase().endsWith('.zst')) {
+        return readCodexRolloutChunks(readPlainRolloutChunks(filePath, endByteOffset), endByteOffset, endOrdinal)
+    }
+    let prefix: CodexRolloutPrefix | undefined
+    try {
+        await pipeline(createReadStream(filePath), createZstdDecompress(), async (source) => {
+            prefix = await readCodexRolloutChunks(source, endByteOffset, endOrdinal)
+        })
+    } catch (error) {
+        // Reading the requested range closes the decoder without consuming its remaining input.
+        if (!prefix || (error as NodeJS.ErrnoException).code !== 'ABORT_ERR') throw error
+    }
+    if (!prefix) throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
+    return prefix
+}
+
+async function readCodexAncestor(rolloutId: string, endByteOffset: number, endOrdinal: number): Promise<CodexRolloutPrefix & { threadId: string }> {
     for (let attempt = 0; attempt < 2; attempt++) {
         const parent = findCodexRolloutFile(rolloutId)
         if (!parent) break
@@ -355,7 +412,7 @@ function readCodexAncestor(rolloutId: string, endByteOffset: number): CodexRollo
         // Codex can switch between these representations during an import.
         for (const path of [plain, plain === parent.file ? `${plain}.zst` : parent.file]) {
             try {
-                return { threadId: parent.threadId, ...readCodexRolloutPrefix(path, endByteOffset) }
+                return { threadId: parent.threadId, ...await readCodexRolloutPrefix(path, endByteOffset, endOrdinal) }
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
             }
@@ -366,11 +423,11 @@ function readCodexAncestor(rolloutId: string, endByteOffset: number): CodexRollo
 
 // Paginated Codex forks persist only their own records; inherited history stays in the
 // history_base rollout, bounded by its saved byte position and exclusive ordinal.
-function resolveCodexForkRecords(
+async function resolveCodexForkRecords(
     records: Record<string, unknown>[],
     ancestorCwds: Array<string | null> | undefined,
     seen = new Set<string>()
-): Record<string, unknown>[] {
+): Promise<Record<string, unknown>[]> {
     const meta = records[0]?.type === 'session_meta' ? asRecord(records[0].payload) : null
     if (meta?.history_base == null) return records
     const base = asRecord(meta.history_base)
@@ -385,7 +442,7 @@ function resolveCodexForkRecords(
         throw new Error(`Codex fork history is incomplete: cycle at rollout ${rolloutId}`)
     }
     seen.add(rolloutId)
-    const { threadId, records: parentRecords, boundaryOrdinal } = readCodexAncestor(rolloutId, endByteOffset)
+    const { threadId, records: parentRecords, boundaryOrdinal } = await readCodexAncestor(rolloutId, endByteOffset, end)
     const parentMeta = parentRecords[0]?.type === 'session_meta' ? asRecord(parentRecords[0].payload) : null
     if (parentMeta?.id !== threadId) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
@@ -393,7 +450,7 @@ function resolveCodexForkRecords(
     ancestorCwds?.push(asString(parentMeta.cwd))
     const inherited: Record<string, unknown>[] = []
     let nextOrdinal = 0
-    for (const record of resolveCodexForkRecords(parentRecords, ancestorCwds, seen)) {
+    for (const record of await resolveCodexForkRecords(parentRecords, ancestorCwds, seen)) {
         const ordinal = getCodexRolloutOrdinal(record)
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
         if (ordinal === undefined || ordinal < nextOrdinal) continue
@@ -407,12 +464,10 @@ function resolveCodexForkRecords(
     return [...inherited, ...records]
 }
 
-function parseCodexLocalSession(
+function readCodexLocalSession(
     filePath: string,
-    includeMessages: boolean,
-    sessionIndexTitles = new Map<string, CodexSessionIndexTitle>(),
-    ancestorCwds?: Array<string | null>
-): LocalCodexSessionWithMessages | LocalCodexSessionSummary | null {
+    sessionIndexTitles: Map<string, CodexSessionIndexTitle>
+): { summary: LocalCodexSessionSummary; lines: string[] } | null {
     let content: string
     try { content = readFileSync(filePath, 'utf-8') } catch { return null }
     const lines = content.split(/\r?\n/).filter(Boolean)
@@ -458,7 +513,7 @@ function parseCodexLocalSession(
     const lastUserMessage = getLatestCodexUserMessage(lines)
     let modifiedAt = Date.now()
     try { modifiedAt = statSync(filePath).mtimeMs } catch {}
-    const summary = {
+    const summary: LocalCodexSessionSummary = {
         id: sessionId,
         title: getCodexSessionTitle(cwd, sessionId, sessionIndexTitle, changedTitle, firstUserMessage),
         lastUserMessage,
@@ -471,11 +526,15 @@ function parseCodexLocalSession(
         threadSource,
         forkedFromId
     }
-    if (!includeMessages) return summary
+    return { summary, lines }
+}
 
+async function loadCodexLocalMessages(
+    summary: LocalCodexSessionSummary, lines: string[], ancestorCwds: Array<string | null>
+): Promise<LocalCodexSessionWithMessages | LocalCodexSessionSummary> {
     let records: Record<string, unknown>[]
     try {
-        records = resolveCodexForkRecords(parseCodexRecords(lines), ancestorCwds)
+        records = await resolveCodexForkRecords(parseCodexRecords(lines), ancestorCwds)
     } catch (error) {
         return { ...summary, loadError: error instanceof Error ? error.message : String(error) }
     }
@@ -487,26 +546,18 @@ function parseCodexLocalSession(
     return { ...summary, messages: deduplicateCodexTranscriptMessages(entries) }
 }
 
-function listLocalCodexSessions(includeMessages: boolean, limit = DEFAULT_CODEX_SESSION_SCAN_LIMIT): Array<LocalCodexSessionSummary | LocalCodexSessionWithMessages> {
+export function listLocalCodexSessionSummaries(limit = DEFAULT_CODEX_SESSION_SCAN_LIMIT): LocalCodexSessionSummary[] {
     const files: string[] = []
     for (const root of getCodexSessionRoots()) collectJsonlFiles(root, files)
     const sessionIndexTitles = readCodexSessionIndexTitles()
-    const deduped = new Map<string, LocalCodexSessionSummary | LocalCodexSessionWithMessages>()
+    const deduped = new Map<string, LocalCodexSessionSummary>()
     for (const file of files) {
-        const session = parseCodexLocalSession(file, includeMessages, sessionIndexTitles)
+        const session = readCodexLocalSession(file, sessionIndexTitles)?.summary
         if (!session) continue
         const previous = deduped.get(session.id)
         if (!previous || previous.modifiedAt < session.modifiedAt) deduped.set(session.id, session)
     }
     return Array.from(deduped.values()).sort((a, b) => b.modifiedAt - a.modifiedAt).slice(0, limit)
-}
-
-export function listLocalCodexSessionSummaries(limit = DEFAULT_CODEX_SESSION_SCAN_LIMIT): LocalCodexSessionSummary[] {
-    return listLocalCodexSessions(false, limit)
-}
-
-export function listLocalCodexSessionsWithMessages(limit = DEFAULT_CODEX_SESSION_SCAN_LIMIT): LocalCodexSessionWithMessages[] {
-    return listLocalCodexSessions(true, limit).filter((session): session is LocalCodexSessionWithMessages => 'messages' in session)
 }
 
 export async function listLocalCodexSessionsWithMessagesByIds(
@@ -541,8 +592,8 @@ export async function listLocalCodexSessionsWithMessagesByIds(
             }
             if (!identity && !rejected) {
                 // 对异常或过大的文件头保留原有解析行为。
-                const fallback = parseCodexLocalSession(file, false, sessionIndexTitles)
-                identity = fallback?.id ?? null
+                const fallback = readCodexLocalSession(file, sessionIndexTitles)
+                identity = fallback?.summary.id ?? null
             }
             if (!identity || rejected || !ids.has(identity)) continue
             const entries = candidates.get(identity) ?? []
@@ -555,9 +606,10 @@ export async function listLocalCodexSessionsWithMessagesByIds(
     for (const [id, entries] of candidates) {
         entries.sort((a, b) => b.modifiedAt - a.modifiedAt)
         for (const entry of entries) {
+            const local = readCodexLocalSession(entry.file, sessionIndexTitles)
+            if (!local || local.summary.id !== id) continue
             const ancestorCwds: Array<string | null> = []
-            const session = parseCodexLocalSession(entry.file, true, sessionIndexTitles, ancestorCwds)
-            if (!session || session.id !== id) continue
+            const session = await loadCodexLocalMessages(local.summary, local.lines, ancestorCwds)
             if ('messages' in session && isSessionWithinWorkspaceRoots && ancestorCwds.length > 0) {
                 const withinRoots = await Promise.all(ancestorCwds.map((cwd) => isSessionWithinWorkspaceRoots({ cwd })))
                 if (withinRoots.includes(false)) {
