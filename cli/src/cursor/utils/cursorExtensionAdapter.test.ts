@@ -263,6 +263,15 @@ describe('CursorExtensionAdapter', () => {
         expect(getMessages()).toEqual([{ type: 'plan', items, cursorTodoSnapshot: items }]);
     });
 
+    it('replaces a checklist when the native update has no stable IDs', async () => {
+        const { handlers, getMessages } = createHarness();
+        const update = handlers.get('cursor/update_todos')!;
+        await update({ todos: [{ content: 'A' }, { content: 'B' }] }, null);
+        await update({ todos: [{ content: 'A' }] }, null);
+        const remaining = [{ content: 'A', priority: 'medium', status: 'pending' }];
+        expect(getMessages().at(-1)).toEqual({ type: 'plan', items: remaining, cursorTodoSnapshot: remaining });
+    });
+
     it('merges a partial todo update into the restored snapshot for the native session', async () => {
         const retained = [
             { id: 'keep', content: 'Retain this', priority: 'medium', status: 'pending' },

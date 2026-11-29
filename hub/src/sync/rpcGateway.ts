@@ -805,13 +805,14 @@ export class RpcGateway {
             lastTurnId?: string
             cursorSourceSessionId?: string
             cursorExpectedLastLocalId?: string
+            cursorForkSettlement?: import('@hapi/protocol/apiTypes').CursorForkSettlement
         }
     ): Promise<import('@hapi/protocol/apiTypes').ForkConversationRpcResponse> {
         return await this.sessionRpc(
             sessionId,
             RPC_METHODS.ForkConversation,
             params,
-            120_000
+            params.cursorForkSettlement ? 10_000 : 120_000
         ) as import('@hapi/protocol/apiTypes').ForkConversationRpcResponse
     }
 

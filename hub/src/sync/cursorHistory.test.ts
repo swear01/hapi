@@ -75,7 +75,11 @@ describe('Cursor native history', () => {
     it('spawns an ACP child with the exclusive transcript prefix and fresh history points', async () => {
         const retained: CursorTodoSnapshot = [{ id: 'keep', content: 'Retained', priority: 'medium', status: 'pending' }]
         f = fixture({ retained, discarded: [{ id: 'later', content: 'Discarded', priority: 'medium', status: 'completed' }] })
-        f.rpc.forkConversation = async () => ({ nativeSessionId: 'copy' })
+        const settlements: string[] = []
+        f.rpc.forkConversation = async (_id, params) => {
+            if (params.cursorForkSettlement) settlements.push(params.cursorForkSettlement.disposition)
+            return { nativeSessionId: 'copy', cursorForkPending: true }
+        }
         f.rpc.spawnSession = async (...args) => {
             expect(args[8]).toBe('copy')
             const childId = args[12]!
@@ -95,7 +99,46 @@ describe('Cursor native history', () => {
         expect(response.status).toBe(200)
         expect(f.store.messages.getAllMessages(z.object({ sessionId: z.string() }).parse(await response.json()).sessionId).map(m => m.localId)).toEqual(['first', null])
         expect(f.rows()).toEqual(['first', null, 'second', null])
+        expect(settlements).toEqual(['adopt'])
     })
+
+    it.each(['source advanced', 'startup refused', 'child stopped', 'child unknown'] as const)(
+        'settles a pending Cursor copy after %s only when safe', async scenario => {
+            f = fixture()
+            const actions: string[] = []
+            f.rpc.forkConversation = async (_id, params) => {
+                if (params.cursorForkSettlement) {
+                    expect(params.cursorForkSettlement.nativeSessionId).toBe('copy')
+                    actions.push(params.cursorForkSettlement.disposition)
+                    return { nativeSessionId: 'copy' }
+                }
+                if (scenario === 'source advanced') {
+                    f.store.messages.addMessage(f.id, { role: 'agent', content: 'Late output' })
+                }
+                return { nativeSessionId: 'copy', cursorForkPending: true }
+            }
+            f.rpc.spawnSession = async () => {
+                actions.push('spawn')
+                return {
+                    type: 'error', message: 'Fork start failed',
+                    ...(scenario === 'startup refused' ? { childStarted: false } : {})
+                }
+            }
+            f.rpc.stopRunnerSession = async () => {
+                actions.push('stop')
+                return scenario === 'child unknown' ? 'unknown' : 'stopped'
+            }
+
+            expect(await f.engine.forkConversation(f.id, 'default', 'second')).toMatchObject({ type: 'error' })
+            const expected = {
+                'source advanced': ['discard'],
+                'startup refused': ['spawn', 'discard'],
+                'child stopped': ['spawn', 'stop', 'discard'],
+                'child unknown': ['spawn', 'stop']
+            }
+            expect(actions).toEqual(expected[scenario])
+        }
+    )
 
     it('asks the runner to verify the exact last invoked Hub user prompt before a current fork', async () => {
         f = fixture()

@@ -3110,16 +3110,34 @@ export class SyncEngine {
         ) {
             return { type: 'error', message: 'Native fork did not return a session id' }
         }
+        const pendingCursorForkId = cursorSourceId && rpcResult.cursorForkPending && rpcResult.nativeSessionId !== cursorSourceId
+            ? rpcResult.nativeSessionId : undefined
+        const settleCursorFork = async (disposition: 'adopt' | 'discard') => {
+            if (!pendingCursorForkId) return
+            try {
+                const result = await this.rpcGateway.forkConversation(sessionId, {
+                    cursorForkSettlement: { nativeSessionId: pendingCursorForkId, disposition }
+                })
+                if (!('nativeSessionId' in result) || result.nativeSessionId !== pendingCursorForkId) {
+                    throw new Error('Runner did not confirm Cursor fork settlement')
+                }
+            } catch (error) {
+                // A disconnected runner cannot confirm disposal. Leave the native copy intact.
+                console.warn('[fork] Cursor fork settlement was not confirmed', { sessionId, disposition, error })
+            }
+        }
         if (latestCompleted && (!rpcResult.sessionId || !rpcResult.completedTurnId)) {
             return { type: 'error', message: 'Runner did not verify the completed-turn fork boundary' }
         }
         if (cursorExpectedLastLocalId && rpcResult.cursorVerifiedLastLocalId !== cursorExpectedLastLocalId) {
+            await settleCursorFork('discard')
             return { type: 'error', message: 'Runner did not verify the latest Cursor fork boundary' }
         }
         if (rpcResult.sessionId) {
             const child = await this.validateSharedChild(source, rpcResult.sessionId, rpcResult.nativeSessionId)
             if (!child || child.metadata?.forkedFrom !== sessionId) return { type: 'error', message: 'Invalid shared-runtime fork binding' }
             this.restoreForkSummaryMetadata(child.id, namespace, buildForkSessionSummary(source.metadata))
+            await settleCursorFork('adopt')
             return { type: 'success', sessionId: child.id }
         }
 
@@ -3127,6 +3145,7 @@ export class SyncEngine {
         // the child only from a fresh source snapshot, never the pre-RPC row.
         const refreshedSource = this.sessionCache.refreshSession(sessionId)
         if (!refreshedSource || refreshedSource.namespace !== namespace) {
+            await settleCursorFork('discard')
             return { type: 'error', message: 'Source session disappeared after native fork' }
         }
         source = refreshedSource
@@ -3135,6 +3154,7 @@ export class SyncEngine {
         if (flavor === 'cursor' && (!cursorSourceId || source.metadata?.cursorSessionProtocol !== 'acp'
             || source.metadata.cursorSessionId !== cursorSourceId || rpcResult.nativeSessionId === cursorSourceId
             || JSON.stringify(this.store.messages.getAllMessages(sessionId)) !== cursorSnapshot)) {
+            await settleCursorFork('discard')
             return { type: 'error', message: 'Cursor source changed or did not produce a distinct native fork' }
         }
         if (flavor === 'opencode'
@@ -3151,6 +3171,7 @@ export class SyncEngine {
                 messageLocalId
             }).prefix
         } catch (error) {
+            await settleCursorFork('discard')
             return { type: 'error', message: error instanceof Error ? error.message : String(error) }
         }
         const copiedLocalIds = new Set(
@@ -3264,6 +3285,9 @@ export class SyncEngine {
                 rpcResult.resumeSessionAt
             )
             if (spawn.type !== 'success') {
+                if (flavor === 'cursor' && spawn.type === 'error' && spawn.childStarted === false) {
+                    spawnAttempted = false
+                }
                 throw new Error(spawn.message)
             }
             // CLI bootstrap can replace the provisional fork metadata before
@@ -3316,6 +3340,7 @@ export class SyncEngine {
                 this.completeOpencodeForkValidation(childId, namespace)
             }
 
+            await settleCursorFork('adopt')
             return { type: 'success', sessionId: childId }
         } catch (error) {
             if (childCreated) {
@@ -3326,6 +3351,7 @@ export class SyncEngine {
                     return { type: 'error', message: `Fork failed; child cleanup was not confirmed: ${message}` }
                 }
             }
+            await settleCursorFork('discard')
             return { type: 'error', message: error instanceof Error ? error.message : String(error) }
         }
     }

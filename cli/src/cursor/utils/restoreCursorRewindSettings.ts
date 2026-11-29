@@ -49,7 +49,7 @@ export async function restoreCursorRewindSettings(
         throw new Error('Cursor could not restore the exact model settings at the rewind point');
     }
     const reported = candidate.getConfigOptionByCategory(id, 'mode')?.currentValue;
-    if ((mode === 'autoReview' || reported !== undefined) && reported !== target) {
+    if (reported !== target) {
         throw new Error('Cursor could not restore the permission mode at the rewind point');
     }
 }

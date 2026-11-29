@@ -139,6 +139,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
         }
         harness.spawnAutoReviewFlags.push(Boolean(opts?.autoReview));
         harness.backendArgs = { command: 'agent', args };
+        let nativeMode = 'agent';
         return {
             initialize: vi.fn(async () => {
                 harness.initializeAttempts += 1;
@@ -219,6 +220,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 if (harness.failFastConfigOption && configId === 'fast') {
                     throw new Error('fast update rejected');
                 }
+                if (configId === 'mode-opt') nativeMode = value;
                 harness.setConfigOptionCalls.push({ sessionId, configId, value });
             }),
             pinSessionModelWireId: vi.fn(),
@@ -243,6 +245,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 if (category === 'mode') {
                     return {
                         id: 'mode-opt',
+                        currentValue: nativeMode,
                         options: [
                             { value: 'agent' },
                             { value: 'plan' },
@@ -679,6 +682,34 @@ describe('cursorAcpRemoteLauncher', () => {
         delete process.env.HAPI_SESSION_SUMMARY_CONTRACT;
     });
 
+    it('discards only unadopted native forks owned by the source launcher', async () => {
+        const fork = vi.spyOn(CursorConversationHistory.prototype, 'fork')
+            .mockReturnValueOnce('rejected-copy').mockReturnValueOnce('adopted-copy');
+        const remove = vi.spyOn(CursorConversationHistory.prototype, 'removeCopy').mockImplementation(() => {});
+        const session = makeSession(null, { keepQueueOpen: true });
+        const { handlers } = session.client.rpcHandlerManager as unknown as {
+            handlers: Map<string, (payload: unknown) => Promise<unknown>>
+        };
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(handlers.has(RPC_METHODS.ForkConversation)).toBe(true));
+            const handleFork = handlers.get(RPC_METHODS.ForkConversation)!;
+            const request = { cursorSourceSessionId: 'new-acp-session', messageLocalId: 'checkpoint' };
+            expect(await handleFork(request)).toMatchObject({ nativeSessionId: 'rejected-copy', cursorForkPending: true });
+            expect(await handleFork(request)).toMatchObject({ nativeSessionId: 'adopted-copy', cursorForkPending: true });
+            await handleFork({ cursorForkSettlement: { nativeSessionId: 'adopted-copy', disposition: 'adopt' } });
+            for (const nativeSessionId of ['unrelated', 'rejected-copy', 'rejected-copy', 'adopted-copy']) {
+                await handleFork({ cursorForkSettlement: { nativeSessionId, disposition: 'discard' } });
+            }
+            expect(remove).toHaveBeenCalledExactlyOnceWith('rejected-copy');
+        } finally {
+            await session.kill();
+            await running;
+            fork.mockRestore();
+            remove.mockRestore();
+        }
+    });
+
     it('keeps the source bound and pending input fenced until the Hub commits the exact prepared rewind', async () => {
         const fork = vi.spyOn(CursorConversationHistory.prototype, 'fork').mockReturnValue('loaded-acp-session');
         const session = makeSession(null, { keepQueueOpen: true });
@@ -754,9 +785,13 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('keeps earlier history points when an invoked prompt has no verifiable native turn', async () => {
+    it.each([
+        ['rejection', 'rejected input', true],
+        ['success', 'unrecorded input', false],
+        ['command', '/context', false]
+    ] as const)('keeps earlier history points after an unverified %s', async (_kind, unverifiedInput, reject) => {
         const confirmCursorHistoryTurn = vi.fn((_home: string, _cwd: string, _session: string, _root: string, prompt: string) => {
-            if (prompt === 'rejected input') throw new Error('No native turn');
+            if (prompt === unverifiedInput) throw new Error('No native turn');
             return { anchor: 'checkpoint', current: 'head' };
         });
         const store = { confirmCursorHistoryTurn } as unknown as NonNullable<Awaited<ReturnType<typeof cursorConversationHistory.loadCursorHistoryStore>>>;
@@ -770,15 +805,17 @@ describe('cursorAcpRemoteLauncher', () => {
         try {
             session.queue.push('earlier input', { permissionMode: 'default' }, 'earlier');
             await vi.waitFor(() => expect(metadata.conversationHistoryPoints).toEqual({ earlier: true }));
-            harness.promptErrors.push(new Error('Prompt rejected before it was recorded'));
-            session.queue.push('rejected input', { permissionMode: 'default' }, 'rejected');
+            if (reject) harness.promptErrors.push(new Error('Prompt rejected before it was recorded'));
+            session.queue.push(unverifiedInput, { permissionMode: 'default' }, 'unverified');
             await vi.waitFor(() => expect(metadata.cursorHistoryGapSessionId).toBe('new-acp-session'));
             session.queue.push('later input', { permissionMode: 'default' }, 'later');
             await vi.waitFor(() => {
                 expect(harness.promptSends).toBe(3);
                 expect(session.thinking).toBe(false);
             });
-            expect(confirmCursorHistoryTurn.mock.calls.map(call => call[4])).toEqual(['earlier input', 'rejected input']);
+            expect(confirmCursorHistoryTurn.mock.calls.map(call => call[4])).toEqual(
+                unverifiedInput.startsWith('/') ? ['earlier input'] : ['earlier input', unverifiedInput]
+            );
             expect(metadata.conversationHistoryPoints).toEqual({ earlier: true });
             expect(metadata.capabilities?.conversationHistory?.forkCurrent).toBe(false);
         } finally {
@@ -912,7 +949,7 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it.each(['permission', 'model', 'model parameter'] as const)(
+    it.each(['permission', 'missing permission readback', 'model', 'model parameter'] as const)(
         'keeps the original session usable when rewind cannot confirm the %s', async (rejection) => {
             const fork = vi.spyOn(CursorConversationHistory.prototype, 'fork').mockReturnValue('loaded-acp-session');
             const session = makeSession(null, { keepQueueOpen: true });
@@ -930,6 +967,12 @@ describe('cursorAcpRemoteLauncher', () => {
                 if (rejection === 'permission') {
                     vi.mocked(candidate.setConfigOption).mockRejectedValue(new Error('config rejected'));
                     vi.mocked(candidate.setMode).mockRejectedValue(new Error('mode rejected'));
+                } else if (rejection === 'missing permission readback') {
+                    const readOption = vi.mocked(candidate.getConfigOptionByCategory).getMockImplementation()!;
+                    vi.mocked(candidate.getConfigOptionByCategory).mockImplementation((id, category) => {
+                        const option = readOption(id, category);
+                        return category === 'mode' && option ? { ...option, currentValue: undefined } : option;
+                    });
                 } else if (rejection === 'model') {
                     vi.mocked(candidate.getSessionModelsMetadata).mockReturnValue({
                         currentModelId: 'different-model', availableModels: []

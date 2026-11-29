@@ -1,4 +1,4 @@
-import type { CursorRewindRpcParams } from '@hapi/protocol/apiTypes';
+import type { CursorForkSettlement, CursorRewindRpcParams } from '@hapi/protocol/apiTypes';
 import React from 'react';
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { cursorTodosBySession } from './utils/cursorTodoSnapshot';
@@ -577,19 +577,34 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         const store = !session.cursorWorktree && !session.cursorAddDirs?.length && backend.supportsLoadSession()
             ? await loadCursorHistoryStore() : null;
-        this.history = new CursorConversationHistory(session, store);
+        this.history = new CursorConversationHistory(session, store, resumeSessionId ? undefined : acpSessionId);
         if (store || session.client.getMetadata?.()?.capabilities?.conversationHistory) {
             this.history.reset(acpSessionId);
             this.history.refresh(acpSessionId);
         }
+        const pendingForks = new Set<string>();
         session.client.rpcHandlerManager.registerHandler(RPC_METHODS.ForkConversation, (payload: {
-            messageLocalId?: string; cursorSourceSessionId?: string; cursorExpectedLastLocalId?: string
+            messageLocalId?: string;
+            cursorSourceSessionId?: string;
+            cursorExpectedLastLocalId?: string;
+            cursorForkSettlement?: CursorForkSettlement;
         }) => {
+            if (payload?.cursorForkSettlement) {
+                const { nativeSessionId, disposition } = payload.cursorForkSettlement;
+                if (disposition !== 'adopt' && disposition !== 'discard') throw new Error('Unknown Cursor fork disposition');
+                if (pendingForks.has(nativeSessionId)) {
+                    if (disposition === 'discard') this.history?.removeCopy(nativeSessionId);
+                    pendingForks.delete(nativeSessionId);
+                }
+                return { nativeSessionId };
+            }
             const sourceId = this.idleHistorySource();
             if (payload?.cursorSourceSessionId !== sourceId) throw new Error('Update the Hub to fork Cursor sessions');
             const nativeSessionId = this.history!.fork(sourceId, payload.messageLocalId, payload.cursorExpectedLastLocalId);
+            pendingForks.add(nativeSessionId);
             return {
                 nativeSessionId,
+                cursorForkPending: true,
                 ...(payload.messageLocalId === undefined ? { cursorVerifiedLastLocalId: payload.cursorExpectedLastLocalId } : {})
             };
         });
@@ -1203,8 +1218,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
                     const item = batch.items.length === 1 ? batch.items[0] : undefined;
                     const pointId = !item?.internal && !batch.message.trimStart().startsWith('/') ? item?.localId : undefined;
-                    const historyBefore = pointId !== undefined ? this.history?.root(liveSessionId) : undefined;
-                    let originalPromptCompleted = false;
+                    const hasInvokedUserPrompt = batch.items.some(item => !item.internal && item.localId);
+                    const historyBefore = hasInvokedUserPrompt ? this.history?.rootBeforePrompt(liveSessionId) : undefined;
 
                     // One auto-Continue after post-tool interrupt (#1724) — not a full
                     // prompt replay (duplicate tool risk). Matches operator "Continue".
@@ -1294,7 +1309,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                     );
                                     if (!bridgeQueued) this.stampBlockedFooter(settledMessage);
                                 }
-                                originalPromptCompleted = !settled && retryAttempt === 0 && !postToolAutoContinueUsed;
                                 this.pendingStderrFailure = null;
                                 this.pendingTextFailure = null;
                                 void liveBackend.refreshSessionInfo(liveSessionId, session.path);
@@ -1435,11 +1449,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         }
                     }
 
-                    // A failure may still have written the prompt. Prove it against the
-                    // original root after retries settle, before accepting another boundary.
+                    // An ACP response alone does not prove a new native turn. Compare
+                    // the original root after all retries settle before accepting later cuts.
                     const verified = pointId !== undefined && historyBefore !== undefined && !this.turnHasSteeredInput
                         && this.history?.confirm(liveSessionId, pointId, historyBefore, batch.message);
-                    if (!originalPromptCompleted && !verified && batch.items.some(item => !item.internal && item.localId)) {
+                    if (hasInvokedUserPrompt && !verified) {
                         this.history?.markSkippedInvokedPrompt(liveSessionId);
                     }
                     this.history?.refresh(liveSessionId);

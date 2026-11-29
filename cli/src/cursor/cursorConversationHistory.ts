@@ -31,7 +31,18 @@ export class CursorConversationHistory {
     private latest: { localId: string; root: string } | undefined
     private skippedInvokedPromptSessionId: string | undefined
 
-    constructor(private readonly session: CursorSession, private readonly store: HistoryStore | null) {}
+    constructor(
+        private readonly session: CursorSession,
+        private readonly store: HistoryStore | null,
+        private freshSessionId?: string
+    ) {}
+
+    rootBeforePrompt(id: string): string | undefined {
+        // An ACP store may be created lazily by the first prompt of a new session.
+        const isFresh = this.freshSessionId === id
+        this.freshSessionId = undefined
+        return this.root(id) ?? (isFresh && this.store ? '' : undefined)
+    }
 
     root(id: string): string | undefined {
         try {

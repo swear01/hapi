@@ -872,11 +872,17 @@ export type RewindConversationResponse = {
     success: true
 }
 
+export type CursorForkSettlement = {
+    nativeSessionId: string
+    disposition: 'adopt' | 'discard'
+}
+
 /** CLI → hub RPC result for native fork (before HAPI child binding). */
 export type ForkConversationRpcResult = {
     completedTurnId?: string
     nativeSessionId: string
     cursorVerifiedLastLocalId?: string
+    cursorForkPending?: true
     opencodeHistoryCheckpoint?: NonNullable<Session['metadata']>['opencodeHistoryCheckpoint']
     /** Shared runtimes bind the child themselves; hub must not spawn another engine. */
     sessionId?: string

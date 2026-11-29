@@ -84,9 +84,11 @@ You can't rewind while the agent is working, while messages are queued, in local
 
 ### Cursor checkpoints and recovery
 
-Before truncating the chat, the runner checks that Cursor can restore the current permission mode, model and model parameters. If the replacement rejects a setting or reports a different value, the original chat remains available.
+Before truncating the chat, the runner checks that Cursor can restore the current permission mode, model and model parameters. If the replacement rejects a setting or fails to report the requested permission mode, the original chat remains available.
 
-HAPI records a boundary when a single plain-text user prompt matches one new native Cursor turn and its stored checkpoint. After a restart, fork or rewind, only newly verified messages gain checkpoints. Fork from the latest turn requires the latest Hub prompt and the current native store to match a checkpoint verified by this runner. If a prompt marked as invoked is skipped or fails and HAPI cannot verify it in the native store, HAPI stops recording new checkpoints for that conversation. Earlier checkpoints recorded in the same runner remain available.
+HAPI records a boundary when a single plain-text user prompt matches one new native Cursor turn and its stored checkpoint. After a restart, fork or rewind, only newly verified messages gain checkpoints. Fork from the latest turn requires the latest Hub prompt and the current native store to match a checkpoint verified by this runner. If HAPI cannot verify an invoked prompt in the native store, it stops recording new checkpoints for that conversation. This can happen when a slash command completes without creating a native turn. Earlier checkpoints recorded in the same runner remain available.
+
+If a Cursor fork cannot be adopted, HAPI removes the native copy once it can confirm the child never started or has stopped.
 
 Cursor todo updates after fork or rewind continue from the last checklist in the retained transcript, including when the runner reconnects. A later update can reopen a cancelled item from that checklist.
 

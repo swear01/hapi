@@ -198,12 +198,14 @@ export class CursorExtensionAdapter {
 
     private handleTodoUpdate(params: unknown): void {
         if (!isObject(params) || !Array.isArray(params.todos)) return;
-        const next = params.todos.length ? [...this.todos] : [];
-        for (const entry of params.todos) {
-            if (!isObject(entry)) continue;
+        const entries = params.todos.filter(isObject);
+        const hasIds = entries.some(entry => Boolean(asString(entry.id)));
+        const hasAnonymous = entries.some(entry => !asString(entry.id));
+        const next = hasIds ? this.todos.filter(todo => todo.id || !hasAnonymous) : [];
+        for (const entry of entries) {
             const id = asString(entry.id) || undefined;
             const suppliedContent = asString(entry.content) ?? asString(entry.title);
-            const index = next.findIndex(todo => id ? todo.id === id : !todo.id && todo.content === suppliedContent);
+            const index = id ? next.findIndex(todo => todo.id === id) : -1;
             const previous = next[index];
             const content = suppliedContent ?? previous?.content;
             if (!content) continue;
