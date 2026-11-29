@@ -1891,6 +1891,9 @@ export class SyncEngine {
             .filter((s): s is NonNullable<typeof s> => s != null)
             .sort((a, b) => (b.activeAt - a.activeAt) || (b.updatedAt - a.updatedAt))
         for (const session of sorted) {
+            if (session.metadata?.flavor === 'cursor' && session.metadata.cursorSessionProtocol === 'acp') {
+                this.sessionReadyIds.delete(session.id)
+            }
             this.markSteerDispatchesUncertain(session)
             this.triggerDedupIfNeeded(session.id)
         }
@@ -5700,6 +5703,9 @@ export class SyncEngine {
             if (flavor === 'codex' && resumeToken) {
                 this.sessionReadyIds.delete(access.sessionId)
                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
+            }
+            if (flavor === 'cursor' && metadata.cursorSessionProtocol === 'acp') {
+                this.sessionReadyIds.delete(access.sessionId)
             }
             const spawnResult = await this.rpcGateway.spawnSession(
                 targetMachine.id,

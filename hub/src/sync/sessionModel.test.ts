@@ -2718,7 +2718,7 @@ describe('session model', () => {
         }
     })
 
-    it('admits a direct send after Cursor reopens in its saved mode', async () => {
+    it.each([false, true])('admits a direct send after same-mode Cursor reopen (expired=%s)', async (expired) => {
         const store = new Store(':memory:')
         const emit = mock(() => {})
         const engine = new SyncEngine(store, { of: () => ({ to: () => ({ emit }) }) } as never,
@@ -2730,6 +2730,17 @@ describe('session model', () => {
             }, null, 'default')
             const ready = () => engine.handleSessionReady({ sid: session.id, time: Date.now() })
             const alive = () => engine.handleSessionAlive({ sid: session.id, time: Date.now(), permissionMode: 'default' })
+            if (expired) {
+                alive()
+                ready()
+                const previous = engine.getSession(session.id)
+                if (!previous) throw new Error('Missing ready Cursor session')
+                previous.activeAt = Date.now() - 31_000
+                ;(engine as any).expireInactive()
+                expect(engine.getSession(session.id)?.active).toBe(false)
+                // The replacement bootstrap records the saved launch mode.
+                ;(engine as any).sessionCache.setCursorPendingPermissionMode(session.id, 'default')
+            }
             alive()
             await expect(engine.sendMessage(session.id, { text: 'wait before ready' })).rejects.toThrow('confirm the permission mode')
             ready()
