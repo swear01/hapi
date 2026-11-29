@@ -268,6 +268,7 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user' } }),
             JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text' }] } }),
             JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message' } }),
+            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'task_started' } }),
             JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一' } }),
             user(1, 'duplicate inside fork'),
             JSON.stringify({ ordinal: 2, type: 'future_item', payload: {} }), user(3, 'root two'), ''
@@ -451,11 +452,13 @@ describe('listLocalCodexSessionSummaries', () => {
             parentMessage(1, 'inherited'), JSON.stringify({ ordinal: 2, type: 'future_item', payload: {} }), ''
         ].join('\n')
         writeFileSync(parentFile, parentMeta)
-        writeFileSync(join(sessionsDir, 'fork.jsonl'), [
+        const forkFile = join(sessionsDir, 'fork.jsonl')
+        const writeFork = (savedPrefix: string) => writeFileSync(forkFile, [
             JSON.stringify({ ordinal: 3, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
-                history_base: { thread_id: parentId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(prefix) } } }),
+                history_base: { thread_id: parentId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(savedPrefix) } } }),
             parentMessage(4, 'later')
         ].join('\n'))
+        writeFork(prefix)
 
         expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
             loadError: expect.stringContaining('ends before the saved byte boundary')
@@ -469,6 +472,16 @@ describe('listLocalCodexSessionSummaries', () => {
         writeFileSync(parentFile, prefix + parentMessage(3, 'outside the fork') + '\n')
         expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
             messages: ['inherited', 'later'].map((text) => ({ content: { text } }))
+        })
+
+        const ambiguousPrefix = [
+            parentMeta, JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'new_native_event' } }),
+            parentMessage(1, 'possible retry'), parentMessage(2, 'second inherited message'), ''
+        ].join('\n')
+        writeFileSync(parentFile, ambiguousPrefix)
+        writeFork(ambiguousPrefix)
+        expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
+            loadError: expect.stringContaining('ambiguous ordinal 1')
         })
         rmSync(root, { recursive: true, force: true })
     })

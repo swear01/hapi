@@ -26,6 +26,12 @@ const CODEX_ROLLOUT_RECORD_TYPES = new Set([
     'compacted', 'turn_context', 'token_usage_record', 'world_state', 'retained_context',
     'security_risk_score', 'event_msg', 'realtime_item'
 ])
+const CODEX_EVENT_REQUIRED_TEXT = new Map([
+    ['user_message', 'message'], ['agent_message', 'message'],
+    ['agent_reasoning', 'text'], ['agent_reasoning_raw_content', 'text'],
+    ['task_started', 'turn_id'], ['turn_started', 'turn_id'],
+    ['task_complete', 'turn_id'], ['turn_complete', 'turn_id']
+])
 
 type CodexSessionIndexTitle = {
     threadName: string
@@ -320,22 +326,30 @@ function isCodexMessageContentItem(value: unknown): boolean {
     }
 }
 
-function getCodexRolloutOrdinal(record: Record<string, unknown> | undefined): number | undefined {
+function decodeCodexRolloutOrdinal(
+    record: Record<string, unknown> | undefined
+): { ordinal: number; validatedMessage: boolean } | undefined {
     const ordinal = record?.ordinal
     if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 0) return undefined
     const type = record?.type
     const payload = asRecord(record?.payload)
     if (typeof type !== 'string' || !CODEX_ROLLOUT_RECORD_TYPES.has(type) || !payload) return undefined
-    // Codex reuses the ordinal when a known envelope has undecodable content.
-    if (type === 'response_item' && payload.type === 'message'
-        && (typeof payload.role !== 'string' || !Array.isArray(payload.content)
-            || !payload.content.every(isCodexMessageContentItem))) return undefined
+    if (type === 'session_meta') return typeof payload.id === 'string' ? { ordinal, validatedMessage: false } : undefined
+    // A malformed payload leaves its ordinal available for a retry.
+    if (type === 'response_item') {
+        if (typeof payload.type !== 'string') return undefined
+        if (payload.type === 'message') {
+            return typeof payload.role === 'string' && Array.isArray(payload.content)
+                && payload.content.every(isCodexMessageContentItem) ? { ordinal, validatedMessage: true } : undefined
+        }
+    }
     if (type === 'event_msg') {
         if (typeof payload.type !== 'string') return undefined
-        if ((payload.type === 'user_message' || payload.type === 'agent_message')
-            && typeof payload.message !== 'string') return undefined
+        const requiredField = CODEX_EVENT_REQUIRED_TEXT.get(payload.type)
+        if (requiredField) return typeof payload[requiredField] === 'string'
+            ? { ordinal, validatedMessage: requiredField === 'message' } : undefined
     }
-    return ordinal
+    return { ordinal, validatedMessage: false }
 }
 
 type CodexRolloutPrefix = { records: Record<string, unknown>[]; boundaryOrdinal?: number }
@@ -374,7 +388,7 @@ async function readCodexRolloutChunks(
             records = parseCodexRecords(Buffer.concat(prefix).toString('utf-8').split(/\r?\n/).filter(Boolean))
             prefix.length = 0
             if (chunkPrefix[chunkPrefix.length - 1] !== 0x0a
-                || records.some((record) => getCodexRolloutOrdinal(record) === endOrdinal - 1)) return { records }
+                || records.some((record) => decodeCodexRolloutOrdinal(record)?.ordinal === endOrdinal - 1)) return { records }
             // A before-turn fork can point to the first excluded record after a gap.
             tail = chunk.subarray(chunkPrefix.length)
         }
@@ -384,7 +398,8 @@ async function readCodexRolloutChunks(
     }
     if (!records) throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
     const line = Buffer.concat(boundary).toString('utf-8')
-    return { records, boundaryOrdinal: getCodexRolloutOrdinal(parseCodexRecords([line])[0]) }
+    const boundaryRecord = decodeCodexRolloutOrdinal(parseCodexRecords([line])[0])
+    return { records, boundaryOrdinal: boundaryRecord?.ordinal }
 }
 
 async function readCodexRolloutPrefix(filePath: string, endByteOffset: number, endOrdinal: number): Promise<CodexRolloutPrefix> {
@@ -449,12 +464,23 @@ async function resolveCodexForkRecords(
     }
     ancestorCwds?.push(asString(parentMeta.cwd))
     const inherited: Record<string, unknown>[] = []
+    const unvalidatedOrdinals = new Set<number>()
     let nextOrdinal = 0
     for (const record of await resolveCodexForkRecords(parentRecords, ancestorCwds, seen)) {
-        const ordinal = getCodexRolloutOrdinal(record)
+        const decoded = decodeCodexRolloutOrdinal(record)
+        if (!decoded) continue
+        const { ordinal, validatedMessage } = decoded
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
-        if (ordinal === undefined || ordinal < nextOrdinal) continue
+        if (ordinal < nextOrdinal) {
+            // The remaining native payload shapes vary by Codex version. A collision
+            // with a transcript record can otherwise silently remove imported text.
+            if (unvalidatedOrdinals.has(ordinal) && convertCodexRecordToImportedMessage(record)) {
+                throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in parent rollout ${rolloutId}`)
+            }
+            continue
+        }
         if (ordinal >= end) break
+        if (!validatedMessage) unvalidatedOrdinals.add(ordinal)
         inherited.push(record)
         nextOrdinal = ordinal + 1
     }
