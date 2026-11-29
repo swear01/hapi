@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
+import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport';
 import {
     applyCursorAcpModel,
     applyCursorAcpMode,
@@ -104,6 +105,19 @@ describe('applyCursorAcpMode', () => {
         await applyCursorAcpMode(backend, 'session-1', 'ask');
 
         expect(setMode).toHaveBeenCalledWith('session-1', 'ask');
+    });
+
+    it('does not try legacy set_mode after an indeterminate config write', async () => {
+        const error = new Error('ACP mode write timed out');
+        Object.defineProperty(error, ACP_INDETERMINATE_SYMBOL, { value: true });
+        const backend = mockModelBackend({
+            getConfigOptionByCategory: vi.fn(() => ({ id: 'mode-opt', options: [{ value: 'ask' }] })),
+            setConfigOption: vi.fn().mockRejectedValue(error),
+            setMode: vi.fn()
+        });
+
+        await expect(applyCursorAcpMode(backend, 'session-1', 'ask', 'yolo')).rejects.toBe(error);
+        expect(backend.setMode).not.toHaveBeenCalled();
     });
 
     it('checks the config receipt returned by the setMode fallback', async () => {

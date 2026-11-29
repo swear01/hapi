@@ -1,5 +1,6 @@
 import { describe, expect, it, mock, spyOn } from 'bun:test'
 import { toSessionSummary } from '@hapi/protocol'
+import { CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE } from '@hapi/protocol/rpcMethods'
 import type { SyncEvent } from '@hapi/protocol/types'
 import { Store } from '../store'
 import { RpcRegistry } from '../socket/rpcRegistry'
@@ -2640,6 +2641,39 @@ describe('session model', () => {
             await expect(engine.sendMessage(session.id, { text: 'held', localId: 'held' })).rejects.toThrow('confirm the permission mode')
             expect(store.messages.getAllMessages(session.id)).toHaveLength(0)
             alive('ask')
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBeUndefined()
+            expect(engine.getSession(session.id)?.metadata?.preferredPermissionMode).toBe('ask')
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it('retains an indeterminate Cursor mode change until the same mode is confirmed', async () => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('cursor-indeterminate-transition', {
+                path: '/tmp/project', host: 'localhost', flavor: 'cursor',
+                cursorSessionProtocol: 'acp', preferredPermissionMode: 'yolo'
+            }, null, 'default')
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), permissionMode: 'yolo' })
+            const rpc = mock(async () => ({} as Record<string, unknown>))
+                .mockResolvedValueOnce({ error: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE })
+                .mockResolvedValueOnce({ error: 'The retry was rejected' })
+                .mockResolvedValueOnce({ applied: { permissionMode: 'ask' } })
+            ;(engine as any).rpcGateway.requestSessionConfig = rpc
+
+            await expect(engine.applySessionConfig(session.id, { permissionMode: 'ask' }))
+                .rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE)
+            await expect(engine.sendMessage(session.id, { text: 'held', localId: 'held' })).rejects.toThrow('confirm the permission mode')
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBe('ask')
+            await expect(engine.applySessionConfig(session.id, { permissionMode: 'yolo' })).rejects.toThrow('confirm the permission mode')
+            expect(rpc).toHaveBeenCalledTimes(1)
+
+            await expect(engine.applySessionConfig(session.id, { permissionMode: 'ask' })).rejects.toThrow('retry was rejected')
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBe('ask')
+            await engine.applySessionConfig(session.id, { permissionMode: 'ask' })
+            expect(rpc).toHaveBeenCalledTimes(3)
             expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBeUndefined()
             expect(engine.getSession(session.id)?.metadata?.preferredPermissionMode).toBe('ask')
         } finally {

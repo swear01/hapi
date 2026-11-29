@@ -1,6 +1,7 @@
 import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
 import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase } from '@hapi/protocol';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
+import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
 import { logger } from '@/ui/logger';
 
 export type CursorAcpMode = 'agent' | 'plan' | 'ask' | 'debug' | 'auto-review';
@@ -52,7 +53,7 @@ export async function applyCursorAcpMode(
         try {
             receipt = (await backend.setConfigOption(sessionId, option.id, value)) ?? [];
         } catch (error) {
-            if (needsReadback) throw error;
+            if (needsReadback || isAcpIndeterminateError(error)) throw error;
             logger.debug('[cursor-acp] session/set_config_option for mode failed, trying set_mode', error);
             receipt = await backend.setMode(sessionId, value);
         }

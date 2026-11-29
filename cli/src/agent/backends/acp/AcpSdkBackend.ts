@@ -498,7 +498,7 @@ export class AcpSdkBackend implements AgentBackend {
                 return;
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
-                if (/method not found/i.test(message)) {
+                if (!isAcpIndeterminateError(error) && /method not found/i.test(message)) {
                     this.setModeSupported = false;
                 } else {
                     throw error;

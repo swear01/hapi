@@ -1,4 +1,5 @@
 export const DEFAULT_RPC_TIMEOUT_MS = 30_000
+export const CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE = 'Cursor permission change could not be confirmed'
 
 /** expiresAt uses the Runner/target machine's monotonic milliseconds, not wall time. */
 export type SessionStopPreparationLease = { id: string; expiresAt: number }

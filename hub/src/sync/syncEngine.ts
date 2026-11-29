@@ -16,7 +16,7 @@ import type { AbortChunkedUploadResponse, CursorChatStoreStatus, CursorMigrateOu
 import { FORK_PREVIEW_TAIL_ROWS, type ForkBoundary, type ForkBoundaryErrorCode, type ForkPreviewRequest, type ForkPreviewResponse, type ForkPreviewRow } from '@hapi/protocol/forkBoundary'
 import type { UsageQueryAgent, UsageQueryAgentSettings, UsageQueryResult, UsageQuerySettingsResponse, UsageQueryTemplate } from '@hapi/protocol/usageQuery'
 import type { SteerQueuedMessageResponse } from '@hapi/protocol/schemas'
-import type { SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
+import { CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
 import type { CopilotReasoningEffortResponse, ImplementCodexPlanResult, KimiReasoningEffortResponse } from '@hapi/protocol/apiTypes'
 import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SyncEvent } from '@hapi/protocol/types'
@@ -4372,7 +4372,10 @@ export class SyncEngine {
             }
         }
         if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
-            if (gateCursorPermissionChange) this.sessionCache.setCursorPendingPermissionMode(sessionId, undefined)
+            if (gateCursorPermissionChange && !pendingCursorPermissionChange
+                && obj.error !== CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE) {
+                this.sessionCache.setCursorPendingPermissionMode(sessionId, undefined)
+            }
             throw new Error(obj.error)
         }
         const applied = obj.applied

@@ -440,7 +440,7 @@ vi.mock('@/ui/logger', () => ({
 
 import { classifyCursorAcpLoadError, cursorAcpRemoteLauncher } from './cursorAcpRemoteLauncher';
 import { createCursorAcpBackend } from './utils/cursorAcpBackend';
-import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+import { CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { CursorSession } from './session';
 import { ApiSessionClient } from '@/api/apiSession';
 import {
@@ -4648,6 +4648,39 @@ describe('cursorAcpRemoteLauncher', () => {
             await vi.waitFor(() => expect(harness.promptNativeModels).toEqual([replacement]));
             expect(harness.promptNativeModes).toEqual(['plan']);
             expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['after-partial']);
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it('holds queued prompts after an uncertain live mode change until the same mode is confirmed', async () => {
+        const session = makeSession(null, { keepQueueOpen: true, permissionMode: 'yolo' });
+        const failure = new Error('ACP mode write timed out');
+        Object.defineProperty(failure, ACP_INDETERMINATE_SYMBOL, { value: true });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
+            const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(backend.setConfigOption).mockRejectedValueOnce(failure);
+            await expect(session.applyPermissionModeConfig('ask')).rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+            expect(backend.setMode).not.toHaveBeenCalled();
+            expect(session.getPermissionMode()).toBe('yolo');
+            await expect(session.applyModelConfig('auto')).rejects.toThrow('restarts ACP');
+            expect(harness.initializeAttempts).toBe(1);
+
+            session.queue.push('queued during recovery', { permissionMode: 'ask' }, 'queued');
+            await vi.waitFor(() => expect(session.queue.onPendingRemoval).toBeTypeOf('function'));
+            await expect(session.applyPermissionModeConfig('debug')).rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+            harness.rejectedModes.add('ask');
+            await expect(session.applyPermissionModeConfig('ask')).rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
+            expect(harness.promptNativeModes).toEqual([]);
+
+            harness.rejectedModes.delete('ask');
+            await expect(session.applyPermissionModeConfig('ask')).resolves.toBe('ask');
+            await vi.waitFor(() => expect(harness.promptNativeModes).toEqual(['ask']));
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued']);
         } finally {
             session.queue.close();
             await running;

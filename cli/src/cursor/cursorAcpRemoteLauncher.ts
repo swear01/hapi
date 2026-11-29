@@ -42,7 +42,7 @@ import type { AcpSdkBackend } from '@/agent/backends/acp';
 import type { AcpStderrError } from '@/agent/backends/acp/AcpStdioTransport';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
 import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
-import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+import { CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import {
     cursorHapiMcpServerId,
     installCursorMcpOverlay,
@@ -128,6 +128,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private unregisterPermissionModeApplyHandler: (() => void) | null = null;
     private readonly sessionConfigLock = new AsyncLock();
     private rejectedBatchItems: CollectedQueueItem[] = [];
+    private unconfirmedPermissionMode: PermissionMode | null = null;
     private permissionModeRecovery: ReturnType<typeof Promise.withResolvers<void>> | null = null;
     private activePromptModeHash: string | null = null;
     /** Concurrent soft-steer session/prompt RPCs still running after kickoff. */
@@ -602,6 +603,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.applyDisplayMode(initialPermissionMode);
             startup.permissionConfirmed = true;
         } catch (error) {
+            if (isAcpIndeterminateError(error)) this.holdUnconfirmedPermissionMode(initialPermissionMode);
             const detail = error instanceof Error ? error.message : String(error);
             this.surfacePromptFailure(`Cursor could not start in ${initialPermissionMode} mode. Select a supported permission mode to continue. ${detail}`);
         }
@@ -609,7 +611,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             startup.modelConfirmed = await this.sessionConfigLock.inLock(startup.verifyModel);
         }
         if (!startup.permissionConfirmed || !startup.modelConfirmed) {
-            this.permissionModeRecovery = Promise.withResolvers<void>();
+            this.permissionModeRecovery ??= Promise.withResolvers<void>();
         }
         this.installLiveSessionConfigSync(previousSetModel, this.permissionModeRecovery ? startup : undefined);
 
@@ -882,6 +884,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 break;
             }
 
+            if (this.unconfirmedPermissionMode !== null) {
+                if (!session.queue.isClosed()) session.queue.unshiftBatch(batch);
+                else session.queue.releaseBatch(batch);
+                continue;
+            }
+
             let batchSettled = false;
             const requeueAborted = () => {
                 this.requeueAbortedBatch(batch);
@@ -1096,6 +1104,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 };
                 const appliedMode = await this.sessionConfigLock.inLock(async () => {
                     if (this.backend !== liveBackend || this.acpSessionId !== liveSessionId) return null;
+                    if (this.unconfirmedPermissionMode !== null) return null;
                     if (this.shouldExit || waitSignal.aborted || this.userAbortRequested) return null;
 
                     const requestedMode = batch.mode.permissionMode;
@@ -1105,14 +1114,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     try {
                         await applyCursorAcpMode(liveBackend, liveSessionId, mode, this.backendPermissionMode ?? undefined);
                     } catch (error) {
+                        const indeterminate = isAcpIndeterminateError(error);
+                        if (indeterminate) this.holdUnconfirmedPermissionMode(mode);
                         if (this.shouldExit || waitSignal.aborted || this.userAbortRequested) return null;
                         this.rejectedBatchItems = batch.items;
                         this.permissionModeRecovery ??= Promise.withResolvers<void>();
                         const detail = error instanceof Error ? error.message : String(error);
-                        if (planContinue) this.setPlanContinuationParked(true);
+                        if (planContinue && !indeterminate) this.setPlanContinuationParked(true);
                         const recoveryAction = planContinue ? 'use Stop to abandon the plan' : 'cancel the rejected queued messages to continue';
                         this.surfacePromptFailure(
-                            `Cursor could not apply ${mode} mode. Retry the permission mode, or ${recoveryAction}. ${detail}`,
+                            indeterminate
+                                ? `Cursor could not confirm ${mode} mode. Retry the same permission mode to continue. ${detail}`
+                                : `Cursor could not apply ${mode} mode. Retry the permission mode, or ${recoveryAction}. ${detail}`,
                             { deferFooter: true }
                         );
                         return null;
@@ -2349,6 +2362,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     ): void {
         const session = this.session;
         const releaseRecovery = () => {
+            if (this.unconfirmedPermissionMode !== null) return;
             if (startup) {
                 if (!startup.permissionConfirmed || !startup.modelConfirmed) return;
                 const { launchModel, replacementModel } = startup;
@@ -2369,15 +2383,29 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         };
         this.unregisterPermissionModeApplyHandler = session.registerPermissionModeApplyHandler(async (mode, publishToHub) => {
             return await this.sessionConfigLock.inLock(async () => {
+                const pendingMode = this.unconfirmedPermissionMode;
+                if (pendingMode !== null && pendingMode !== mode) {
+                    throw new Error(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+                }
                 const backend = this.backend;
                 const acpSessionId = this.acpSessionId;
                 if (!backend || !acpSessionId || this.shouldExit || this.sessionTeardownStarted) {
-                    throw new Error('Cursor ACP session is not ready to apply permission mode');
+                    throw new Error(pendingMode === null
+                        ? 'Cursor ACP session is not ready to apply permission mode'
+                        : CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
                 }
                 if (this.promptInFlight || this.softSteerOutstanding()) {
-                    throw new Error('Wait for the current Cursor turn to finish before changing the permission mode');
+                    throw new Error(pendingMode === null
+                        ? 'Wait for the current Cursor turn to finish before changing the permission mode'
+                        : CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
                 }
-                await applyCursorAcpMode(backend, acpSessionId, mode, this.backendPermissionMode ?? undefined);
+                try {
+                    await applyCursorAcpMode(backend, acpSessionId, mode, this.backendPermissionMode ?? undefined);
+                } catch (error) {
+                    if (pendingMode === null && !isAcpIndeterminateError(error)) throw error;
+                    this.holdUnconfirmedPermissionMode(mode);
+                    throw new Error(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, { cause: error });
+                }
                 if (this.shouldExit || this.sessionTeardownStarted) {
                     throw new Error('Cursor ACP session ended while applying permission mode');
                 }
@@ -2401,6 +2429,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         publication.abort();
                     }
                 }
+                this.unconfirmedPermissionMode = null;
                 if (startup) {
                     startup.permissionConfirmed = true;
                     if (!startup.modelConfirmed) startup.modelConfirmed = await startup.verifyModel();
@@ -2415,7 +2444,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 const applied = await this.applyLiveModelLocked(model, previousSetModel, {
                     optimistic: false,
                     throwOnFailure: true,
-                    allowRecoveryRelaunch: startup?.permissionConfirmed,
+                    allowRecoveryRelaunch: startup?.permissionConfirmed && this.unconfirmedPermissionMode === null,
                     publishPartialModel: !startup
                 });
                 if (startup) {
@@ -2599,6 +2628,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     private async relaunchAcpWithSpawnModelLocked(spawnModel: string): Promise<void> {
+        if (this.unconfirmedPermissionMode !== null) {
+            throw new Error(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+        }
         const session = this.session;
         const resumeSessionId = this.acpSessionId ?? session.sessionId;
         if (!resumeSessionId) {
@@ -2781,9 +2813,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.session.client.updateMetadata((metadata) => ({ ...metadata, cursorAcpPermissionModes: supported }));
     }
 
+    private holdUnconfirmedPermissionMode(mode: PermissionMode): void {
+        this.unconfirmedPermissionMode = mode;
+        this.permissionModeRecovery ??= Promise.withResolvers<void>();
+    }
+
     private async restoreSelectedPermissionMode(): Promise<void> {
         if (this.session.getPermissionMode() === this.backendPermissionMode) return;
         await this.sessionConfigLock.inLock(async () => {
+            if (this.unconfirmedPermissionMode !== null) return;
             const { backend, acpSessionId } = this;
             const mode = this.session.getPermissionMode();
             if (!backend || !acpSessionId || !mode || mode === this.backendPermissionMode || this.shouldExit) return;
@@ -2792,6 +2830,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.backendPermissionMode = mode;
                 this.applyDisplayMode(mode);
             } catch (error) {
+                if (isAcpIndeterminateError(error)) this.holdUnconfirmedPermissionMode(mode);
                 const lastConfirmed = this.backendPermissionMode;
                 if (lastConfirmed) {
                     this.session.setPermissionMode(lastConfirmed);
@@ -2821,7 +2860,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 // The queue preserves internal provenance when it requeues a batch.
                 return this.isPlanContinuation(item) && !queue.queue.some(pending => pending.internal === item.internal);
             });
-            if (queue.isClosed() || rejectedItemsRemoved) {
+            if (queue.isClosed() || (this.unconfirmedPermissionMode === null && rejectedItemsRemoved)) {
                 recovery.resolve();
                 this.permissionModeRecovery = null;
                 if (this.rejectedBatchItems.some(item => this.isPlanContinuation(item))) this.setPlanContinuationParked(false);
