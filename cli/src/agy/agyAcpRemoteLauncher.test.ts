@@ -873,6 +873,7 @@ describe('AgyAcpRemoteLauncher steer', () => {
         const imageRead = new Promise<Buffer>(resolve => { finishImageRead = resolve; });
         const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
         const { queue, client, run, handlers, releaseFirst } = await startHeldTurn(backend);
+        const waitForNextPrompt = vi.spyOn(queue, 'waitForMessagesAndGetAsString');
         registerUploadHandlers(client.rpcHandlerManager as never);
         const readImage = vi.spyOn(attachmentFile, 'readBoundedAttachmentFile').mockImplementationOnce(() => imageRead);
         try {
@@ -895,19 +896,23 @@ describe('AgyAcpRemoteLauncher steer', () => {
             releaseFirst();
             await vi.waitFor(() => expect(token()).toBeNull());
             expect(backend.processingMessage).toBe(true);
+            releaseDrain();
+            await vi.waitFor(() => expect(waitForNextPrompt).toHaveBeenCalled());
+            expect(backend.processingMessage).toBe(false);
+            expect(queue.peekByLocalId('next')).not.toBeNull();
+            expect(backend.prompts).toHaveLength(1);
 
             finishImageRead(pngBytes);
 
             await expect(steer).resolves.toEqual({ steered: false, error: 'Active turn changed' });
             expect(backend.steerPrompts).toEqual([]);
             expect(client.restoreUnsentSteer).toHaveBeenLastCalledWith('image-steer', 'hub-image-steer');
-            expect(queue.peekByLocalId('image-steer')).toMatchObject({ message: 'look at this', mode: { imageAttachments } });
-            releaseDrain();
             await vi.waitFor(() => expect(backend.prompts.map(prompt => prompt[0])).toEqual([
                 { type: 'text', text: 'run the tests' },
                 { type: 'text', text: 'look at this' },
                 { type: 'text', text: 'next' },
             ]));
+            expect(backend.prompts[1]).toContainEqual({ type: 'image', mimeType: 'image/png', data: pngBytes.toString('base64') });
         } finally {
             finishImageRead(pngBytes);
             releaseFirst();
@@ -915,6 +920,7 @@ describe('AgyAcpRemoteLauncher steer', () => {
             queue.close();
             await run;
             readImage.mockRestore();
+            waitForNextPrompt.mockRestore();
             await cleanupUploadDir(client.sessionId);
         }
     });

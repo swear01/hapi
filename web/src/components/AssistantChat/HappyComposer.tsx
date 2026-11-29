@@ -436,6 +436,7 @@ export function HappyComposer(props: {
      */
     pendingSendIntentRef?: ComposerSendIntentRef
     followUpDefault?: MessageDeliveryMode
+    readFollowUpDefault?: () => Promise<MessageDeliveryMode | undefined>
     followUpTurnId?: string
     /** Shared order ref consumed by useHappyRuntime when the message is sent. */
     attachmentOrderRef?: MutableRefObject<string[]>
@@ -658,6 +659,8 @@ export function HappyComposer(props: {
     const userEditGenerationRef = useRef(0)
     const userScheduleGenerationRef = useRef(0)
     const userAttachmentGenerationRef = useRef(0)
+    const alternateSendRequestRef = useRef<Promise<MessageDeliveryMode | undefined> | null>(null)
+    useEffect(() => () => { alternateSendRequestRef.current = null }, [])
     const observedAttachmentIdsRef = useRef(new Set(attachments.map((attachment) => attachment.id)))
     const sendRestoreGuardRef = useRef<{
         userEditGeneration: number
@@ -750,10 +753,18 @@ export function HappyComposer(props: {
             scratchlistMode: props.scratchlistMode ?? false,
         })
     const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled
-    const followUpDefault = canSend && pendingSchedule == null && !props.scratchlistMode && !sendError && props.followUpTurnId
-        && !trimmed.startsWith('/') && effectiveVoiceStatus !== 'connected' && effectiveVoiceStatus !== 'connecting'
+    const followUpAvailable = canSend && pendingSchedule == null && !props.scratchlistMode && !sendError
+        && Boolean(props.followUpTurnId) && !trimmed.startsWith('/')
+        && effectiveVoiceStatus !== 'connected' && effectiveVoiceStatus !== 'connecting'
+    const followUpDefault = followUpAvailable
         ? (hasAnyAttachments && props.followUpDefault === 'steer' ? 'queue' : props.followUpDefault)
         : undefined
+    const { readFollowUpDefault } = props
+    const followUpOptionsAvailable = followUpAvailable && (readFollowUpDefault !== undefined || followUpDefault !== undefined)
+    const readDraftFollowUpDefault = useCallback(async () => {
+        const mode = await readFollowUpDefault?.()
+        return hasAnyAttachments && mode === 'steer' ? 'queue' : mode
+    }, [readFollowUpDefault, hasAnyAttachments])
 
     useEffect(() => {
         if (!sessionId) return
@@ -1208,6 +1219,7 @@ export function HappyComposer(props: {
     }, [pendingSendIntentRef])
 
     const handleSend = useCallback(async (intent: ComposerSendIntent = 'default') => {
+        alternateSendRequestRef.current = null
         if (dictationActive && (dictation.status === 'connected' || dictation.status === 'connecting')) {
             const canDirectSend = dictation.status === 'connected'
                 && dictationDirectSendEligible({
@@ -1384,6 +1396,38 @@ export function HappyComposer(props: {
         void handleSend(intent)
     }, [handleSend])
 
+    const latestFollowUpRef = useRef({ sessionId, turnId: props.followUpTurnId, followUpOptionsAvailable, readFollowUpDefault, flushAndSend })
+    latestFollowUpRef.current = { sessionId, turnId: props.followUpTurnId, followUpOptionsAvailable, readFollowUpDefault, flushAndSend }
+    const sendAlternateFollowUp = useCallback(() => {
+        if (!readFollowUpDefault) {
+            if (followUpDefault) flushAndSend(followUpDefault === 'queue' ? 'steer' : 'queue')
+            return
+        }
+        if (alternateSendRequestRef.current) return
+
+        richInputRef.current?.flushSerializedText()
+        const snapshot = api.composer().getState()
+        const { turnId } = latestFollowUpRef.current
+        const editGeneration = userEditGenerationRef.current
+        const attachmentGeneration = userAttachmentGenerationRef.current
+        const scheduleGeneration = userScheduleGenerationRef.current
+        const request = readDraftFollowUpDefault()
+        alternateSendRequestRef.current = request
+        void request.then(mode => {
+            const latest = latestFollowUpRef.current
+            if (!mode || alternateSendRequestRef.current !== request || !latest.followUpOptionsAvailable
+                || latest.readFollowUpDefault !== readFollowUpDefault
+                || latest.sessionId !== sessionId || latest.turnId !== turnId
+                || editGeneration !== userEditGenerationRef.current
+                || attachmentGeneration !== userAttachmentGenerationRef.current
+                || scheduleGeneration !== userScheduleGenerationRef.current
+                || !composerParkSnapshotUnchanged(snapshot, api.composer().getState())) return
+            latest.flushAndSend(mode === 'queue' ? 'steer' : 'queue')
+        }, () => {}).finally(() => {
+            if (alternateSendRequestRef.current === request) alternateSendRequestRef.current = null
+        })
+    }, [api, flushAndSend, followUpDefault, readDraftFollowUpDefault, readFollowUpDefault, sessionId])
+
     const clearCursorDrillDown = useCallback(() => {
         setCursorDrillDownBase(null)
         setCursorDrillDownDefaultVariant(null)
@@ -1425,10 +1469,11 @@ export function HappyComposer(props: {
             return
         }
 
-        if (key === 'Enter' && e.altKey && !e.ctrlKey && !e.metaKey && followUpDefault) {
+        if (key === 'Enter' && e.altKey && !e.ctrlKey && !e.metaKey
+            && followUpOptionsAvailable) {
             e.preventDefault()
             if (!e.repeat) {
-                flushAndSend(followUpDefault === 'queue' ? 'steer' : 'queue')
+                sendAlternateFollowUp()
                 setShowContinueHint(false)
             }
             return
@@ -1539,7 +1584,8 @@ export function HappyComposer(props: {
         showSettings,
         dismissSettingsWithFocus,
         flushAndSend,
-        followUpDefault,
+        followUpOptionsAvailable,
+        sendAlternateFollowUp,
         isExpanded,
         handleExpandedToggle,
     ])
@@ -2705,6 +2751,7 @@ export function HappyComposer(props: {
                                 controlsDisabled={controlsDisabled}
                                 onSend={handleSend}
                                 followUpDefault={followUpDefault}
+                                readFollowUpDefault={followUpAvailable && readFollowUpDefault ? readDraftFollowUpDefault : undefined}
                                 followUpTurnId={props.followUpTurnId}
                                 onVoiceToggle={effectiveVoiceToggle ?? (() => {})}
                                 voiceLabel={voiceLabel}

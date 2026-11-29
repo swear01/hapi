@@ -10,7 +10,7 @@ function createHarness(options: { streaming?: boolean } = {}) {
         keepAlive: vi.fn(),
         emitMessagesConsumed: vi.fn(),
         requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
-        restoreUnsentSteer: vi.fn(async () => true),
+        restoreUnsentSteer: vi.fn(async (): Promise<boolean | null> => true),
         emitSteerIndeterminate: vi.fn(),
         sendSessionEvent: vi.fn(),
         updateMetadata: vi.fn(),
@@ -283,6 +283,53 @@ describe('PiSteerDispatcher', () => {
             message: 'first', localId: 'follow', hubMessageId: 'hub-follow', images: [], outboundSequence: 1,
         });
         expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+    });
+
+    it.each([true, null])('holds FIFO while retrying the Hub restore after a definite native rejection (%s)', async restored => {
+        const h = createHarness();
+        const resumed = Promise.withResolvers<boolean | null>();
+        h.client.restoreUnsentSteer.mockReturnValueOnce(resumed.promise);
+        h.dispatcher.enqueue({
+            message: 'follow-up', localId: 'follow', hubMessageId: 'hub-follow', images: [], outboundSequence: 1,
+            expectedFollowUpTurnId: 'target', targetStreamingGeneration: h.session.currentStreamingGeneration,
+        });
+
+        await vi.waitFor(() => expect(steerCommands(h.transport)).toHaveLength(1));
+        resolveSteer(h.session, steerCommands(h.transport)[0]!, false, 'original turn ended');
+        await vi.waitFor(() => expect(h.client.restoreUnsentSteer)
+            .toHaveBeenCalledExactlyOnceWith('follow', 'hub-follow', expect.any(AbortSignal)));
+        expect(h.client.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow'], 'dispatching', 'hub-follow');
+        expect(h.dispatcher.hasPending).toBe(true);
+        expect(h.enqueuePrompt).not.toHaveBeenCalled();
+        await h.session.runRuntimeMutation(async () => {});
+
+        resumed.resolve(restored);
+        await vi.waitFor(() => expect(h.dispatcher.hasPending).toBe(false));
+        expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
+        if (restored === true) {
+            expect(h.enqueuePrompt).toHaveBeenCalledExactlyOnceWith({
+                message: 'follow-up', localId: 'follow', hubMessageId: 'hub-follow', images: [], outboundSequence: 1,
+            });
+            expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        } else {
+            expect(h.enqueuePrompt).not.toHaveBeenCalled();
+            expect(h.client.emitSteerIndeterminate).toHaveBeenCalledExactlyOnceWith(['follow'], 'hub-follow');
+        }
+    });
+
+    it('preserves an ambiguous transport error without claiming a Pi rejection', async () => {
+        const h = createHarness();
+        h.dispatcher.enqueue({
+            message: 'follow-up', localId: 'follow', hubMessageId: 'hub-follow', images: [], outboundSequence: 1,
+            expectedFollowUpTurnId: 'target', targetStreamingGeneration: h.session.currentStreamingGeneration,
+        });
+        await vi.waitFor(() => expect(steerCommands(h.transport)).toHaveLength(1));
+        h.session.rpcResolver!.rejectAll(new Error('Connection lost before native response'));
+        await vi.waitFor(() => expect(h.dispatcher.hasPending).toBe(false));
+
+        expect(h.client.emitSteerIndeterminate).toHaveBeenCalledExactlyOnceWith(['follow'], 'hub-follow');
+        expect(h.client.restoreUnsentSteer).not.toHaveBeenCalled();
+        expect(h.enqueuePrompt).not.toHaveBeenCalled();
     });
 
     it('leaves a guarded steer pending resolution when the native acceptance reply is lost', async () => {

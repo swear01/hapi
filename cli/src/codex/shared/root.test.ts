@@ -915,16 +915,14 @@ describe('shared steering availability', () => {
         expect(f.native.queue).toHaveLength(1);
     });
 
-    it('settles a definite late steer refusal before admitting it and a later HAPI prompt in order', async () => {
+    it.each([true, null])('holds FIFO after a definite steer rejection while retrying the exact Hub restore (%s)', async restored => {
         const f = await fixture();
         await f.root.activate();
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
         const request = f.root.client.request.bind(f.root.client);
         const refuseSteer = Promise.withResolvers<void>();
-        const restoreQueue = Promise.withResolvers<boolean>();
-        vi.mocked(f.session.requestSteerDeliveryState)
-            .mockResolvedValueOnce(true)
-            .mockReturnValueOnce(restoreQueue.promise);
+        const restoreQueue = Promise.withResolvers<boolean | null>();
+        vi.mocked(f.session.restoreUnsentSteer).mockReturnValueOnce(restoreQueue.promise);
         const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
             if (method === 'turn/steer') {
                 await refuseSteer.promise;
@@ -932,22 +930,25 @@ describe('shared steering availability', () => {
             }
             return request(method, params);
         });
-        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' });
+        f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' }, 'hub-follow-up');
         await vi.waitFor(() => expect(spy).toHaveBeenCalledWith('turn/steer', expect.anything()));
 
         f.submit('Later prompt', 'later', { fallbackModel: 'other' });
         refuseSteer.resolve();
-        await vi.waitFor(() => expect(f.session.requestSteerDeliveryState).toHaveBeenNthCalledWith(2, ['follow-up'], 'queued', undefined));
+        await vi.waitFor(() => expect(f.session.restoreUnsentSteer)
+            .toHaveBeenCalledExactlyOnceWith('follow-up', 'hub-follow-up', expect.any(AbortSignal)));
+        expect(f.session.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'dispatching', 'hub-follow-up');
         expect(spy).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
-        restoreQueue.resolve(true);
+        restoreQueue.resolve(restored);
         await f.drainWork();
 
         expect(f.native.queue.map(item => item.input)).toEqual([
-            [expect.objectContaining({ text: 'Also lint' })],
+            ...(restored ? [[expect.objectContaining({ text: 'Also lint' })]] : []),
             [expect.objectContaining({ text: 'Later prompt' })]
         ]);
         expect(f.consumed).not.toHaveBeenCalled();
-        expect(f.uncertain).not.toHaveBeenCalled();
+        if (restored === null) expect(f.uncertain).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'hub-follow-up');
+        else expect(f.uncertain).not.toHaveBeenCalled();
     });
 
     it.each([true, false, null])('fences later submissions while the Hub checks an unsent follow-up, restored=%s', async restored => {

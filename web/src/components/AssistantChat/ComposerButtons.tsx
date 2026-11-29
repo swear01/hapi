@@ -603,6 +603,7 @@ export function UnifiedButton(props: {
     controlsDisabled: boolean
     onSend: (intent?: ComposerSendIntent) => void
     followUpDefault?: MessageDeliveryMode
+    readFollowUpDefault?: () => Promise<MessageDeliveryMode | undefined>
     followUpTurnId?: string
     onVoiceToggle: () => void
     voiceLabel?: string
@@ -691,11 +692,16 @@ export function UnifiedButton(props: {
 
     const sendButtonRef = useRef<HTMLButtonElement | null>(null)
     const menuId = useId()
-    const [menuPoint, setMenuPoint] = useState<(AnchoredMenuPoint & { turnId: string }) | null>(null)
-    const followUpDefault = !isDisabled && hasText && !isVoiceActive && !routesToScratchlist && props.followUpTurnId
-        ? props.followUpDefault
-        : undefined
-    const menuTurn = followUpDefault === undefined ? null : props.followUpTurnId ?? null
+    const [menuPoint, setMenuPoint] = useState<(AnchoredMenuPoint & {
+        turnId: string
+        verifiedDefault?: MessageDeliveryMode
+    }) | null>(null)
+    const { readFollowUpDefault } = props
+    const menuTurn = !isDisabled && hasText && !isVoiceActive && !routesToScratchlist
+        && (readFollowUpDefault || props.followUpDefault)
+        ? props.followUpTurnId ?? null
+        : null
+    const followUpDefault = readFollowUpDefault ? menuPoint?.verifiedDefault : props.followUpDefault
     const currentMenuTurn = useRef(menuTurn)
     currentMenuTurn.current = menuTurn
     const menuOpen = menuPoint !== null && menuTurn !== null && menuPoint.turnId === menuTurn
@@ -712,12 +718,18 @@ export function UnifiedButton(props: {
     const openMenu = useCallback(() => {
         const rect = sendButtonRef.current?.getBoundingClientRect()
         if (menuTurn !== null && menuTurn === currentMenuTurn.current && rect) {
-            setMenuPoint({ x: rect.left + rect.width / 2, y: rect.top, turnId: menuTurn })
+            const point = { x: rect.left + rect.width / 2, y: rect.top, turnId: menuTurn }
+            setMenuPoint(point)
+            if (readFollowUpDefault) {
+                void readFollowUpDefault().then(verifiedDefault => {
+                    setMenuPoint(current => current === point ? { ...point, verifiedDefault } : current)
+                }, () => {})
+            }
         }
-    }, [menuTurn])
+    }, [menuTurn, readFollowUpDefault])
     const longPress = useLongPress({
         interaction: 'touch-only-native-click',
-        longPressEnabled: followUpDefault !== undefined,
+        longPressEnabled: menuTurn !== null,
         disabled: isDisabled,
         onLongPress: openMenu,
         onClick: handleClick,
@@ -735,23 +747,23 @@ export function UnifiedButton(props: {
                 onTouchCancel={longPress.onTouchCancel}
                 onContextMenu={(event) => {
                     longPress.onContextMenu(event)
-                    if (followUpDefault) {
+                    if (menuTurn !== null) {
                         if (!event.defaultPrevented) openMenu()
                         event.preventDefault()
                     }
                 }}
                 onKeyDown={(event) => {
-                    if (followUpDefault && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
+                    if (menuTurn !== null && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
                         event.preventDefault()
                         openMenu()
                     }
                 }}
                 disabled={isDisabled}
-                aria-haspopup={followUpDefault ? 'menu' : undefined}
-                aria-keyshortcuts={followUpDefault ? 'Shift+F10' : undefined}
-                aria-expanded={followUpDefault ? menuOpen : undefined}
+                aria-haspopup={menuTurn !== null ? 'menu' : undefined}
+                aria-keyshortcuts={menuTurn !== null ? 'Shift+F10' : undefined}
+                aria-expanded={menuTurn !== null ? menuOpen : undefined}
                 aria-controls={menuOpen ? menuId : undefined}
-                style={followUpDefault ? { WebkitTouchCallout: 'none' } : undefined}
+                style={menuTurn !== null ? { WebkitTouchCallout: 'none' } : undefined}
                 aria-label={ariaLabel}
                 title={ariaLabel}
                 data-testid="composer-unified-button"

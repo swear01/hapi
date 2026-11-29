@@ -1599,7 +1599,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
      * The hub RPC is answered once the steer request is written: the request
      * itself only completes with the turn, past the hub's RPC timeout.
      */
-    private async handleSteer(payload: unknown, followUp: boolean): Promise<{ steered: boolean; error?: string }> {
+    private handleSteer(payload: unknown, followUp: boolean): Promise<{ steered: boolean; error?: string }> {
+        if (followUp) {
+            // Keep the reserved queue position until attachment preparation
+            // and native dispatch or the Hub restore have finished.
+            return this.session.queue.waitForGuardedSteerClaim(() => this.dispatchSteer(payload, true));
+        }
+        return this.dispatchSteer(payload, false);
+    }
+
+    private async dispatchSteer(payload: unknown, followUp: boolean): Promise<{ steered: boolean; error?: string }> {
         const session = this.session;
         const localId = typeof (payload as { localId?: unknown } | null)?.localId === 'string'
             ? (payload as { localId: string }).localId
@@ -1744,7 +1753,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
             // No open request to fold into (the turn just ended): keep it queued.
             logger.debug('[agy-acp] steer could not start', error);
-            await restoreQueued();
+            await restoreQueued(true);
             return { steered: false, error: 'Failed to steer into the active turn' };
         }
         // Register before awaiting dispatch so the turn cannot end in between.
@@ -1783,7 +1792,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 markIndeterminate();
                 return { steered: false, error: 'Steer outcome is being reconciled' };
             }
-            await restoreQueued();
+            await restoreQueued(true);
             return { steered: false, error: 'Failed to steer into the active turn' };
         }
 

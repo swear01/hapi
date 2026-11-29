@@ -12,7 +12,7 @@ type ComposerProps = {
     onModelChange?: unknown
     onEffortChange?: unknown
     onModelReasoningEffortChange?: unknown
-    followUpDefault?: 'queue' | 'steer'
+    readFollowUpDefault?: () => Promise<'queue' | 'steer' | undefined>
     followUpTurnId?: string
 }
 
@@ -44,8 +44,17 @@ if (typeof Element.prototype.scrollTo !== 'function') {
 
 const ok = (extra: Record<string, unknown> = {}) => ({ success: true, ...extra })
 
+const hubSettings: Awaited<ReturnType<ApiClient['getHubSettings']>> = {
+    followUpDefault: 'steer',
+    sessionSummaryContract: false,
+    sessionSummaryInChat: false,
+    autoBridgeTransientModelErrors: false,
+    translateInputByDefault: false,
+    peerSpawnDefaults: { agent: 'codex', permissionMode: 'default', models: {} },
+}
+
 const api = {
-    getHubSettings: vi.fn(async () => ({ followUpDefault: 'steer' })),
+    getHubSettings: vi.fn(async () => hubSettings),
     getSessionCodexModels: vi.fn(async () => ok({ models: [] })),
     getMachineCodexModels: vi.fn(async () => ok({ models: [] })),
     getSessionCursorModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
@@ -131,9 +140,13 @@ it('keeps the follow-up delivery menu available during a pending approval', asyn
     } satisfies Session
     render(shell(session))
     await waitFor(() => expect(state.captured).toMatchObject({
-        followUpDefault: 'steer',
+        readFollowUpDefault: expect.any(Function),
         followUpTurnId: 'active-turn'
     }))
+    const readDefault = state.captured!.readFollowUpDefault!
+    await expect(readDefault()).resolves.toBe('steer')
+    vi.mocked(api.getHubSettings).mockResolvedValueOnce({ ...hubSettings, followUpDefault: 'queue' })
+    await expect(readDefault()).resolves.toBe('queue')
 })
 
 const FLAVORS = [

@@ -1,4 +1,4 @@
-import { PiRpcTimeoutError, sendPiRpcAndWait } from './loop';
+import { PiRpcRejectedError, PiRpcTimeoutError, sendPiRpcAndWait } from './loop';
 import type { PiConversationHistory } from './conversationHistory';
 import type { PiSession } from './session';
 import type { PiTransport } from './piTransport';
@@ -113,9 +113,7 @@ export class PiSteerDispatcher {
         const canFollowUp = () => !guarded || this.options.canSteerFollowUp?.(expectedFollowUpTurnId) === true;
         const restore = async (): Promise<void> => {
             if (guarded && active.claiming) {
-                const restored = active.nativeSent
-                    ? await this.options.session.client.requestSteerDeliveryState([localId], 'queued', hubMessageId)
-                    : await this.options.session.client.restoreUnsentSteer(localId, hubMessageId, this.restoreAbort.signal);
+                const restored = await this.options.session.client.restoreUnsentSteer(localId, hubMessageId, this.restoreAbort.signal);
                 if (restored !== true) {
                     if (restored === null) this.options.session.client.emitSteerIndeterminate([localId], hubMessageId);
                     return;
@@ -198,13 +196,13 @@ export class PiSteerDispatcher {
             // prompt FIFO (it is delivered when the agent settles) instead of
             // consuming the hub row — a promoted queued message must not be
             // lost just because the steer was rejected.
-            if (!(error instanceof PiRpcTimeoutError)) {
+            if (error instanceof PiRpcRejectedError || (!guarded && !(error instanceof PiRpcTimeoutError))) {
                 await restore();
                 this.options.session.sendSessionEvent({ type: 'message', message: `Pi steer failed: ${detail}` });
                 return;
             }
 
-            // Indeterminate timeout: Pi may or may not have accepted the
+            // Without a rejection response, Pi may have accepted the
             // steer. Hold a guarded row for reconciliation; preserve legacy
             // consumption for explicit Pi delivery. Never enqueue a second copy.
             if (guarded) {
@@ -216,7 +214,7 @@ export class PiSteerDispatcher {
                 );
             }
             this.options.session.sendSessionEvent({ type: 'message', message: `Pi steer failed: ${detail}` });
-            this.options.onIndeterminateTimeout(error);
+            if (error instanceof PiRpcTimeoutError) this.options.onIndeterminateTimeout(error);
         }
     }
 }

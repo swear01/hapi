@@ -30,6 +30,13 @@ export class PiRpcTimeoutError extends Error {
     }
 }
 
+export class PiRpcRejectedError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'PiRpcRejectedError';
+    }
+}
+
 export class PiRpcResolver {
     private idCounter = 0;
     private terminalError: Error | null = null;
@@ -80,7 +87,7 @@ export class PiRpcResolver {
                     if (response.success) {
                         resolver.resolve(response.data);
                     } else {
-                        resolver.reject(new Error(response.error ?? 'Unknown error'));
+                        resolver.reject(new PiRpcRejectedError(response.error ?? 'Unknown error'));
                     }
                 }
             }

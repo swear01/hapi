@@ -169,9 +169,7 @@ export class SharedCodexRoot {
                     const result = await this.queue.steer(id, expectedTurnId, input, () => this.followUpRefusal(expectedTurnId), messageId);
                     if (result.steered || result.indeterminate || result.notSent === 'claim-denied') return;
                     if (this.queue.state(id) === 'rejected') {
-                        const restored = result.notSent === 'restore-queue'
-                            ? await this.session.restoreUnsentSteer(id, messageId, this.followUpRestoreAbort.signal)
-                            : await this.session.requestSteerDeliveryState([id], 'queued', messageId);
+                        const restored = await this.session.restoreUnsentSteer(id, messageId, this.followUpRestoreAbort.signal);
                         if (restored !== true) {
                             if (restored === null) this.session.emitSteerIndeterminate([id], messageId);
                             return;

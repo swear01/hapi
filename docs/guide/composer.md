@@ -12,7 +12,7 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
 
 The Hub owner can choose **Queue** or **Steer** under **Settings → Chat → Input → Follow-up default**. The setting applies to new and existing sessions across Web, iOS and Android. A new Hub starts with Steer. A saved Queue preference continues to apply.
 
-To choose how to send just one message, right-click **Send** on desktop Web or long-press it on a touchscreen. On desktop Web, **Alt/Option+Enter** sends with the opposite of the draft’s displayed default. The choice applies only to that send.
+To choose how to send just one message, right-click **Send** on desktop Web or long-press it on a touchscreen. Web refreshes the default when you open the Send menu. On desktop Web, **Alt/Option+Enter** refreshes it before sending with the opposite mode for that draft. The choice applies only to that send.
 
 ### Queue
 

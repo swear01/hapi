@@ -3,7 +3,7 @@ import { BranchConversationDialog } from '@/components/BranchConversationDialog'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { PRESERVE_SESSION_SIDEBAR_SCROLL } from '@/lib/sessionNavigation'
 import { AssistantRuntimeProvider, useAui, useAuiState } from '@assistant-ui/react'
 import { DragDropZone } from '@/components/AssistantChat/DragDropZone'
@@ -1323,14 +1323,19 @@ function SessionChatInner(props: SessionChatProps) {
     const inputTranslation = useSessionInputTranslation(props.api, props.session)
     const canSteerFollowUp = props.session.active && props.session.thinking && !controlledByUser
         && Boolean(props.session.agentState?.followUpSteerTurnId)
-    const followUpSettingsQuery = useQuery({
-        queryKey: queryKeys.hubSettings,
-        queryFn: () => props.api.getHubSettings(),
-        enabled: canSteerFollowUp,
-        staleTime: 30_000,
-        refetchOnWindowFocus: true,
-        retry: false,
-    })
+    const readFollowUpDefault = useCallback(async () => {
+        try {
+            const settings = await queryClient.fetchQuery({
+                queryKey: queryKeys.hubSettings,
+                queryFn: () => props.api.getHubSettings(),
+                staleTime: 0,
+                retry: false,
+            })
+            return settings.followUpDefault
+        } catch {
+            return undefined
+        }
+    }, [props.api, queryClient])
     const inputTranslationToggle = inputTranslation.toggle
     const handleToggleInputTranslation = useCallback(() => {
         void inputTranslationToggle().catch((error: unknown) => {
@@ -2621,7 +2626,7 @@ function SessionChatInner(props: SessionChatProps) {
                         resolveSessionMentionTooltip={resolveSessionMentionTooltip}
                         disabled={props.isSending}
                         pendingSchedule={pendingSchedule}
-                        followUpDefault={canSteerFollowUp ? followUpSettingsQuery.data?.followUpDefault : undefined}
+                        readFollowUpDefault={canSteerFollowUp ? readFollowUpDefault : undefined}
                         followUpTurnId={props.session.agentState?.followUpSteerTurnId ?? undefined}
                         onSchedule={updatePendingSchedule}
                         onClearSchedule={() => updatePendingSchedule(null)}
