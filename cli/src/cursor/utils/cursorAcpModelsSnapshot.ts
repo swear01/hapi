@@ -1,4 +1,5 @@
 import type { AcpSdkBackend } from '@/agent/backends/acp';
+import { isCursorAutoModelId } from '@hapi/protocol';
 import type { CursorModelsResponse, CursorModelSummary } from '@hapi/protocol/apiTypes';
 
 export type CursorModelsSnapshot = {
@@ -100,20 +101,22 @@ export function buildCursorModelsSnapshotFromAcp(
             return value.length > 0 && !value.includes('[');
         })
     );
-    const fastOption = parameterized ? findCursorConfigOption(backend, sessionId, 'fast') : undefined;
-    const fastValue = fastOption?.currentValue;
     const selectedBase = modelOption?.currentValue;
+    const bareSelection = selectedBase && !selectedBase.includes('[')
+        && !isCursorAutoModelId(selectedBase) && merged.has(selectedBase);
+    const fastOption = bareSelection ? findCursorConfigOption(backend, sessionId, 'fast') : undefined;
+    const fastValue = fastOption?.currentValue;
     const fast = (fastValue === 'false' || fastValue === 'true')
         && fastOption?.options?.some(option => option.value === 'false')
         && fastOption.options.some(option => option.value === 'true')
         ? fastValue : undefined;
-    const effortOption = parameterized ? findCursorEffortOption(backend, sessionId) : undefined;
+    const effortOption = bareSelection ? findCursorEffortOption(backend, sessionId) : undefined;
     const effortValues = [...new Set(effortOption?.options?.map(option => option.value)
         .filter(value => EFFORT_LEVELS.has(value)))];
     const effort = effortOption?.currentValue && effortValues.length > 1
         && effortValues.includes(effortOption.currentValue)
         ? { currentValue: effortOption.currentValue, choices: effortValues } : undefined;
-    const activeModelParameters = selectedBase && merged.has(selectedBase) && (fast || effort)
+    const activeModelParameters: CursorModelsSnapshot['activeModelParameters'] = selectedBase && bareSelection && (fast || effort)
         ? { modelId: selectedBase, fast, effort } : undefined;
 
     return {

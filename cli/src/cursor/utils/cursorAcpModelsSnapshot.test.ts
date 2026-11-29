@@ -101,7 +101,7 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
             getSessionModelsMetadata: () => undefined,
             getConfigOptionByCategory: (_sessionId: string, category: string) => {
                 if (category === 'model') {
-                    return { id: 'model', currentValue: modelId, options: [{ value: modelId }] };
+                    return { id: 'model', currentValue: modelId, options: [{ value: 'default[]' }, { value: modelId }] };
                 }
                 if (category === 'thought_level') {
                     return { id: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map(value => ({ value })) };
@@ -111,7 +111,7 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
         };
 
         const snapshot = buildCursorModelsSnapshotFromAcp(backend, 's1');
-        expect(snapshot?.availableModels.map(row => row.modelId)).toEqual([modelId]);
+        expect(snapshot?.availableModels.map(row => row.modelId)).toEqual(['default[]', modelId]);
         expect(snapshot?.activeModelParameters).toEqual({
             modelId, effort: { currentValue: 'medium', choices: ['low', 'medium', 'high'] }
         });
