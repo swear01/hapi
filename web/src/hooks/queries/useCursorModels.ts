@@ -6,6 +6,7 @@ import { queryKeys } from '@/lib/query-keys'
 export function useCursorModels(args: {
     api: ApiClient | null
     sessionId?: string | null
+    sessionModel?: string | null
     enabled?: boolean
 }): {
     availableModels: CursorModelSummary[]
@@ -17,6 +18,7 @@ export function useCursorModels(args: {
     error: string | null
 } {
     const { api, sessionId } = args
+    const sessionModel = args.sessionModel ?? null
     const enabled = Boolean(args.enabled && api && sessionId)
 
     const query = useQuery({
@@ -30,22 +32,25 @@ export function useCursorModels(args: {
             if (!sessionId) {
                 throw new Error('Cursor models target unavailable')
             }
-            return await api.getSessionCursorModels(sessionId)
+            // Tag the snapshot with the Hub selection at request time so a
+            // cached live variant cannot undo a newly observed selection.
+            return { response: await api.getSessionCursorModels(sessionId), sessionModel }
         },
         enabled,
         staleTime: 60_000,
         retry: false,
     })
 
+    const response = query.data?.response
     return {
-        availableModels: query.data?.availableModels ?? [],
-        cliModelSkus: query.data?.cliModelSkus ?? [],
-        selectableModelIds: query.data?.selectableModelIds,
-        currentModelId: query.data?.currentModelId ?? null,
-        activeModelParameters: query.data?.activeModelParameters,
+        availableModels: response?.availableModels ?? [],
+        cliModelSkus: response?.cliModelSkus ?? [],
+        selectableModelIds: response?.selectableModelIds,
+        currentModelId: query.data?.sessionModel === sessionModel ? response?.currentModelId ?? null : null,
+        activeModelParameters: response?.activeModelParameters,
         isLoading: query.isLoading,
-        error: query.data?.success === false
-            ? (query.data.error ?? 'Failed to load Cursor models')
+        error: response?.success === false
+            ? (response.error ?? 'Failed to load Cursor models')
             : query.error instanceof Error
                 ? query.error.message
                 : query.error

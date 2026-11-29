@@ -10,6 +10,7 @@ import { SessionChat } from './SessionChat'
 
 type ComposerProps = {
     onModelSettingsOpen?: () => void
+    selectedModelVariant?: string | null
     modelEffortOptions?: ReadonlyArray<{ value: string }>
     onModelChange?: (model: string) => Promise<void>
     onModelEffortChange?: (variant: string) => Promise<void>
@@ -193,15 +194,52 @@ describe('SessionChat config control visibility', () => {
     }
 })
 
-it('refreshes the live Cursor catalog when another client changes the session model', async () => {
+it('keeps new Hub intent while the earlier Cursor catalog is cached', async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const getModels = vi.mocked(api.getSessionCursorModels)
     getModels.mockClear()
-    const session = { ...makeSession('cursor', false), model: 'grok-4.6[effort=medium]' }
+    const old = 'grok-4.6[effort=medium,fast=false]'
+    const intent = 'grok-4.6[effort=high,fast=false]'
+    const confirmed = 'grok-4.6[effort=high,fast=true]'
+    const availableModels = [old, intent, confirmed].map(modelId => ({ modelId }))
+    const initial = { success: true, currentModelId: old, availableModels }
+    let respond!: (data: typeof initial) => void
+    const pending = new Promise<typeof initial>(resolve => { respond = resolve })
+    getModels.mockResolvedValueOnce(initial).mockImplementationOnce(() => pending)
+
+    const session = { ...makeSession('cursor', false), model: old }
     const { rerender } = render(shell(session, queryClient))
-    await waitFor(() => expect(getModels).toHaveBeenCalledTimes(1))
-    rerender(shell({ ...session, model: 'grok-4.6[effort=high]' }, queryClient))
+    await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(old))
+    rerender(shell({ ...session, model: intent }, queryClient))
     await waitFor(() => expect(getModels).toHaveBeenCalledTimes(2))
+    expect(state.captured?.selectedModelVariant).toBe(intent)
+
+    await act(async () => { respond({ ...initial, currentModelId: confirmed }) })
+    await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(confirmed))
+})
+
+it('uses a fresh Cursor-side variant as the guard after reopening settings', async () => {
+    const setModel = vi.mocked(api.setModel)
+    setModel.mockClear()
+    const getModels = vi.mocked(api.getSessionCursorModels)
+    const saved = 'grok-4.6[effort=medium,fast=false]'
+    const live = 'grok-4.6[effort=medium,fast=true]'
+    const target = 'grok-4.6[effort=high,fast=true]'
+    const initial = {
+        success: true, currentModelId: saved, availableModels: [saved, live, target].map(modelId => ({ modelId }))
+    }
+    getModels.mockResolvedValueOnce(initial).mockResolvedValueOnce({ ...initial, currentModelId: live })
+
+    render(shell({ ...makeSession('cursor', false), model: saved }))
+    await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(saved))
+    act(() => state.captured?.onModelSettingsOpen?.())
+    await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(live))
+    await act(async () => { await state.captured?.onModelEffortChange?.(target) })
+    expect(setModel).toHaveBeenCalledWith('ses-visibility', target, {
+        cursorParameterEdit: {
+            expectedModelId: 'grok-4.6', variant: { expectedWireId: live, targetWireId: target }
+        }
+    })
 })
 
 it('refreshes late Cursor parameter options when model settings open', async () => {

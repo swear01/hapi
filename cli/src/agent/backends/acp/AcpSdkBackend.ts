@@ -707,13 +707,15 @@ export class AcpSdkBackend implements AgentBackend {
         sessionId: string,
         configId: string,
         value: string,
-        assumeValueOnEmpty = false
+        assumeValueOnEmpty = false,
+        validateBeforeSend?: () => void
     ): Promise<{ options?: AcpConfigOptionDescriptor[]; currentModelId?: string } | undefined> {
         if (!this.transport) {
             throw new Error('ACP transport not initialized');
         }
 
         await this.waitForResponseComplete();
+        validateBeforeSend?.();
 
         const previousOptions = this.sessionConfigOptions.get(sessionId);
         const response = await this.transport.sendRequest('session/set_config_option', {

@@ -375,7 +375,7 @@ describe('applyCursorAcpModel', () => {
             expect(setConfigOption).not.toHaveBeenCalled();
         } else {
             await expect(apply).resolves.toEqual({ applied: true, resolvedWireId: targetWireId });
-            expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', targetWireId);
+            expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', targetWireId, false, expect.any(Function));
         }
     });
 

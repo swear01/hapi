@@ -144,24 +144,40 @@ describe('in-session cursor catalog with CLI skus', () => {
         })
     })
 
-    it.each(['composer-2.5[effort=medium,fast=false]', 'other[effort=medium,fast=true]'])(
-        'does not use conflicting live readback %s as a variant edit guard',
-        (live) => {
-            const saved = 'composer-2.5[fast=true]'
-            const target = 'composer-2.5[effort=high,fast=true]'
-            const picker = buildSessionCursorPickerState({
-                sessionModels: [live, target].map(modelId => ({ modelId })),
-                selectableModelIds: [live, target],
-                sessionModel: saved,
-                sessionCurrentModelId: live
-            })
-            expect(picker.wireId).toBe(saved)
-            expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
-                expectedModelId: 'composer-2.5',
-                variant: { expectedWireId: saved, targetWireId: target }
-            })
-        }
-    )
+    it('uses confirmed live variant instead of an advertised but stale saved variant', () => {
+        const saved = 'composer-2.5[effort=medium,fast=false]'
+        const active = 'composer-2.5[effort=medium,fast=true]'
+        const target = 'composer-2.5[effort=high,fast=true]'
+        const variants = [saved, active, target]
+        const picker = buildSessionCursorPickerState({
+            sessionModels: variants.map(modelId => ({ modelId })),
+            selectableModelIds: variants,
+            sessionModel: saved,
+            sessionCurrentModelId: 'composer-2.5[fast=true,reasoning=medium]'
+        })
+        expect(picker.wireId).toBe(active)
+        expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
+            expectedModelId: 'composer-2.5',
+            variant: { expectedWireId: active, targetWireId: target }
+        })
+    })
+
+    it('does not use live readback from another family as a variant edit guard', () => {
+        const saved = 'composer-2.5[fast=true]'
+        const target = 'composer-2.5[effort=high,fast=true]'
+        const live = 'other[effort=medium,fast=true]'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [live, target].map(modelId => ({ modelId })),
+            selectableModelIds: [live, target],
+            sessionModel: saved,
+            sessionCurrentModelId: live
+        })
+        expect(picker.wireId).toBe(saved)
+        expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
+            expectedModelId: 'composer-2.5',
+            variant: { expectedWireId: saved, targetWireId: target }
+        })
+    })
 
     it('does not guess a selected row when multiple variants are equivalent', () => {
         const confirmed = 'grok[reasoning=xhigh,fast=false]'
@@ -175,17 +191,20 @@ describe('in-session cursor catalog with CLI skus', () => {
         expect(resolveSessionCursorVariantSelectValue(confirmed, picker.effortOptions)).toBeNull()
     })
 
-    it('does not override explicit Auto with a separate Fast option for a concrete model', () => {
-        const modelId = 'composer-2.5'
-        const picker = buildSessionCursorPickerState({
-            sessionModels: [{ modelId }],
-            activeModelParameters: { modelId, fast: 'true' },
-            sessionModel: 'auto',
-            sessionCurrentModelId: modelId
-        })
-        expect(picker.wireId).toBe('auto')
-        expect(picker.effortOptions).toEqual([])
-    })
+    it.each(['composer-2.5', 'composer-2.5[fast=true]'])(
+        'does not override explicit Auto with a concrete live model %s',
+        (live) => {
+            const modelId = 'composer-2.5'
+            const picker = buildSessionCursorPickerState({
+                sessionModels: [{ modelId }, { modelId: live }],
+                activeModelParameters: { modelId, fast: 'true' },
+                sessionModel: 'auto',
+                sessionCurrentModelId: live
+            })
+            expect(picker.wireId).toBe('auto')
+            expect(picker.effortOptions).toEqual([])
+        }
+    )
 
     it('keeps live Grok effort choices and changes only the selected dimension', () => {
         const modelId = 'grok-4.6'

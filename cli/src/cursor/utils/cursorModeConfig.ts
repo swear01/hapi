@@ -314,20 +314,28 @@ export async function applyCursorAcpVariantEdit(
     sessionId: string,
     { expectedModelId, variant: { expectedWireId, targetWireId } }: CursorVariantEdit
 ): Promise<ApplyCursorAcpModelResult> {
-    const modelOption = findConfigOption(backend, sessionId, 'model');
-    const reported = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
-    const currentWire = reported?.includes('[') ? reported : modelOption?.currentValue ?? reported;
-    if (!currentWire || !sameCursorVariant(currentWire, expectedWireId)
-        || (reported && !cursorModelBaseMatches(cursorCliSkuBaseId(reported), expectedModelId))) {
-        throw new Error('Cursor model or parameters changed before the variant edit');
-    }
-    if (!modelOption || !optionHasValue(modelOption, targetWireId)
-        || !cursorModelBaseMatches(cursorModelBaseId(currentWire), expectedModelId)
-        || !cursorModelBaseMatches(cursorModelBaseId(targetWireId), expectedModelId)) {
-        return { applied: false };
-    }
+    const findWritableModelOption = () => {
+        const model = findConfigOption(backend, sessionId, 'model');
+        const reported = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
+        const currentWire = reported?.includes('[') ? reported : model?.currentValue ?? reported;
+        if (!currentWire || !sameCursorVariant(currentWire, expectedWireId)
+            || (reported && !cursorModelBaseMatches(cursorCliSkuBaseId(reported), expectedModelId))) {
+            throw new Error('Cursor model or parameters changed before the variant edit');
+        }
+        return model && optionHasValue(model, targetWireId)
+            && cursorModelBaseMatches(cursorModelBaseId(currentWire), expectedModelId)
+            && cursorModelBaseMatches(cursorModelBaseId(targetWireId), expectedModelId)
+            ? model : undefined;
+    };
 
-    const receipt = await backend.setConfigOption(sessionId, modelOption.id, targetWireId);
+    const modelOption = findWritableModelOption();
+    if (!modelOption) return { applied: false };
+
+    const receipt = await backend.setConfigOption(sessionId, modelOption.id, targetWireId, false, () => {
+        if (findWritableModelOption()?.id !== modelOption.id) {
+            throw new Error('Cursor model or parameters changed before the variant edit');
+        }
+    });
     const reportedWire = receipt?.currentModelId;
     const optionWire = receipt?.options?.find(option => option.id === modelOption.id)?.currentValue;
     const readback = reportedWire && (reportedWire.includes('[')

@@ -3224,7 +3224,48 @@ describe('AcpSdkBackend config_option_update', () => {
         await expect(applyCursorAcpVariantEdit(backend, 's1', {
             expectedModelId: modelId, variant: { expectedWireId: fast, targetWireId: highFast }
         })).resolves.toMatchObject({ applied: true, resolvedWireId: highFast });
-        expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s1', 'model', highFast);
+        expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s1', 'model', highFast, false, expect.any(Function));
+    });
+
+    it.each([true, false])('revalidates a waiting edit before dispatch when the active variant changes: %s', async (variantChanged) => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor', configOptionUpdates: true });
+        const internal = backend as unknown as { handleNotification: (method: string, params: unknown) => void };
+        const modelId = 'grok-4.7';
+        const standard = `${modelId}[effort=medium,fast=false]`;
+        const target = `${modelId}[effort=high,fast=false]`;
+        const fast = `${modelId}[effort=medium,fast=true]`;
+        const update = (currentValue: string, choices: string[]) => internal.handleNotification('session/update', {
+            sessionId: 's1',
+            update: {
+                sessionUpdate: 'config_option_update',
+                configOptions: [{ id: 'model', category: 'model', currentValue, options: choices.map(value => ({ value })) }]
+            }
+        });
+        update(standard, [standard, target, fast]);
+
+        let resolvePrompt!: (value: { stopReason: string }) => void;
+        const completed = new Promise<{ stopReason: string }>(resolve => { resolvePrompt = resolve; });
+        const sendRequest = vi.fn();
+        const sendRequestWithDispatch = vi.fn(() => ({ dispatched: Promise.resolve(), completed }));
+        Object.assign(backend, {
+            transport: { sendRequest, sendRequestWithDispatch },
+            waitForSessionUpdateQuiet: async () => {}
+        });
+        const prompt = backend.prompt('s1', [{ type: 'text', text: 'in progress' }], () => {});
+        await vi.waitFor(() => expect(sendRequestWithDispatch).toHaveBeenCalledOnce());
+
+        const wait = vi.spyOn(backend, 'waitForResponseComplete');
+        const staleEdit = applyCursorAcpVariantEdit(backend, 's1', {
+            expectedModelId: modelId, variant: { expectedWireId: standard, targetWireId: target }
+        });
+        const rejected = expect(staleEdit).rejects.toThrow('Cursor model or parameters changed before the variant edit');
+        expect(wait).toHaveBeenCalledOnce();
+        expect(sendRequest).not.toHaveBeenCalled();
+
+        update(variantChanged ? fast : standard, variantChanged ? [standard, target, fast] : [standard, fast]);
+        resolvePrompt({ stopReason: 'end_turn' });
+        await Promise.all([prompt, rejected]);
+        expect(sendRequest).not.toHaveBeenCalled();
     });
 
     it('refreshes cached thought_level only when the flavor opts in', () => {

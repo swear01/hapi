@@ -1,4 +1,4 @@
-import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, sameCursorVariant } from '@hapi/protocol'
+import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, parseCursorSkuParamHints, parseCursorWireParams, sameCursorVariant } from '@hapi/protocol'
 import type { CursorParameterEdit } from '@hapi/protocol/apiTypes'
 import { buildCursorModelCatalog, resolveDefaultCursorVariantWire } from '@/lib/cursorModelOptions'
 import type { CursorModelsResponse, CursorModelSummary } from '@/types/api'
@@ -147,15 +147,16 @@ export function buildSessionCursorPickerState(args: {
         }
     }
     const catalog = buildCursorModelCatalog(liveRows)
+    const live = args.sessionCurrentModelId
+    const liveMatchesFamily = live && currentWireId
+        && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))
+    // A complete confirmation can add settings or supersede a saved variant
+    // after a Cursor-side change. Separate controls use their own readback.
+    if (live && !liveParameterBase && currentWireId !== 'auto' && liveMatchesFamily && isCursorAcpWireModelId(live)) {
+        currentWireId = live
+    }
     if (currentWireId && !catalog.wireToBase.has(currentWireId) && currentWireId !== 'auto') {
-        const live = args.sessionCurrentModelId
-        // A saved wire can omit settings filled in when Cursor restored it.
-        // Only trust the fuller readback if it preserves every saved parameter.
-        const compatibleLive = live
-            && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))
-            && (!isCursorAcpWireModelId(currentWireId)
-                || (isCursorAcpWireModelId(live) && matchCliSkuToAcpWireId(currentWireId, [{ modelId: live }]) === live))
-        const candidate = compatibleLive ? live : currentWireId
+        const candidate = live && liveMatchesFamily && !isCursorAcpWireModelId(currentWireId) ? live : currentWireId
         const advertised = [...catalog.wireToBase.keys()]
             .filter(value => isCursorAcpWireModelId(value) || value === candidate)
             .map(value => ({ value }))

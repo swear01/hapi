@@ -1299,6 +1299,7 @@ function SessionChatInner(props: SessionChatProps) {
     const cursorModelsState = useCursorModels({
         api: props.api,
         sessionId: props.session.id,
+        sessionModel: props.session.model,
         enabled: agentFlavor === 'cursor' && props.session.active
     })
     const refreshCursorModels = useCallback(() => {
