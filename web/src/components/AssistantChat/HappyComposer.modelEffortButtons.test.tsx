@@ -443,6 +443,17 @@ describe('HappyComposer generic model/effort value buttons', () => {
         expect(onModelChange.mock.calls).toEqual([['auto']])
     })
 
+    it.each([null, 'auto'])('suppresses an Auto click only for confirmed Auto (%s)', (selectedModelBase) => {
+        const onModelChange = vi.fn()
+        renderComposer('cursor', {
+            model: selectedModelBase, selectedModelBase, availableModelOptions: cursorBaseOptions, onModelChange,
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Auto' }))
+        const auto = screen.getAllByRole('button', { name: 'Auto' }).find(button => button.className.includes('w-full'))!
+        fireEvent.click(auto)
+        expect(onModelChange.mock.calls).toEqual(selectedModelBase === 'auto' ? [] : [['auto']])
+    })
+
     it('keeps the confirmed Cursor speed when reselecting its model and applies another model only once', () => {
         const changeModel = vi.fn()
         renderComposer('cursor', {

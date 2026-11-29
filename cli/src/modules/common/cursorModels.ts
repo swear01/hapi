@@ -293,7 +293,7 @@ async function applyInMemoryCache(response: ListCursorModelsResponse): Promise<L
     const enriched = await enrichCursorModelsWithCliSkus(response);
     if ((enriched.availableModels?.length ?? 0) > 0) {
         cache.expiresAt = Date.now() + CACHE_TTL_MS;
-        cache.response = { ...enriched, activeModelParameters: undefined };
+        cache.response = { ...enriched, activeModelParameters: undefined, selectableModelIds: undefined };
         writeSharedCursorModelsCache(cache.response);
     }
     return enriched;

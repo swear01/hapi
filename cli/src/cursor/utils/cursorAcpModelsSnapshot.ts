@@ -7,6 +7,7 @@ export type CursorModelsSnapshot = {
     currentModelId: string | null;
     /** ACP advertised the parameterized picker (bare bases + fast/thought_level options). */
     parameterized?: boolean;
+    selectableModelIds?: CursorModelsResponse['selectableModelIds'];
     activeModelParameters?: CursorModelsResponse['activeModelParameters'];
 };
 
@@ -88,6 +89,9 @@ export function buildCursorModelsSnapshotFromAcp(
     }
 
     const merged = new Map<string, CursorModelSummary>();
+    const selectableModelIds = modelOption
+        ? [...new Set(modelOption.options.map(option => option.value.trim()).filter(Boolean))]
+        : undefined;
 
     if (modelOption?.options?.length) {
         mergeModelEntries(merged, modelOption.options.map((option) => ({
@@ -132,6 +136,7 @@ export function buildCursorModelsSnapshotFromAcp(
         availableModels: [...merged.values()],
         currentModelId: metadata?.currentModelId ?? modelOption?.currentValue ?? null,
         ...(parameterized ? { parameterized: true } : {}),
+        ...(selectableModelIds && { selectableModelIds }),
         ...(activeModelParameters && { activeModelParameters })
     };
 }

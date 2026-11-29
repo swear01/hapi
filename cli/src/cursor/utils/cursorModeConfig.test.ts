@@ -379,6 +379,31 @@ describe('applyCursorAcpModel', () => {
         }
     });
 
+    it('saves an advertised variant and restores older equivalent effort aliases', async () => {
+        const expectedWireId = 'grok-4.7[reasoning_effort=medium,fast=false]';
+        const targetWireId = 'grok-4.7[reasoning_effort=extra-high,fast=false]';
+        const reportedWireId = 'grok-4.7[fast=false,thought_level=xhigh]';
+        const setConfigOption = vi.fn().mockResolvedValueOnce({ currentModelId: reportedWireId });
+        const options = [expectedWireId, targetWireId].map(value => ({ value }));
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => ({ currentModelId: expectedWireId, availableModels: [] }),
+            getConfigOptionByCategory: () => ({ id: 'model', options, currentValue: expectedWireId })
+        });
+
+        const edited = await applyCursorAcpVariantEdit(backend, 's', {
+            expectedModelId: 'grok-4.7', variant: { expectedWireId, targetWireId }
+        });
+        expect(edited).toEqual({ applied: true, resolvedWireId: targetWireId });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', targetWireId);
+        for (const saved of [edited.resolvedWireId, reportedWireId]) {
+            await expect(applyCursorAcpModel(backend, 's', saved)).resolves.toMatchObject({
+                applied: true, resolvedWireId: targetWireId
+            });
+            expect(setConfigOption).toHaveBeenLastCalledWith('s', 'model', targetWireId);
+        }
+    });
+
     it('applies parameterized Cursor Composer fast=false for base CLI sku requests', async () => {
         const setConfigOption = vi.fn(async () => {});
         const backend = mockModelBackend({

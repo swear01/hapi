@@ -253,7 +253,7 @@ export function findBestCliSkuForAcpWire(
 }
 
 function syntheticSkuFromWireParams(base: string, params: Record<string, string>): string {
-    const effort = params.reasoning ?? params.reasoning_effort ?? params.effort ?? 'medium';
+    const effort = params.effort ?? params.reasoning ?? params.reasoning_effort ?? params.thought_level ?? 'medium';
     let sku = resolveCursorLegacyModelBase(base);
 
     if (effort === 'extra-high' || effort === 'xhigh') {
@@ -393,7 +393,7 @@ function pickBestCatalogWire(
     const wireBase = cursorModelBaseId(requestedWire);
     const legacyBase = resolveCursorLegacyModelBase(wireBase);
     const acceptedBases = new Set([wireBase, legacyBase]);
-    const requestedParams = Object.entries(parseCursorWireParams(requestedWire));
+    const requestedParams = Object.entries(normalizedVariantParameters(requestedWire));
     const wires = available.filter((entry) => {
         const modelId = entry.modelId.trim();
         if (
@@ -408,7 +408,7 @@ function pickBestCatalogWire(
         if (requestedParams.length === 0) {
             return true;
         }
-        const candidateParams = parseCursorWireParams(modelId);
+        const candidateParams = normalizedVariantParameters(modelId);
         return requestedParams.every(([key, value]) => candidateParams[key] === value);
     });
     if (wires.length === 0) {
@@ -520,6 +520,8 @@ export function matchCliSkuToAcpWireId(
     }
 
     if (isCursorAcpWireModelId(trimmed)) {
+        const equivalent = available.find(entry => isCursorAcpWireModelId(entry.modelId) && sameCursorVariant(entry.modelId, trimmed));
+        if (equivalent) return equivalent.modelId;
         // Bracketed hub wires (including non-legacy) must remap onto live catalog rows.
         return remapStaleCursorModelId(trimmed, available);
     }

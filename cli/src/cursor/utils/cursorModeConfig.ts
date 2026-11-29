@@ -336,10 +336,12 @@ export async function applyCursorAcpVariantEdit(
         : optionWire ?? reportedWire;
     const appliedWire = receipt ? readback : targetWireId;
     if (!appliedWire) return { applied: false };
+    if (sameCursorVariant(appliedWire, targetWireId)) {
+        backend.pinSessionModelWireId(sessionId, targetWireId);
+        return { applied: true, resolvedWireId: targetWireId };
+    }
     backend.pinSessionModelWireId(sessionId, appliedWire);
-    return sameCursorVariant(appliedWire, targetWireId)
-        ? { applied: true, resolvedWireId: appliedWire }
-        : { applied: false, partiallyAppliedWireId: appliedWire };
+    return { applied: false, partiallyAppliedWireId: appliedWire };
 }
 
 /** Apply a single live option without selecting a model or changing other options. */

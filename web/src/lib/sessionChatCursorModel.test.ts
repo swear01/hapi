@@ -98,30 +98,26 @@ describe('resolveSessionCursorModelChange', () => {
         expect(resolveSessionCursorModelChange(picker, 'model', 'auto')).toBe('auto')
     })
 
-    it('highlights Default when session has no model even if local base is auto', () => {
-        const defaultPicker = buildSessionCursorPickerState({
-            sessionModels,
-            sessionModel: null,
-            sessionCurrentModelId: null
+    it('offers Auto without marking it selected while both current model fields are missing', () => {
+        const picker = buildSessionCursorPickerState({
+            sessionModels, sessionModel: null, sessionCurrentModelId: null
         })
-        expect(resolveSessionCursorBaseSelectValue(defaultPicker)).toBe('auto')
+        expect(resolveSessionCursorBaseSelectValue(picker)).toBeNull()
+        expect(picker.modelOptions).toContainEqual({ value: 'auto', label: 'Auto' })
+        expect(resolveSessionCursorModelChange(picker, 'model', 'auto')).toBe('auto')
     })
 
-    // Cursor ACP without parameterizedModelPicker returns one wire per base = flat picker.
-    // The picker row for 'Default' is value='auto', so the resolver must yield 'auto' when
-    // session.model is null, otherwise HappyComposer's `selectedModelBase === option.value`
-    // check fails for every row and the dropdown looks empty.
-    it('highlights Default in flat-mode picker when session is on ACP default[]', () => {
+    it('highlights the reported account default even in a flat picker', () => {
         const flatPicker = buildSessionCursorPickerState({
             sessionModels: [
                 { modelId: 'composer-2.5[fast=true]', name: 'composer-2.5' },
                 { modelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]', name: 'gpt-5.5' }
             ],
             sessionModel: null,
-            sessionCurrentModelId: null
+            sessionCurrentModelId: 'default[]'
         })
         expect(flatPicker.mode).toBe('flat')
-        expect(resolveSessionCursorBaseSelectValue(flatPicker)).toBe('auto')
+        expect(resolveSessionCursorBaseSelectValue(flatPicker)).toBe('default[]')
     })
 
     it('highlights the active wire id in flat-mode picker when session has an explicit model', () => {

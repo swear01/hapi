@@ -10,6 +10,7 @@ export function useCursorModels(args: {
 }): {
     availableModels: CursorModelSummary[]
     cliModelSkus: CursorModelSummary[]
+    selectableModelIds?: CursorModelsResponse['selectableModelIds']
     currentModelId: string | null
     activeModelParameters?: CursorModelsResponse['activeModelParameters']
     isLoading: boolean
@@ -39,6 +40,7 @@ export function useCursorModels(args: {
     return {
         availableModels: query.data?.availableModels ?? [],
         cliModelSkus: query.data?.cliModelSkus ?? [],
+        selectableModelIds: query.data?.selectableModelIds,
         currentModelId: query.data?.currentModelId ?? null,
         activeModelParameters: query.data?.activeModelParameters,
         isLoading: query.isLoading,

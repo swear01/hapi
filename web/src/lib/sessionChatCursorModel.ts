@@ -7,8 +7,8 @@ import {
     type CursorPickerState
 } from '@/lib/cursorPickerState'
 
-export function resolveSessionCursorBaseSelectValue(picker: CursorPickerState): string {
-    return (picker.mode === 'dual' ? picker.baseKey : picker.wireId) ?? 'auto'
+export function resolveSessionCursorBaseSelectValue(picker: CursorPickerState): string | null {
+    return picker.mode === 'dual' ? picker.baseKey ?? picker.wireId : picker.wireId
 }
 
 /** Return the advertised model to apply, or null for an unchanged or stale selection. */
@@ -92,6 +92,7 @@ export function resolveSessionCursorVariantSelectValue(
 
 export function buildSessionCursorPickerState(args: {
     sessionModels: readonly CursorModelSummary[]
+    selectableModelIds?: readonly string[]
     cliModelSkus?: readonly CursorModelSummary[]
     activeModelParameters?: CursorModelsResponse['activeModelParameters']
     sessionModel: string | null | undefined
@@ -108,7 +109,10 @@ export function buildSessionCursorPickerState(args: {
     let liveParameterBase: string | undefined
     // The selected bare config option owns its parameter controls. Bracket
     // rows for that family may only be metadata and cannot be written.
-    const selectableRows = args.sessionModels.filter(row => !editable || !isCursorAcpWireModelId(row.modelId)
+    const metadata = new Map(args.sessionModels.map(row => [row.modelId, row]))
+    const availableRows = args.selectableModelIds?.map(modelId => metadata.get(modelId) ?? { modelId })
+        ?? args.sessionModels
+    const selectableRows = availableRows.filter(row => !editable || !isCursorAcpWireModelId(row.modelId)
         || !cursorModelBaseMatches(cursorModelBaseId(row.modelId), editable.modelId))
     const completeFamilies = selectableRows
         .filter(row => isCursorAcpWireModelId(row.modelId))
@@ -164,18 +168,20 @@ export function buildSessionCursorPickerState(args: {
     // Prefer the hub selection, including explicit CLI Auto. Otherwise the
     // running session's reported account default keeps CLI Auto available.
     const reported = requested?.trim()
-    if (reported === 'default' || reported === 'default[]') {
+    if (!reported) {
+        picker.wireId = null
+    } else if (reported === 'default' || reported === 'default[]') {
         picker.wireId = reported
         picker.baseKey = reported
         picker.modelOptions.push({ value: reported, label: args.accountDefaultLabel ?? 'Default' })
     } else {
         const selected = resolveSessionCursorBaseSelectValue(picker)
-        if (!picker.modelOptions.some(option => option.value === selected)) {
+        if (selected && !picker.modelOptions.some(option => option.value === selected)) {
             picker.modelOptions.push({ value: selected, label: selected })
         }
     }
     const autoRestartLabel = args.autoRestartLabel
-    if (autoRestartLabel && !args.sessionModels.some(model => model.modelId.trim() === 'auto')) {
+    if (autoRestartLabel && !availableRows.some(model => model.modelId.trim() === 'auto')) {
         picker.modelOptions = picker.modelOptions.map(option => option.value === 'auto'
             ? { ...option, label: autoRestartLabel }
             : option)

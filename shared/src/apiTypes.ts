@@ -1480,6 +1480,8 @@ export type CursorModelsResponse = OpencodeModelsResponse & {
      * even when the catalog itself carries no bracket wire ids.
      */
     parameterized?: boolean
+    /** IDs that the running session accepts through its model config option. */
+    selectableModelIds?: string[]
     /** Confirmed in-session options for the selected bare ACP model. */
     activeModelParameters?: {
         modelId: string

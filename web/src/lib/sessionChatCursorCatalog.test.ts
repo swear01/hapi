@@ -34,6 +34,22 @@ describe('in-session cursor catalog with CLI skus', () => {
         expect(resolveSessionCursorModelChange(picker, 'parameter', cliSkus[0].modelId)).toBeNull()
     })
 
+    it('switches an inactive family using its writable bare ID rather than a metadata-only variant', () => {
+        const writable = 'composer-2.5'
+        const metadataOnly = `${writable}[fast=true]`
+        const current = 'grok[effort=medium]'
+        const another = 'grok[effort=high]'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [current, metadataOnly, writable, another].map(modelId => ({ modelId })),
+            selectableModelIds: [current, another, writable],
+            sessionModel: current,
+            sessionCurrentModelId: current
+        })
+        expect(picker.catalog.wireToBase.has(metadataOnly)).toBe(false)
+        expect(resolveSessionCursorModelChange(picker, 'model', writable)).toBe(writable)
+        expect(resolveSessionCursorModelChange(picker, 'model', metadataOnly)).toBeNull()
+    })
+
     it('uses a confirmed separate Fast value even without any CLI SKUs', () => {
         const modelId = 'composer-2.5'
         const picker = buildSessionCursorPickerState({

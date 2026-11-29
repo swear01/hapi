@@ -30,6 +30,23 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
         expect(snapshot?.currentModelId).toBe('composer-2.5[fast=true]');
     });
 
+    it('reports writable model IDs independently of metadata-only wires', () => {
+        const snapshot = buildCursorModelsSnapshotFromAcp({
+            getSessionModelsMetadata: () => ({
+                availableModels: [{ modelId: 'composer-2.5[fast=true]' }],
+                currentModelId: 'grok-4.7'
+            }),
+            getConfigOptionByCategory: (_id, category) => category === 'model' ? {
+                id: 'model',
+                currentValue: 'grok-4.7',
+                options: [{ value: 'grok-4.7' }, { value: 'composer-2.5' }]
+            } : undefined
+        }, 's1');
+
+        expect(snapshot?.selectableModelIds).toEqual(['grok-4.7', 'composer-2.5']);
+        expect(snapshot?.availableModels.map(row => row.modelId)).toContain('composer-2.5[fast=true]');
+    });
+
     it('uses configOptions alone when models metadata is missing', () => {
         const backend = {
             getSessionModelsMetadata: () => undefined,

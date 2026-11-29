@@ -209,7 +209,8 @@ it('guards complete Cursor variant edits without changing the ordinary model swi
     const target = 'grok-4.7[reasoning_effort=high,fast=false]'
     const response = {
         success: true, currentModelId: current,
-        availableModels: [current, target, 'composer-2.5'].map(modelId => ({ modelId }))
+        availableModels: [current, target, 'composer-2.5', 'composer-2.5[fast=true]'].map(modelId => ({ modelId })),
+        selectableModelIds: [current, target, 'composer-2.5']
     }
     vi.mocked(api.getSessionCursorModels).mockResolvedValueOnce(response).mockResolvedValueOnce(response)
     render(shell({ ...makeSession('cursor', false), model: current }))

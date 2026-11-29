@@ -1369,6 +1369,7 @@ function SessionChatInner(props: SessionChatProps) {
 
         return buildSessionCursorPickerState({
             sessionModels: cursorModelsState.availableModels,
+            selectableModelIds: cursorModelsState.selectableModelIds,
             cliModelSkus: cursorModelsState.cliModelSkus,
             activeModelParameters: cursorModelsState.activeModelParameters,
             sessionModel: props.session.model,
@@ -1378,6 +1379,7 @@ function SessionChatInner(props: SessionChatProps) {
     }, [
         agentFlavor,
         cursorModelsState.availableModels,
+        cursorModelsState.selectableModelIds,
         cursorModelsState.currentModelId,
         cursorModelsState.cliModelSkus,
         cursorModelsState.activeModelParameters,

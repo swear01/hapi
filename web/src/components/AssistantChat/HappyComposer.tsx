@@ -1450,7 +1450,8 @@ export function HappyComposer(props: {
 
     const handleModelChange = useCallback((nextModel: { provider: string; modelId: string } | string | null) => {
         if (!onModelChange || modelEffortControlsDisabled) return
-        if (agentFlavor !== 'cursor' || nextModel !== (selectedModelBase ?? model)) {
+        const currentModel = selectedModelBase !== undefined ? selectedModelBase : model
+        if (agentFlavor !== 'cursor' || nextModel !== currentModel) {
             onModelChange(nextModel)
         }
         dismissSettings()
@@ -1654,7 +1655,8 @@ export function HappyComposer(props: {
                 && onModelChange && supportsModelChange(agentFlavor)) {
                 if (agentFlavor === 'cursor') {
                     if (modelEffortControlsDisabled || modelOptions.length < 2) return
-                    const currentIndex = modelOptions.findIndex((option) => option.value === (selectedModelBase ?? model))
+                    const currentModel = selectedModelBase !== undefined ? selectedModelBase : model
+                    const currentIndex = modelOptions.findIndex((option) => option.value === currentModel)
                     event.preventDefault()
                     onModelChange(modelOptions[(currentIndex + 1) % modelOptions.length].value)
                 } else {
