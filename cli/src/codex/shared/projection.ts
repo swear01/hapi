@@ -10,7 +10,7 @@ import { record, string } from './gateway';
 import { codexPlanProposalId } from './plan';
 import { CodexCompactionSummaryLookup } from '../utils/codexCompactionSummary';
 import { asyncQuestionReplies, asyncQuestionsForItem } from './asyncQuestions';
-import type { MatchStoredHistory } from './historyBaseline';
+import type { HistoryAssistantText, MatchStoredHistory } from './historyBaseline';
 
 export function inputText(input: unknown): string {
     if (!Array.isArray(input)) return '';
@@ -394,9 +394,10 @@ export class SharedCodexProjection {
             const startedAt = typeof turn.startedAt === 'number' ? turn.startedAt : undefined;
             const skip = Boolean(turnId && baseline?.turns.has(turnId));
             const captureOnly = replay === 'none' || (replay === 'latest' && index < turns.length - 1);
-            const followingReplies: Array<string | undefined> = [];
+            const followingReplies: Array<HistoryAssistantText | undefined> = [];
+            const legacyReplies: Array<HistoryAssistantText | undefined> = [];
             if (matchStored && !skip) {
-                let reply: string | undefined;
+                let reply: HistoryAssistantText | undefined;
                 for (let itemIndex = turn.items.length - 1; itemIndex >= 0; itemIndex--) {
                     const item = record(turn.items[itemIndex]);
                     if (item.type === 'reasoning') followingReplies[itemIndex] = reply;
@@ -404,7 +405,16 @@ export class SharedCodexProjection {
                     else if (item.type === 'agentMessage') {
                         const text = string(item.id) && (turn.status !== 'inProgress' || item.status === 'completed')
                             && extractItemText(item);
-                        reply = text ? codexAssistantText(text, item.phase) || undefined : undefined;
+                        reply = undefined;
+                        if (text) {
+                            const projected = codexAssistantText(text, item.phase);
+                            reply = { text: projected };
+                            if (projected !== text) {
+                                // Older launchers stored the same interim item with its footer.
+                                reply.legacyText = text;
+                                legacyReplies[itemIndex] = reply;
+                            }
+                        }
                     }
                 }
             }
@@ -414,6 +424,7 @@ export class SharedCodexProjection {
                 if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)) return false;
                 const stored = matchStored(this.threadId, turnId, role, body, {
                     clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
+                    legacyAssistantText: legacyReplies[itemIndex]?.legacyText,
                 });
                 if (!stored) return false;
                 baseline.messageIds.add(id);
@@ -445,7 +456,14 @@ export class SharedCodexProjection {
                         }
                         this.pendingTitles.delete(titleKey);
                     }
-                    if (!skip) await this.project('item/completed', params, undefined, true, undefined, suppress, captureOnly);
+                    if (!skip) {
+                        await this.project('item/completed', params, undefined, true, undefined, suppress, captureOnly);
+                        if (legacyReplies[itemIndex]?.text === '') {
+                            // The current converter emits nothing for a footer-only item.
+                            const id = `codex:${this.threadId}:${turnId ?? 'thread'}:${record(item).id}:agent_message`;
+                            suppress?.(id, 'agent', { type: 'message', message: '' });
+                        }
+                    }
                 }
             }
         }

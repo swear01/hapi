@@ -363,6 +363,37 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
+    it.each([true, false])('validates a legacy batch without native identities (shared ACK=%s)', async (sharedAck) => {
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            { ...storedUser(1, 'one', 'queued-one'), invokedAt: 10 },
+            { ...storedUser(2, 'two\nmore', 'queued-two'), invokedAt: sharedAck ? 10 : 11 },
+            { ...storedAgent(3, 'batch reply'), createdAt: 20, invokedAt: null },
+            { ...storedUser(4, 'after', 'next-input'), invokedAt: 30 },
+            { ...storedAgent(5, 'next reply'), createdAt: 40, invokedAt: null },
+        ], native: { turns: [
+            { id: 'batch', status: 'completed', items: [
+                { id: 'batch-input', type: 'userMessage', content: [{ type: 'text', text: 'one\ntwo\nmore' }] },
+                { id: 'first-reply', type: 'agentMessage', text: 'batch reply' },
+            ] },
+            { id: 'next', status: 'completed', items: [
+                { id: 'next-user', type: 'userMessage', content: [{ type: 'text', text: 'after' }] },
+                { id: 'next-reply', type: 'agentMessage', text: 'next reply' },
+            ] },
+        ] } });
+
+        if (sharedAck) {
+            expect(f.sendUser).not.toHaveBeenCalled();
+            expect(f.send).not.toHaveBeenCalled();
+            expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+                'codex:thread:user:batch-input', 'codex:thread:batch:first-reply:agent_message',
+                'codex:thread:user:next-user', 'codex:thread:next:next-reply:agent_message',
+            ]);
+        } else {
+            expect(f.sendUser).toHaveBeenCalledWith('one\ntwo\nmore', undefined, 'codex:thread:user:batch-input');
+            expect(f.send).toHaveBeenCalledWith(expect.objectContaining({ message: 'batch reply' }), 'codex:thread:batch:first-reply:agent_message');
+        }
+    });
+
     it('matches older replies past a legacy reasoning tool with no native call ID', async () => {
         const legacyReasoning = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
             id: String(seq), seq, createdAt: 1, invokedAt: 1, localId: null,
@@ -445,6 +476,41 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
+    it('aligns the replacement thread after the latest confirmed /clear in the same HAPI transcript', async () => {
+        const reset = (seq: number, createdAt: number): StoredMessages[number] => ({
+            ...storedAgent(seq, ''), createdAt, invokedAt: null,
+            content: { role: 'agent', content: { type: 'event', data: { type: 'message', message: 'Context was reset' } } },
+        });
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            { ...storedUser(1, 'oldest question', 'oldest-input'), invokedAt: 10 },
+            { ...storedAgent(2, 'oldest answer'), createdAt: 20, invokedAt: null },
+            { ...storedUser(3, '/clear', 'first-clear'), invokedAt: 30 },
+            reset(4, 40),
+            { ...storedUser(5, 'previous question', 'previous-input'), invokedAt: 50 },
+            { ...storedAgent(6, 'previous answer'), createdAt: 60, invokedAt: null },
+            { ...storedUser(7, '/clear', 'second-clear'), invokedAt: 70 },
+            { ...storedUser(8, 'replacement question', 'replacement-input'), createdAt: 75, invokedAt: 80 },
+            reset(9, 80),
+            { ...storedAgent(10, 'replacement answer'), createdAt: 90, invokedAt: null },
+            // An unpaired status must not hide the matched replacement.
+            reset(11, 100),
+        ], native: { turns: [
+            { id: 'replacement', status: 'completed', items: [
+                { id: 'u', type: 'userMessage', content: [{ type: 'text', text: 'replacement question' }] },
+                { id: 'a', type: 'agentMessage', text: 'replacement answer' },
+            ] },
+            { id: 'offline', status: 'completed', items: [
+                { id: 'new', type: 'agentMessage', text: 'not stored' },
+            ] },
+        ] } });
+
+        expect(f.sendUser).not.toHaveBeenCalled();
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:new:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:u', 'codex:thread:replacement:a:agent_message',
+        ]);
+    });
+
     it.each([
         ['/goal', 'Usage: /goal <objective>'],
         ['/goal pause', 'Goal paused · 22/30 tokens'],
@@ -489,6 +555,30 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
             'codex:thread:user:u', 'codex:thread:stored:r:agent_reasoning',
             'codex:thread:stored:long:agent_message', 'codex:thread:stored:short:agent_message',
+        ]);
+    });
+
+    it.each([
+        ['commentary', 'Still working.'],
+        ['partial_answer', 'An interim answer.'],
+        ['commentary', ''],
+    ])('matches legacy %s with its original notification footer (%j)', async (phase, text) => {
+        const footer = 'AGENT_NOTIFY_SUMMARY {"status":"working","summary":"Checking progress"}';
+        const raw = text ? `${text}\n${footer}` : footer;
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            storedUser(1, 'question'), storedAgent(2, raw), storedAgent(3, 'final reply'),
+        ], native: { turns: [
+            { id: 'stored', status: 'completed', items: [
+                { id: 'u', type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+                { id: 'p', type: 'agentMessage', phase, text: raw },
+                { id: 'a', type: 'agentMessage', phase: 'final_answer', text: 'final reply' },
+            ] },
+            { id: 'offline', status: 'completed', items: [{ id: 'new', type: 'agentMessage', text: 'new reply' }] },
+        ] } });
+
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:new:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:u', 'codex:thread:stored:p:agent_message', 'codex:thread:stored:a:agent_message',
         ]);
     });
 

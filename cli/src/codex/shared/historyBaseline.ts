@@ -2,12 +2,19 @@ import { AGENT_MESSAGE_PAYLOAD_TYPE, normalizeStoredAgentString, type CliMessage
 import { MAX_CODEX_GOAL_OBJECTIVE_CHARS, resolveCodexSlashCommand } from '../utils/slashCommands';
 import { record, string } from './gateway';
 
+export type HistoryAssistantText = { text: string; legacyText?: string };
+
 export type MatchStoredHistory = (
     threadId: string, turnId: string | undefined, role: 'user' | 'agent', body: Record<string, unknown>,
-    context: { followingReply?: string; clientId?: string; nativeClientIds: ReadonlySet<string> }
+    context: {
+        followingReply?: HistoryAssistantText;
+        legacyAssistantText?: string;
+        clientId?: string;
+        nativeClientIds: ReadonlySet<string>;
+    }
 ) => boolean | string;
 
-type StoredItem = { key: string; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[]; compactionId?: string };
+type StoredItem = { key: string; order: number; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[]; compactionId?: string };
 type StoredPrompt = StoredItem & { text: string; invokedAt: number; localId?: string };
 type StoredReasoning = { key: string; items: StoredItem[] };
 type StoredSequence = {
@@ -154,6 +161,7 @@ function nativeTranscript(
     const entries = readStoredEntries(rootId, rows, storedTurns);
     const skipped = new Set<StoredHistoryEntry>();
     const pendingCommands: StoredHistoryEntry[] = [];
+    let reset: { statusAt: number; statusSeq: number; commandSeq: number } | undefined;
     // The launcher wrote each local reply before acknowledging its command.
     // Pair in insertion order so invocation sorting can't separate them.
     for (const entry of entries) {
@@ -183,11 +191,23 @@ function nativeTranscript(
             }
             continue;
         }
-        const [command] = pendingCommands.splice(index, 1);
-        skipped.add(command!);
+        const command = pendingCommands.splice(index, 1)[0]!;
+        if (entry.status && reply === 'Context was reset' && String(command.body.text).trim() === '/clear') {
+            reset = { statusAt: entry.row.createdAt, statusSeq: entry.row.seq, commandSeq: command.row.seq };
+        }
+        skipped.add(command);
         skipped.add(entry);
     }
-    return entries.filter(entry => !entry.status && !skipped.has(entry)).sort(({ row: a }, { row: b }) =>
+    return entries.filter(entry => {
+        if (entry.status || skipped.has(entry)) return false;
+        if (!reset || entry.threadId !== rootId) return true;
+        // The old launcher retained the Hub transcript across /clear.
+        // Only compare rows from the root's replacement native thread.
+        const at = entry.row.invokedAt ?? entry.row.createdAt;
+        if (at !== reset.statusAt) return at > reset.statusAt;
+        // A prompt could already be queued before the status was inserted.
+        return entry.row.seq > (entry.role === 'user' ? reset.commandSeq : reset.statusSeq);
+    }).sort(({ row: a }, { row: b }) =>
         (a.invokedAt ?? a.createdAt) - (b.invokedAt ?? b.createdAt) || a.seq - b.seq);
 }
 
@@ -211,26 +231,27 @@ function consumeStoredPrompt(
     const first = sequence.items[position];
     if (!first || !('text' in first) || first.used || (first.turnId !== undefined && first.turnId !== turnId)) return;
     let end = position + 1;
-    if (identifiedPosition === undefined) {
-        // Reserve rows with a proven native identity for that prompt, even
-        // when an earlier native-only turn repeats its text.
-        if ((first.localId && (clientId || nativeClientIds.has(first.localId))) || first.turnId || first.text !== text) return;
-    } else if (first.text !== text) {
-        // The old queue emitted one ACK for all members and submitted their
-        // exact newline-joined text with the first member's client ID.
-        let joined = first.text;
-        for (let candidateIndex = end; text.startsWith(`${joined}\n`); candidateIndex++) {
+    // Reserve rows with a proven native identity for that prompt, even
+    // when an earlier native-only turn repeats its text.
+    if (identifiedPosition === undefined && ((first.localId && (clientId || nativeClientIds.has(first.localId))) || first.turnId)) return;
+    if (first.text !== text && first.localId && text.startsWith(first.text)) {
+        // One dequeue ACK stamps all queued members with the same time. The
+        // old launcher submitted their exact newline-joined text.
+        let offset = first.text.length;
+        for (let candidateIndex = end; text[offset] === '\n'; candidateIndex++) {
             const candidate = sequence.items[candidateIndex];
             if (!candidate || !('text' in candidate) || candidate.used || !candidate.localId
                 || nativeClientIds.has(candidate.localId) || candidate.invokedAt !== first.invokedAt
-                || (candidate.turnId !== undefined && candidate.turnId !== turnId)) break;
-            joined += `\n${candidate.text}`;
-            if (joined === text) {
+                || (candidate.turnId !== undefined && (identifiedPosition === undefined || candidate.turnId !== turnId))
+                || !text.startsWith(candidate.text, offset + 1)) break;
+            offset += candidate.text.length + 1;
+            if (offset === text.length) {
                 end = candidateIndex + 1;
                 break;
             }
         }
     }
+    if (identifiedPosition === undefined && end === position + 1 && first.text !== text) return;
     for (let index = position; index < end; index++) sequence.items[index]!.used = true;
     return end;
 }
@@ -242,9 +263,9 @@ export function matchStoredHistory(
 ): MatchStoredHistory {
     const sequences = new Map<string, StoredSequence>();
     const exactItems = new Map<string, StoredItem[]>();
-    for (const { row, threadId, role, turnId, body, key } of nativeTranscript(rootId, rows, storedTurns)) {
+    for (const [order, { row, threadId, role, turnId, body, key }] of nativeTranscript(rootId, rows, storedTurns).entries()) {
         const item: StoredItem = {
-            key, turnId, used: false,
+            key, order, turnId, used: false,
             ...(body.type === 'context_compacted' ? { compactionId: string(body.id) } : {}),
         };
         const callId = string(body.callId);
@@ -290,12 +311,16 @@ export function matchStoredHistory(
             exactItems.set(identity, exact);
         }
     }
-    return (threadId, turnId, role, body, { followingReply, clientId, nativeClientIds }) => {
+    return (threadId, turnId, role, body, { followingReply, legacyAssistantText, clientId, nativeClientIds }) => {
         const key = messageKey(role, body);
         if (!key) return false;
         const compaction = key === 'context_compacted';
+        const legacyKey = role === 'agent' && body.type === 'message' && legacyAssistantText !== undefined
+            ? `message:${normalizeStoredAgentString(legacyAssistantText)}` : undefined;
         const exactKey = JSON.stringify([threadId, turnId, key]);
-        const matched = exactItems.get(exactKey)?.find(item => !item.used)
+        const exact = exactItems.get(exactKey)?.find(item => !item.used);
+        const legacy = legacyKey ? exactItems.get(JSON.stringify([threadId, turnId, legacyKey]))?.find(item => !item.used) : undefined;
+        const matched = (legacy && (!exact || legacy.order < exact.order) ? legacy : exact)
             ?? (typeof body.callId === 'string'
                 ? exactItems.get(JSON.stringify([threadId, undefined, key]))?.find(item => !item.used) : undefined);
         if (matched && !compaction) {
@@ -336,7 +361,8 @@ export function matchStoredHistory(
         if (turn.promptMatched === false) return false;
         const next = sequence.items[index];
         if (body.type === 'reasoning' && typeof body.message === 'string' && followingReply
-            && next?.key === `message:${normalizeStoredAgentString(followingReply)}`
+            && (next?.key === `message:${normalizeStoredAgentString(followingReply.text)}`
+                || (followingReply.legacyText !== undefined && next?.key === `message:${normalizeStoredAgentString(followingReply.legacyText)}`))
             && (next.turnId === undefined || next.turnId === turnId) && next.precedingReasoning) {
             const reasoningKey = legacyReasoningKey(body.message);
             const matched = next.precedingReasoning.find(candidate =>
@@ -345,7 +371,7 @@ export function matchStoredHistory(
             for (const item of matched.items) item.used = true;
             return true;
         }
-        if (next?.key !== key || next.turnId !== undefined) return false;
+        if (!next || (next.key !== key && next.key !== legacyKey) || next.turnId !== undefined) return false;
         next.used = true;
         turn.index = index + 1;
         sequence.index = Math.max(sequence.index, turn.index);
