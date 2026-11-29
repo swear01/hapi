@@ -63,7 +63,7 @@ describe('RpcGateway remote Cursor resume', () => {
         const method = `machine-1:${RPC_METHODS.PrepareCursorImport}`
         const rollbackMethod = `machine-1:${RPC_METHODS.RollbackCursorLegacyResume}`
         const attemptId = 'd92b5979-552d-4c5f-8348-55c9e354a986'
-        const deadlineAt = Date.now() + CURSOR_LEGACY_PREPARE_TIMEOUT_MS
+        const hapiSessionId = 'hapi-thread'
         const room = new Map([['machine:machine-1', members]])
         const response = {
             success: true, uuid: 'thread', workspacePath: '/project', hostName: 'owner',
@@ -94,10 +94,10 @@ describe('RpcGateway remote Cursor resume', () => {
         const io = { of: () => ({ sockets, adapter: { rooms: room } }) } as unknown as Server
         const gateway = new RpcGateway(io, registry)
         const prepare = () => gateway.prepareCursorImportForMachine('machine-1', 'thread', '/project', {
-            namespace: 'team', knownMessageCount: 1, attemptId, deadlineAt
+            namespace: 'team', knownMessageCount: 1, attemptId, hapiSessionId
         })
         const rollback = () => gateway.rollbackCursorLegacyResumeForMachine('machine-1', 'team', attemptId)
-        return { connect, prepare, rollback, response, writes, calls, attemptId, deadlineAt }
+        return { connect, prepare, rollback, response, writes, calls, attemptId, hapiSessionId }
     }
 
     it('uses a registered socket for the owning machine and namespace', async () => {
@@ -110,7 +110,7 @@ describe('RpcGateway remote Cursor resume', () => {
         expect(f.calls).toEqual([
             {
                 timeoutMs: CURSOR_LEGACY_PREPARE_TIMEOUT_MS, method: 'machine-1:prepareCursorImport',
-                params: { legacyResumeV2: { uuid: 'thread', workspacePath: '/project', knownMessageCount: 1, attemptId: f.attemptId, deadlineAt: f.deadlineAt } }
+                params: { legacyResumeV3: { uuid: 'thread', workspacePath: '/project', knownMessageCount: 1, attemptId: f.attemptId, hapiSessionId: f.hapiSessionId, timeoutMs: CURSOR_LEGACY_PREPARE_TIMEOUT_MS } }
             },
             { timeoutMs: 1_500, method: 'machine-1:rollbackCursorLegacyResume', params: { attemptId: f.attemptId } }
         ])

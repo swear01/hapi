@@ -588,7 +588,7 @@ export class ApiMachineClient {
                     }
                 }
                 const legacy = 'attemptId' in parsed.data ? parsed.data : undefined
-                const deadlineAt = legacy && Math.min(legacy.deadlineAt, Date.now() + CURSOR_LEGACY_PREPARE_TIMEOUT_MS)
+                const deadlineAt = legacy && performance.now() + Math.min(legacy.timeoutMs, CURSOR_LEGACY_PREPARE_TIMEOUT_MS)
                 const workspacePath = typeof parsed.data.workspacePath === 'string' ? parsed.data.workspacePath.trim() : ''
                 if (workspacePath) {
                     const resolvedCwd = await this.pathPolicy.resolveForCheck(workspacePath)
@@ -609,6 +609,7 @@ export class ApiMachineClient {
                     workspacePath: parsed.data.workspacePath ?? null,
                     knownMessageCount: legacy?.knownMessageCount,
                     attemptId: legacy?.attemptId,
+                    hapiSessionId: legacy?.hapiSessionId,
                     deadlineAt,
                     home: homedir()
                 })
@@ -616,7 +617,7 @@ export class ApiMachineClient {
                 // workspacePath — re-gate the final path against spawn roots.
                 if (prepared.success === true) {
                     const resolvedCwd = await this.pathPolicy.resolveForCheck(prepared.workspacePath)
-                    const expired = deadlineAt !== undefined && Date.now() >= deadlineAt
+                    const expired = deadlineAt !== undefined && performance.now() >= deadlineAt
                     if (expired || !this.pathPolicy.isWithinSpawnRoots(resolvedCwd)) {
                         if (legacy) rollbackCursorLegacyResume(legacy.attemptId)
                         return {

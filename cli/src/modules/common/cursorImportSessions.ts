@@ -24,8 +24,9 @@ import {
     type BigIntStats
 } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
+import { isObject } from '@hapi/protocol'
 import type { PrepareCursorImportRpcResponse } from '@hapi/protocol/apiTypes'
 import { AcpVerifyProbe, type AcpProbeOptions } from '@/cursor/acpVerifyProbe'
 
@@ -372,7 +373,7 @@ async function verifyCursorStore(args: {
     deps: CursorImportSessionsDeps
 }): Promise<{ kind: 'ok'; verifiedStoreHash?: string } | { kind: 'init_failed'; message: string } | { kind: 'load_failed'; message: string } | { kind: 'timeout'; message: string } | { kind: 'spawn_failed'; message: string }> {
     const tmpDir = args.deps.tmpDir ?? (() => tmpdir())
-    const now = args.deps.now ?? (() => Date.now())
+    const now = args.deps.now ?? (() => performance.now())
     const verifyTimeoutMs = args.deps.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS
     const cutoff = args.deadlineAt ?? Infinity
     const timeout = { kind: 'timeout', message: 'Cursor import verification deadline expired' } as const
@@ -571,6 +572,43 @@ type OwnedPath = { path: string; identity: BigIntStats }
 type LegacyResumeCopy = { home: string; directory: OwnedPath; files: OwnedPath[] }
 
 const legacyResumeCopies = new Map<string, LegacyResumeCopy>()
+const LEGACY_RESUME_MARKER = '.hapi-legacy-preparation.json'
+
+function pathIdentity(identity: BigIntStats): string {
+    return `${identity.dev}:${identity.ino}`
+}
+
+function fileIdentity(identity: BigIntStats): string {
+    return `${pathIdentity(identity)}:${identity.size}:${identity.mtimeNs}:${identity.ctimeNs}`
+}
+
+function reconcileLegacyResumeCopy(home: string, destination: string, hapiSessionId: string, attemptId: string): boolean {
+    const marker = join(destination, LEGACY_RESUME_MARKER)
+    try {
+        if (hasStoreSymlink(home, destination, destination)) return false
+        const markerStat = lstatSync(marker, { bigint: true })
+        if (!markerStat.isFile() || markerStat.size > 4096n) return false
+        const record: unknown = JSON.parse(readFileSync(marker, 'utf8'))
+        if (!isObject(record) || record.hapiSessionId !== hapiSessionId
+            || typeof record.attemptId !== 'string' || record.attemptId === attemptId) return false
+
+        const directory = { path: destination, identity: lstatSync(destination, { bigint: true }) }
+        if (!directory.identity.isDirectory() || pathIdentity(directory.identity) !== record.directory) return false
+        const files: OwnedPath[] = []
+        for (const name of ['meta.json', 'store.db']) {
+            const path = join(destination, name)
+            const identity = lstatSync(path, { bigint: true })
+            if (!identity.isFile() || fileIdentity(identity) !== record[name]) return false
+            files.push({ path, identity })
+        }
+        files.push({ path: marker, identity: markerStat })
+        if (!removeLegacyResumeCopy({ home, directory, files }, true)) return false
+        legacyResumeCopies.delete(record.attemptId)
+        return true
+    } catch {
+        return false
+    }
+}
 
 function samePathIdentity(current: BigIntStats, original: BigIntStats): boolean {
     return current.dev === original.dev && current.ino === original.ino
@@ -622,12 +660,13 @@ export async function prepareCursorImportOnDisk(options: {
     workspacePath?: string | null
     knownMessageCount?: number
     attemptId?: string
+    hapiSessionId?: string
     deadlineAt?: number
     home: string
     deps?: CursorImportSessionsDeps
 }): Promise<PrepareCursorImportRpcResponse> {
     const deps = options.deps ?? {}
-    const now = deps.now ?? (() => Date.now())
+    const now = deps.now ?? (() => performance.now())
     const hostNameFn = deps.hostName ?? (() => process.env.HAPI_HOSTNAME?.trim() || hostname())
     const log = deps.logger ?? noopLogger()
     const start = now()
@@ -654,9 +693,6 @@ export async function prepareCursorImportOnDisk(options: {
     let sourceStorePath: string
     let resolvedWorkspacePath: string | null = options.workspacePath ?? null
     const strict = options.knownMessageCount !== undefined
-    if (strict && existsSync(acpSessionDir)) {
-        return failure('target_already_exists', 'Legacy resume requires a new ACP destination')
-    }
     if (strict && (!resolvedWorkspacePath || !isAbsolute(resolvedWorkspacePath))) {
         return failure('ambiguous_legacy_store', 'Legacy resume requires the recorded workspace path')
     }
@@ -707,6 +743,14 @@ export async function prepareCursorImportOnDisk(options: {
         return failure('corrupted_store', `cursor session ${options.uuid}: ${sanity.message}`)
     }
 
+    if (strict && existsSync(acpSessionDir)) {
+        // The Hub only requests strict preparation for this HAPI row while it is
+        // still bound to stream-json. Only a matching, unmodified copy is ours.
+        if (!options.hapiSessionId || !options.attemptId
+            || !reconcileLegacyResumeCopy(options.home, acpSessionDir, options.hapiSessionId, options.attemptId)) {
+            return failure('target_already_exists', 'Legacy resume requires a new ACP destination')
+        }
+    }
     if (sourceFormat === 'legacy' && existsSync(acpSessionDir)) {
         return failure('target_already_exists', `~/.cursor/acp-sessions/${options.uuid}/ already exists; refusing to overwrite`)
     }
@@ -835,6 +879,16 @@ export async function prepareCursorImportOnDisk(options: {
                     return { path: file.path, identity }
                 })
                 const attemptId = options.attemptId
+                if (options.hapiSessionId) {
+                    const marker = join(acpSessionDir, LEGACY_RESUME_MARKER)
+                    writeFileSync(marker, JSON.stringify({
+                        hapiSessionId: options.hapiSessionId,
+                        attemptId,
+                        directory: pathIdentity(ownedCopy.directory.identity),
+                        ...Object.fromEntries(ownedCopy.files.map(file => [basename(file.path), fileIdentity(file.identity)]))
+                    }), { mode: 0o600, flag: 'wx' })
+                    ownedCopy.files.push({ path: marker, identity: lstatSync(marker, { bigint: true }) })
+                }
                 legacyResumeCopies.set(attemptId, ownedCopy)
                 setTimeout(() => legacyResumeCopies.delete(attemptId), 60_000).unref()
             } catch {

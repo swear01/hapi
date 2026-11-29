@@ -422,13 +422,14 @@ const cursorImportRequest = z.object({
 // A distinct wrapper makes older runners reject the request before any disk writes.
 export const PrepareCursorImportRpcRequestSchema = z.union([
     z.object({
-        legacyResumeV2: cursorImportRequest.extend({
+        legacyResumeV3: cursorImportRequest.extend({
             workspacePath: z.string().min(1),
             knownMessageCount: z.number().int().nonnegative(),
             attemptId: z.string().uuid(),
-            deadlineAt: z.number().int().positive().safe()
+            hapiSessionId: z.string().min(1),
+            timeoutMs: z.number().int().positive().safe()
         })
-    }).transform(({ legacyResumeV2 }) => legacyResumeV2),
+    }).transform(({ legacyResumeV3 }) => legacyResumeV3),
     cursorImportRequest
 ])
 

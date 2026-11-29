@@ -684,12 +684,18 @@ export class RpcGateway {
         machineId: string,
         uuid: string,
         workspacePath?: string | null,
-        legacyResume?: { namespace: string; knownMessageCount: number; attemptId: string; deadlineAt: number }
+        legacyResume?: { namespace: string; knownMessageCount: number; attemptId: string; hapiSessionId: string }
     ): Promise<PrepareCursorImportRpcResponse> {
         const result = legacyResume
             ? await this.owningRunnerRpc(
                 machineId, legacyResume.namespace, RPC_METHODS.PrepareCursorImport,
-                { legacyResumeV2: { uuid, workspacePath, knownMessageCount: legacyResume.knownMessageCount, attemptId: legacyResume.attemptId, deadlineAt: legacyResume.deadlineAt } },
+                { legacyResumeV3: {
+                    uuid, workspacePath,
+                    knownMessageCount: legacyResume.knownMessageCount,
+                    attemptId: legacyResume.attemptId,
+                    hapiSessionId: legacyResume.hapiSessionId,
+                    timeoutMs: CURSOR_LEGACY_PREPARE_TIMEOUT_MS
+                } },
                 CURSOR_LEGACY_PREPARE_TIMEOUT_MS
             )
             : await this.machineRpc(

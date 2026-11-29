@@ -5129,16 +5129,16 @@ export class SyncEngine {
 
         const knownMessageCount = this.store.messages.countMessages(session.id)
         const attemptId = randomUUID()
-        const deadlineAt = Date.now() + CURSOR_LEGACY_PREPARE_TIMEOUT_MS
+        const deadlineAt = performance.now() + CURSOR_LEGACY_PREPARE_TIMEOUT_MS
         let mayHavePublished = true
         let committed = false
         try {
             const copy = await this.rpcGateway.prepareCursorImportForMachine(
-                owner.id, md.cursorSessionId, md.path, { namespace, knownMessageCount, attemptId, deadlineAt }
+                owner.id, md.cursorSessionId, md.path, { namespace, knownMessageCount, attemptId, hapiSessionId: session.id }
             )
             mayHavePublished = copy.success
             if (!copy.success || copy.sourceFormat !== 'legacy' || copy.verifiedLegacyCopy !== true
-                || copy.preparedAttemptId !== attemptId || Date.now() >= deadlineAt
+                || copy.preparedAttemptId !== attemptId || performance.now() >= deadlineAt
                 || copy.uuid !== md.cursorSessionId || copy.workspacePath !== md.path || copy.hostName !== md.host) {
                 return false
             }

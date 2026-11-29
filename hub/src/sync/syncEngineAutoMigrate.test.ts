@@ -226,7 +226,7 @@ describe('SyncEngine.maybeAutoMigrateLegacyCursorSession', () => {
             const f = setup()
             expect(await f.resume()).toEqual({ type: 'success', sessionId: f.session.id })
             expect(f.prepare.mock.calls).toEqual([[machineId, uuid, workspacePath, {
-                namespace: 'default', knownMessageCount: 1, attemptId: expect.any(String), deadlineAt: expect.any(Number)
+                namespace: 'default', knownMessageCount: 1, attemptId: expect.any(String), hapiSessionId: f.session.id
             }]])
             expect(f.rollback).not.toHaveBeenCalled()
             expect(f.protocolAtSpawn()).toBe('acp')

@@ -47,14 +47,15 @@ try {
             content: { type: 'text', text: mode === 'empty' ? ' ' : 'synthetic history' }
         }
     }
-    let now = Date.now()
+    let now = 1_000
     const deadlineAt = now + 8_000
     const attemptId = randomUUID()
     let links = 0
-    const run = (id) => prepareCursorImportOnDisk({
+    const run = (id, hapiSessionId = 'hub-thread') => prepareCursorImportOnDisk({
         uuid, home, workspacePath: mode === 'drawer' ? home : requestedPath,
         knownMessageCount: mode === 'shrunken' ? 1000 : 10,
         attemptId: id,
+        hapiSessionId,
         deadlineAt,
         deps: {
             now: () => now,
@@ -84,6 +85,10 @@ try {
         rolledBack = rollbackCursorLegacyResume(mode === 'wrong-attempt' ? randomUUID() : attemptId)
         if (mode === 'rollback') retry = await run(randomUUID())
     }
+    if (mode === 'lost-ack' || mode === 'wrong-session' || mode === 'changed-after-lost-ack') {
+        if (mode === 'changed-after-lost-ack') writeFileSync(join(destination, 'store.db'), 'new contents')
+        retry = await run(randomUUID(), mode === 'wrong-session' ? 'other-thread' : 'hub-thread')
+    }
     const placed = existsSync(join(destination, 'store.db')) ? readFileSync(join(destination, 'store.db')) : null
     console.log(JSON.stringify({
         result, originalPreserved: original.equals(readFileSync(source)),
@@ -106,6 +111,19 @@ describe('legacy resume on the owning Cursor runner', () => {
         expect(run('valid')).toMatchObject({
             result: { success: true, sourceFormat: 'legacy', verifiedLegacyCopy: true },
             originalPreserved: true, copyMatches: true
+        })
+    })
+
+    it('reconciles an unchanged pending copy on the next request from the same legacy session', () => {
+        expect(run('lost-ack')).toMatchObject({
+            result: { success: true }, retry: { success: true }, originalPreserved: true, copyMatches: true
+        })
+    })
+
+    it.each(['wrong-session', 'changed-after-lost-ack'])('retains an unconfirmed copy on %s', (mode) => {
+        expect(run(mode)).toMatchObject({
+            result: { success: true }, retry: { success: false, reason: 'target_already_exists' },
+            destinationExists: true, originalPreserved: true
         })
     })
 
