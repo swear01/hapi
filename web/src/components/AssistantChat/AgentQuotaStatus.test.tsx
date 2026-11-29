@@ -161,7 +161,7 @@ describe('AgentQuotaStatus', () => {
         expect(screen.getByText('40% used')).toBeTruthy()
     })
 
-    it('refreshes only the session machine when Cursor quota is unavailable', async () => {
+    it('keeps a failed Cursor quota refresh open for retry on the session machine', async () => {
         const account = {
             agent: 'cursor', available: true, status: 'unavailable', buckets: [], updatedAt: 1,
             note: 'Cursor uses the runner’s Linux keyring.'
@@ -169,6 +169,9 @@ describe('AgentQuotaStatus', () => {
         getMachineAgentQuotasMock
             .mockResolvedValueOnce({ fetchedAt: 1, accounts: [{ ...account, buckets: [] }] })
             .mockResolvedValueOnce({ fetchedAt: 2, accounts: [{
+                ...account, status: 'error', buckets: [], note: 'Cursor usage service returned HTTP 503.'
+            }] })
+            .mockResolvedValueOnce({ fetchedAt: 3, accounts: [{
                 ...account, status: 'ok', buckets: [bucket({ id: 'included', usedPercent: 12, remainingPercent: 88 })]
             }] })
         renderStatus('cursor')
@@ -177,8 +180,10 @@ describe('AgentQuotaStatus', () => {
         expect(getMachineAgentQuotasMock.mock.calls).toEqual([['machine-1']])
 
         fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }))
+        expect(await screen.findByText('Cursor usage service returned HTTP 503.')).toBeTruthy()
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }))
         expect(await screen.findByRole('button', { name: 'Plan 12%' })).toBeTruthy()
-        expect(getMachineAgentQuotasMock.mock.calls).toEqual([['machine-1'], ['machine-1', true]])
+        expect(getMachineAgentQuotasMock.mock.calls).toEqual([['machine-1'], ['machine-1', true], ['machine-1', true]])
     })
 
     it('hides previously loaded quotas once a refetch fails', async () => {

@@ -14,7 +14,9 @@ const storedLoginSchema = z.object({
     accessToken: z.string().trim().optional(),
     storedIn: z.string().optional()
 })
-let linuxLogin: { path: string; modified: number; token: Promise<string | null> } | undefined
+const missingSecretTool = Symbol('missing secret-tool')
+type LinuxKeyringLogin = string | typeof missingSecretTool | null
+let linuxLogin: { path: string; modified: number; token: Promise<LinuxKeyringLogin> } | undefined
 const timestampSchema = z.union([z.string(), z.number()]).optional().catch(undefined)
 const planInfoSchema = z.object({
     isMerged: z.boolean().optional(),
@@ -72,7 +74,7 @@ export function cursorQuotaBuckets(response: unknown, planResponse?: unknown): A
     return buckets
 }
 
-async function readLinuxKeyringLogin(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
+async function readLinuxKeyringLogin(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<LinuxKeyringLogin> {
     try {
         const { stdout } = await execFileAsync('secret-tool', [
             'search', '--unlock', 'service', 'cursor-credentials', 'account', 'cursor-user'
@@ -81,7 +83,8 @@ async function readLinuxKeyringLogin(env: NodeJS.ProcessEnv, timeoutMs: number):
         if (!secret) return null
         const credential = storedLoginSchema.safeParse(JSON.parse(secret))
         return credential.data?.accessToken || null
-    } catch {
+    } catch (error) {
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return missingSecretTool
         return null
     }
 }
@@ -110,7 +113,7 @@ async function readWindowsDpapiLogin(config: string, env: NodeJS.ProcessEnv, tim
     }
 }
 
-async function readLogin(env: NodeJS.ProcessEnv, timeoutMs: number, refresh: boolean): Promise<string | null | undefined> {
+async function readLogin(env: NodeJS.ProcessEnv, timeoutMs: number, refresh: boolean): Promise<LinuxKeyringLogin | undefined> {
     if (env.CURSOR_AUTH_TOKEN?.trim()) return env.CURSOR_AUTH_TOKEN.trim()
     const home = env.HOME || env.USERPROFILE || homedir()
     if (process.platform === 'darwin') {
@@ -152,6 +155,7 @@ export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number
         return { ...account, status: 'custom_provider' }
     }
     const token = await readLogin(env, timeoutMs, refresh)
+    if (token === missingSecretTool) return { ...account, note: 'Install secret-tool on the runner and make it available on PATH.' }
     if (token === null) return { ...account, note: process.platform === 'linux'
         ? (refresh
             ? 'Unlock the Cursor keyring on the runner, then refresh quotas.'

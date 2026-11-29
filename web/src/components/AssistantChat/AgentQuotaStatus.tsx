@@ -117,7 +117,7 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
     const cursorAccount = !query.isError && props.agentFlavor === 'cursor'
         ? query.data?.accounts.find((entry) => entry.agent === 'cursor' && entry.available)
         : undefined
-    const canRefresh = cursorAccount?.status === 'unavailable'
+    const canRefresh = cursorAccount?.status === 'unavailable' || cursorAccount?.status === 'error'
     if (buckets.length === 0 && !canRefresh) return null
 
     const parts = buckets.map((bucket) => {

@@ -71,6 +71,8 @@ it.skipIf(process.platform !== 'linux')('uses the configured Linux store and rep
         expect(fetcher.mock.calls[0][1].headers).toMatchObject({ authorization: 'Bearer file-test-login' })
 
         await writeFile(auth, JSON.stringify({ storedIn: 'os-secret-store' }))
+        expect(await probeCursorQuota(env, 500, true)).toMatchObject({ status: 'unavailable', note: expect.stringContaining('secret-tool') })
+        await writeFile(join(root, 'secret-tool'), '#!/bin/sh\nexit 1\n', { mode: 0o700 })
         expect(await probeCursorQuota(env, 500, true)).toMatchObject({ status: 'unavailable', note: expect.stringContaining('Unlock the Cursor keyring') })
         expect(fetcher).toHaveBeenCalledTimes(1)
 

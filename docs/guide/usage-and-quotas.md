@@ -82,7 +82,7 @@ On Android, open **Settings → Usage → CLI account quotas** and tap **Refresh
 |-------|--------|-------|
 | Claude Code | Reads the plan's 5-hour and 7-day windows on demand from Claude Code (the same data as its `/usage` command), plus `rate_limit` events observed during Claude turns | Expired login shows **Not signed in**. A custom endpoint or API key with no plan window shows **Custom endpoint / API key** |
 | Codex | Asks the Codex app-server for the account and its rate limits, plus rate-limit updates observed during Codex turns | Shows plan and credits; additional named limits appear as separate groups. API-key accounts without plan windows show **Custom endpoint / API key** |
-| Cursor | Reads included usage through the same Dashboard service as Cursor CLI using the runner's existing Cursor login | Shows one pool for unified allowances and separate Auto and API pools when reported. Use **Refresh quotas** to read a Linux keyring sign-in, and unlock the keyring on the runner if prompted. On Windows, a DPAPI sign-in requires the runner to run under the same account. |
+| Cursor | Reads included usage through the same Dashboard service as Cursor CLI using the runner's existing Cursor login | Shows one pool for unified allowances and separate Auto and API pools when reported. For a Linux keyring sign-in, make `secret-tool` available on the runner’s PATH. Select **Refresh quotas** and unlock the keyring on the runner if prompted. On Windows, a DPAPI sign-in requires the runner to run under the same account. |
 | Antigravity | Runs Antigravity's `/usage` command headlessly | Windows are grouped by model group |
 
 Other agents do not report account quotas. Agents that are not installed on a machine are hidden from the list.
