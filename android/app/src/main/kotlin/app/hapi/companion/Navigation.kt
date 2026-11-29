@@ -894,6 +894,7 @@ private class ChatViewModelHolder(
         sseEngine = hubGraph.sseEngine,
         syncTargets = hubGraph.syncTargets,
         scope = scope,
+        cursorPermissionChanges = hubGraph.cursorPermissionChanges,
         drafts = hubGraph.chatDrafts,
         scratchlist = hubGraph.scratchlistStore,
     )

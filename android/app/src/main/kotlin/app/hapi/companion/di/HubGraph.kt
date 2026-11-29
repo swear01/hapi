@@ -1,6 +1,7 @@
 package app.hapi.companion.di
 
 import android.content.Context
+import app.hapi.companion.feature.chat.CursorPermissionChanges
 import app.hapi.companion.feature.chat.composer.ChatDrafts
 import app.hapi.companion.feature.home.ConnectionChrome
 import app.hapi.companion.feature.home.RunnerSkewChrome
@@ -84,6 +85,7 @@ class HubGraph(
     private val snapshotDir: File = File(File(context.filesDir, "hubs"), dirNameFor(session.hubUrl))
 
     val sessionStore: SessionStore = SessionStore(session.api, scope, snapshotDir)
+    val cursorPermissionChanges = CursorPermissionChanges(scope)
 
     /**
      * Per-session scratchlist cache (B-M4d), refetched when a session patch

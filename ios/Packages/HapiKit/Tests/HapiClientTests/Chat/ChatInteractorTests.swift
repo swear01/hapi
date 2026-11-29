@@ -1091,6 +1091,33 @@ struct ChatInteractorTests {
         #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/messages") == 1 })
     }
 
+    @Test func reopenedCursorChatHoldsDraftUntilEarlierPermissionChangeSettles() async throws {
+        let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "cursor", permissionMode: .yolo))
+        await harness.performer.gate("POST", pathSuffix: "/permission-mode")
+
+        harness.interactor.setPermissionMode(.ask)
+        #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/permission-mode") == 1 })
+        harness.interactor.deactivate()
+        let reopened = ChatInteractor(
+            sessionId: chatSessionID, api: harness.api, sessionStore: harness.store, windows: harness.windows
+        )
+        reopened.setComposerText("draft in reopened chat")
+        #expect(reopened.config.permissionMode == .yolo)
+        #expect(reopened.pendingPermissionMode == .ask)
+        #expect(reopened.configOpPending)
+        reopened.setPermissionMode(.plan)
+        reopened.sendMessage()
+        #expect(reopened.composerText == "draft in reopened chat")
+        #expect(await harness.performer.count("POST", pathSuffix: "/permission-mode") == 1)
+        #expect(await harness.performer.count("POST", pathSuffix: "/messages") == 0)
+
+        await harness.performer.openGates()
+        #expect(await eventually { !reopened.configOpPending })
+        #expect(reopened.config.permissionMode == .ask)
+        reopened.sendMessage()
+        #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/messages") == 1 })
+    }
+
     @Test func modelAndEffortSwitchesRoutePerFlavor() async throws {
         let harness = try await ChatInteractionHarness(
             detail: chatDetail(flavor: "claude", model: "sonnet", effort: nil)

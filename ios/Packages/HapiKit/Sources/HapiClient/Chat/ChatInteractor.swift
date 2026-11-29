@@ -79,8 +79,9 @@ public final class ChatInteractor {
     private var slashCommandsLoading = false
     /// One config POST at a time (compare-and-set, like the Android
     /// `configOpPending`); exposed so the sheet can render a busy state.
-    public private(set) var configOpPending = false
-    public private(set) var pendingPermissionMode: PermissionMode?
+    private var localConfigOpPending = false
+    public var configOpPending: Bool { localConfigOpPending || pendingPermissionMode != nil }
+    public var pendingPermissionMode: PermissionMode? { sessionStore.pendingPermissionMode(for: sessionId) }
     /// One delete/reopen at a time (the Android `sessionOpPending`).
     public private(set) var sessionOpPending = false
     /// One fork/rewind at a time (web `historyActionPending`).
@@ -468,6 +469,7 @@ public final class ChatInteractor {
     /// same localId. A retry cannot prove the original turn is still live —
     /// steer degrades to queue (web `getRetryDeliveryMode`).
     public func retryFailedMessage(localId: String) {
+        guard pendingPermissionMode == nil else { return }
         if let attempt = scratchlistQueueAttempts.values.first(where: { $0.localId == localId }) {
             Task { await queueScratchlistEntry(attempt.entry) }
             return
@@ -566,6 +568,10 @@ public final class ChatInteractor {
             scheduledAt: scheduledAt,
             deliveryMode: deliveryMode
         )
+        guard pendingPermissionMode == nil, sessionStore.pendingPermissionMode(for: target) == nil else {
+            await store.updateStatus(localId: localId, status: .failed)
+            return nil
+        }
         do {
             try await api.sendMessage(sessionId: target, request)
             await store.updateStatus(localId: localId, status: successStatus())
@@ -641,11 +647,16 @@ public final class ChatInteractor {
         scratchlistSendTarget = targetSessionId
 
         var accepted = false
-        do {
-            try await api.sendMessage(sessionId: targetSessionId, request)
-            await targetStore.updateStatus(localId: localId, status: successStatus())
-            accepted = true
-        } catch {
+        if pendingPermissionMode == nil, sessionStore.pendingPermissionMode(for: fromSessionId) == nil,
+           sessionStore.pendingPermissionMode(for: targetSessionId) == nil {
+            do {
+                try await api.sendMessage(sessionId: targetSessionId, request)
+                await targetStore.updateStatus(localId: localId, status: successStatus())
+                accepted = true
+            } catch {
+                await targetStore.updateStatus(localId: localId, status: .failed)
+            }
+        } else {
             await targetStore.updateStatus(localId: localId, status: .failed)
         }
         if targetSessionId != sessionId {
@@ -799,7 +810,8 @@ public final class ChatInteractor {
             guard let self else { return }
             let store = await self.windowController()
             guard let row = await store.state.messages.first(where: { $0.id == messageId }),
-                  Self.hasServerEcho(row), row.scheduledAt == nil, !self.queuedOpPending else {
+                  Self.hasServerEcho(row), row.scheduledAt == nil,
+                  !self.queuedOpPending, self.pendingPermissionMode == nil else {
                 return
             }
             self.queuedOpPending = true
@@ -1118,14 +1130,16 @@ public final class ChatInteractor {
         onSuccess: (@MainActor () -> Void)? = nil
     ) {
         guard !configOpPending else { return }
-        configOpPending = true
-        pendingPermissionMode = pendingPermission
+        if let pendingPermission, !sessionStore.beginPermissionModeChange(pendingPermission, for: sessionId) {
+            return
+        }
+        localConfigOpPending = true
         sessionStore.updateDetailLocal(sessionId, optimistic)
-        Task { [weak self] in
-            guard let self else { return }
+        // The request owns the gate until it settles, even if its chat unmounts.
+        Task {
             defer {
-                self.pendingPermissionMode = nil
-                self.configOpPending = false
+                if pendingPermission != nil { self.sessionStore.finishPermissionModeChange(for: self.sessionId) }
+                self.localConfigOpPending = false
             }
             do {
                 try await call()
@@ -1562,7 +1576,7 @@ public final class ChatInteractor {
     /// the visible composer. Failed retries reuse the exact localId/uploads.
     @discardableResult
     public func queueScratchlistEntry(_ entry: ScratchlistEntry) async -> Bool {
-        guard let scratchlist, !scratchlistBusy, !isSending else { return false }
+        guard let scratchlist, !scratchlistBusy, !isSending, pendingPermissionMode == nil else { return false }
         scratchlistBusy = true
         defer { scratchlistBusy = false }
         scratchlistEntryErrors[entry.entryId] = nil

@@ -71,7 +71,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
@@ -465,7 +469,7 @@ private class FakeScratchlist : SessionScratchlist {
 }
 
 private class InteractionHarness(
-    testScope: TestScope,
+    private val testScope: TestScope,
     detail: Session = detail(),
     val scratchlist: FakeScratchlist? = null,
 ) {
@@ -484,7 +488,10 @@ private class InteractionHarness(
         scope = scope,
     )
     var localIdCounter = 0
-    val viewModel = ChatViewModel(
+    private val cursorPermissionChanges = CursorPermissionChanges(scope)
+    val viewModel by lazy { createViewModel() }
+
+    fun createViewModel(viewScope: CoroutineScope = scope) = ChatViewModel(
         sessionId = IX_SESSION,
         api = api,
         sessionStore = sessionStore,
@@ -493,7 +500,8 @@ private class InteractionHarness(
         messageWindows = messageWindows,
         sseEngine = engine,
         syncTargets = StoreSyncTargets(sessionStore, InteractionMachineStore(), scope, messageWindows),
-        scope = scope,
+        scope = viewScope,
+        cursorPermissionChanges = cursorPermissionChanges,
         drafts = drafts,
         scratchlist = scratchlist,
         pipelineDispatcher = StandardTestDispatcher(testScope.testScheduler),
@@ -1576,27 +1584,37 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
-    fun `Cursor waits for permission confirmation before sending the draft`() = runTest {
+    fun `Cursor remount keeps its pending permission and blocks draft submission`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "cursor", permissionMode = "yolo"))
         val confirmation = CompletableDeferred<Unit>()
         harness.api.permissionModeGate = confirmation
-        harness.viewModel.start()
+        val originalContext = harness.scope.coroutineContext
+        val originalScope = CoroutineScope(originalContext + SupervisorJob(originalContext[Job]))
+        val original = harness.createViewModel(originalScope)
+        original.start()
         harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
 
-        harness.viewModel.setComposerText("check the configuration")
-        harness.viewModel.setPermissionMode(PermissionMode.Ask)
-        val pending = harness.viewModel.config.first { it.pendingPermissionMode == PermissionMode.Ask }
+        original.setPermissionMode(PermissionMode.Ask)
+        harness.api.configCalls.first { "mode:ask" in it }
+        original.stop()
+        originalScope.cancel()
+
+        val reopened = harness.viewModel
+        reopened.start()
+        val pending = reopened.config.first { it.pendingPermissionMode == PermissionMode.Ask && it.permissionMode != null }
         assertEquals("yolo", pending.permissionMode)
-        harness.viewModel.sendMessage()
+        reopened.setComposerText("check the configuration")
+        reopened.sendMessage()
         assertTrue(harness.api.sendCalls.value.isEmpty())
-        assertEquals("check the configuration", harness.viewModel.composer.first {
-            it.isPermissionModePending
+        assertEquals("check the configuration", reopened.composer.first {
+            it.isPermissionModePending && it.text.isNotEmpty()
         }.text)
 
         confirmation.complete(Unit)
-        harness.viewModel.config.first { it.pendingPermissionMode == null && it.permissionMode == "ask" }
-        harness.viewModel.sendMessage()
+        reopened.config.first { it.pendingPermissionMode == null && it.permissionMode == "ask" }
+        reopened.sendMessage()
         assertEquals("check the configuration", harness.api.sendCalls.first { it.isNotEmpty() }.single().second.text)
+        assertEquals(listOf("mode:ask"), harness.api.configCalls.value)
     }
 
     @Test

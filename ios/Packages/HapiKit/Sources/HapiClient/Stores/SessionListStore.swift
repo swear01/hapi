@@ -83,6 +83,23 @@ public final class SessionListStore: SessionListStoring {
     /// All cached details, keyed by session id.
     public private(set) var details: [String: Session] = [:]
 
+    // Shared by every chat instance for this hub while a Cursor mode RPC is in flight.
+    private var pendingPermissionModes: [String: PermissionMode] = [:]
+
+    func pendingPermissionMode(for sessionId: String) -> PermissionMode? {
+        pendingPermissionModes[sessionId]
+    }
+
+    func beginPermissionModeChange(_ mode: PermissionMode, for sessionId: String) -> Bool {
+        guard pendingPermissionModes[sessionId] == nil else { return false }
+        pendingPermissionModes[sessionId] = mode
+        return true
+    }
+
+    func finishPermissionModeChange(for sessionId: String) {
+        pendingPermissionModes.removeValue(forKey: sessionId)
+    }
+
     /// Bumps on every real list mutation. Keep-alive suppression means an
     /// applied event does not necessarily move it — tests (and diff-averse
     /// UI) can use it where the reference asserts object identity.

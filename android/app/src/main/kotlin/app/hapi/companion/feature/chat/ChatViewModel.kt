@@ -394,6 +394,7 @@ class ChatViewModel(
     private val localIdGenerator: () -> String = { "local-${UUID.randomUUID()}" },
     /** Serialized UI event loop; JVM tests inject their UI dispatcher. */
     uiDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val cursorPermissionChanges: CursorPermissionChanges = CursorPermissionChanges(scope),
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
     // executor. Share its lifetime, but serialize all history/lifecycle state
@@ -533,7 +534,7 @@ class ChatViewModel(
     private val queuedOpPending = MutableStateFlow(false)
     private val permissionOverrides = MutableStateFlow<Map<String, PermissionRowOverride>>(emptyMap())
     private val configOpPending = MutableStateFlow(false)
-    private val pendingPermissionMode = MutableStateFlow<PermissionMode?>(null)
+    private val pendingPermissionMode = cursorPermissionChanges.observe(sessionId)
     private val composerFocusRequest = MutableStateFlow(0L)
     private data class CodexPlanOperations(
         val pendingPlanId: String? = null,
@@ -641,7 +642,12 @@ class ChatViewModel(
             isPermissionModePending = pending != null,
             caretPosition = draft.selectionEnd,
         )
-    }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
+    }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(
+        text = "",
+        isSending = false,
+        canSteer = false,
+        isPermissionModePending = cursorPermissionChanges.modeFor(sessionId) != null,
+    ))
 
     /** Uninvoked sends for the queued bar, ordered like the web (immediate first, then scheduled). */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -669,7 +675,9 @@ class ChatViewModel(
         pendingPermissionMode,
     ) { detail, summary, models, pending ->
         buildConfigUi(detail, summary, models, pending)
-    }.stateIn(scope, SharingStarted.Eagerly, buildConfigUi(null, null, CodexModels.Idle))
+    }.stateIn(scope, SharingStarted.Eagerly, buildConfigUi(
+        null, null, CodexModels.Idle, cursorPermissionChanges.modeFor(sessionId),
+    ))
 
     /**
      * Slash-command dropdown rows (B-M3ce): non-empty only while the composer
@@ -1285,7 +1293,7 @@ class ChatViewModel(
      * cleared with the draft once the send consumes it.
      */
     fun sendMessage(steer: Boolean = false) {
-        if (sendInFlight.value || importingShare.value || pendingPermissionMode.value != null) return
+        if (sendInFlight.value || importingShare.value || cursorPermissionChanges.modeFor(sessionId) != null) return
         if (attachments.hasUnsettled()) {
             _events.tryEmit(ChatEvent.Notice(ChatNotice.AttachmentsUploading))
             return
@@ -1358,7 +1366,7 @@ class ChatViewModel(
 
     /** Tap-to-retry on a failed optimistic row: re-fires the send with the same localId. */
     fun retryFailedMessage(localId: String) {
-        if (sendInFlight.value) return
+        if (sendInFlight.value || cursorPermissionChanges.modeFor(sessionId) != null) return
         scope.launch {
             val store = awaitWindowStore()
             val row = store.state.value.messages
@@ -1430,6 +1438,10 @@ class ChatViewModel(
                 scheduledAt = scheduledAt,
                 deliveryMode = deliveryMode,
             )
+            if (cursorPermissionChanges.modeFor(sessionId) != null) {
+                store.updateStatus(localId, MessageStatus.Failed)
+                return
+            }
             try {
                 api.sendMessage(sessionId, request)
                 store.updateStatus(localId, successStatus())
@@ -1492,8 +1504,14 @@ class ChatViewModel(
         sessionStore.scheduleRefresh()
 
         try {
-            api.sendMessage(targetSessionId, request)
-            targetStore.updateStatus(localId, successStatus())
+            if (cursorPermissionChanges.modeFor(sessionId) != null ||
+                cursorPermissionChanges.modeFor(targetSessionId) != null
+            ) {
+                targetStore.updateStatus(localId, MessageStatus.Failed)
+            } else {
+                api.sendMessage(targetSessionId, request)
+                targetStore.updateStatus(localId, successStatus())
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
@@ -1764,7 +1782,9 @@ class ChatViewModel(
         scope.launch {
             val store = awaitWindowStore()
             val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
-            if (!canActOnQueuedRow(row) || row.wire.scheduledAt != null) return@launch
+            if (!canActOnQueuedRow(row) || row.wire.scheduledAt != null ||
+                cursorPermissionChanges.modeFor(sessionId) != null
+            ) return@launch
             if (!queuedOpPending.compareAndSet(expect = false, update = true)) return@launch
             try {
                 val response = api.steerMessage(sessionId, messageId)
@@ -2082,10 +2102,10 @@ class ChatViewModel(
         pendingPermission: PermissionMode? = null,
         call: suspend () -> Unit,
     ) {
-        if (!configOpPending.compareAndSet(expect = false, update = true)) return
-        pendingPermissionMode.value = pendingPermission
-        sessionStore.updateDetailLocal(sessionId, optimistic)
-        scope.launch {
+        if (cursorPermissionChanges.modeFor(sessionId) != null ||
+            !configOpPending.compareAndSet(expect = false, update = true)
+        ) return
+        val apply: suspend () -> Unit = {
             try {
                 call()
             } catch (cancellation: CancellationException) {
@@ -2096,9 +2116,14 @@ class ChatViewModel(
                 runCatching { sessionStore.loadSessionDetail(sessionId) }
                 _events.tryEmit(ChatEvent.Notice(ChatNotice.ConfigUpdateFailed(error.message)))
             } finally {
-                pendingPermissionMode.value = null
                 configOpPending.value = false
             }
+        }
+        if (pendingPermission == null) {
+            sessionStore.updateDetailLocal(sessionId, optimistic)
+            scope.launch { apply() }
+        } else if (!cursorPermissionChanges.start(sessionId, pendingPermission, apply)) {
+            configOpPending.value = false
         }
     }
 
