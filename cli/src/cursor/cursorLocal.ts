@@ -40,7 +40,9 @@ export async function cursorLocal(opts: {
         opts.onChatFound?.(opts.chatId);
     }
 
-    if (opts.model) {
+    const normalizedModel = opts.model?.trim().toLowerCase();
+    const resumesAccountDefault = opts.chatId && (normalizedModel === 'default' || normalizedModel === 'default[]');
+    if (opts.model && !resumesAccountDefault) {
         args.push('--model', opts.model);
     }
 

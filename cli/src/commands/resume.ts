@@ -210,13 +210,14 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
     }
 
     const { runCursor } = await import('@/cursor/runCursor')
+    const normalizedModel = target.model?.trim().toLowerCase()
     await runCursor({
         existingSessionId: base.existingSessionId,
         workingDirectory: base.workingDirectory,
         resumeSessionId: base.resumeSessionId,
         startedBy: base.startedBy,
         permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.cursor> | undefined,
-        model: target.model ?? undefined
+        model: normalizedModel === 'default' || normalizedModel === 'default[]' ? undefined : target.model ?? undefined
     })
 }
 

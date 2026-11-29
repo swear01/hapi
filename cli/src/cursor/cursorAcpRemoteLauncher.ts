@@ -2350,8 +2350,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             let appliedLive = false;
             if (modelOption && autoWire) {
                 try {
-                    const actual = await setCursorModelOption(backend, acpSessionId, modelOption, autoWire, { requireReadback: true });
-                    appliedLive = actual?.trim() === CURSOR_AUTO_MODEL_ID;
+                    const { wireId: actual, conflicted } = await setCursorModelOption(
+                        backend, acpSessionId, modelOption, autoWire, { requireReadback: true }
+                    );
+                    appliedLive = !conflicted && actual === CURSOR_AUTO_MODEL_ID;
                     if (appliedLive) {
                         backend.pinSessionModelWireId(acpSessionId, autoWire);
                     } else if (actual) {
@@ -2526,6 +2528,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         const previousBackend = this.backend;
         if (previousBackend) {
+            if (!previousBackend.supportsLoadSession()) {
+                throw new Error('Cursor ACP cannot confirm Auto and this agent build does not support session/load');
+            }
             await this.disconnectBackend(previousBackend).catch((error) => {
                 logger.debug('[cursor-acp] Prior ACP disconnect during relaunch', error);
             });

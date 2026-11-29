@@ -153,42 +153,45 @@ function optionHasValue(option: ConfigOption | undefined, value: string): boolea
     return Boolean(option?.options?.some((entry) => entry.value === value));
 }
 
+type CursorModelReadback = { wireId?: string; conflicted?: boolean };
+
 /** ACP acknowledgements may be empty. Only use values explicitly refreshed by this request. */
 export async function setCursorModelOption(
     backend: AcpSdkBackend, sessionId: string, option: ConfigOption, value: string,
     options?: { requireReadback: boolean }
-): Promise<string | undefined> {
+): Promise<CursorModelReadback> {
     const receipt = await backend.setConfigOption(sessionId, option.id, value);
     if (receipt) return modelReadback(receipt, option, options?.requireReadback);
-    return options?.requireReadback ? undefined : value;
+    return { wireId: options?.requireReadback ? undefined : value };
 }
 
 function modelReadback(
     receipt: NonNullable<Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>>, option: ConfigOption,
     requireReadback = false
-): string | undefined {
-    const metadata = receipt.currentModelId;
-    const configured = receipt.options?.find(entry => entry.id === option.id)?.currentValue;
-    if (requireReadback && metadata && configured && metadata.trim() !== configured.trim()) {
-        // A single literal Auto cannot override a contradictory fresh field.
-        if (metadata.trim() === 'auto') return configured;
-        if (configured.trim() === 'auto') return metadata;
+): CursorModelReadback {
+    const metadata = receipt.currentModelId?.trim();
+    const configured = receipt.options?.find(entry => entry.id === option.id)?.currentValue?.trim();
+    if (!metadata || !configured || metadata === configured) return { wireId: metadata || configured };
+    if (!isCursorAutoModelId(metadata) && !isCursorAutoModelId(configured)
+        && cursorModelBaseMatches(cursorModelBaseId(metadata), cursorModelBaseId(configured))) {
+        if (includesWireParameters(configured, metadata)) return { wireId: configured };
+        if (includesWireParameters(metadata, configured)) return { wireId: metadata };
     }
-    if (metadata && configured?.includes('[') && !metadata.includes('[')
-        && !isCursorAutoModelId(metadata) && cursorModelBaseMatches(metadata, cursorModelBaseId(configured))) {
-        return configured;
-    }
-    return metadata ?? configured;
+    // A literal Auto cannot override a contradictory fresh field.
+    return { wireId: requireReadback && configured === 'auto' ? metadata : configured, conflicted: true };
 }
 
-function sameCursorWire(actual: string, expected: string): boolean {
-    if (actual === expected) return true;
-    if (!actual.includes('[') || !expected.includes('[')
-        || !cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))) return false;
-    const params = Object.entries(parseCursorWireParams(actual));
-    const expectedParams = parseCursorWireParams(expected);
-    return params.length === Object.keys(expectedParams).length
-        && params.every(([key, value]) => expectedParams[key] === value);
+function includesWireParameters(actual: string, expected: string): boolean {
+    const reported = new Map(Object.entries(parseCursorWireParams(actual)));
+    return Object.entries(parseCursorWireParams(expected)).every(([key, value]) =>
+        confirmsModelParameter(reported, key, value)
+    );
+}
+
+function confirmsCursorWire(actual: string, expected: string): boolean {
+    return actual === expected || (actual.includes('[') && expected.includes('[')
+        && cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))
+        && includesWireParameters(actual, expected));
 }
 
 function cursorRequestBaseId(modelId: string, modelOption?: ConfigOption): string {
@@ -315,10 +318,11 @@ async function applyParameterizedCursorModel(
     let partiallyAppliedWireId: string | undefined;
     try {
         const modelReceipt = await backend.setConfigOption(sessionId, modelOption.id, baseModel);
-        const activeWire = modelReceipt ? modelReadback(modelReceipt, modelOption) : baseModel;
+        const readback: CursorModelReadback = modelReceipt ? modelReadback(modelReceipt, modelOption) : { wireId: baseModel };
+        const activeWire = readback.wireId;
         if (!activeWire) return 'failed';
         const activeBase = cursorModelBaseId(activeWire);
-        if (activeBase !== baseModel) {
+        if (readback.conflicted || !cursorModelBaseMatches(activeBase, baseModel)) {
             partiallyAppliedWireId = modelWireWithParameters(activeWire, reportedModelParameters(activeWire, modelReceipt?.options));
             throw new Error(`Cursor reported model ${activeWire} after requesting ${baseModel}`);
         }
@@ -349,7 +353,8 @@ async function applyParameterizedCursorModel(
             const receipt = await backend.setConfigOption(sessionId, option.id, value);
             const parameter = modelParameterKey(option) ?? key;
             appliedParams.set(parameter, value);
-            const confirmedWire = (receipt && modelReadback(receipt, modelOption)) ?? baseModel;
+            const readback = receipt && modelReadback(receipt, modelOption);
+            const confirmedWire = readback?.wireId ?? baseModel;
             const confirmedBase = cursorModelBaseId(confirmedWire);
             // A fresh receipt must confirm every write. An empty legacy
             // acknowledgement is the only case that can fill in the requested value.
@@ -358,7 +363,7 @@ async function applyParameterizedCursorModel(
             } else {
                 setReportedParameter(confirmedParams, parameter, value);
             }
-            if (confirmedBase !== baseModel) {
+            if (readback?.conflicted || !cursorModelBaseMatches(confirmedBase, baseModel)) {
                 partiallyAppliedWireId = modelWireWithParameters(confirmedWire, confirmedParams);
                 throw new Error(`Cursor changed the active model to ${confirmedWire}`);
             }
@@ -434,10 +439,10 @@ export async function applyCursorAcpModel(
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-            const actual = await setCursorModelOption(backend, sessionId, modelOption, resolved);
+            const { wireId: actual, conflicted } = await setCursorModelOption(backend, sessionId, modelOption, resolved);
             if (!actual) return { applied: false };
             backend.pinSessionModelWireId(sessionId, actual);
-            if (!sameCursorWire(actual, resolved)) return { applied: false, partiallyAppliedWireId: actual };
+            if (conflicted || !confirmsCursorWire(actual, resolved)) return { applied: false, partiallyAppliedWireId: actual };
             return { applied: true, resolvedWireId: actual, requestedWireId: trimmed };
         } catch (error) {
             logger.debug('[cursor-acp] session/set_config_option failed for model', error);

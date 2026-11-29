@@ -15,6 +15,7 @@ const {
     runPiMock,
     runAgyMock,
     runDshMock,
+    runCursorMock,
     existsSyncMock
 } = vi.hoisted(() => ({
     initializeTokenMock: vi.fn(async () => {}),
@@ -31,6 +32,7 @@ const {
     runPiMock: vi.fn(async () => {}),
     runAgyMock: vi.fn(async () => {}),
     runDshMock: vi.fn(async () => {}),
+    runCursorMock: vi.fn(async () => {}),
     existsSyncMock: vi.fn(() => true)
 }))
 
@@ -57,6 +59,7 @@ vi.mock('@/grok/runGrok', () => ({ runGrok: runGrokMock }))
 vi.mock('@/pi/runPi', () => ({ runPi: runPiMock }))
 vi.mock('@/agy/runAgy', () => ({ runAgy: runAgyMock }))
 vi.mock('@/dsh/runDsh', () => ({ runDsh: runDshMock }))
+vi.mock('@/cursor/runCursor', () => ({ runCursor: runCursorMock }))
 vi.mock('node:fs', () => ({ existsSync: existsSyncMock }))
 
 import { resumeCommand } from './resume'
@@ -89,6 +92,7 @@ describe('resumeCommand', () => {
         runPiMock.mockClear()
         runAgyMock.mockClear()
         runDshMock.mockClear()
+        runCursorMock.mockClear()
         existsSyncMock.mockReturnValue(true)
     })
 
@@ -121,6 +125,32 @@ describe('resumeCommand', () => {
             modelReasoningEffort: 'xhigh',
             collaborationMode: 'default'
         })
+    })
+
+    it.each([
+        ['default', undefined],
+        ['default[]', undefined],
+        ['auto', 'auto'],
+        ['composer-2.5', 'composer-2.5']
+    ])('resumes Cursor from the terminal with the persisted %s semantics', async (model, expected) => {
+        getLocalResumeTargetMock.mockResolvedValue({
+            sessionId: 'hapi-cursor-session',
+            flavor: 'cursor',
+            directory: '/tmp/project',
+            machineId: 'machine-1',
+            active: false,
+            agentSessionId: 'cursor-thread',
+            model
+        })
+
+        await resumeCommand.run(createContext(['hapi-cursor-session']))
+
+        expect(prepareSessionForLocalResumeMock).toHaveBeenCalledWith('hapi-cursor-session')
+        expect(runCursorMock).toHaveBeenCalledWith(expect.objectContaining({
+            existingSessionId: 'hapi-cursor-session',
+            resumeSessionId: 'cursor-thread',
+            model: expected
+        }))
     })
 
     it('rejects resuming an active AGY session (turn could start before handoff)', async () => {

@@ -4884,6 +4884,32 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('keeps the working backend for queued turns when unconfirmed Auto cannot use session/load', async () => {
+        const prior = 'composer-2.5[fast=false]';
+        harness.modelOptionValues = ['auto', prior];
+        harness.supportsLoadSession = false;
+        const session = makeSession(null, { keepQueueOpen: true });
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            await session.applyModelConfig(prior);
+            const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+
+            await expect(session.applyModelConfig('auto')).rejects.toThrow(/cannot confirm Auto.*does not support session\/load/);
+            expect(session.model).toBe(prior);
+            expect(backend.setConfigOption).toHaveBeenCalledWith(expect.any(String), 'model-opt', 'auto');
+            expect(backend.disconnect).not.toHaveBeenCalled();
+            expect(createCursorAcpBackend).toHaveBeenCalledOnce();
+            expect(backend.loadSession).not.toHaveBeenCalled();
+
+            session.queue.push('queued after unconfirmed Auto', { permissionMode: 'default' });
+            await vi.waitFor(() => expect(backend.prompt).toHaveBeenCalledOnce());
+        } finally {
+            session.queue.close();
+            await run;
+        }
+    });
+
     it('falls back to in-place relaunch when advertised auto cannot be set via ACP', async () => {
         harness.modelOptionValues = ['auto', 'composer-2.5[fast=false]'];
         harness.failSetConfigOption = true;

@@ -380,9 +380,51 @@ describe('applyCursorAcpModel', () => {
                 })
             });
             expect(await setCursorModelOption(backend, 's', option, 'auto', { requireReadback: true }))
-                .toBe('default[]');
+                .toEqual({ wireId: 'default[]', conflicted: true });
         }
     );
+
+    it.each([
+        ['composer-2.5[fast=false]', 'composer-2.5[fast=true]'],
+        ['composer-2.5[fast=true]', 'composer-2.5[fast=false]']
+    ])('withholds a concrete choice when metadata %s conflicts with the written option %s', async (metadata, configured) => {
+        const requested = 'composer-2.5[fast=false]';
+        const option = { id: 'model-opt', options: [{ value: requested }] };
+        const backend = mockModelBackend({
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: () => option,
+            setConfigOption: vi.fn().mockResolvedValue({
+                currentModelId: metadata,
+                options: [{ ...option, currentValue: configured }]
+            })
+        });
+        expect(await applyCursorAcpModel(backend, 's', requested)).toEqual({
+            applied: false, partiallyAppliedWireId: configured
+        });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledExactlyOnceWith('s', configured);
+    });
+
+    it.each([
+        ['composer-2.5', 'composer-2.5[fast=false]', 'composer-2.5[fast=false]'],
+        ['composer-2.5[fast=false]', 'composer-2.5', 'composer-2.5[fast=false]'],
+        ['composer-2.5[fast=false,reasoning=high]', 'composer-2.5[fast=false]', 'composer-2.5[fast=false,reasoning=high]'],
+        ['composer-2.5[reasoning=high,fast=false]', 'composer-2.5[fast=false,effort=high]', 'composer-2.5[fast=false,effort=high]']
+    ])('reconciles compatible same-base fields (%s, %s)', async (metadata, configured, richerWire) => {
+        const requested = 'composer-2.5[fast=false]';
+        const option = { id: 'model-opt', options: [{ value: requested }] };
+        const backend = mockModelBackend({
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: () => option,
+            setConfigOption: vi.fn().mockResolvedValue({
+                currentModelId: metadata,
+                options: [{ ...option, currentValue: configured }]
+            })
+        });
+        expect(await applyCursorAcpModel(backend, 's', requested)).toEqual({
+            applied: true, requestedWireId: requested, resolvedWireId: richerWire
+        });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledExactlyOnceWith('s', richerWire);
+    });
 
     it('accepts reordered whole-wire parameters and pins the reported wire', async () => {
         const requested = 'agent-model[effort=high,fast=false]';
