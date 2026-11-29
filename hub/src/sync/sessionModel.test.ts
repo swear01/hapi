@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from 'bun:test'
+import { describe, expect, it, mock, spyOn } from 'bun:test'
 import { toSessionSummary } from '@hapi/protocol'
 import type { SyncEvent } from '@hapi/protocol/types'
 import { Store } from '../store'
@@ -2610,6 +2610,38 @@ describe('session model', () => {
             expect(mergeCalls).toBe(1)
             expect(engine.getSession(spawnedSessionId)?.permissionMode).toBe('yolo')
             expect(store.sessions.getSession(oldSession.id)).toBeNull()
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it('keeps Cursor message admission closed across an unconfirmed permission RPC timeout', async () => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('cursor-live-transition', {
+                path: '/tmp/project', host: 'localhost', flavor: 'cursor',
+                cursorSessionProtocol: 'acp', preferredPermissionMode: 'yolo'
+            }, null, 'default')
+            const alive = (permissionMode: 'yolo' | 'ask') => engine.handleSessionAlive({
+                sid: session.id, time: Date.now(), permissionMode
+            })
+            alive('yolo')
+            const response = Promise.withResolvers<never>()
+            const rpc = mock((..._args: unknown[]) => response.promise)
+            ;(engine as any).rpcGateway.requestSessionConfig = rpc
+            const request = engine.applySessionConfig(session.id, { permissionMode: 'ask' })
+            expect(rpc).toHaveBeenCalledWith(session.id, { permissionMode: 'ask' }, 300_000)
+            await expect(engine.sendMessage(session.id, { text: 'held', localId: 'held' })).rejects.toThrow('confirm the permission mode')
+            response.reject(new Error('transport timeout'))
+            await expect(request).rejects.toThrow('transport timeout')
+            alive('yolo')
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBe('ask')
+            await expect(engine.sendMessage(session.id, { text: 'held', localId: 'held' })).rejects.toThrow('confirm the permission mode')
+            expect(store.messages.getAllMessages(session.id)).toHaveLength(0)
+            alive('ask')
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBeUndefined()
+            expect(engine.getSession(session.id)?.metadata?.preferredPermissionMode).toBe('ask')
         } finally {
             engine.stop()
         }

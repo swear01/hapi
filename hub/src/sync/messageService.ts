@@ -197,6 +197,12 @@ export type RetryIndeterminateMessageResult =
     | { status: 'invoked'; message: DecryptedMessage }
     | { status: 'not-found' }
 
+export class CursorPermissionTransitionPendingError extends Error {
+    constructor() {
+        super('Wait for Cursor to confirm the permission mode before sending')
+    }
+}
+
 function contentForDeferredDelivery(content: unknown): unknown {
     if (!isObject(content) || content.role !== 'user' || !isObject(content.meta)) {
         return content
@@ -216,6 +222,15 @@ function contentForDeferredDelivery(content: unknown): unknown {
 }
 
 export class MessageService {
+    isCursorPermissionTransitionPending(sessionId: string): boolean {
+        const metadata = this.store.sessions.getSession(sessionId)?.metadata
+        return isObject(metadata) && metadata.flavor === 'cursor'
+            && metadata.cursorSessionProtocol === 'acp'
+            && typeof metadata.preferredPermissionMode === 'string'
+            && typeof metadata.cursorPendingPermissionMode === 'string'
+            && metadata.cursorPendingPermissionMode !== metadata.preferredPermissionMode
+    }
+
     /** One scheduled-matured SSE per localId per hub process (cleared on cancel/consume paths here). */
     private readonly scheduledMatureNotifiedLocalIds = new Set<string>()
     private readonly activeIndeterminateRetries = new Set<string>()
@@ -822,7 +837,8 @@ export class MessageService {
         try {
         const roomName = `session:${sessionId}`
         const cliCount = this.io.of('/cli').adapter.rooms.get(roomName)?.size ?? 0
-        if (this.store.isOpenCodeClearDeliveryGated(sessionId) || cliCount !== 1) {
+        if (this.isCursorPermissionTransitionPending(sessionId)
+            || this.store.isOpenCodeClearDeliveryGated(sessionId) || cliCount !== 1) {
             return { status: 'retry-unavailable', localId: lookup.localId }
         }
 
@@ -834,6 +850,9 @@ export class MessageService {
                 : { status: 'not-found' }
         }
         if (cancelResult === 'in-flight' || cancelResult === 'timeout') {
+            return { status: 'retry-unavailable', localId: lookup.localId }
+        }
+        if (this.isCursorPermissionTransitionPending(sessionId)) {
             return { status: 'retry-unavailable', localId: lookup.localId }
         }
         if ((this.store.sessions.getSession(sessionId)?.metadata as Metadata | null)?.capabilities?.concurrentClients
@@ -975,6 +994,7 @@ export class MessageService {
             deliveryMode?: MessageDeliveryMode
         }
     ): Promise<{ actualSessionId: string; createdAt: number }> {
+        if (this.isCursorPermissionTransitionPending(sessionId)) throw new CursorPermissionTransitionPendingError()
         const metadata = this.store.sessions.getSession(sessionId)?.metadata
         const permissionMode = isObject(metadata) && metadata.flavor === 'cursor'
             ? metadata.cursorPendingPermissionMode ?? metadata.preferredPermissionMode
@@ -1048,6 +1068,7 @@ export class MessageService {
         cursorPermissionMode: PermissionModeOf<typeof Flavors.cursor> | undefined,
         translation?: { translatedFrom: string } | { translationFailed: true }
     ): Promise<{ actualSessionId: string; createdAt: number }> {
+        if (this.isCursorPermissionTransitionPending(sessionId)) throw new CursorPermissionTransitionPendingError()
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
         // internal callers).  Attachment paths live under the CLI session's
         // upload directory which `cleanupUploadDir` purges on session end; a

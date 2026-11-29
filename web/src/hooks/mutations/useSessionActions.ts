@@ -139,7 +139,7 @@ export function useSessionActions(
     })
 
     const permissionMutation = useMutation({
-        mutationKey: sessionPermissionMutationKey(sessionId),
+        mutationKey: agentFlavor === 'cursor' ? sessionPermissionMutationKey(sessionId) : undefined,
         mutationFn: async (mode: PermissionMode) => {
             if (!api || !sessionId) {
                 throw new Error('Session unavailable')

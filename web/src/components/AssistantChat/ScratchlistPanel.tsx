@@ -314,6 +314,7 @@ function ScratchlistInventory({
     sessionId,
     api,
     disabled = false,
+    queueSendDisabled = false,
 }: {
     entries: ScratchlistEntry[]
     busyEntryId: string | null
@@ -324,6 +325,7 @@ function ScratchlistInventory({
     sessionId?: string
     api?: ApiClient
     disabled?: boolean
+    queueSendDisabled?: boolean
 }) {
     const { t } = useTranslation()
     const { copiedEntryId, signalCopied } = useCopiedFeedback()
@@ -416,7 +418,7 @@ function ScratchlistInventory({
                                 aria-label={t('scratchlist.action.promoteToQueue')}
                                 title={t('scratchlist.action.promoteToQueue')}
                                 onClick={() => onPromoteToQueue(entry)}
-                                disabled={mutationsDisabled}
+                                disabled={mutationsDisabled || queueSendDisabled}
                                 className="flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--app-subtle-bg)] hover:text-[var(--app-fg)] disabled:cursor-not-allowed disabled:opacity-30"
                             >
                                 <SendIcon />
@@ -475,6 +477,7 @@ export function ScratchlistDrawer({
     sessionId,
     api,
     disabled = false,
+    queueSendDisabled = false,
 }: {
     entries: ScratchlistEntry[]
     onMove: (id: string, direction: 'up' | 'down') => void
@@ -484,6 +487,7 @@ export function ScratchlistDrawer({
     sessionId: string
     api: ApiClient
     disabled?: boolean
+    queueSendDisabled?: boolean
 }) {
     const { t } = useTranslation()
     const [busyEntryId, setBusyEntryId] = useState<string | null>(null)
@@ -516,7 +520,7 @@ export function ScratchlistDrawer({
     }, [disabled, onPromoteToComposer])
 
     const handlePromoteToQueue = useCallback(async (entry: ScratchlistEntry) => {
-        if (disabled || busyEntryId) return
+        if (disabled || queueSendDisabled || busyEntryId) return
         setBusyEntryId(entry.id)
         try {
             const accepted = await onPromoteToQueue(entry)
@@ -524,7 +528,7 @@ export function ScratchlistDrawer({
         } finally {
             setBusyEntryId(null)
         }
-    }, [busyEntryId, disabled, onDelete, onPromoteToQueue])
+    }, [busyEntryId, disabled, queueSendDisabled, onDelete, onPromoteToQueue])
 
     return (
         <div className="mx-auto w-full max-w-content mb-1">
@@ -558,6 +562,7 @@ export function ScratchlistDrawer({
                         sessionId={sessionId}
                         api={api}
                         disabled={disabled}
+                        queueSendDisabled={queueSendDisabled}
                         onPromoteToComposer={handlePromoteToComposer}
                         onPromoteToQueue={handlePromoteToQueue}
                         onDelete={handleDelete}

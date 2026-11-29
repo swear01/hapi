@@ -249,7 +249,7 @@ function HappyNestedBlockList(props: {
                                 </div>
                                 {showStatus ? (
                                     <div className="happy-message-actions-first-line shrink-0">
-                                        <MessageStatusIndicator status={status} onRetry={onRetry} />
+                                        <MessageStatusIndicator status={status} onRetry={onRetry} retryDisabled={ctx.retryMessageDisabled} />
                                     </div>
                                 ) : null}
                             </div>

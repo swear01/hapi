@@ -222,9 +222,10 @@ export class RpcGateway {
             collaborationMode?: CodexCollaborationMode
             copilotAgentMode?: CopilotAgentMode
             autoBridgeTransientModelErrors?: boolean
-        }
+        },
+        timeoutMs?: number
     ): Promise<unknown> {
-        return await this.sessionRpc(sessionId, RPC_METHODS.SetSessionConfig, config)
+        return await this.sessionRpc(sessionId, RPC_METHODS.SetSessionConfig, config, timeoutMs)
     }
 
     async killSession(sessionId: string, options: {

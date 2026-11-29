@@ -31,6 +31,7 @@ function SendingIcon() {
 export function MessageStatusIndicator(props: {
     status?: MessageStatus
     onRetry?: () => void
+    retryDisabled?: boolean
 }) {
     if (props.status === 'queued') {
         return (
@@ -61,7 +62,8 @@ export function MessageStatusIndicator(props: {
                 <button
                     type="button"
                     onClick={props.onRetry}
-                    className="text-xs text-blue-500 hover:underline"
+                    disabled={props.retryDisabled}
+                    className="text-xs text-blue-500 enabled:hover:underline disabled:opacity-50"
                 >
                     Retry
                 </button>

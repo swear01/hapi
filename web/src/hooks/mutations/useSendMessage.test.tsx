@@ -3,6 +3,7 @@ import { renderHook, act, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { useSendMessage, type SendMessageAcceptance } from './useSendMessage'
+import { sessionPermissionMutationKey } from './useSessionActions'
 import { ApiError, type ApiClient } from '@/api/client'
 
 vi.mock('@/lib/message-window-store', () => ({
@@ -22,10 +23,9 @@ vi.mock('@/lib/messages', () => ({
     makeClientSideId: vi.fn(() => 'local-id-1'),
 }))
 
-function createWrapper() {
-    const queryClient = new QueryClient({
-        defaultOptions: { mutations: { retry: false } },
-    })
+function createWrapper(queryClient = new QueryClient({
+    defaultOptions: { mutations: { retry: false } },
+})) {
     return function Wrapper({ children }: { children: ReactNode }) {
         return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     }
@@ -46,6 +46,40 @@ function deferred<T>() {
 describe('useSendMessage', () => {
     beforeEach(() => {
         vi.clearAllMocks()
+    })
+
+    it('holds fresh sends and failed retries until the pending Cursor permission settles', async () => {
+        const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
+        const acknowledgment = deferred<void>()
+        const permission = queryClient.getMutationCache().build(queryClient, {
+            mutationKey: sessionPermissionMutationKey('session-A'),
+            mutationFn: (_mode: string) => acknowledgment.promise,
+        })
+        const pending = permission.execute('ask')
+        const send = vi.fn(async () => {})
+        const { getMessageWindowState, updateMessageStatus } = await import('@/lib/message-window-store')
+        const { result } = renderHook(() => useSendMessage(createMockApi(send), 'session-A'), {
+            wrapper: createWrapper(queryClient),
+        })
+
+        expect(await result.current.sendMessage('held scratchlist entry')).toBe(false)
+        expect(result.current.retryMessage('failed-local')).toBe(false)
+        expect(send).not.toHaveBeenCalled()
+        expect(updateMessageStatus).not.toHaveBeenCalled()
+
+        await act(async () => {
+            acknowledgment.resolve()
+            await pending
+        })
+        vi.mocked(getMessageWindowState).mockReturnValueOnce({
+            messages: [{
+                localId: 'failed-local', originalText: 'failed draft', status: 'failed', createdAt: 1,
+            }]
+        } as unknown as ReturnType<typeof getMessageWindowState>)
+        act(() => { expect(result.current.retryMessage('failed-local')).toBe(true) })
+        await waitFor(() => expect(send).toHaveBeenCalledWith(
+            'session-A', 'failed draft', 'failed-local', undefined, null, 'queue'
+        ))
     })
 
     it('calls onSuccess with the session ID that was sent', async () => {

@@ -1,4 +1,4 @@
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import type { ApiClient } from '@/api/client'
 import type { AttachmentMetadata, DecryptedMessage } from '@/types/api'
@@ -12,6 +12,7 @@ import {
 import { usePlatform } from '@/hooks/usePlatform'
 import type { MessageDeliveryMode } from '@hapi/protocol'
 import { getRetryDeliveryMode } from '@/lib/messageDelivery'
+import { sessionPermissionMutationKey } from './useSessionActions'
 
 type SendMessageInput = {
     sessionId: string
@@ -199,6 +200,10 @@ export function useSendMessage(
     isSending: boolean
 } {
     const { haptic } = usePlatform()
+    const queryClient = useQueryClient()
+    const permissionChangePending = (id: string) => queryClient.isMutating({
+        mutationKey: sessionPermissionMutationKey(id), exact: true,
+    }) > 0
     const [isResolving, setIsResolving] = useState(false)
     const resolveGuardRef = useRef(false)
     const isSessionThinkingRef = useRef(options?.isSessionThinking ?? false)
@@ -281,7 +286,7 @@ export function useSendMessage(
             haptic.notification('error')
             return false
         }
-        if (mutation.isPending || resolveGuardRef.current) {
+        if (mutation.isPending || resolveGuardRef.current || permissionChangePending(sessionId)) {
             options?.onBlocked?.('pending')
             return false
         }
@@ -338,6 +343,11 @@ export function useSendMessage(
                 setIsResolving(false)
             }
         }
+        if (permissionChangePending(targetSessionId)) {
+            options?.onBlocked?.('pending')
+            return false
+        }
+
         mutation.mutate({
             sessionId: targetSessionId,
             text,
@@ -361,7 +371,7 @@ export function useSendMessage(
             haptic.notification('error')
             return false
         }
-        if (mutation.isPending || resolveGuardRef.current) {
+        if (mutation.isPending || resolveGuardRef.current || permissionChangePending(sessionId)) {
             options?.onBlocked?.('pending')
             return false
         }

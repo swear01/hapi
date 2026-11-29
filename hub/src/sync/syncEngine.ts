@@ -47,7 +47,7 @@ import {
 import { isUserInputMessage } from '../store/sessionUserActivity'
 import { EventPublisher, type SyncEventListener } from './eventPublisher'
 import { MachineCache, type Machine } from './machineCache'
-import { MessageService, type RetryIndeterminateMessageResult } from './messageService'
+import { CursorPermissionTransitionPendingError, MessageService, type RetryIndeterminateMessageResult } from './messageService'
 import { createTitleSuggestionService, type TitleSuggestionService } from './titleSuggestion'
 import { createInputTranslationService, type InputTranslationService } from './inputTranslation'
 import { createPromptTitle } from './promptTitle'
@@ -264,6 +264,7 @@ export class SyncEngine {
     private readonly reopenTails = new Map<string, Promise<ReopenSessionResult>>()
     /** Serialize fork/rewind per session so concurrent native rollbacks cannot stack. */
     private readonly historyActionsInFlight = new Set<string>()
+    private readonly cursorPermissionChangesInFlight = new Set<string>()
     /** Track Claude rewind RPCs in flight on this hub process so live metadata writes wait for the RPC outcome. */
     private readonly claudeRewindRpcsInFlight = new Map<string, string>()
     /** Pending #1489 wake retries after recoverable pre-delivery failures. */
@@ -2055,6 +2056,9 @@ export class SyncEngine {
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
+        if (this.messageService.isCursorPermissionTransitionPending(sessionId)) {
+            throw new CursorPermissionTransitionPendingError()
+        }
         if (!this.sessionCache.getSession(sessionId)?.thinking) {
             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
         }
@@ -2098,6 +2102,9 @@ export class SyncEngine {
         messageId: string
     ): Promise<SteerQueuedMessageResponse> {
         if (this.openCodeRewindPending(sessionId)) return { status: 'failed', error: 'OpenCode rewind requires reconciliation', localId: null }
+        if (this.messageService.isCursorPermissionTransitionPending(sessionId)) {
+            return { status: 'failed', error: new CursorPermissionTransitionPendingError().message, localId: null }
+        }
         const session = this.getSession(sessionId)
         if (!session) {
             return { status: 'failed', error: 'Session not found', localId: null }
@@ -4311,6 +4318,14 @@ export class SyncEngine {
     ): Promise<void> {
         const session = this.sessionCache.getSession(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
+        const requestedCursorPermissionMode = session?.metadata?.flavor === 'cursor'
+            && session.metadata.cursorSessionProtocol === 'acp' ? config.permissionMode : undefined
+        const pendingCursorPermissionChange = this.messageService.isCursorPermissionTransitionPending(sessionId)
+        if (requestedCursorPermissionMode !== undefined && (this.cursorPermissionChangesInFlight.has(sessionId)
+            || (pendingCursorPermissionChange && (!session?.active
+                || session.metadata?.cursorPendingPermissionMode !== requestedCursorPermissionMode)))) {
+            throw new CursorPermissionTransitionPendingError()
+        }
         if (!session?.active) {
             // For inactive sessions, update the in-memory cache directly without
             // an RPC call — the CLI is not running yet. The updated value will be
@@ -4319,7 +4334,28 @@ export class SyncEngine {
             return
         }
 
-        const result = await this.rpcGateway.requestSessionConfig(sessionId, config) as Record<string, unknown>
+        const confirmedMode = session.metadata?.preferredPermissionMode ?? session.permissionMode ?? 'default'
+        const gateCursorPermissionChange = requestedCursorPermissionMode !== undefined
+            && requestedCursorPermissionMode !== confirmedMode
+        if (gateCursorPermissionChange) {
+            this.sessionCache.setCursorPendingPermissionMode(sessionId, requestedCursorPermissionMode)
+            this.cursorPermissionChangesInFlight.add(sessionId)
+        }
+        let result: Record<string, unknown>
+        try {
+            // ACP can try set_config_option and then set_mode, each with a
+            // two-minute request timeout. A transport timeout is not rejection.
+            result = await (gateCursorPermissionChange
+                ? this.rpcGateway.requestSessionConfig(sessionId, config, 300_000)
+                : this.rpcGateway.requestSessionConfig(sessionId, config)) as Record<string, unknown>
+        } catch (error) {
+            if (gateCursorPermissionChange && !pendingCursorPermissionChange && error instanceof RpcTargetMissingError) {
+                this.sessionCache.setCursorPendingPermissionMode(sessionId, undefined)
+            }
+            throw error
+        } finally {
+            if (gateCursorPermissionChange) this.cursorPermissionChangesInFlight.delete(sessionId)
+        }
         if (!result || typeof result !== 'object') {
             throw new Error('Invalid response from session config RPC')
         }
@@ -4336,6 +4372,7 @@ export class SyncEngine {
             }
         }
         if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
+            if (gateCursorPermissionChange) this.sessionCache.setCursorPendingPermissionMode(sessionId, undefined)
             throw new Error(obj.error)
         }
         const applied = obj.applied
@@ -4348,6 +4385,9 @@ export class SyncEngine {
             if (!(key in applied)) {
                 throw new Error(`Session did not apply ${key}`)
             }
+        }
+        if (gateCursorPermissionChange && applied.permissionMode !== requestedCursorPermissionMode) {
+            throw new CursorPermissionTransitionPendingError()
         }
 
         this.sessionCache.applySessionConfig(sessionId, applied)

@@ -377,6 +377,40 @@ describe('ScratchlistPanel', () => {
 })
 
 describe('ScratchlistDrawer disabled operations', () => {
+    it('holds a scratchlist entry while Cursor confirms a permission change', async () => {
+        const { ScratchlistDrawer } = await import('./ScratchlistPanel')
+        const entry = makeEntry({ id: 'held-entry', text: 'keep this entry' })
+        const onDelete = vi.fn()
+        const onPromoteToQueue = vi.fn(async () => true)
+        const drawer = (queueSendDisabled: boolean) => (
+            <I18nProvider>
+                <ScratchlistDrawer
+                    entries={[entry]}
+                    sessionId={SID}
+                    api={{} as never}
+                    queueSendDisabled={queueSendDisabled}
+                    onMove={() => {}}
+                    onDelete={onDelete}
+                    onPromoteToComposer={() => {}}
+                    onPromoteToQueue={onPromoteToQueue}
+                />
+            </I18nProvider>
+        )
+        const view = render(drawer(true))
+
+        const send = screen.getByRole('button', { name: 'Send to queue' })
+        expect(send).toBeDisabled()
+        expect(screen.getByRole('button', { name: 'Copy into composer' })).toBeEnabled()
+        fireEvent.click(send)
+        expect(onPromoteToQueue).not.toHaveBeenCalled()
+        expect(onDelete).not.toHaveBeenCalled()
+        expect(screen.getByText('keep this entry')).toBeInTheDocument()
+
+        view.rerender(drawer(false))
+        fireEvent.click(screen.getByRole('button', { name: 'Send to queue' }))
+        await waitFor(() => expect(onDelete).toHaveBeenCalledWith('held-entry'))
+    })
+
     it('disables and synchronously ignores move, delete, and promote actions while the parent send is pending', async () => {
         const { ScratchlistDrawer } = await import('./ScratchlistPanel')
         const entry = makeEntry({ id: 'pending-entry', text: 'held message' })

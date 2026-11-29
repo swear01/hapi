@@ -513,6 +513,7 @@ export function ScratchlistDrawerHost(props: {
     ) => Promise<boolean | SendMessageAcceptance>
     onExitScratchlistMode: () => void
     disabled?: boolean
+    queueSendDisabled?: boolean
 }) {
     const assistantApi = useAui()
     const handlePromoteToComposer = useCallback(async (entry: ScratchlistEntry) => {
@@ -533,7 +534,7 @@ export function ScratchlistDrawerHost(props: {
         }
     }, [assistantApi, props.api, props.disabled, props.onExitScratchlistMode, props.sessionId])
     const handlePromoteToQueue = useCallback(async (entry: ScratchlistEntry) => {
-        if (props.disabled) return false
+        if (props.disabled || props.queueSendDisabled) return false
         let attachments: AttachmentMetadata[] | undefined
         if (entry.attachments && entry.attachments.length > 0) {
             attachments = await stageScratchlistAttachmentsForComposeSend(
@@ -549,7 +550,7 @@ export function ScratchlistDrawerHost(props: {
             props.onExitScratchlistMode()
         }
         return Boolean(accepted)
-    }, [props.api, props.disabled, props.onSend, props.onExitScratchlistMode, props.sessionId])
+    }, [props.api, props.disabled, props.queueSendDisabled, props.onSend, props.onExitScratchlistMode, props.sessionId])
     return (
         <ScratchlistDrawer
             entries={props.entries}
@@ -560,6 +561,7 @@ export function ScratchlistDrawerHost(props: {
             onPromoteToComposer={handlePromoteToComposer}
             onPromoteToQueue={handlePromoteToQueue}
             disabled={props.disabled}
+            queueSendDisabled={props.queueSendDisabled}
         />
     )
 }
@@ -2498,6 +2500,7 @@ function SessionChatInner(props: SessionChatProps) {
                             && Boolean(props.session.metadata?.codexSessionId && props.session.metadata?.machineId)}
                         onRefresh={props.onRefresh}
                         onRetryMessage={props.onRetryMessage}
+                        retryMessageDisabled={pendingPermissionMode !== undefined}
                         onContinuePlan={() => focusComposerRef.current?.()}
                         historyActionPending={forkFlow.loading || historyActionPending}
                         onBranchConversation={Boolean(props.session.metadata?.machineId) && (!props.session.active || !controlledByUser) && ['claude', 'codex'].includes(props.session.metadata?.flavor ?? 'claude')
@@ -2593,6 +2596,7 @@ function SessionChatInner(props: SessionChatProps) {
                                     onSend={props.onSend}
                                     onExitScratchlistMode={() => setScratchlistMode(false)}
                                     disabled={props.isSending || isScratchlistParking}
+                                    queueSendDisabled={pendingPermissionMode !== undefined}
                                 />
                             ) : null}
                             <QueuedMessagesBar

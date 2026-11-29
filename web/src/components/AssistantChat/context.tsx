@@ -22,6 +22,7 @@ export type HappyChatContextValue = {
     onContinuePlan?: (planId: string) => void
     continuedPlanIds?: ReadonlySet<string>
     onRetryMessage?: (localId: string) => void
+    retryMessageDisabled?: boolean
     historyActionPending?: boolean
     onBranchConversation?: (messageLocalId?: string, messageId?: string) => void
     onForkConversation?: (messageLocalId?: string) => Promise<void>

@@ -2827,6 +2827,8 @@ export class SessionCache {
         if (!currentMetadata) return
         const clearCursorPendingMode = currentMetadata.flavor === 'cursor'
             && currentMetadata.cursorPendingPermissionMode !== undefined
+        if (clearCursorPendingMode && currentMetadata.preferredPermissionMode !== undefined
+            && permissionMode !== currentMetadata.cursorPendingPermissionMode) return
         if (!clearCursorPendingMode && currentMetadata.preferredPermissionMode === permissionMode) return
 
         const nextMetadata = {
@@ -2853,6 +2855,18 @@ export class SessionCache {
 
         session.metadata = parsed.data
         session.metadataVersion = result.version
+    }
+
+    setCursorPendingPermissionMode(sessionId: string, mode: PermissionMode | undefined): void {
+        const session = this.refreshSession(sessionId)
+        if (!session?.metadata || session.metadata.flavor !== 'cursor') return
+        const result = this.store.sessions.updateSessionMetadata(sessionId, {
+            ...session.metadata,
+            preferredPermissionMode: session.metadata.preferredPermissionMode ?? session.permissionMode ?? 'default',
+            cursorPendingPermissionMode: mode
+        }, session.metadataVersion, session.namespace, { touchUpdatedAt: false })
+        if (result.result !== 'success') throw new Error('Could not persist the Cursor permission transition')
+        this.refreshSession(sessionId)
     }
 
     private persistPreferredCopilotAgentMode(session: Session, copilotAgentMode: CopilotAgentMode): void {
