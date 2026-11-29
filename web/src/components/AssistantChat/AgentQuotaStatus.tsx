@@ -117,7 +117,8 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
     const cursorAccount = !query.isError && props.agentFlavor === 'cursor'
         ? query.data?.accounts.find((entry) => entry.agent === 'cursor' && entry.available)
         : undefined
-    const canRefresh = cursorAccount?.status === 'unavailable' || cursorAccount?.status === 'error'
+    const needsLogin = cursorAccount?.status === 'unauthenticated'
+    const canRefresh = needsLogin || cursorAccount?.status === 'unavailable' || cursorAccount?.status === 'error'
     if (buckets.length === 0 && !canRefresh) return null
 
     const parts = buckets.map((bucket) => {
@@ -130,7 +131,9 @@ export function AgentQuotaStatus(props: { machineId: string; agentFlavor: string
                 : head
         }
     })
-    const summary = parts.map((part) => part.text).join(' · ') || t('settings.usage.quotas.status.error')
+    const summary = parts.map((part) => part.text).join(' · ') || t(needsLogin
+        ? 'settings.usage.quotas.status.unauthenticated'
+        : 'settings.usage.quotas.status.error')
     const minRemaining = buckets.reduce((min, bucket) => Math.min(min, bucket.remainingPercent), 100)
 
     return (

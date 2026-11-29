@@ -79,6 +79,7 @@ it.skipIf(process.platform !== 'linux')('uses the configured Linux store and rep
         await writeFile(join(root, 'secret-tool'), [
             '#!/bin/sh',
             '[ "$#" = 6 ] && [ "$1" = search ] && [ "$2" = --unlock ] || exit 1',
+            '/bin/sleep 0.7',
             'printf \'%s\\n\' \'secret = {"accessToken":"keyring-test-login"}\'',
         ].join('\n'), { mode: 0o700 })
         expect((await probeCursorQuota(env, 500)).status).toBe('unavailable')
@@ -154,5 +155,7 @@ it('keeps missing quota and failed login distinct from an unused plan', async ()
     mockDashboard(usage, () => new Response(null, { status: 503 }))
     const env = { CURSOR_AUTH_TOKEN: 'example-login' }
     expect(await probeCursorQuota(env, 500)).toMatchObject({ status: 'unavailable', buckets: [] })
-    expect(await probeCursorQuota(env, 500)).toMatchObject({ status: 'unauthenticated', buckets: [] })
+    expect(await probeCursorQuota(env, 500)).toMatchObject({
+        status: 'unauthenticated', buckets: [], note: expect.stringContaining('Sign in to Cursor on the runner')
+    })
 })

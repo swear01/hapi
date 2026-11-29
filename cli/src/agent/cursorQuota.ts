@@ -14,6 +14,8 @@ const storedLoginSchema = z.object({
     accessToken: z.string().trim().optional(),
     storedIn: z.string().optional()
 })
+// The quota RPC allows 20 seconds. Leave 5 seconds for Cursor HTTPS and 3 for RPC overhead.
+const LINUX_KEYRING_UNLOCK_TIMEOUT_MS = 12_000
 const missingSecretTool = Symbol('missing secret-tool')
 type LinuxKeyringLogin = string | typeof missingSecretTool | null
 let linuxLogin: { path: string; modified: number; token: Promise<LinuxKeyringLogin> } | undefined
@@ -134,7 +136,7 @@ async function readLogin(env: NodeJS.ProcessEnv, timeoutMs: number, refresh: boo
         if (process.platform === 'linux' && storedIn === 'os-secret-store') {
             const modified = (await stat(authPath)).mtimeMs
             if (refresh) {
-                linuxLogin = { path: authPath, modified, token: readLinuxKeyringLogin(env, timeoutMs) }
+                linuxLogin = { path: authPath, modified, token: readLinuxKeyringLogin(env, LINUX_KEYRING_UNLOCK_TIMEOUT_MS) }
             }
             // An explicit refresh may prompt the runner user to unlock the keyring.
             return linuxLogin?.path === authPath && linuxLogin.modified === modified ? await linuxLogin.token : null
@@ -174,7 +176,7 @@ export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number
         if (res.status === 401) {
             const cached = linuxLogin
             if (cached && await cached.token === token && linuxLogin === cached) linuxLogin = undefined
-            return { ...account, status: 'unauthenticated' }
+            return { ...account, status: 'unauthenticated', note: 'Sign in to Cursor on the runner, then refresh quotas.' }
         }
         if (!res.ok) return { ...account, status: 'error', note: `Cursor usage service returned HTTP ${res.status}.` }
         const buckets = cursorQuotaBuckets(await res.json(), await plan)

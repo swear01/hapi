@@ -161,7 +161,10 @@ describe('AgentQuotaStatus', () => {
         expect(screen.getByText('40% used')).toBeTruthy()
     })
 
-    it('keeps a failed Cursor quota refresh open for retry on the session machine', async () => {
+    it.each([
+        { status: 'error', note: 'Cursor usage service returned HTTP 503.' },
+        { status: 'unauthenticated', note: 'Sign in to Cursor on the runner, then refresh quotas.' }
+    ] as const)('keeps a Cursor quota refresh with status $status open for retry', async ({ status, note }) => {
         const account = {
             agent: 'cursor', available: true, status: 'unavailable', buckets: [], updatedAt: 1,
             note: 'Cursor uses the runner’s Linux keyring.'
@@ -169,7 +172,7 @@ describe('AgentQuotaStatus', () => {
         getMachineAgentQuotasMock
             .mockResolvedValueOnce({ fetchedAt: 1, accounts: [{ ...account, buckets: [] }] })
             .mockResolvedValueOnce({ fetchedAt: 2, accounts: [{
-                ...account, status: 'error', buckets: [], note: 'Cursor usage service returned HTTP 503.'
+                ...account, status, buckets: [], note
             }] })
             .mockResolvedValueOnce({ fetchedAt: 3, accounts: [{
                 ...account, status: 'ok', buckets: [bucket({ id: 'included', usedPercent: 12, remainingPercent: 88 })]
@@ -180,7 +183,8 @@ describe('AgentQuotaStatus', () => {
         expect(getMachineAgentQuotasMock.mock.calls).toEqual([['machine-1']])
 
         fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }))
-        expect(await screen.findByText('Cursor usage service returned HTTP 503.')).toBeTruthy()
+        expect(await screen.findByText(note)).toBeTruthy()
+        if (status === 'unauthenticated') expect(screen.getByRole('button', { name: 'Not signed in' })).toBeTruthy()
         fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }))
         expect(await screen.findByRole('button', { name: 'Plan 12%' })).toBeTruthy()
         expect(getMachineAgentQuotasMock.mock.calls).toEqual([['machine-1'], ['machine-1', true], ['machine-1', true]])
