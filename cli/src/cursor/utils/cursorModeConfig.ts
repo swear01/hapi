@@ -189,13 +189,14 @@ function modelParameterKey(option: ConfigOption): string | undefined {
     if (MODEL_PARAMETER_KEYS.has(option.id)) return option.id;
     if (option.category && MODEL_PARAMETER_KEYS.has(option.category)) return option.category;
     if (option.category === 'thought_level') return 'effort';
+    return undefined;
 }
 
 function reportedModelParameters(receipt: readonly ConfigOption[] | undefined): Map<string, string> {
     const params = new Map<string, string>();
     for (const option of receipt ?? []) {
         const key = modelParameterKey(option);
-        if (key !== undefined) params.set(key, option.currentValue);
+        if (key !== undefined && option.currentValue !== undefined) params.set(key, option.currentValue);
     }
     return params;
 }
