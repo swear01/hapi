@@ -1,5 +1,6 @@
 import type { AgentFlavor } from '@hapi/protocol'
 import type { CopilotAgentMode } from '@hapi/protocol'
+import type { CursorBranchWorktreeBinding } from '@hapi/protocol/apiTypes'
 
 export interface SpawnSessionOptions {
     machineId?: string
@@ -12,6 +13,7 @@ export interface SpawnSessionOptions {
     reservedSessionId?: string
     resumeSessionId?: string
     approvedNewDirectoryCreation?: boolean
+    cursorBranchWorktree?: CursorBranchWorktreeBinding
     agent?: AgentFlavor
     model?: string
     effort?: string

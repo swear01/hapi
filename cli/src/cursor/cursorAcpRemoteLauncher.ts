@@ -2,7 +2,7 @@ import React from 'react';
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import { isLinkedGitWorktree, resolveGitWorktreeTopLevel } from '@/utils/isLinkedGitWorktree';
+import { getCursorWorktreeBinding, resolveGitWorktreeTopLevel } from '@/utils/isLinkedGitWorktree';
 import { logger } from '@/ui/logger';
 import { AsyncLock } from '@/utils/lock';
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
@@ -2695,11 +2695,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const name = typeof worktree === 'string' ? worktree.trim() : '';
         const root = resolveGitWorktreeTopLevel(this.session.path);
         const candidate = name && root ? resolveCursorNativeWorktreePath(root, name) : undefined;
-        const worktreePath = candidate && root && isLinkedGitWorktree(candidate, root) ? candidate : undefined;
+        const cursorBinding = candidate && root ? getCursorWorktreeBinding(candidate, root) : null;
+        const worktreePath = cursorBinding ? candidate : undefined;
         this.session.client.updateMetadata((metadata) => ({
             ...metadata,
             cursorWorkspaceKind: 'nativeWorktree',
-            worktree: name && root ? { basePath: root, branch: name, name, worktreePath, createdAt: Date.now() } : undefined
+            worktree: name && root ? { basePath: root, branch: name, name, worktreePath, cursorBinding: cursorBinding ?? undefined, createdAt: Date.now() } : undefined
         }));
         if (!worktreePath) {
             this.messageBuffer.addMessage('Cursor native worktree enabled', 'status');

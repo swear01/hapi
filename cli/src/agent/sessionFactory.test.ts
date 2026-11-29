@@ -106,7 +106,7 @@ describe('bootstrapExistingSession', () => {
             path: '/tmp/project', host: 'host', flavor: 'cursor',
             cursorSessionId: 'cursor-thread', cursorSessionProtocol: 'acp',
             cursorWorkspaceKind: 'nativeWorktree',
-            worktree: { basePath: '/tmp/project', worktreePath: '/tmp/native', branch: 'branch', name: 'branch' }
+            worktree: { basePath: '/tmp/project', worktreePath: '/tmp/native', branch: 'branch', name: 'branch', cursorBinding: 'a'.repeat(64) }
         }
         const sessionClient = { updateMetadata: vi.fn() }
         getSessionMock.mockResolvedValue(session)

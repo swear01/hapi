@@ -7,6 +7,7 @@ import type { RpcGateway } from './rpcGateway'
 import type { SessionCache } from './sessionCache'
 import { mergeSessionMetadata } from '../store/sessions'
 
+const cursorBinding = 'a'.repeat(64)
 const request: BranchConversationRequest = {
     requestId: 'b428e5be-dc54-4edc-9903-59250c1b5c31', messageLocalId: 'second', boundary: 'before',
     agent: 'codex', model: 'target-model', workspace: 'worktree', instruction: 'Try the other implementation'
@@ -28,7 +29,7 @@ function fixture(flavor: 'claude' | 'cursor' = 'claude') {
             ? {
                 cursorSessionId: 'private-cursor-id', cursorSessionProtocol: 'acp', preferredPermissionMode: 'yolo',
                 cursorWorkspaceKind: 'nativeWorktree',
-                worktree: { basePath: '/tmp/work', branch: 'cursor-branch', name: 'cursor-branch', worktreePath: '/tmp/cursor-worktree' }
+                worktree: { basePath: '/tmp/work', branch: 'cursor-branch', name: 'cursor-branch', worktreePath: '/tmp/cursor-worktree', cursorBinding }
             }
             : { claudeSessionId: 'private-native-id' })
     }, { controlledByUser: false }, 'default')
@@ -50,12 +51,15 @@ describe('portable branch lifecycle', () => {
 
     it('requires a known Cursor checkout or a verified worktree path', () => {
         const base = { path: '/tmp/repo', host: 'test', flavor: 'cursor' } as const
-        const worktree = { basePath: '/tmp/repo', branch: 'hapi-12345678', name: 'hapi-12345678', worktreePath: '/tmp/native' }
+        const worktree = { basePath: '/tmp/repo', branch: 'hapi-12345678', name: 'hapi-12345678', worktreePath: '/tmp/native', cursorBinding }
         expect(resolveBranchSourceDirectory(base)).toBeUndefined()
         expect(resolveBranchSourceDirectory({ ...base, worktree })).toBeUndefined()
         expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'nativeWorktree' })).toBeUndefined()
         expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'checkout' })).toBe('/tmp/repo')
         expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'nativeWorktree', worktree })).toBe('/tmp/native')
+        expect(resolveBranchSourceDirectory({
+            ...base, cursorWorkspaceKind: 'nativeWorktree', worktree: { ...worktree, cursorBinding: undefined }
+        })).toBeUndefined()
     })
     it.each(['/tmp/cursor-worktree', '/tmp/other-checkout'])('deduplicates a terminal resume in %s', async (path) => {
         const { engine, source } = fixture('cursor')
@@ -169,6 +173,7 @@ describe('portable branch lifecycle', () => {
                 undefined, undefined, 'default', undefined, undefined
             ])
             expect(args[19]).toBe(false)
+            expect(args[20]).toEqual({ basePath: '/tmp/work', identity: cursorBinding })
             return { type: 'success', sessionId: args[17]! }
         }
         try {
@@ -208,6 +213,7 @@ describe('portable branch lifecycle', () => {
                 expect(args[1]).toBe('/tmp/work')
                 expect(args[2]).toBe('cursor')
                 expect(args[19]).toBe(false)
+            expect(args[20]).toBeUndefined()
                 attempts.push(args[17]!)
                 return { type: 'error', message, childStarted: false }
             }
@@ -304,6 +310,29 @@ describe('portable branch lifecycle', () => {
             } finally { engine.stop() }
         }
     )
+
+    it('keeps follow-up messages out until the reserved Cursor branch prompt is released', async () => {
+        const { engine, source, rpc, store, scheduledUpdates } = fixture()
+        let childId = ''
+        rpc.spawnSession = async (...args) => {
+            childId = args[17]!
+            return { type: 'success', sessionId: childId }
+        }
+        engine.waitForSessionReady = async () => {
+            await expect(engine.sendMessage(childId, { text: 'follow-up', localId: 'follow-up' })).rejects.toThrow('still starting')
+            expect(scheduledUpdates).not.toContain(`session:${childId}`)
+            return 'ready'
+        }
+        try {
+            await expect(engine.branchConversation(source.id, 'default', {
+                ...request, agent: 'cursor', model: undefined, workspace: 'current'
+            })).resolves.toMatchObject({ type: 'success' })
+            await engine.sendMessage(childId, { text: 'follow-up', localId: 'follow-up' })
+            expect(store.messages.getAllMessages(childId).map(message => message.localId)).toEqual([
+                `branch-${request.requestId}`, 'follow-up'
+            ])
+        } finally { engine.stop() }
+    })
 
     it('keeps ambiguous children and never respawns an idempotent retry', async () => {
         const { store, engine, source, rpc } = fixture()

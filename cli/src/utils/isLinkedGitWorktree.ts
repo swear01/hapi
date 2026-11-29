@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 
 /**
@@ -11,28 +12,45 @@ import { isAbsolute, resolve } from 'node:path';
  * and runs in the given directory instead.
  */
 export function isLinkedGitWorktree(directory: string, repository?: string): boolean {
+    return readLinkedGitWorktree(directory, repository) !== null;
+}
+
+export function getCursorWorktreeBinding(directory: string, repository: string): string | null {
+    const git = readLinkedGitWorktree(directory, repository);
+    if (!git) return null;
+    const registered = runGit(['worktree', 'list', '--porcelain', '-z'], repository);
+    const target = normalizePath(directory, process.cwd());
+    if (!registered?.split('\0').some(line =>
+        line.startsWith('worktree ') && normalizePath(line.slice('worktree '.length), repository) === target
+    )) return null;
     try {
-        const isInside = runGit(['rev-parse', '--is-inside-work-tree'], directory);
-        if (isInside !== 'true') {
-            return false;
-        }
-
-        const gitDir = runGit(['rev-parse', '--git-dir'], directory);
-        const gitCommonDir = runGit(['rev-parse', '--git-common-dir'], directory);
-        if (!gitDir || !gitCommonDir) {
-            return false;
-        }
-
-        const sharedDir = normalizePath(gitCommonDir, directory);
-        if (normalizePath(gitDir, directory) === sharedDir) return false;
-        if (!repository) return true;
-        const topLevel = resolveGitWorktreeTopLevel(directory);
-        if (!topLevel || topLevel !== normalizePath(resolve(directory), directory)) return false;
-        const repositoryCommonDir = runGit(['rev-parse', '--git-common-dir'], repository);
-        return Boolean(repositoryCommonDir && sharedDir === normalizePath(repositoryCommonDir, repository));
+        const identify = (path: string) => {
+            const stat = statSync(path, { bigint: true });
+            return [path, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
+        };
+        return createHash('sha256').update(JSON.stringify([identify(target), identify(git.gitDir), identify(git.commonDir)])).digest('hex');
     } catch {
-        return false;
+        return null;
     }
+}
+
+function readLinkedGitWorktree(directory: string, repository?: string): { gitDir: string; commonDir: string } | null {
+    const isInside = runGit(['rev-parse', '--is-inside-work-tree'], directory);
+    if (isInside !== 'true') return null;
+    const gitPath = runGit(['rev-parse', '--git-dir'], directory);
+    const commonPath = runGit(['rev-parse', '--git-common-dir'], directory);
+    if (!gitPath || !commonPath) return null;
+
+    const gitDir = normalizePath(gitPath, directory);
+    const commonDir = normalizePath(commonPath, directory);
+    if (gitDir === commonDir) return null;
+    if (repository) {
+        const topLevel = resolveGitWorktreeTopLevel(directory);
+        const repositoryCommon = runGit(['rev-parse', '--git-common-dir'], repository);
+        if (!topLevel || topLevel !== normalizePath(directory, process.cwd())
+            || !repositoryCommon || commonDir !== normalizePath(repositoryCommon, repository)) return null;
+    }
+    return { gitDir, commonDir };
 }
 
 export function resolveGitWorktreeTopLevel(directory: string): string | null {
@@ -45,6 +63,7 @@ function runGit(args: string[], cwd: string): string | null {
         const output = execFileSync('git', args, {
             cwd,
             encoding: 'utf8',
+            timeout: 2_000,
             stdio: ['ignore', 'pipe', 'ignore']
         }).trim();
         return output.length > 0 ? output : null;

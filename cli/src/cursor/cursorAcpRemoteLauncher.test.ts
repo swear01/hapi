@@ -514,7 +514,7 @@ describe('cursorAcpRemoteLauncher', () => {
             await running;
             expect(metadata).toMatchObject({
                 cursorWorkspaceKind: 'nativeWorktree',
-                worktree: { basePath: realpathSync(repo), name, worktreePath: nativePath }
+                worktree: { basePath: realpathSync(repo), name, worktreePath: nativePath, cursorBinding: expect.stringMatching(/^[0-9a-f]{64}$/) }
             });
             expect(session.client.emitSessionReady).toHaveBeenCalledOnce();
         } finally {

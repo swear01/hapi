@@ -63,6 +63,25 @@ describe('RpcGateway RPC timeouts', () => {
         expect(timeouts).toEqual([60_000, 30_000])
     })
 
+    it('never falls back to ordinary spawn when a Cursor worktree binding is required', async () => {
+        const { gateway, calls } = createGateway()
+        const oldRunner = new RpcGateway({} as Server, new RpcRegistry())
+        const spawn = (target: RpcGateway) => target.spawnSession(
+            'machine-1', '/linked', 'cursor', undefined, undefined, undefined, 'simple',
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            undefined, 'remote', undefined, 'child-id', undefined, false,
+            { basePath: '/checkout', identity: 'a'.repeat(64) }
+        )
+        await expect(spawn(oldRunner)).resolves.toMatchObject({ type: 'error', childStarted: false })
+        await spawn(gateway)
+        expect(calls).toHaveLength(1)
+        expect(calls[0].method).toBe(`machine-1:${RPC_METHODS.SpawnCursorWorktreeBranch}`)
+        expect(JSON.parse(calls[0].params)).toMatchObject({
+            directory: '/linked',
+            cursorBranchWorktree: { basePath: '/checkout', identity: 'a'.repeat(64) }
+        })
+    })
+
     it('uses the archive stop budget without putting timeout options on the wire', async () => {
         const { gateway, timeouts, calls } = createGateway()
         expect(await gateway.stopRunnerSession('machine-1', 'session-1', { timeoutMs: 75_000 })).toBe('already_gone')

@@ -6,7 +6,7 @@ import { io, type Socket } from 'socket.io-client'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { logger } from '@/ui/logger'
-import { ForkArchivedCodexRequestSchema } from '@hapi/protocol/apiTypes'
+import { CursorBranchWorktreeBindingSchema, ForkArchivedCodexRequestSchema, type CursorBranchWorktreeBinding } from '@hapi/protocol/apiTypes'
 import { configuration } from '@/configuration'
 import type { ClientToServerEvents, ServerToClientEvents, Update, UpdateMachineBody } from '@hapi/protocol'
 import {
@@ -639,7 +639,7 @@ export class ApiMachineClient {
             const { forkArchivedCodex } = await import('@/codex/shared/archivedFork')
             return forkArchivedCodex(request, () => this.pathPolicy.allowsSpawn(request.directory))
         })
-        this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnHappySession, async (params: any) => {
+        const handleSpawn = async (params: any, cursorBranchWorktree?: CursorBranchWorktreeBinding) => {
             const { directory, sessionId, existingSessionId, reservedSessionId, resumeSessionId, machineId, approvedNewDirectoryCreation, agent, model, effort, modelReasoningEffort, yolo, permissionMode, serviceTier, collaborationMode, copilotAgentMode, token, sessionType, worktreeName, startingMode, forkSession, resumeSessionAt } = params || {}
 
             if (!directory) {
@@ -664,7 +664,8 @@ export class ApiMachineClient {
                 reservedSessionId,
                 resumeSessionId,
                 machineId,
-                approvedNewDirectoryCreation,
+                approvedNewDirectoryCreation: cursorBranchWorktree ? false : approvedNewDirectoryCreation,
+                cursorBranchWorktree,
                 agent,
                 model,
                 effort,
@@ -697,6 +698,16 @@ export class ApiMachineClient {
                         ...(result.childStarted === false ? { childStarted: false } : {}),
                     }
             }
+        }
+        this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnHappySession, params => handleSpawn(params))
+        // An older runner cannot ignore the binding and spawn on an unverified path.
+        this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorWorktreeBranch, async (params: unknown) => {
+            const candidate = (params as { cursorBranchWorktree?: unknown } | null)?.cursorBranchWorktree
+            const parsed = CursorBranchWorktreeBindingSchema.safeParse(candidate)
+            if (!parsed.success || !await this.pathPolicy.allowsSpawn(parsed.data.basePath)) {
+                return { type: 'error', errorMessage: 'Cursor source worktree could not be verified', childStarted: false }
+            }
+            return await handleSpawn(params, parsed.data)
         })
 
         this.rpcHandlerManager.registerHandler(RPC_METHODS.StopSession, async (params: any) => {

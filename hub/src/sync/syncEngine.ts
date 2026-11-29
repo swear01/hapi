@@ -242,6 +242,8 @@ function extractClaudeUserMessageTextFromAgentOutput(content: unknown): string |
     return extractUserMessageText(message.content)
 }
 
+export class CursorBranchStartingError extends Error {}
+
 export class SyncEngine {
     private readonly archiveRequests = new Map<string, Promise<void>>()
     // KillSession's beforeKill drain completes before the CLI's async cleanup
@@ -2069,8 +2071,12 @@ export class SyncEngine {
             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
-        }
+        },
+        options: { releaseCursorBranchPrompt?: boolean } = {}
     ): Promise<void> {
+        if (this.cursorBranchStartupIds.has(sessionId) && !options.releaseCursorBranchPrompt) {
+            throw new CursorBranchStartingError('Cursor branch is still starting. Retry after its first prompt appears.')
+        }
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
@@ -2640,6 +2646,10 @@ export class SyncEngine {
             }
             const machineId = source.metadata?.machineId
             const directory = resolveBranchSourceDirectory(source.metadata)
+            const worktree = sourceAgent === 'cursor' && source.metadata?.cursorWorkspaceKind === 'nativeWorktree'
+                ? source.metadata.worktree : undefined
+            const cursorBranchWorktree = worktree?.cursorBinding
+                ? { basePath: worktree.basePath, identity: worktree.cursorBinding } : undefined
             const machine = machineId ? this.getMachineByNamespace(machineId, namespace) : undefined
             if (!machineId || !machine?.active) throw new Error('Source machine must be online')
             if (!directory) throw new Error('Source workspace could not be verified')
@@ -2666,7 +2676,8 @@ export class SyncEngine {
             this.assertConversationHistoryIdle(latestSource, false, false)
             if ((latestSource.metadata?.flavor ?? 'claude') !== sourceAgent
                 || latestSource.metadata?.machineId !== machineId
-                || resolveBranchSourceDirectory(latestSource.metadata) !== directory) {
+                || resolveBranchSourceDirectory(latestSource.metadata) !== directory
+                || (cursorBranchWorktree && latestSource.metadata?.worktree?.cursorBinding !== cursorBranchWorktree.identity)) {
                 throw new Error('Source location changed; reopen the branch dialog')
             }
             // Freeze the invoked prefix before any asynchronous spawn work. Pending
@@ -2717,7 +2728,8 @@ export class SyncEngine {
                     request.worktreeName, undefined, undefined, request.agent === 'cursor' ? 'default' : undefined, undefined,
                     undefined, undefined, undefined, 'remote', undefined, childId, undefined,
                     // Cursor branches reuse the selected checkout, which may have been removed.
-                    sourceAgent === 'cursor' || request.agent === 'cursor' ? false : undefined
+                    sourceAgent === 'cursor' || request.agent === 'cursor' ? false : undefined,
+                    cursorBranchWorktree
                 )
                 if (spawn.type !== 'success') {
                     if (spawn.childStarted === false && hasUntouchedBranchInput()) {
@@ -2741,7 +2753,9 @@ export class SyncEngine {
                     }
                     if (ready !== 'ready') throw new Error('Cursor startup not confirmed')
                 }
-                await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' })
+                await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' }, {
+                    releaseCursorBranchPrompt: true
+                })
             } catch (error) {
                 warning = `Launch outcome is uncertain. Inspect this child before retrying: ${error instanceof Error ? error.message : String(error)}`
             } finally {

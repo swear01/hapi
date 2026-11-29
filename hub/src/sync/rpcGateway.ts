@@ -19,7 +19,7 @@ import {
     ListPiSessionsRpcResponseSchema,
     PrepareCursorImportRpcResponseSchema
 } from '@hapi/protocol/apiTypes'
-import type { PrepareCursorImportRpcResponse } from '@hapi/protocol/apiTypes'
+import type { CursorBranchWorktreeBinding, PrepareCursorImportRpcResponse } from '@hapi/protocol/apiTypes'
 import { ListLocalSessionsRpcResponseSchema } from '@hapi/protocol/localTranscript'
 import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
 import type {
@@ -331,7 +331,8 @@ export class RpcGateway {
         /** Claude: resume the spawned child truncated to this entry uuid. */
         resumeSessionAt?: string,
         /** Pass false to reject a missing directory instead of letting the runner create it. */
-        approvedNewDirectoryCreation?: boolean
+        approvedNewDirectoryCreation?: boolean,
+        cursorBranchWorktree?: CursorBranchWorktreeBinding
     ): Promise<
         | { type: 'success'; sessionId: string }
         | {
@@ -343,10 +344,14 @@ export class RpcGateway {
             childStarted?: boolean
         }
     > {
+        const method = cursorBranchWorktree ? RPC_METHODS.SpawnCursorWorktreeBranch : RPC_METHODS.SpawnHappySession
+        if (cursorBranchWorktree && !this.rpcRegistry.getSocketIdForMethod(`${machineId}:${method}`)) {
+            return { type: 'error', message: 'The source runner cannot verify the Cursor worktree', childStarted: false }
+        }
         try {
             const result = await this.machineRpc(
                 machineId,
-                RPC_METHODS.SpawnHappySession,
+                method,
                 {
                     type: 'spawn-in-directory',
                     directory,
@@ -370,7 +375,8 @@ export class RpcGateway {
                     startingMode,
                     forkSession: forkSession === true,
                     resumeSessionAt,
-                    approvedNewDirectoryCreation
+                    approvedNewDirectoryCreation,
+                    ...(cursorBranchWorktree && { cursorBranchWorktree })
                 },
                 agent === 'codex' ? CODEX_SPAWN_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS
             )

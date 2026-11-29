@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isLinkedGitWorktree, resolveGitWorktreeTopLevel } from './isLinkedGitWorktree';
+import { getCursorWorktreeBinding, isLinkedGitWorktree, resolveGitWorktreeTopLevel } from './isLinkedGitWorktree';
 
 describe('isLinkedGitWorktree', () => {
     const temps: string[] = [];
@@ -70,6 +70,29 @@ describe('isLinkedGitWorktree', () => {
         const linkedNested = join(linked, 'nested');
         mkdirSync(linkedNested);
         expect(isLinkedGitWorktree(linkedNested, repo)).toBe(false);
+    });
+
+    it('binds a registered Cursor worktree to its local Git administration directories', () => {
+        const repo = tempDir('hapi-bound-main-');
+        const otherRepo = tempDir('hapi-bound-other-');
+        for (const directory of [repo, otherRepo]) {
+            git(directory, ['init']);
+            git(directory, ['commit', '--allow-empty', '-m', 'init']);
+        }
+        const linked = join(tempDir('hapi-bound-wt-'), 'workspace with spaces');
+        git(repo, ['worktree', 'add', '--detach', linked]);
+        const first = getCursorWorktreeBinding(linked, repo);
+        expect(first).toMatch(/^[0-9a-f]{64}$/);
+        expect(getCursorWorktreeBinding(linked, repo)).toBe(first);
+
+        git(repo, ['worktree', 'remove', linked]);
+        mkdirSync(linked);
+        expect(getCursorWorktreeBinding(linked, repo)).toBeNull();
+        git(otherRepo, ['worktree', 'add', '--detach', linked]);
+        expect(getCursorWorktreeBinding(linked, repo)).toBeNull();
+        git(otherRepo, ['worktree', 'remove', linked]);
+        git(repo, ['worktree', 'add', '--detach', linked]);
+        expect(getCursorWorktreeBinding(linked, repo)).not.toBe(first);
     });
 
     it('returns false for a non-git directory', () => {

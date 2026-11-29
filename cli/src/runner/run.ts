@@ -49,7 +49,7 @@ import { readRuntimes, runtimeMayBeAlive, runtimeAuthHash } from '@/codex/shared
 import { readWindowsProcessTable } from '@/utils/windowsProcessStop';
 import { coalesceStopRequests } from './stopSessionRequests';
 import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewarm';
-import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
+import { getCursorWorktreeBinding, isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
 
@@ -749,6 +749,13 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         };
       }
 
+      const cursorBranchWorktree = options.cursorBranchWorktree;
+      const verifyCursorWorktree = () => !cursorBranchWorktree
+        || getCursorWorktreeBinding(directory, cursorBranchWorktree.basePath) === cursorBranchWorktree.identity;
+      if (sessionType === 'worktree' && !verifyCursorWorktree()) {
+        return { type: 'error', errorMessage: 'Cursor source worktree changed', childStarted: false };
+      }
+
       if (sessionType === 'worktree') {
         // Cursor Agent has native `--worktree` under ~/.cursor/worktrees/. Prefer that
         // over HAPI's sibling-directory worktree so Cursor sandbox/skills see the same layout.
@@ -868,6 +875,11 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           logger.debug('[RUNNER RUN] Child stderr tail', trimmed);
         };
 
+        if (!verifyCursorWorktree()) {
+          await cleanupCopiedCodexConfig('unverified Cursor source');
+          await cleanupWorktree();
+          return { type: 'error', errorMessage: 'Cursor source worktree changed', childStarted: false };
+        }
         happyProcess = spawnHappyCLI(args, {
           cwd: spawnDirectory,
           detached: true,  // Sessions stay alive when runner stops

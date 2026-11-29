@@ -64,6 +64,7 @@ export const WorktreeMetadataSchema = z.object({
     branch: z.string(),
     name: z.string(),
     worktreePath: z.string().optional(),
+    cursorBinding: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     createdAt: z.number().optional()
 })
 

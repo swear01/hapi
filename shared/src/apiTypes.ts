@@ -822,9 +822,16 @@ export const BranchConversationAgentSchema = z.enum(['claude', 'codex', 'cursor'
 
 export function resolveBranchSourceDirectory(metadata: Session['metadata']): string | undefined {
     if (metadata?.flavor !== 'cursor') return metadata?.path
-    if (metadata.cursorWorkspaceKind === 'nativeWorktree') return metadata.worktree?.worktreePath
+    if (metadata.cursorWorkspaceKind === 'nativeWorktree') return metadata.worktree?.cursorBinding ? metadata.worktree.worktreePath : undefined
     return metadata.cursorWorkspaceKind === 'checkout' ? metadata.path : undefined
 }
+
+export const CursorBranchWorktreeBindingSchema = z.object({
+    basePath: z.string().min(1),
+    identity: z.string().regex(/^[0-9a-f]{64}$/)
+}).strict()
+
+export type CursorBranchWorktreeBinding = z.infer<typeof CursorBranchWorktreeBindingSchema>
 
 export const BranchConversationRequestSchema = z.object({
     requestId: z.uuid(),
