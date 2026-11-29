@@ -11,11 +11,13 @@ const legacyImageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-
 const legacyStartFailure = 'Process exited unexpectedly';
 
 export type HistoryAssistantText = { text: string; legacyText?: string };
-export type HistoryPromptEvidence = { text: string; input: unknown; replies: HistoryAssistantText[] };
+export type HistoryPromptEvidence = {
+    text: string; input: unknown; replies: HistoryAssistantText[]; clientId?: string; turnId?: string;
+};
 type HistoryMatchContext = {
     followingReply?: HistoryAssistantText;
-    promptReplies?: readonly HistoryAssistantText[];
-    expansionCandidates?: readonly HistoryPromptEvidence[];
+    promptEvidence?: HistoryPromptEvidence;
+    nativePrompts?: readonly HistoryPromptEvidence[];
     nativeInput?: unknown;
     repeatedPrompt?: boolean;
     legacyAssistantText?: string;
@@ -306,15 +308,20 @@ function storedAssistantSegment(sequence: StoredSequence, end: number, turnId: s
     return storedReplies;
 }
 
-function matchesAssistantSegment(storedReplies: readonly string[], nativeReplies: readonly HistoryAssistantText[] | undefined): boolean {
-    if (!nativeReplies?.some(reply => reply.text)) return false;
+function matchesAssistantSegment(
+    storedReplies: readonly string[], nativeReplies: readonly HistoryAssistantText[] | undefined, allowMissing = false
+): boolean {
+    if (!nativeReplies || !storedReplies.length) return false;
     let index = 0;
+    let matchedText = false;
     for (const reply of nativeReplies) {
         const key = storedReplies[index];
-        if (key && matchesAssistantKey(key, reply)) index++;
-        else if (reply.text) return false;
+        if (key && matchesAssistantKey(key, reply)) {
+            index++;
+            matchedText ||= Boolean(reply.text);
+        } else if (reply.text && !allowMissing) return false;
     }
-    return index === storedReplies.length;
+    return matchedText && index === storedReplies.length;
 }
 
 function matchesExpansion(text: string, { argument, attachmentHeader }: NonNullable<StoredPrompt['expansion']>): boolean {
@@ -340,7 +347,7 @@ function afterFailedSubmission(sequence: StoredSequence, index: number, nativeCl
 
 function consumeStoredPrompt(
     sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
-    { clientId, nativeClientIds, repeatedPrompt, promptReplies, expansionCandidates, nativeInput }: HistoryMatchContext,
+    { clientId, nativeClientIds, repeatedPrompt, promptEvidence, nativePrompts, nativeInput }: HistoryMatchContext,
     requireReply = false
 ): { end: number; storedLocalId?: string } | undefined {
     const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
@@ -350,6 +357,7 @@ function consumeStoredPrompt(
     const first = sequence.items[position];
     if (!first || !('text' in first) || first.used || (first.turnId !== undefined && first.turnId !== turnId)) return;
     let end = position + 1;
+    const displayText = text;
     const mention = mentionInput(nativeInput);
     if (mention) text = mention.text;
     // Reserve rows with a proven native identity for that prompt, even
@@ -359,9 +367,9 @@ function consumeStoredPrompt(
         const expansion = first.expansion;
         if (!matchesExpansion(text, expansion)) return;
         const storedReplies = storedAssistantSegment(sequence, end, turnId);
-        if (!matchesAssistantSegment(storedReplies, promptReplies)) return;
+        if (!matchesAssistantSegment(storedReplies, promptEvidence?.replies)) return;
         let candidates = 0;
-        for (const candidate of expansionCandidates ?? []) {
+        for (const candidate of nativePrompts ?? []) {
             if (matchesExpansion(mentionInput(candidate.input)?.text ?? candidate.text, expansion)
                 && matchesAssistantSegment(storedReplies, candidate.replies) && ++candidates > 1) return;
         }
@@ -393,8 +401,25 @@ function consumeStoredPrompt(
             }
         }
     }
-    if (identifiedPosition === undefined && (repeatedPrompt || requireReply) && !first.expansion
-        && !matchesAssistantSegment(storedAssistantSegment(sequence, end, turnId), promptReplies)) return;
+    if (identifiedPosition === undefined && (repeatedPrompt || requireReply) && !first.expansion) {
+        const storedReplies = storedAssistantSegment(sequence, end, turnId);
+        if (!matchesAssistantSegment(storedReplies, promptEvidence?.replies)) {
+            if (requireReply || !promptEvidence || !nativePrompts) return;
+            // Extra native output may be missing from the Hub. Only use the
+            // partial sequence when no other unreserved prompt can explain it.
+            const couldMatch = (candidate: HistoryPromptEvidence) => {
+                if (candidate.text !== displayText) return false;
+                if (candidate.clientId) {
+                    if (first.localId || sequence.promptPositions.has(candidate.clientId)) return false;
+                } else if (candidate.turnId && sequence.firstPromptByTurn.has(candidate.turnId)) {
+                    return false;
+                }
+                return mentionInput(candidate.input)?.parts === mention?.parts
+                    && matchesAssistantSegment(storedReplies, candidate.replies, true);
+            };
+            if (!couldMatch(promptEvidence) || nativePrompts.some(candidate => candidate !== promptEvidence && couldMatch(candidate))) return;
+        }
+    }
     for (let index = position; index < end; index++) sequence.items[index]!.used = true;
     return { end, storedLocalId: first.storedLocalId };
 }

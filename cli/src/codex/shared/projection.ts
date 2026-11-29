@@ -417,7 +417,7 @@ export class SharedCodexProjection {
         const nativeClientIds = new Set<string>();
         const repeatedPrompts = new Set<string>();
         const promptEvidence = new Map<unknown, HistoryPromptEvidence>();
-        const expansionCandidates: HistoryPromptEvidence[] = [];
+        const nativePrompts: HistoryPromptEvidence[] = [];
         if (matchStored && !this.parentThreadId) {
             const promptTurns = new Map<string, number>();
             for (const [turnIndex, value] of turns.entries()) {
@@ -442,9 +442,9 @@ export class SharedCodexProjection {
                     const text = userMessageDisplayText(item);
                     if (!text) continue;
                     if (eligible) {
-                        evidence = { text, input: item.content, replies: [] };
+                        evidence = { text, input: item.content, replies: [], clientId, turnId };
                         promptEvidence.set(value, evidence);
-                        expansionCandidates.push(evidence);
+                        nativePrompts.push(evidence);
                     }
                     const previousTurn = promptTurns.get(text);
                     if (previousTurn === undefined) promptTurns.set(text, turnIndex);
@@ -485,7 +485,7 @@ export class SharedCodexProjection {
                     clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
                     legacyAssistantText: legacyReplies[itemIndex]?.legacyText,
                     repeatedPrompt: role === 'user' && typeof body.text === 'string' && repeatedPrompts.has(body.text),
-                    promptReplies: promptEvidence.get(items[itemIndex])?.replies, nativeInput, expansionCandidates,
+                    promptEvidence: promptEvidence.get(items[itemIndex]), nativeInput, nativePrompts,
                 });
                 if (!stored) return false;
                 baseline.messageIds.add(id);

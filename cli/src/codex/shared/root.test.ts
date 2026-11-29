@@ -398,6 +398,48 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({ 'codex:thread:user:stored-input': 'legacy-prompt' });
     });
 
+    it.each([
+        { otherReply: 'Offline final', otherClientId: undefined, unique: true },
+        { otherReply: 'Stored final', otherClientId: 'other-native-id', unique: true },
+        { otherReply: 'Stored final', otherClientId: undefined, unique: false },
+    ])('matches a partial stored reply sequence only for a unique eligible repeated prompt ($otherReply, $otherClientId)',
+        async ({ otherReply, otherClientId, unique }) => {
+            const repeated = (id: string, reply: string, clientId?: string): NativeTurn => ({
+                id, status: 'completed', items: [
+                    { id: `${id}-input`, type: 'userMessage', clientId, content: [{ type: 'text', text: 'repeat' }] },
+                    { id: `${id}-progress`, type: 'agentMessage', phase: 'commentary', text: `${id} progress` },
+                    { id: `${id}-reply`, type: 'agentMessage', phase: 'final_answer', text: reply },
+                ],
+            });
+            const turns: NativeTurn[] = [repeated('stored', 'Stored final'), repeated('other', otherReply, otherClientId), {
+                id: 'follow-up', status: 'completed', items: [
+                    { id: 'follow-up-input', type: 'userMessage', content: [{ type: 'text', text: 'continue' }] },
+                    { id: 'follow-up-reply', type: 'agentMessage', text: 'Continued' },
+                ],
+            }];
+            const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+                storedUser(1, 'repeat', 'legacy-prompt'), storedAgent(2, 'Stored final'),
+                storedUser(3, 'continue', 'legacy-follow-up'), storedAgent(4, 'Continued'),
+            ] });
+
+            expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
+                ...(unique ? [] : ['codex:thread:user:stored-input']),
+                otherClientId ?? 'codex:thread:user:other-input',
+                ...(unique ? [] : ['codex:thread:user:follow-up-input']),
+            ]));
+            expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+                'codex:thread:stored:stored-progress:agent_message',
+                ...(unique ? [] : ['codex:thread:stored:stored-reply:agent_message']),
+                'codex:thread:other:other-progress:agent_message',
+                'codex:thread:other:other-reply:agent_message',
+                ...(unique ? [] : ['codex:thread:follow-up:follow-up-reply:agent_message']),
+            ]);
+            expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual(unique ? {
+                'codex:thread:user:stored-input': 'legacy-prompt',
+                'codex:thread:user:follow-up-input': 'legacy-follow-up',
+            } : undefined);
+        });
+
     it('matches the legacy inline file mention through its native text and mention parts', async () => {
         const prompt = 'Inspect @"src/index.ts" please';
         const turns: NativeTurn[] = [
