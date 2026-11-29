@@ -3425,6 +3425,48 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(session.model).toBe('grok-4.6[fast=false]');
     });
 
+    it('reopens a persisted partial model and keeps live opaque fields out of option writes', async () => {
+        const persisted = 'grok-4.6[context=1m,fast=false,quota=standard]';
+        const restored = 'grok-4.6[fast=false,quota=standard]';
+        harness.modelOptionValues = ['grok-4.6'];
+        let releaseLoad!: () => void;
+        harness.deferLoadSession = new Promise(resolve => { releaseLoad = resolve; });
+        const session = makeSession('grok-thread', { keepQueueOpen: true });
+        session.setModel(persisted);
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.loadSessionCalled).toBe(true));
+            const backend: ReturnType<typeof createCursorAcpBackend> = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(backend.getSessionModelsMetadata).mockReturnValue({
+                availableModels: [{ modelId: 'grok-4.6' }],
+                currentModelId: 'grok-4.6[fast=true,quota=standard]'
+            });
+            const setConfig = vi.mocked(backend.setConfigOption);
+            setConfig.mockImplementation(async (_id, option) => {
+                if (option === 'model-opt') return { currentModelId: 'grok-4.6' };
+                if (option === 'fast') return { currentModelId: 'grok-4.6[fast=false]' };
+                return undefined;
+            });
+            releaseLoad();
+
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            expect(harness.backendArgs?.args).toEqual(['--model', 'grok-4.6', 'acp']);
+            expect(session.model).toBe(restored);
+            expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('loaded-acp-session', restored);
+            const activeWrites = setConfig.mock.calls.filter(([, option]) => option !== 'mode-opt');
+            expect(activeWrites).toEqual([
+                ['loaded-acp-session', 'model-opt', 'grok-4.6'],
+                ['loaded-acp-session', 'fast', 'false']
+            ]);
+            await expect(session.applyModelConfig(persisted)).rejects.toThrow(/not available via ACP/);
+            expect(setConfig.mock.calls.filter(([, option]) => option !== 'mode-opt')).toEqual(activeWrites);
+        } finally {
+            releaseLoad();
+            session.queue.close();
+            await run;
+        }
+    });
+
     it('throws when session/load fails instead of falling back to stream-json', async () => {
         harness.loadSessionError = new Error('session not found');
         const session = makeSession('old-stream-json-id');

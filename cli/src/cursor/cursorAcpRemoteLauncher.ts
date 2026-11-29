@@ -306,7 +306,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             ? undefined
             : desiredModel;
         let spawnModel = session.sessionId && requestedSpawnModel && isCursorAcpWireModelId(requestedSpawnModel)
-            ? resolveCursorResumeSpawnModel(requestedSpawnModel)
+            ? resolveCursorResumeSpawnModel(requestedSpawnModel, 'acp')
             : resolveCursorSpawnModel(requestedSpawnModel);
         let backend: AcpSdkBackend | null = null;
         let recentStderrHint: string | null = null;
@@ -411,6 +411,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Cursor ACP ignores session/new|load mcpServers; native ~/.cursor/mcp.json is wired above.
         const mcpServerList: McpServerStdio[] = [];
         let acpSessionId: string | undefined;
+        let loadedSession = false;
 
         for (let loadAttempt = 0; loadAttempt < 2; loadAttempt += 1) {
             if (resumeSessionId && backend.supportsLoadSession()) {
@@ -421,6 +422,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         cwd: session.path,
                         mcpServers: mcpServerList
                     });
+                    loadedSession = true;
                     break;
                 } catch (error) {
                     const errMsg = error instanceof Error ? error.message : String(error);
@@ -586,7 +588,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             );
             await this.applyLiveModel(modelToApply, previousSetModel, {
                 optimistic: false,
-                throwOnFailure: mustRestoreDesiredModel
+                throwOnFailure: mustRestoreDesiredModel,
+                restoreStoredModel: loadedSession && desiredModel === modelToApply
             });
         } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
             this.pushModelStatusLine(this.currentBackendModel);
@@ -2318,7 +2321,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModel(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean }
+        options: { optimistic: boolean; throwOnFailure: boolean; restoreStoredModel?: boolean }
     ): Promise<string | null> {
         return this.modelApplyLock.inLock(() =>
             this.applyLiveModelLocked(model, previousSetModel, options));
@@ -2327,7 +2330,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModelLocked(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean }
+        options: { optimistic: boolean; throwOnFailure: boolean; restoreStoredModel?: boolean }
     ): Promise<string | null> {
         const backend = this.backend;
         const acpSessionId = this.acpSessionId;
@@ -2438,7 +2441,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.session.pushKeepAlive();
         }
 
-        const result = await applyCursorAcpModel(backend, acpSessionId, requested);
+        const result = await applyCursorAcpModel(backend, acpSessionId, requested, options);
         if (result.applied || result.partiallyAppliedWireId) {
             this.spawnedWithCliAuto = false;
         }

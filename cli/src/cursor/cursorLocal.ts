@@ -41,7 +41,7 @@ export async function cursorLocal(opts: {
         opts.onChatFound?.(opts.chatId);
     }
 
-    const model = opts.chatId ? resolveCursorResumeSpawnModel(opts.model) : opts.model;
+    const model = opts.chatId ? resolveCursorResumeSpawnModel(opts.model, 'terminal') : opts.model;
     if (model) {
         args.push('--model', model);
     }
