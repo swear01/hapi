@@ -2448,8 +2448,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     // report its last confirmed model after the attempt ends.
                     if (contradictedModel && (!this.backend || this.backend === backend)) {
                         this.currentBackendModel = contradictedModel;
-                        if (contradictedModelIsPartial) this.markPartialModelReadback(contradictedModel);
-                        previousSetModel(contradictedModel);
+                        this.publishModelReadback(
+                            contradictedModel, previousSetModel, undefined, contradictedModelIsPartial
+                        );
                         this.session.pushKeepAlive();
                         if (this.backend === backend) {
                             backend.pinSessionModelWireId(acpSessionId, contradictedModel);

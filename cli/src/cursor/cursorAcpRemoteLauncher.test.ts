@@ -5367,6 +5367,9 @@ describe('cursorAcpRemoteLauncher', () => {
         const run = cursorAcpRemoteLauncher(session);
         try {
             await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            const priorPartial = 'grok-4.5[fast=false]';
+            session.partialModelId = priorPartial;
+            session.setModel(priorPartial);
             const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
             vi.mocked(backend.setConfigOption).mockResolvedValueOnce({
                 options: [
