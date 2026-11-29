@@ -836,7 +836,7 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
         }
     })
 
-    it('only forwards an explicit reserved Cursor model to the verified branch handler', async () => {
+    it('requires a reserved or existing Cursor session for verified branch readiness', async () => {
         const machine = makeMachine('machine-cursor-branch')
         const client = new ApiMachineClient('cli-token', machine, [workspaceRoot])
         const spawnSession = vi.fn(async () => ({ type: 'success' as const, sessionId: 'child-id' }))
@@ -848,7 +848,7 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
         const executableCheck = vi.spyOn(spawnHappyCli, 'canSpawnCurrentHappyCli')
         try {
             const params = { directory: workspaceRoot, agent: 'cursor', reservedSessionId: 'child-id' }
-            expect(await callSpawnHappySession(client, machine.id, params, 'spawn-cursor-model-branch'))
+            expect(await callSpawnHappySession(client, machine.id, { directory: workspaceRoot, agent: 'cursor' }, 'spawn-cursor-model-branch'))
                 .toMatchObject({ type: 'error', childStarted: false })
             expect(spawnSession).not.toHaveBeenCalled()
             const selected = { ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: true }
@@ -862,6 +862,12 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
             expect(spawnSession).toHaveBeenCalledWith(expect.objectContaining({
                 ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: false
             }))
+            expect(await callSpawnHappySession(client, machine.id, params, 'spawn-cursor-model-branch'))
+                .toEqual({ type: 'success', sessionId: 'child-id' })
+            expect(await callSpawnHappySession(client, machine.id, {
+                directory: workspaceRoot, agent: 'cursor', existingSessionId: 'child-id'
+            }, 'spawn-cursor-model-branch')).toEqual({ type: 'success', sessionId: 'child-id' })
+            expect(spawnSession).toHaveBeenCalledTimes(3)
         } finally {
             executableCheck.mockRestore()
             client.shutdown()

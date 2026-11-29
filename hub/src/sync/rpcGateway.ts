@@ -333,7 +333,7 @@ export class RpcGateway {
         /** Pass false to reject a missing directory instead of letting the runner create it. */
         approvedNewDirectoryCreation?: boolean,
         cursorBranchWorktree?: CursorBranchWorktreeBinding,
-        verifyCursorBranchModel = false
+        verifyCursorBranchReadiness = false
     ): Promise<
         | { type: 'success'; sessionId: string }
         | {
@@ -345,11 +345,12 @@ export class RpcGateway {
             childStarted?: boolean
         }
     > {
-        const method = verifyCursorBranchModel ? RPC_METHODS.SpawnCursorModelBranch
+        const method = verifyCursorBranchReadiness ? RPC_METHODS.SpawnCursorModelBranch
             : cursorBranchWorktree ? RPC_METHODS.SpawnCursorWorktreeBranch : RPC_METHODS.SpawnHappySession
         if (method !== RPC_METHODS.SpawnHappySession && !this.rpcRegistry.getSocketIdForMethod(`${machineId}:${method}`)) {
-            const message = verifyCursorBranchModel
-                ? 'Update the source runner to verify the selected Cursor branch model'
+            const message = verifyCursorBranchReadiness
+                ? (model ? 'Update the source runner to verify the selected Cursor branch model'
+                    : 'Update the source runner to confirm Cursor branch readiness')
                 : 'The source runner cannot verify the Cursor worktree'
             return { type: 'error', message, childStarted: false }
         }

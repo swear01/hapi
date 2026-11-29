@@ -261,6 +261,7 @@ export function mergeSessionMetadata(prior: unknown, next: unknown): unknown {
                     ...next.conversationBranch,
                     selectedCursorModel: prior.conversationBranch.selectedCursorModel,
                     cursorPromptLocalId: prior.conversationBranch.cursorPromptLocalId ?? next.conversationBranch.cursorPromptLocalId,
+                    cursorPromptWorktree: prior.conversationBranch.cursorPromptWorktree ?? next.conversationBranch.cursorPromptWorktree,
                     cursorPromptReleased: prior.conversationBranch.cursorPromptReleased === true
                         || next.conversationBranch.cursorPromptReleased === true
                 }

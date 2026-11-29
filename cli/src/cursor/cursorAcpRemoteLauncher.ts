@@ -36,7 +36,7 @@ import {
     wireIdForCursorSessionState
 } from './utils/cursorModeConfig';
 import { CURSOR_AUTO_MODEL_ID, cursorSpawnModelId, isCursorAutoModelId } from '@hapi/protocol';
-import { CursorBranchWorktreeBindingSchema, type CursorBranchWorktreeBinding } from '@hapi/protocol/apiTypes';
+import { CursorBranchWorktreeBindingSchema, resolvePendingCursorBranchWorktree, type CursorBranchWorktreeBinding } from '@hapi/protocol/apiTypes';
 import { CURSOR_PLAN_CONTINUE } from './utils/cursorPlanContinue';
 import { cursorPassThroughStatusMessage, parseCursorSpecialCommand } from './cursorSpecialCommands';
 import { buildCursorModelsSeedPayload, seedCursorModelsCache } from '@/modules/common/cursorModels';
@@ -254,10 +254,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     protected async runMainLoop(): Promise<void> {
         const session = this.session;
         const messageBuffer = this.messageBuffer;
+        const metadata = session.client.getMetadata?.();
+        const branch = metadata?.conversationBranch;
         const suppliedWorktree = session.startedBy === 'runner' ? process.env[CURSOR_BRANCH_WORKTREE_ENV] : undefined;
-        const branchWorktree = suppliedWorktree
+        const branchWorktree = resolvePendingCursorBranchWorktree(metadata ?? null) ?? (suppliedWorktree
             ? CursorBranchWorktreeBindingSchema.parse(JSON.parse(suppliedWorktree))
-            : undefined;
+            : undefined);
         if (branchWorktree) this.verifyBranchWorktree(branchWorktree);
         session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
 
@@ -305,7 +307,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Desired hub/UI model (may be a bracket wire). Spawn may use a remap for
         // `agent --model`, but applyLiveModel must reapply this original so variants
         // like composer-2.5[fast=true] are not silently coerced to fast=false (#1430).
-        const branch = session.client.getMetadata?.()?.conversationBranch;
         const selectedBranchModel = branch?.state !== 'started' ? branch?.selectedCursorModel : undefined;
         const desiredModel = selectedBranchModel ?? session.model;
         const branchRequestsModel = Boolean(desiredModel && branch && branch.state !== 'started');
@@ -820,8 +821,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // the previous process. Hydrate before the queue loop so the first newer
         // normal turn can durably set supersededByUserTurn.
         this.hydrateLastRecordedModelErrorFromMetadata();
-        const proof = selectedBranchModel && branch
-            ? { requestFingerprint: branch.requestFingerprint, model: selectedBranchModel }
+        const proof = branch && branch.state !== 'started' && (branch.cursorPromptLocalId || selectedBranchModel)
+            ? { requestFingerprint: branch.requestFingerprint, ...(selectedBranchModel && { model: selectedBranchModel }) }
             : undefined;
         if (proof) session.client.emitSessionReady(proof);
         else session.client.emitSessionReady();
@@ -834,9 +835,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     || current?.state === 'started' || current?.requestFingerprint !== branch.requestFingerprint) return;
                 if (!proof) {
                     session.client.emitSessionReady();
-                } else if (isCursorAutoModelId(proof.model)
+                } else if (!proof.model || (isCursorAutoModelId(proof.model)
                     ? this.currentBackendModel === CURSOR_AUTO_MODEL_ID
-                    : cursorAcpModelMatchesRequest(liveBackend, liveSessionId, proof.model)) {
+                    : cursorAcpModelMatchesRequest(liveBackend, liveSessionId, proof.model))) {
                     session.client.emitSessionReady(proof);
                 }
             });

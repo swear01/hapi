@@ -23,7 +23,7 @@ import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentM
 import { hasConversationMessageContent, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
 import type { Server } from 'socket.io'
 import { createHash, randomUUID } from 'node:crypto'
-import { BranchConversationAgentSchema, resolveBranchSourceDirectory, type BranchConversationRequest, type BranchConversationResponse } from '@hapi/protocol/apiTypes'
+import { BranchConversationAgentSchema, resolveBranchSourceDirectory, resolvePendingCursorBranchWorktree, type BranchConversationRequest, type BranchConversationResponse } from '@hapi/protocol/apiTypes'
 import { branchSessionId, buildBranchPrompt } from './branchTranscript'
 import type { Store, CancelQueuedMessageResult } from '../store'
 import type { StoredMessage } from '../store/types'
@@ -903,7 +903,7 @@ export class SyncEngine {
         }
     }
 
-    private cursorBranchPromptPending(session: Session | undefined): boolean {
+    private cursorBranchPromptPending(session: Session | null | undefined): boolean {
         const branch = session?.metadata?.conversationBranch
         return session?.metadata?.flavor === 'cursor' && branch !== undefined && branch.state !== 'started'
     }
@@ -948,7 +948,8 @@ export class SyncEngine {
     }
 
     private cursorBranchModelReady(session: Session): boolean {
-        return session.metadata?.conversationBranch?.selectedCursorModel
+        const branch = session.metadata?.conversationBranch
+        return branch?.cursorPromptLocalId || branch?.selectedCursorModel
             ? this.cursorBranchModelConfirmedIds.has(session.id)
             : this.sessionReadyIds.has(session.id)
     }
@@ -956,7 +957,8 @@ export class SyncEngine {
     handleSessionReady(payload: SessionReadyPayload): void {
         const session = this.sessionCache.getSession(payload.sid)
         const branch = session?.metadata?.conversationBranch
-        if (branch?.selectedCursorModel && payload.cursorBranchModel?.requestFingerprint === branch.requestFingerprint
+        if (branch && (branch.cursorPromptLocalId || branch.selectedCursorModel)
+            && payload.cursorBranchModel?.requestFingerprint === branch.requestFingerprint
             && payload.cursorBranchModel.model === branch.selectedCursorModel) {
             this.cursorBranchModelConfirmedIds.add(payload.sid)
         }
@@ -2176,8 +2178,11 @@ export class SyncEngine {
         const row = localId ? this.store.messages.lookupQueuedMessage(sessionId, localId) : undefined
         const matchesReservation = localId && row && row.status !== 'absent' && row.status !== 'invoked'
             && (messageId === localId || messageId === row.resolvedId)
-        const held = matchesReservation && !session?.metadata?.conversationBranch?.cursorPromptReleased ? localId : undefined
-        const result = await this.messageService.cancelQueuedMessage(sessionId, messageId, held)
+        const released = session?.metadata?.conversationBranch?.cursorPromptReleased
+        const result = await this.messageService.cancelQueuedMessage(sessionId, messageId, {
+            heldReservationLocalId: matchesReservation && !released ? localId : undefined,
+            releasedReservationLocalId: matchesReservation && released ? localId : undefined
+        })
         if (matchesReservation && result.status === 'cancelled') this.recordCursorBranchPromptState(sessionId, 'settled')
         return result
     }
@@ -2780,7 +2785,9 @@ export class SyncEngine {
                 sourceSessionId: sessionId, messageLocalId: request.messageLocalId, messageId: request.messageId,
                 boundary: request.boundary, mode: 'visible-text' as const,
                 requestFingerprint: fingerprint, state: 'launching' as const,
-                ...(request.agent === 'cursor' && { selectedCursorModel: request.model, cursorPromptLocalId: localId }),
+                ...(request.agent === 'cursor' && {
+                    selectedCursorModel: request.model, cursorPromptLocalId: localId, cursorPromptWorktree: cursorBranchWorktree
+                }),
                 createdAt: Date.now(), messageCount: reference.messageCount, workspace: request.workspace
             }
             this.sessionCache.getOrCreateSession(`machine-spawn:${childId}`, {
@@ -2823,7 +2830,7 @@ export class SyncEngine {
                     // Cursor branches reuse the selected checkout, which may have been removed.
                     sourceAgent === 'cursor' || request.agent === 'cursor' ? false : undefined,
                     cursorBranchWorktree,
-                    request.agent === 'cursor' && Boolean(request.model)
+                    request.agent === 'cursor'
                 )
                 if (spawn.type !== 'success') {
                     if (spawn.childStarted === false && hasUntouchedBranchInput()) {
@@ -2835,7 +2842,7 @@ export class SyncEngine {
                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
                 if (request.agent === 'cursor') {
                     const active = await this.waitForSessionActive(childId, 5_000)
-                    const ready = active ? await this.waitForSessionReady(childId, 20_000, Boolean(branch.selectedCursorModel)) : 'timeout'
+                    const ready = active ? await this.waitForSessionReady(childId, 20_000, true) : 'timeout'
                     const reportedStartupFailure = !active
                         && this.store.messages.getAllMessages(childId).some(row => readCursorBranchDiagnostic(row)?.kind === 'startup')
                     if ((ready === 'ended' || reportedStartupFailure) && hasUntouchedBranchInput(true)) {
@@ -5822,9 +5829,13 @@ export class SyncEngine {
                 }
             }
 
-            if (flavor === 'codex' && resumeToken) {
+            const pendingCursorBranch = this.cursorBranchPromptPending(liveBeforeSpawn)
+            const pendingCursorWorktree = resolvePendingCursorBranchWorktree(liveBeforeSpawn?.metadata ?? null)
+            if (pendingCursorBranch || (flavor === 'codex' && resumeToken)) {
                 this.sessionReadyIds.delete(access.sessionId)
                 this.cursorBranchModelConfirmedIds.delete(access.sessionId)
+            }
+            if (flavor === 'codex' && resumeToken) {
                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
             }
             const spawnResult = await this.rpcGateway.spawnSession(
@@ -5843,7 +5854,11 @@ export class SyncEngine {
                 access.sessionId,
                 session.collaborationMode ?? undefined,
                 session.copilotAgentMode ?? undefined,
-                resumedStartingMode
+                resumedStartingMode,
+                undefined, undefined, undefined,
+                pendingCursorBranch ? false : undefined,
+                pendingCursorWorktree,
+                pendingCursorBranch
             )
 
             if (spawnResult.type !== 'success') {
@@ -6769,11 +6784,11 @@ export class SyncEngine {
         return false
     }
 
-    async waitForSessionReady(sessionId: string, timeoutMs: number = 60_000, requireCursorBranchModel = false): Promise<'ready' | 'ended' | 'timeout'> {
+    async waitForSessionReady(sessionId: string, timeoutMs: number = 60_000, requireCursorBranchReadiness = false): Promise<'ready' | 'ended' | 'timeout'> {
         const start = Date.now()
         while (Date.now() - start < timeoutMs) {
             if (this.sessionReadyIds.has(sessionId)
-                && (!requireCursorBranchModel || this.cursorBranchModelConfirmedIds.has(sessionId))) {
+                && (!requireCursorBranchReadiness || this.cursorBranchModelConfirmedIds.has(sessionId))) {
                 return 'ready'
             }
             const session = this.getSession(sessionId)

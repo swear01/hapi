@@ -602,7 +602,7 @@ export class MessageService {
     async cancelQueuedMessage(
         sessionId: string,
         messageId: string,
-        heldReservationLocalId?: string
+        options: { heldReservationLocalId?: string; releasedReservationLocalId?: string } = {}
     ): Promise<CancelQueuedMessageResult> {
         // Phase 1: look up the row WITHOUT deleting it.
         // This lets us ask the CLI first and only DELETE if the CLI confirms removal.
@@ -623,7 +623,7 @@ export class MessageService {
         // Phase 2: row is still queued. Ask the CLI whether it already shifted the item
         // (race window between collectBatch() shift and messages-consumed ack).
         const { localId, resolvedId, scheduledAt } = lookup
-        if (heldReservationLocalId && localId === heldReservationLocalId) {
+        if (options.heldReservationLocalId && localId === options.heldReservationLocalId) {
             this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
             this.forgetScheduledMatureNotified([localId])
             this.publisher.emit({ type: 'message-cancelled', sessionId, messageId: resolvedId, localId })
@@ -631,6 +631,9 @@ export class MessageService {
         }
         const shared = (this.store.sessions.getSession(sessionId)?.metadata as Metadata | null)?.capabilities?.concurrentClients === true
         const connected = (this.io.of('/cli').adapter.rooms.get(`session:${sessionId}`)?.size ?? 0) > 0
+        if (!connected && localId && localId === options.releasedReservationLocalId) {
+            return { status: 'busy', localId }
+        }
         if (shared && localId && !connected && (scheduledAt === null || scheduledAt <= Date.now())) {
             // A shared worker keeps running through hub outages. Offline does
             // not mean its native queue is empty; never claim cancellation.

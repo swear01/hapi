@@ -254,7 +254,7 @@ export interface ServerToClientEvents {
 export type SessionReadyPayload = {
     sid: string
     time: number
-    cursorBranchModel?: { requestFingerprint: string; model: string }
+    cursorBranchModel?: { requestFingerprint: string; model?: string }
 }
 
 export interface ClientToServerEvents {

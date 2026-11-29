@@ -19,6 +19,7 @@ import {
     ResolvedPeerSpawnDefaultsSchema
 } from './peerSpawnDefaults'
 import type {
+    CursorBranchWorktreeBinding,
     DecryptedMessage,
     Machine,
     Session
@@ -826,12 +827,15 @@ export function resolveBranchSourceDirectory(metadata: Session['metadata']): str
     return metadata.cursorWorkspaceKind === 'checkout' ? metadata.path : undefined
 }
 
-export const CursorBranchWorktreeBindingSchema = z.object({
-    basePath: z.string().min(1),
-    identity: z.string().regex(/^[0-9a-f]{64}$/)
-}).strict()
+export { CursorBranchWorktreeBindingSchema, type CursorBranchWorktreeBinding } from './schemas'
 
-export type CursorBranchWorktreeBinding = z.infer<typeof CursorBranchWorktreeBindingSchema>
+export function resolvePendingCursorBranchWorktree(metadata: Session['metadata']): CursorBranchWorktreeBinding | undefined {
+    const branch = metadata?.conversationBranch
+    if (metadata?.flavor !== 'cursor' || !branch || branch.state === 'started') return undefined
+    if (branch.cursorPromptWorktree) return branch.cursorPromptWorktree
+    const worktree = metadata.cursorWorkspaceKind === 'nativeWorktree' ? metadata.worktree : undefined
+    return worktree?.cursorBinding ? { basePath: worktree.basePath, identity: worktree.cursorBinding } : undefined
+}
 
 export const BranchConversationRequestSchema = z.object({
     requestId: z.uuid(),

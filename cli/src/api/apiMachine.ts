@@ -712,15 +712,15 @@ export class ApiMachineClient {
         }
         // An older runner cannot ignore the binding and spawn on an unverified path.
         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorWorktreeBranch, params => spawnWithCursorBranchChecks(params, true))
-        // An ordinary spawn does not promise to verify the explicit model before readiness.
+        // Branch children must be able to confirm their reservation again on reconnect.
         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorModelBranch, async (params: unknown) => {
-            const request = params as { agent?: unknown; model?: unknown; reservedSessionId?: unknown } | null
-            if (request?.agent !== 'cursor' || typeof request.model !== 'string' || !request.model.trim()
-                || typeof request.reservedSessionId !== 'string' || !request.reservedSessionId) {
-                return { type: 'error', errorMessage: 'Cursor branch model verification requires a reserved Cursor session and model', childStarted: false }
+            const request = params as { agent?: unknown; model?: unknown; reservedSessionId?: unknown; existingSessionId?: unknown } | null
+            if (request?.agent !== 'cursor' || (request.model !== undefined && (typeof request.model !== 'string' || !request.model.trim()))
+                || ![request.reservedSessionId, request.existingSessionId].some(id => typeof id === 'string' && id)) {
+                return { type: 'error', errorMessage: 'Cursor branch readiness requires a reserved or existing Cursor session', childStarted: false }
             }
             if (!canSpawnCurrentHappyCli()) {
-                return { type: 'error', errorMessage: 'The source runner must launch its own CLI to verify the selected Cursor branch model', childStarted: false }
+                return { type: 'error', errorMessage: 'The source runner must launch its own CLI to confirm Cursor branch readiness', childStarted: false }
             }
             return await spawnWithCursorBranchChecks({ ...request, approvedNewDirectoryCreation: false }, false)
         })

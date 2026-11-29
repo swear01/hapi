@@ -548,6 +548,28 @@ describe('cursorAcpRemoteLauncher', () => {
             expect(invalid.client.emitSessionReady).not.toHaveBeenCalled();
             expect(harness.initializeAttempts).toBe(0);
 
+            vi.stubEnv(CURSOR_BRANCH_WORKTREE_ENV, undefined);
+            const reopened = makeSession('prior-native-session', { path: directory });
+            vi.mocked(reopened.client.getMetadata).mockReturnValue({
+                path: directory,
+                host: 'test',
+                flavor: 'cursor',
+                conversationBranch: {
+                    sourceSessionId: 'source',
+                    mode: 'visible-text',
+                    requestFingerprint: 'request',
+                    cursorPromptWorktree: { basePath: repo, identity: '0'.repeat(64) },
+                    boundary: 'after',
+                    workspace: 'current',
+                    state: 'uncertain',
+                    createdAt: 0,
+                    messageCount: 1
+                }
+            });
+            await expect(cursorAcpRemoteLauncher(reopened)).rejects.toThrow('Cursor source worktree changed');
+            expect(reopened.client.emitSessionReady).not.toHaveBeenCalled();
+            expect(harness.initializeAttempts).toBe(0);
+
             vi.stubEnv(CURSOR_BRANCH_WORKTREE_ENV, JSON.stringify({ basePath: repo, identity }));
             const session = makeSession(null, { path: directory });
             let metadata = { path: directory, host: 'test' };
@@ -626,7 +648,7 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('repeats ordinary readiness for a pending default-model branch on reconnect', async () => {
+    it('repeats reservation readiness without a model for a pending default-model branch on reconnect', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         vi.mocked(session.client.getMetadata).mockReturnValue({
             path: '/tmp/project',
@@ -635,6 +657,7 @@ describe('cursorAcpRemoteLauncher', () => {
                 sourceSessionId: 'source',
                 mode: 'visible-text',
                 requestFingerprint: 'request',
+                cursorPromptLocalId: 'branch-request',
                 boundary: 'after',
                 workspace: 'current',
                 state: 'launching',
@@ -646,7 +669,7 @@ describe('cursorAcpRemoteLauncher', () => {
         try {
             await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalledOnce());
             vi.mocked(session.client.onReconnect).mock.calls[0][0]?.(true);
-            expect(vi.mocked(session.client.emitSessionReady).mock.calls).toEqual([[], []]);
+            expect(vi.mocked(session.client.emitSessionReady).mock.calls).toEqual([[{ requestFingerprint: 'request' }], [{ requestFingerprint: 'request' }]]);
         } finally {
             session.queue.close();
             await running;

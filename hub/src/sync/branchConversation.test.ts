@@ -16,9 +16,10 @@ const request: BranchConversationRequest = {
 function fixture(flavor: 'claude' | 'cursor' = 'claude') {
     const store = new Store(':memory:')
     const scheduledUpdates: string[] = []
-    const io = { of: () => ({ to: (room: string) => ({ emit(event: string) {
-        if (event === 'update') scheduledUpdates.push(room)
-    } }) }) }
+    const io = { of: () => ({
+        adapter: { rooms: new Map<string, Set<string>>() },
+        to: (room: string) => ({ emit(event: string) { if (event === 'update') scheduledUpdates.push(room) } })
+    }) }
     const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
     engine.waitForSessionActive = async () => true
     engine.waitForSessionReady = async () => 'ready'
@@ -44,7 +45,7 @@ function fixture(flavor: 'claude' | 'cursor' = 'claude') {
     rpc.listCursorModelsForMachine = async () => ({ success: true, availableModels: [{ modelId: 'cursor-model[fast=true]' }] })
     return { store, engine, source, rpc, scheduledUpdates }
 }
-function confirmCursorBranchModel(engine: SyncEngine, childId: string, model: string) {
+function confirmCursorBranchModel(engine: SyncEngine, childId: string, model?: string) {
     const branch = engine.getSession(childId)?.metadata?.conversationBranch
     if (!branch) throw new Error('Expected a reserved Cursor branch')
     if (!engine.getSession(childId)?.active) {
@@ -155,7 +156,9 @@ describe('portable branch lifecycle', () => {
             expect(scheduledUpdates).toContain(`session:${childId}`)
             expect(restarted.getSession(childId)?.metadata?.conversationBranch?.cursorPromptReleased).toBe(true)
             const reservation = store.messages.getAllMessages(childId)[0]
-            store.messages.setMessagesDeliveryState(childId, [reservation.localId!], 'indeterminate')
+            const localId = reservation.localId
+            if (!localId) throw new Error('Expected the stored branch prompt to have a local ID')
+            store.messages.setMessagesDeliveryState(childId, [localId], 'indeterminate')
             const { rpcGateway, messageService } = restarted as unknown as { rpcGateway: RpcGateway; messageService: MessageService }
             let modelChanges = 0
             rpcGateway.requestSessionConfig = async () => {
@@ -168,9 +171,9 @@ describe('portable branch lifecycle', () => {
                 expect(sessionId).toBe(childId)
                 expect(messageId).toBe(reservation.id)
                 expect(modelChanges).toBe(0)
-                return { status: 'retried', localId: reservation.localId! }
+                return { status: 'retried', localId }
             }
-            expect(await restarted.retryIndeterminateMessage(childId, reservation.id)).toEqual({ status: 'retried', localId: reservation.localId })
+            expect(await restarted.retryIndeterminateMessage(childId, reservation.id)).toEqual({ status: 'retried', localId })
             await expect(restarted.sendMessage(childId, { text: 'Follow-up' })).rejects.toThrow('Cursor branch is still starting')
             store.messages.markMessagesInvoked(childId, [`branch-${request.requestId}`], Date.now())
             sweep(restarted)
@@ -199,18 +202,19 @@ describe('portable branch lifecycle', () => {
             expect(await engine.retryIndeterminateMessage(childId, reservation.id)).toEqual({ status: 'retry-unavailable', localId })
             expect(await engine.cancelQueuedMessage(childId, reservation.id)).toEqual({ status: 'cancelled', localId })
             expect(engine.getSession(childId)?.metadata?.conversationBranch?.state).toBe('started')
-            if (model) confirmCursorBranchModel(engine, childId, model)
-            else engine.handleSessionReady({ sid: childId, time: Date.now() })
+            confirmCursorBranchModel(engine, childId, model)
             expect(scheduledUpdates).not.toContain(`session:${childId}`)
             expect(store.messages.getAllMessages(childId)).toEqual([])
         } finally { engine.stop() }
     })
 
-    it('uses ordinary readiness for a default-model branch without letting a follow-up overtake the stored reservation', async () => {
+    it('requires reservation readiness with no model readback for a default-model branch', async () => {
         const { engine, source, rpc, store, scheduledUpdates } = fixture()
         let childId = ''
         rpc.spawnSession = async (...args) => {
             childId = args[17]!
+            expect(args[21]).toBe(true)
+            expect(args[3]).toBeUndefined()
             engine.handleSessionAlive({ sid: childId, time: Date.now(), thinking: false, mode: 'remote' })
             return { type: 'success', sessionId: childId }
         }
@@ -222,9 +226,46 @@ describe('portable branch lifecycle', () => {
             await expect(engine.sendMessage(childId, { text: 'Follow-up' })).rejects.toThrow('Cursor branch is still starting')
             expect(scheduledUpdates).not.toContain(`session:${childId}`)
             engine.handleSessionReady({ sid: childId, time: Date.now() })
+            expect(scheduledUpdates).not.toContain(`session:${childId}`)
+            confirmCursorBranchModel(engine, childId)
             expect(scheduledUpdates).toContain(`session:${childId}`)
             expect(store.messages.getAllMessages(childId)[0].id).toBe(prompt.id)
+            await expect(engine.cancelQueuedMessage(childId, prompt.id)).resolves.toEqual({
+                status: 'busy', localId: `branch-${request.requestId}`
+            })
+            expect(store.messages.getAllMessages(childId)[0].id).toBe(prompt.id)
             await expect(engine.sendMessage(childId, { text: 'Follow-up' })).rejects.toThrow('Cursor branch is still starting')
+        } finally { engine.stop() }
+    })
+
+    it('carries the reserved worktree identity into a pending Cursor reopen', async () => {
+        const { engine, source, rpc, store } = fixture('cursor')
+        engine.waitForSessionReady = async () => 'timeout'
+        rpc.spawnSession = async (...args) => ({ type: 'success', sessionId: args[17]! })
+        try {
+            const result = await engine.branchConversation(source.id, 'default', {
+                ...request, agent: 'cursor', model: undefined, workspace: 'current',
+                sourceDirectory: '/tmp/cursor-worktree'
+            })
+            if (result.type !== 'success') throw new Error(result.message)
+            const child = engine.getSession(result.sessionId)!
+            expect(child.metadata?.conversationBranch?.cursorPromptWorktree).toEqual({ basePath: '/tmp/work', identity: cursorBinding })
+            store.sessions.updateSessionMetadata(child.id, {
+                ...child.metadata, cursorSessionId: 'available-native-child', cursorSessionProtocol: 'acp'
+            }, child.metadataVersion, 'default')
+            ;(engine as unknown as { sessionCache: SessionCache }).sessionCache.refreshSession(child.id)
+            rpc.spawnSession = async (...args) => {
+                expect(args[1]).toBe('/tmp/cursor-worktree')
+                expect(args[12]).toBe(child.id)
+                expect(args[19]).toBe(false)
+                expect(args[20]).toEqual({ basePath: '/tmp/work', identity: cursorBinding })
+                expect(args[21]).toBe(true)
+                return { type: 'error', message: 'Cursor source worktree changed', childStarted: false }
+            }
+            expect(await engine.resumeSession(child.id, 'default')).toMatchObject({
+                type: 'error', message: 'Cursor source worktree changed'
+            })
+            expect(store.messages.getAllMessages(child.id)).toHaveLength(1)
         } finally { engine.stop() }
     })
 
@@ -455,7 +496,7 @@ describe('portable branch lifecycle', () => {
         engine.waitForSessionReady = async () => {
             await expect(engine.sendMessage(childId, { text: 'follow-up', localId: 'follow-up' })).rejects.toThrow('still starting')
             expect(scheduledUpdates).not.toContain(`session:${childId}`)
-            engine.handleSessionReady({ sid: childId, time: Date.now() })
+            confirmCursorBranchModel(engine, childId)
             return 'ready'
         }
         try {

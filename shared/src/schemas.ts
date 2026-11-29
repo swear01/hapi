@@ -59,6 +59,13 @@ const SessionCapabilitiesSchema = z.object({
 
 export type ConversationHistoryCapabilities = z.infer<typeof ConversationHistoryCapabilitiesSchema>
 
+export const CursorBranchWorktreeBindingSchema = z.object({
+    basePath: z.string().min(1),
+    identity: z.string().regex(/^[0-9a-f]{64}$/)
+}).strict()
+
+export type CursorBranchWorktreeBinding = z.infer<typeof CursorBranchWorktreeBindingSchema>
+
 export const WorktreeMetadataSchema = z.object({
     basePath: z.string(),
     branch: z.string(),
@@ -225,6 +232,7 @@ export const MetadataSchema = z.object({
         requestFingerprint: z.string(),
         selectedCursorModel: z.string().optional(),
         cursorPromptLocalId: z.string().optional(),
+        cursorPromptWorktree: CursorBranchWorktreeBindingSchema.optional(),
         cursorPromptReleased: z.boolean().optional(),
         state: z.enum(['launching', 'started', 'uncertain']),
         createdAt: z.number(),
