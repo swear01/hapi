@@ -46,6 +46,19 @@ public struct AgentReasoningEffortOption: Codable, Equatable, Sendable {
     }
 }
 
+/// Current configurable values for the advertised bare Cursor ACP model.
+public struct CursorLiveModelCapabilities: Codable, Equatable, Sendable {
+    public var modelId: String
+    public var fast: [Bool]
+    public var efforts: [String]
+
+    public init(modelId: String, fast: [Bool], efforts: [String]) {
+        self.modelId = modelId
+        self.fast = fast
+        self.efforts = efforts
+    }
+}
+
 /// `GET /api/machines/:id/<flavor>-models` and
 /// `GET /api/sessions/:id/<flavor>-models`. RPC envelope: a CLI-side failure
 /// is HTTP 200 `success: false`; agy may pair `success: true` with an
@@ -57,6 +70,7 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
     public var cliModelSkus: [AgentModelSummary]?
     /// Cursor ACP sessions with configurable parameters on advertised bare models.
     public var parameterized: Bool?
+    public var liveModelCapabilities: CursorLiveModelCapabilities?
     /// The agent's own default (opencode/grok/copilot/kimi/dsh probes) or
     /// the running model (session routes).
     public var currentModelId: String?
@@ -69,6 +83,7 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
         availableModels: [AgentModelSummary]? = nil,
         cliModelSkus: [AgentModelSummary]? = nil,
         parameterized: Bool? = nil,
+        liveModelCapabilities: CursorLiveModelCapabilities? = nil,
         currentModelId: String? = nil,
         autoPermissionModeSupported: Bool? = nil,
         error: String? = nil
@@ -77,6 +92,7 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
         self.availableModels = availableModels
         self.cliModelSkus = cliModelSkus
         self.parameterized = parameterized
+        self.liveModelCapabilities = liveModelCapabilities
         self.currentModelId = currentModelId
         self.autoPermissionModeSupported = autoPermissionModeSupported
         self.error = error

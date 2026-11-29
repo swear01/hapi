@@ -6868,7 +6868,8 @@ export class SyncEngine {
     }
 
     async listCursorModelsForMachine(machineId: string): Promise<RpcListCursorModelsResponse> {
-        return await this.rpcGateway.listCursorModelsForMachine(machineId)
+        const { liveModelCapabilities: _, ...catalog } = await this.rpcGateway.listCursorModelsForMachine(machineId)
+        return catalog
     }
 
     async listOpencodeModelsForSession(sessionId: string): Promise<RpcListOpencodeModelsResponse> {

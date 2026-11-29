@@ -14,16 +14,20 @@ struct CursorModelControls: View {
         }
 
         ForEach(Array(catalog.fields(for: wire).enumerated()), id: \.offset) { _, field in
+            let selected = field.choices.firstIndex { $0.wire == wire }
             Picker(LocalizedStringKey(field.title), selection: Binding(
-                get: { field.choices.firstIndex { $0.wire == wire } ?? 0 },
+                get: { selected },
                 set: { index in
-                    if field.choices.indices.contains(index), let target = field.choices[index].wire, target != wire {
+                    if let index, field.choices.indices.contains(index), let target = field.choices[index].wire, target != wire {
                         onSelect(target)
                     }
                 }
             )) {
+                if selected == nil {
+                    Text("Select").tag(Int?.none).disabled(true)
+                }
                 ForEach(Array(field.choices.enumerated()), id: \.offset) { index, choice in
-                    Text(LocalizedStringKey(choice.label)).tag(index).disabled(choice.wire == nil)
+                    Text(LocalizedStringKey(choice.label)).tag(Optional(index)).disabled(choice.wire == nil)
                 }
             }
         }
@@ -31,7 +35,7 @@ struct CursorModelControls: View {
 
     private func familyPicker(_ wire: String) -> some View {
         let family = catalog.family(for: wire)
-        Picker("Model", selection: Binding(
+        return Picker("Model", selection: Binding(
             get: { wire == "auto" ? "auto" : family },
             set: { next in
                 guard let next, next != family else { return }

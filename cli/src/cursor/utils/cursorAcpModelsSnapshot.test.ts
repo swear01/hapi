@@ -28,6 +28,7 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
             'composer-2.5[fast=true]'
         ]);
         expect(snapshot?.currentModelId).toBe('composer-2.5[fast=true]');
+        expect(snapshot?.liveModelCapabilities).toBeUndefined();
     });
 
     it('uses configOptions alone when models metadata is missing', () => {
@@ -92,5 +93,42 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
         expect(snapshot?.availableModels.map((entry) => entry.modelId)).toEqual(['composer-2.5']);
         expect(snapshot?.currentModelId).toBe('composer-2.5');
         expect(snapshot?.parameterized).toBe(true);
+        expect(snapshot?.liveModelCapabilities).toEqual({
+            modelId: 'composer-2.5', fast: [false, true], efforts: []
+        });
+    });
+
+    it('publishes only the supported hints of the same confirmed active model', () => {
+        let currentModelId = 'gpt-5.5[reasoning=high]';
+        const backend = {
+            getSessionModelsMetadata: () => ({ availableModels: [], currentModelId }),
+            getConfigOptionByCategory: (_sessionId: string, category: string) => {
+                if (category === 'model') {
+                    return {
+                        id: 'model',
+                        currentValue: 'gpt-5.5',
+                        options: [{ value: 'gpt-5.5' }, { value: 'composer-2.5' }]
+                    };
+                }
+                if (category === 'reasoning') {
+                    return {
+                        id: 'reasoning',
+                        category: 'thought_level',
+                        options: [{ value: 'high' }, { value: 'xhigh' }]
+                    };
+                }
+                return undefined;
+            }
+        };
+
+        const current = buildCursorModelsSnapshotFromAcp(backend, 's1');
+        expect(current?.liveModelCapabilities).toEqual({
+            modelId: 'gpt-5.5', fast: [], efforts: ['high', 'extra-high']
+        });
+        // Config options still belong to GPT even though the newer readback changed models.
+        currentModelId = 'composer-2.5[fast=true]';
+        const stale = buildCursorModelsSnapshotFromAcp(backend, 's1');
+        expect(stale?.currentModelId).toBe(currentModelId);
+        expect(stale?.liveModelCapabilities).toBeUndefined();
     });
 });

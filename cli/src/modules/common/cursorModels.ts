@@ -9,6 +9,7 @@ import { isAgentAcpTransportActive } from '@/agent/backends/acp/agentCliGuard';
 import { resolveHapiHomeDir } from '@/configuration';
 import { killProcessByChildProcess } from '@/utils/process';
 import { getCursorAcpModelsSnapshot } from '@/cursor/utils/cursorAcpModelsBridge';
+import type { CursorModelsSnapshot } from '@/cursor/utils/cursorAcpModelsSnapshot';
 import { getErrorMessage } from './rpcResponses';
 import {
     readSharedCursorModelsCache,
@@ -299,11 +300,18 @@ async function applyInMemoryCache(response: ListCursorModelsResponse): Promise<L
     return enriched;
 }
 
+async function listCursorModelsFromSnapshot(snapshot: CursorModelsSnapshot): Promise<ListCursorModelsResponse> {
+    // Active model options belong to this in-memory session, never the machine cache.
+    const { liveModelCapabilities, ...catalog } = snapshot;
+    const response = await applyInMemoryCache({ success: true, ...catalog });
+    return liveModelCapabilities ? { ...response, liveModelCapabilities } : response;
+}
+
 /** ACP session snapshot (Zed-style); falls back to seeded / on-disk cache from the last live session. */
 async function listCursorModelsWhileAcpActive(): Promise<ListCursorModelsResponse> {
     const acp = getCursorAcpModelsSnapshot();
     if (acp && acp.availableModels.length > 0) {
-        return applyInMemoryCache({ success: true, ...acp });
+        return listCursorModelsFromSnapshot(acp);
     }
     // Session child writes the on-disk cache; prefer it over this process's in-memory entry.
     const shared = readSharedCursorModelsCache();
@@ -328,7 +336,7 @@ export async function listCursorModels(): Promise<ListCursorModelsResponse> {
 
     const acp = getCursorAcpModelsSnapshot();
     if (acp && acp.availableModels.length > 0) {
-        return applyInMemoryCache({ success: true, ...acp });
+        return listCursorModelsFromSnapshot(acp);
     }
 
     if (cache.expiresAt > Date.now() && (cache.response.availableModels?.length ?? 0) > 0) {

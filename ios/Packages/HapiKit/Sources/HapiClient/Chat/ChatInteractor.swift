@@ -894,7 +894,6 @@ public final class ChatInteractor {
                         requestId: requestId,
                         decision: .abort
                     )
-                    self.sessionStore.clearModelErrorRetry(sessionId: self.sessionId)
                 default:
                     try await self.api.approvePermission(
                         sessionId: self.sessionId,

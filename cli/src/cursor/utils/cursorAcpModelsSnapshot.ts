@@ -1,11 +1,14 @@
 import type { AcpSdkBackend } from '@/agent/backends/acp';
-import type { CursorModelSummary } from '@hapi/protocol/apiTypes';
+import { cursorModelBaseId } from '@hapi/protocol';
+import type { CursorLiveModelCapabilities, CursorModelSummary } from '@hapi/protocol/apiTypes';
+import { listSupportedCursorEffortHints } from './cursorModeConfig';
 
 export type CursorModelsSnapshot = {
     availableModels: CursorModelSummary[];
     currentModelId: string | null;
     /** ACP advertised the parameterized picker (bare bases + fast/thought_level options). */
     parameterized?: boolean;
+    liveModelCapabilities?: CursorLiveModelCapabilities;
 };
 
 type CursorAcpModelSnapshotBackend = Pick<AcpSdkBackend, 'getSessionModelsMetadata' | 'getConfigOptionByCategory'>
@@ -88,9 +91,23 @@ export function buildCursorModelsSnapshotFromAcp(
         })
     );
 
+    const currentModelId = metadata?.currentModelId ?? modelOption?.currentValue ?? null;
+    const activeBase = modelOption?.currentValue?.trim();
+    let liveModelCapabilities: CursorLiveModelCapabilities | undefined;
+    if (parameterized && activeBase && currentModelId && cursorModelBaseId(currentModelId) === activeBase
+        && modelOption?.options.some((option) => option.value === activeBase)) {
+        const fastValues = findConfigOption(backend, sessionId, 'fast')?.options ?? [];
+        liveModelCapabilities = {
+            modelId: activeBase,
+            fast: [false, true].filter((value) => fastValues.some((option) => option.value === String(value))),
+            efforts: listSupportedCursorEffortHints(backend, sessionId)
+        };
+    }
+
     return {
         availableModels: [...merged.values()],
-        currentModelId: metadata?.currentModelId ?? modelOption?.currentValue ?? null,
-        ...(parameterized ? { parameterized: true } : {})
+        currentModelId,
+        ...(parameterized ? { parameterized: true } : {}),
+        ...(liveModelCapabilities ? { liveModelCapabilities } : {})
     };
 }

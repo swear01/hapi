@@ -907,6 +907,27 @@ struct ChatInteractorTests {
         #expect(denyPaths == ["/api/sessions/sess-1/permissions/r-abort/deny"])
     }
 
+    @Test func staleCursorPermissionAbortDoesNotClearAnAcceptedRetry() async throws {
+        var detail = chatDetail(flavor: "cursor", agentState: AgentState(requests: ["old-card": bashRequest()]))
+        detail.metadata?.lastModelError = try HapiJSON.decoder.decode(SessionModelError.self, from: Data(
+            #"{"eventId":"model-error","kind":"rate_limit","transient":true,"rawSnippet":"Rate limited","priorAssistantClaimsDone":false}"#.utf8
+        ))
+        let harness = try await ChatInteractionHarness(detail: detail, activate: false)
+        let eventId = "model-error"
+        let token = try #require(harness.store.beginModelErrorRetry(sessionId: chatSessionID, eventId: eventId))
+        harness.store.completeModelErrorRetry(sessionId: chatSessionID, token: token, accepted: true)
+        harness.interactor.resolvePermission(requestId: "old-card", action: .abort)
+        #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/deny") == 1 })
+        // A successful generic HTTP response says nothing about the running attempt.
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(harness.store.acceptedModelErrorRetry(sessionId: chatSessionID) == eventId)
+
+        detail.metadata?.lastModelError?.cancelledBridgeAttemptId = token
+        harness.store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: chatSessionID,
+            data: .patch(SessionPatch(metadata: VersionedValue(version: 2, value: detail.metadata)))))
+        #expect(harness.store.acceptedModelErrorRetry(sessionId: chatSessionID) == nil)
+    }
+
     @Test func answersPostFlatForAskUserQuestionAndNestedForRequestUserInput() async throws {
         let requests: [String: AgentStateRequest] = [
             "r-ask": AgentStateRequest(tool: "AskUserQuestion"),
@@ -1132,17 +1153,34 @@ struct ChatInteractorTests {
         #expect(await harness.performer.bodies("POST", pathSuffix: "/model") == [#"{"model":"gpt[fast=false]"}"#])
     }
 
+    @Test func cursorDoesNotSendFastSKUWhenActiveCapabilityHasNoFast() async throws {
+        let harness = try await ChatInteractionHarness(
+            detail: chatDetail(flavor: "cursor", model: "gpt"), activate: false
+        )
+        await harness.performer.serve("GET", "/api/sessions/sess-1/cursor-models",
+            json: #"{"success":true,"parameterized":true,"liveModelCapabilities":{"modelId":"gpt","fast":[],"efforts":["high"]},"currentModelId":"gpt","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"},{"modelId":"gpt-high"}]}"#)
+        let interactor = harness.interactor
+        interactor.loadModelOptions()
+        #expect(await eventually { interactor.config.modelOptions?.contains { $0.value == "gpt-high" } == true })
+        #expect(interactor.config.modelOptions?.contains { $0.value == "gpt-fast" } == false)
+        interactor.setModel("gpt-fast")
+        #expect(!interactor.configOpPending)
+        interactor.setModel("gpt-high")
+        #expect(await eventually { !interactor.configOpPending })
+        #expect(await harness.performer.bodies("POST", pathSuffix: "/model") == [#"{"model":"gpt-high"}"#])
+    }
+
     @Test func cursorParameterizedRequestRefreshesTheConfirmedModel() async throws {
         let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "cursor"), activate: false)
         let path = "/api/sessions/sess-1/cursor-models"
         await harness.performer.serve("GET", path,
-            json: #"{"success":true,"parameterized":true,"currentModelId":"gpt","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"}]}"#)
+            json: #"{"success":true,"parameterized":true,"liveModelCapabilities":{"modelId":"gpt","fast":[true,false],"efforts":["high","medium","low"]},"currentModelId":"gpt","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"}]}"#)
         let interactor = harness.interactor
         interactor.loadModelOptions()
         #expect(await eventually { interactor.config.modelOptions?.contains { $0.value == "gpt-fast" } == true })
 
         await harness.performer.serve("GET", path,
-            json: #"{"success":true,"parameterized":true,"currentModelId":"gpt[fast=true]","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"}]}"#)
+            json: #"{"success":true,"parameterized":true,"liveModelCapabilities":{"modelId":"gpt","fast":[true,false],"efforts":["high","medium","low"]},"currentModelId":"gpt[fast=true]","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"}]}"#)
         await harness.performer.gate("POST", pathSuffix: "/model")
         interactor.setModel("gpt-fast")
         interactor.loadModelOptions() // The sheet sees the optimistic model change.
@@ -1161,8 +1199,8 @@ struct ChatInteractorTests {
             detail: chatDetail(flavor: "cursor", model: "gpt-high-fast"), activate: false
         )
         let path = "/api/sessions/sess-1/cursor-models"
-        let old = #"{"success":true,"parameterized":true,"currentModelId":"gpt[fast=true,thought_level=high]","availableModels":[{"modelId":"gpt"},{"modelId":"gpt[fast=true,thought_level=high]"}],"cliModelSkus":[{"modelId":"gpt-high-fast"},{"modelId":"gpt-medium"},{"modelId":"gpt-low"}]}"#
-        let latest = #"{"success":true,"parameterized":true,"currentModelId":"gpt[fast=false,thought_level=low]","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-high-fast"},{"modelId":"gpt-medium"},{"modelId":"gpt-low"}]}"#
+        let old = #"{"success":true,"parameterized":true,"liveModelCapabilities":{"modelId":"gpt","fast":[true,false],"efforts":["high","medium","low"]},"currentModelId":"gpt[fast=true,thought_level=high]","availableModels":[{"modelId":"gpt"},{"modelId":"gpt[fast=true,thought_level=high]"}],"cliModelSkus":[{"modelId":"gpt-high-fast"},{"modelId":"gpt-medium"},{"modelId":"gpt-low"}]}"#
+        let latest = #"{"success":true,"parameterized":true,"liveModelCapabilities":{"modelId":"gpt","fast":[true,false],"efforts":["high","medium","low"]},"currentModelId":"gpt[fast=false,thought_level=low]","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-high-fast"},{"modelId":"gpt-medium"},{"modelId":"gpt-low"}]}"#
         await harness.performer.script("GET", path, json: old)
         await harness.performer.script("GET", path, json: old)
         await harness.performer.serve("GET", path, json: latest)
@@ -1183,7 +1221,9 @@ struct ChatInteractorTests {
             return
         }
         #expect(unconfirmed.currentModelId == nil)
-        #expect(CursorModelCatalog(response: unconfirmed, live: true).displayWire(for: "gpt-medium") == "gpt")
+        let staleCatalog = CursorModelCatalog(response: unconfirmed, live: true)
+        #expect(staleCatalog.displayWire(for: "gpt-medium") == "gpt-medium")
+        #expect(!staleCatalog.contains("gpt-medium"))
 
         await harness.performer.gate("GET", pathSuffix: "/cursor-models")
         interactor.loadModelOptions() // The sheet sees the remote model patch.
@@ -1196,6 +1236,10 @@ struct ChatInteractorTests {
             return response.currentModelId == "gpt[fast=false,thought_level=low]"
         })
         #expect(await harness.performer.count("GET", pathSuffix: "/cursor-models") == 3)
+        guard case .loaded(let refreshed) = interactor.agentModels else { return }
+        let refreshedCatalog = CursorModelCatalog(response: refreshed, live: true)
+        #expect(refreshedCatalog.contains("gpt-low"))
+        #expect(refreshedCatalog.displayWire(for: "gpt-low") == "gpt-low")
     }
 
     @Test func modelAndEffortSwitchesRoutePerFlavor() async throws {

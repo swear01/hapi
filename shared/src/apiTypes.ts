@@ -1452,6 +1452,13 @@ export type ListAgyModelsResponse = AgyModelsResponse
 
 export type CursorModelSummary = OpencodeModelSummary
 
+export type CursorLiveModelCapabilities = {
+    /** Exact bare ACP model that owns these select options. */
+    modelId: string
+    fast: boolean[]
+    efforts: string[]
+}
+
 export type CursorModelsResponse = OpencodeModelsResponse & {
     /**
      * True when ACP advertised Cursor's parameterized model picker: bare model bases
@@ -1460,6 +1467,8 @@ export type CursorModelsResponse = OpencodeModelsResponse & {
      * even when the catalog itself carries no bracket wire ids.
      */
     parameterized?: boolean
+    /** Present only when the live session confirmed the active model's option snapshot. */
+    liveModelCapabilities?: CursorLiveModelCapabilities
 }
 
 export type ListCursorModelsResponse = CursorModelsResponse

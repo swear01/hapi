@@ -18,6 +18,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
     private let cliWires: Set<String>
     private let byFamily: [String: [AgentModelSummary]]
     private let currentAliases: [String: String]
+    private let liveParameterizedFamilies: Set<String>
     public let families: [String]
 
     public init(response: AgentModelsResponse?, live: Bool = false) {
@@ -25,6 +26,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
         var rows: [AgentModelSummary] = []
         var skuIDs = Set<String>()
         var aliases: [String: String] = [:]
+        var parameterizedFamilies = Set<String>()
         var seen = Set<String>()
         func add(_ row: AgentModelSummary, family: String) {
             guard !family.isEmpty, seen.insert(row.modelId).inserted else { return }
@@ -44,6 +46,17 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 }
             }
             let acpGroups = groups
+            if live, response.parameterized == true {
+                parameterizedFamilies = Set(acpGroups.compactMap { family, wires in
+                    wires.contains(where: { $0.modelId == family }) ? family : nil
+                })
+            }
+            let current = response.currentModelId
+            let currentFamily = current.map { Self.bracketedFamily(for: $0) ?? $0 }
+            let capabilities = response.liveModelCapabilities.flatMap { capabilities in
+                parameterizedFamilies.contains(capabilities.modelId) && currentFamily == capabilities.modelId
+                    ? capabilities : nil
+            }
             for row in response.cliModelSkus ?? [] {
                 let id = row.modelId
                 guard Self.selectionValue(id) != "auto", Self.selectionValue(id) != "default", !id.contains("["), !id.contains("]"),
@@ -52,16 +65,17 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 let alias = base.hasPrefix("cursor-") ? String(base.dropFirst(7)) : "cursor-" + base
                 let family = acpGroups[base] != nil || acpGroups[alias] == nil ? base : alias
                 if live {
+                    let hints = Self.parameters(id)
                     // ACP live model changes do not apply the separate thinking toggle.
-                    guard Self.parameters(id)["thinking"] != "true" else { continue }
+                    guard hints["thinking"] != "true" else { continue }
                     let wires = acpGroups[family] ?? []
-                    let current = response.currentModelId
                     let confirmedWire = wires.first { $0.modelId == current }?.modelId
                     let confirmedSKU = current.map {
                         $0.hasPrefix(family + "[") && $0.last == "]"
                             && Self.matchingSKU(for: $0, cli: [row]) == id
                     } == true
-                    if response.parameterized == true, wires.contains(where: { $0.modelId == family }) {
+                    if let capabilities, capabilities.modelId == family,
+                       Self.supportsSKU(hints, capabilities: capabilities) {
                         // The session can retain its requested SKU even when ACP skipped an option.
                         let hasContext = current.map { Self.parameters($0)["context"] != nil } == true
                         aliases[id] = confirmedSKU ? (confirmedWire ?? (hasContext ? family : id)) : family
@@ -73,7 +87,15 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 skuIDs.insert(id)
                 add(row, family: family)
             }
+            if let current = response.currentModelId, !seen.contains(current),
+               let family = Self.bracketedFamily(for: current), parameterizedFamilies.contains(family),
+               Self.parameters(current)["context"] == nil {
+                // A resumed wire may only have a selectable SKU in the live catalog.
+                let skus = (groups[family] ?? []).filter { skuIDs.contains($0.modelId) }
+                aliases[current] = Self.matchingSKU(for: current, cli: skus)
+            }
         }
+        liveParameterizedFamilies = parameterizedFamilies
         cliWires = skuIDs
         currentAliases = aliases
         options = rows
@@ -101,7 +123,15 @@ public struct CursorModelCatalog: Equatable, Sendable {
     }
 
     public func family(for wire: String) -> String? {
-        families.first { family in byFamily[family]?.contains { $0.modelId == wire } == true }
+        if let family = families.first(where: { byFamily[$0]?.contains { $0.modelId == wire } == true }) {
+            return family
+        }
+        return Self.bracketedFamily(for: wire).flatMap { liveParameterizedFamilies.contains($0) ? $0 : nil }
+    }
+
+    private static func bracketedFamily(for wire: String) -> String? {
+        guard let bracket = wire.firstIndex(of: "["), wire.last == "]" else { return nil }
+        return String(wire[..<bracket])
     }
 
     public func label(for family: String) -> String {
@@ -151,14 +181,15 @@ public struct CursorModelCatalog: Equatable, Sendable {
     /// Independent fields are safe only if every published variant is reachable by
     /// changing one parameter at a time. Otherwise expose each complete variant.
     public func fields(for wire: String) -> [Field] {
-        guard let family = family(for: wire), let all = byFamily[family], all.count > 1 else { return [] }
+        guard let family = family(for: wire), let all = byFamily[family] else { return [] }
+        guard let current = all.firstIndex(where: { $0.modelId == wire }) else { return Self.variantMenu(all) }
+        guard all.count > 1 else { return [] }
         let skuCount = all.filter { cliWires.contains($0.modelId) }.count
         if skuCount > 0, skuCount < all.count {
             // SKU suffixes do not encode all settings, including context. List
             // complete choices so a parameter edit never substitutes a SKU.
             return Self.variantMenu(all)
         }
-        guard let current = all.firstIndex(where: { $0.modelId == wire }) else { return [] }
         let params = all.map { row in
             // A bare ACP base publishes no parameters. Only the CLI SKU naming
             // convention gives the absence of "-fast" an explicit false value.
@@ -200,6 +231,13 @@ public struct CursorModelCatalog: Equatable, Sendable {
             }
             return Field(title: title, choices: choices)
         }
+    }
+
+    private static func supportsSKU(_ hints: [String: String], capabilities: CursorLiveModelCapabilities) -> Bool {
+        let fast = hints["fast"] == "true"
+        // A SKU without Fast can use a model with no speed axis at all.
+        let supportsSpeed = capabilities.fast.contains(fast) || (!fast && capabilities.fast.isEmpty)
+        return supportsSpeed && (hints["reasoning"].map(capabilities.efforts.contains) ?? true)
     }
 
     private static func matchingSKU(for wire: String, cli: [AgentModelSummary]) -> String? {

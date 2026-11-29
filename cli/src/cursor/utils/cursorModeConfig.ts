@@ -88,6 +88,8 @@ export type ApplyCursorAcpModelResult = {
 };
 
 type ConfigOption = NonNullable<ReturnType<AcpSdkBackend['getConfigOptionByCategory']>>;
+type CursorConfigOptionsBackend = Pick<AcpSdkBackend, 'getConfigOptionByCategory'>
+    & Partial<Pick<AcpSdkBackend, 'getSessionConfigOptions'>>;
 type ParameterizedCursorModelResult = ApplyCursorAcpModelResult | 'unsupported' | 'failed';
 
 /**
@@ -141,7 +143,7 @@ export function resolveCursorAcpWireId(
     return matchCliSkuToAcpWireId(trimmed, available);
 }
 
-function findConfigOption(backend: AcpSdkBackend, sessionId: string, key: string): ConfigOption | undefined {
+function findConfigOption(backend: CursorConfigOptionsBackend, sessionId: string, key: string): ConfigOption | undefined {
     return backend.getConfigOptionByCategory?.(sessionId, key)
         ?? backend.getSessionConfigOptions?.(sessionId)?.find((option) => option.id === key || option.category === key);
 }
@@ -208,7 +210,7 @@ function resolveOptionValue(option: ConfigOption | undefined, candidates: readon
  * because `thought_level` also covers Claude's separate `thinking` toggle.
  */
 function findEffortConfigOption(
-    backend: AcpSdkBackend,
+    backend: CursorConfigOptionsBackend,
     sessionId: string,
     hint: string
 ): { option: ConfigOption; value: string } | null {
@@ -223,6 +225,11 @@ function findEffortConfigOption(
     const thoughtLevel = backend.getConfigOptionByCategory?.(sessionId, 'thought_level');
     const value = resolveOptionValue(thoughtLevel, candidates);
     return thoughtLevel && value ? { option: thoughtLevel, value } : null;
+}
+
+export function listSupportedCursorEffortHints(backend: CursorConfigOptionsBackend, sessionId: string): string[] {
+    return Object.keys(EFFORT_OPTION_VALUES).filter((hint) =>
+        hint !== 'xhigh' && findEffortConfigOption(backend, sessionId, hint) !== null);
 }
 
 async function applyParameterizedCursorModel(

@@ -119,6 +119,7 @@ struct CursorModelCatalogTests {
         var response = try JSONDecoder().decode(AgentModelsResponse.self, from: Data(#"""
         {
           "success": true, "parameterized": true, "currentModelId": "composer-2.5",
+          "liveModelCapabilities": {"modelId": "composer-2.5", "fast": [true, false], "efforts": ["high"]},
           "availableModels": [{"modelId": "composer-2.5"}, {"modelId": "other[fast=true]"}],
           "cliModelSkus": [{"modelId": "composer-2.5-fast"}, {"modelId": "other-fast"}, {"modelId": "missing-fast"}]
         }
@@ -148,6 +149,82 @@ struct CursorModelCatalogTests {
         #expect(context.fields(for: contextWire).first?.choices.contains { $0.wire == selected } == true)
     }
 
+    @Test func liveCapabilitiesOnlyAllowChoicesForTheirConfirmedActiveFamily() throws {
+        var response = try JSONDecoder().decode(AgentModelsResponse.self, from: Data(#"""
+        {
+          "success": true, "parameterized": true, "currentModelId": "gpt",
+          "availableModels": [{"modelId": "gpt"}, {"modelId": "other"}, {"modelId": "gpt[fast=false]"}],
+          "cliModelSkus": [{"modelId": "gpt-fast"}, {"modelId": "gpt-high"}, {"modelId": "gpt-xhigh"}, {"modelId": "other-fast"}]
+        }
+        """#.utf8))
+        #expect(response.liveModelCapabilities == nil)
+        let old = CursorModelCatalog(response: response, live: true)
+        #expect(old.options.map(\.modelId) == ["gpt", "other", "gpt[fast=false]"])
+        #expect(CursorModelCatalog(response: response).contains("gpt-fast"))
+
+        response.liveModelCapabilities = .init(modelId: "gpt", fast: [], efforts: ["extra-high"])
+        let noSpeed = CursorModelCatalog(response: response, live: true)
+        #expect(!noSpeed.contains("gpt-fast"))
+        #expect(!noSpeed.contains("gpt-high"))
+        #expect(noSpeed.contains("gpt-xhigh"))
+
+        response.liveModelCapabilities = .init(modelId: "gpt", fast: [true], efforts: ["high"])
+        let fastOnly = CursorModelCatalog(response: response, live: true)
+        #expect(fastOnly.contains("gpt-fast"))
+        #expect(!fastOnly.contains("gpt-high")) // A speed reset to Standard cannot be sent.
+
+        response.liveModelCapabilities = .init(modelId: "other", fast: [true, false], efforts: ["high"])
+        let stale = CursorModelCatalog(response: response, live: true)
+        #expect(stale.options.map(\.modelId) == old.options.map(\.modelId))
+
+        response.currentModelId = "other[fast=true]"
+        let matched = CursorModelCatalog(response: response, live: true)
+        #expect(matched.contains("other-fast"))
+        #expect(!matched.contains("gpt-fast"))
+    }
+
+    @Test func liveResumedWireUsesOnlyAnUnambiguousConfirmedSKU() {
+        let base = "composer-2.5"
+        let saved = base + "[fast=true]"
+        let fast = base + "-fast"
+        var response = AgentModelsResponse(
+            success: true,
+            availableModels: [.init(modelId: base)],
+            cliModelSkus: [.init(modelId: fast)],
+            parameterized: true,
+            liveModelCapabilities: .init(modelId: base, fast: [true, false], efforts: []),
+            currentModelId: saved
+        )
+        let confirmed = CursorModelCatalog(response: response, live: true)
+        #expect(confirmed.displayWire(for: saved) == fast)
+        #expect(!confirmed.contains(saved))
+        #expect(confirmed.fields(for: fast).first?.choices.compactMap(\.wire) == [base, fast])
+
+        response.currentModelId = base
+        let unconfirmed = CursorModelCatalog(response: response, live: true)
+        #expect(unconfirmed.displayWire(for: saved) == saved)
+        #expect(unconfirmed.family(for: saved) == base)
+        #expect(unconfirmed.fields(for: saved).first?.choices.compactMap(\.wire) == [base, fast])
+
+        let alternative = "cursor-" + fast
+        response.currentModelId = saved
+        response.cliModelSkus?.append(.init(modelId: alternative))
+        let ambiguous = CursorModelCatalog(response: response, live: true)
+        #expect(ambiguous.displayWire(for: saved) == saved)
+        #expect(ambiguous.fields(for: saved).first?.choices.compactMap(\.wire) == [base, fast, alternative])
+
+        let context = base + "[fast=true,context=272k]"
+        response.currentModelId = context
+        response.cliModelSkus = [.init(modelId: fast)]
+        let missingContext = CursorModelCatalog(response: response, live: true)
+        #expect(missingContext.displayWire(for: context) == context)
+        #expect(missingContext.fields(for: context).first?.choices.compactMap(\.wire) == [base, fast])
+        response.availableModels?.append(.init(modelId: context))
+        let offeredContext = CursorModelCatalog(response: response, live: true)
+        #expect(offeredContext.displayWire(for: context) == context)
+        #expect(offeredContext.fields(for: context).first?.choices.compactMap(\.wire) == [base, context, fast])
+    }
+
     @Test func liveOmitsThinkingSKUsButKeepsSpawnChoicesAndExplicitWires() {
         let base = "claude-opus-4-8"
         let thinkingSKU = base + "-thinking-high-fast"
@@ -157,13 +234,20 @@ struct CursorModelCatalogTests {
             success: true,
             availableModels: [.init(modelId: base), .init(modelId: thinkingWire), .init(modelId: "thinking-machine")],
             cliModelSkus: [.init(modelId: thinkingSKU), .init(modelId: supportedSKU), .init(modelId: "thinking-machine-high")],
-            parameterized: true
+            parameterized: true,
+            liveModelCapabilities: .init(modelId: base, fast: [true, false], efforts: ["high"]),
+            currentModelId: base
         )
         let live = CursorModelCatalog(response: response, live: true)
         #expect(live.variants(forFamily: base).compactMap(\.wire) == [base, thinkingWire, supportedSKU])
         #expect(!live.contains(thinkingSKU))
-        #expect(live.contains("thinking-machine-high"))
+        #expect(!live.contains("thinking-machine-high"))
         #expect(CursorModelCatalog(response: response).contains(thinkingSKU))
+
+        var thinkingBaseResponse = response
+        thinkingBaseResponse.currentModelId = "thinking-machine"
+        thinkingBaseResponse.liveModelCapabilities = .init(modelId: "thinking-machine", fast: [], efforts: ["high"])
+        #expect(CursorModelCatalog(response: thinkingBaseResponse, live: true).contains("thinking-machine-high"))
     }
 
     @Test func liveBareModelsWithoutPerModelOptionsDoNotOfferSKUs() {

@@ -237,6 +237,25 @@ describe('listCursorModels', () => {
         expect(spawnMock).not.toHaveBeenCalled()
     })
 
+    test('reports active ACP capabilities without persisting them in the shared catalog', async () => {
+        vi.mocked(isAgentAcpTransportActive).mockReturnValue(true)
+        const liveModelCapabilities = { modelId: 'composer-2.5', fast: [false, true], efforts: [] }
+        setCursorAcpModelsSnapshot({
+            availableModels: [{ modelId: 'composer-2.5' }],
+            currentModelId: 'composer-2.5',
+            parameterized: true,
+            liveModelCapabilities
+        })
+
+        expect((await listCursorModels()).liveModelCapabilities).toEqual(liveModelCapabilities)
+        expect(readSharedCursorModelsCache()?.liveModelCapabilities).toBeUndefined()
+
+        setCursorAcpModelsSnapshot(null)
+        const cached = await listCursorModels()
+        expect(cached.availableModels).toEqual([{ modelId: 'composer-2.5' }])
+        expect(cached.liveModelCapabilities).toBeUndefined()
+    })
+
     test('enriches bare ACP snapshot with base cliModelSkus only (#1129)', async () => {
         vi.mocked(isAgentAcpTransportActive).mockReturnValue(true)
         setCursorAcpModelsSnapshot({
