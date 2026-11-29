@@ -768,7 +768,7 @@ describe('HappyComposer send intent gestures', () => {
     })
 
     it.each(['queue', 'steer'] as const)(
-        'asks the Hub for the alternate mode with %s shown as default',
+        'sends the explicit opposite of %s shown as default',
         (followUpDefault) => {
             renderComposer('follow-up', null, true, 'newline', followUpDefault)
 
@@ -777,8 +777,8 @@ describe('HappyComposer send intent gestures', () => {
             expect(runtime.sentIntents).toEqual([])
 
             fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
-            expect(runtime.sentIntents).toEqual(['alternate'])
-            expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])
+            expect(runtime.sentIntents).toEqual([followUpDefault === 'queue' ? 'steer' : 'queue'])
+            expect(runtime.sentTurnIds).toEqual([followUpDefault === 'queue' ? 'active-observed-turn' : undefined])
             expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
         },
     )
@@ -790,6 +790,16 @@ describe('HappyComposer send intent gestures', () => {
         fireEvent.contextMenu(screen.getByRole('button', { name: 'Send' }))
         expect(await screen.findByRole('menuitem', { name: /queue.*default/i })).toBeInTheDocument()
         fireEvent.click(screen.getByRole('menuitem', { name: /^steer$/i }))
+
+        expect(runtime.sentIntents).toEqual(['steer'])
+        expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])
+    })
+
+    it('uses the attachment draft default for Alt/Option+Enter', () => {
+        const controls = renderComposer('', null, true, 'newline', 'steer')
+        act(() => controls.current!.addAttachment())
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
 
         expect(runtime.sentIntents).toEqual(['steer'])
         expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])

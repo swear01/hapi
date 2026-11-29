@@ -847,7 +847,7 @@ private fun PrimaryActionButton(
 ) {
     val canSubmit = gate.canSubmit
     val offersFollowUp = gate.action == ComposerPrimaryAction.Send && canSubmit &&
-        state.canChooseFollowUpMode && !hasSchedule
+        state.canChooseFollowUpMode && !hasSchedule && !state.text.trimStart().startsWith('/')
     var followUpMenuOpen by remember(offersFollowUp, state.followUpSteerTurnId) { mutableStateOf(false) }
     Box(modifier) {
         when (gate.action) {

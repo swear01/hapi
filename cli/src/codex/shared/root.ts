@@ -50,6 +50,7 @@ export class SharedCodexRoot {
     readonly session: ApiSessionClient;
     bridge!: HapiMcpBridge;
     threadId = '';
+    private readonly followUpRestoreAbort = new AbortController();
     private permissions!: SharedCodexPermissions;
     private asyncQuestions!: SharedCodexAsyncQuestions;
     private queue!: SharedCodexQueue;
@@ -164,12 +165,19 @@ export class SharedCodexRoot {
                 const input = buildUserInputFromMessage(resolved);
                 const expectedTurnId = message.meta?.expectedFollowUpTurnId;
                 if (expectedTurnId && localId && !this.queue.owns(id)) {
-                    const result = await this.queue.steer(id, expectedTurnId, input, () => this.followUpRefusal(expectedTurnId));
-                    if (result.steered || result.indeterminate) return;
-                    if (this.queue.state(id) === 'rejected' && !await this.session.setSteerDeliveryState([id], 'queued')) {
-                        this.session.emitSteerIndeterminate([id]);
-                        return;
+                    const messageId = message.hubMessageId;
+                    const result = await this.queue.steer(id, expectedTurnId, input, () => this.followUpRefusal(expectedTurnId), messageId);
+                    if (result.steered || result.indeterminate || result.notSent === 'claim-denied') return;
+                    if (this.queue.state(id) === 'rejected') {
+                        const restored = result.notSent === 'restore-queue'
+                            ? await this.session.restoreUnsentSteer(id, messageId, this.followUpRestoreAbort.signal)
+                            : await this.session.requestSteerDeliveryState([id], 'queued', messageId);
+                        if (restored !== true) {
+                            if (restored === null) this.session.emitSteerIndeterminate([id]);
+                            return;
+                        }
                     }
+                    if (this.closed || this.stopping) return;
                 }
                 // A definite refusal falls back here before later HAPI submissions.
                 await this.queue.enqueue(id, input, this.interrupted,
@@ -303,7 +311,7 @@ export class SharedCodexRoot {
             }, ids => this.session.emitSteerIndeterminate(ids),
             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
             ids => this.session.setSteerDeliveryState(ids, 'queued'),
-            ids => this.session.setSteerDeliveryState(ids, 'dispatching'));
+            (ids, messageId) => this.session.requestSteerDeliveryState(ids, 'dispatching', messageId));
         await this.queue.load();
         this.projection = new SharedCodexProjection(this.session, threadId, (id, content, turnId) => this.queue.committed(id, content, turnId),
             undefined, async () => record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread,
@@ -929,6 +937,7 @@ export class SharedCodexRoot {
     }
     stopAccepting(): void {
         this.stopping = true; this.ready();
+        this.followUpRestoreAbort.abort();
         this.publishSteering();
         this.publishPlan();
         this.session.onReconnect(null); this.client.setTransportAbandonedHandler(null);

@@ -28,6 +28,34 @@ function expectUnknown(store: Store, engine: SyncEngine, sessionId: string) {
     expect(engine.getDeliverableMessagesAfter(sessionId, { afterSeq: 0, limit: 100, now: Date.now() }).map(message => message.localId)).not.toContain('pending')
 }
 
+it('restores the exact unsent row idempotently and leaves consumed, scheduled, or replaced rows alone', () => {
+    const { store, engine, session } = createEngine()
+    try {
+        const original = store.messages.addMessage(session.id, { text: 'first' }, 'unsent')
+        const restore = () => store.recordSteerDeliveryState(session.id, ['unsent'], 'queued', 'default', original.id)
+        expect(restore()).toBe(true)
+        expect(store.recordSteerDeliveryState(session.id, ['unsent'], 'dispatching', 'default', original.id)).toBe(true)
+        expect(store.recordSteerDeliveryState(session.id, ['unsent'], 'dispatching', 'default', original.id)).toBe(false)
+        expect(restore()).toBe(true)
+        expect(restore()).toBe(true)
+
+        store.messages.markMessagesInvoked(session.id, ['unsent'], Date.now())
+        expect(restore()).toBe(false)
+        expect(store.messages.lookupQueuedMessage(session.id, 'unsent').status).toBe('invoked')
+
+        const cancelled = store.messages.addMessage(session.id, { text: 'cancelled' }, 'reused')
+        store.messages.deleteQueuedMessageById(session.id, cancelled.id)
+        expect(store.recordSteerDeliveryState(session.id, ['reused'], 'queued', 'default', cancelled.id)).toBe(false)
+        const replacement = store.messages.addMessage(session.id, { text: 'new row' }, 'reused')
+        store.messages.setMessagesDeliveryState(session.id, ['reused'], 'dispatching')
+        expect(store.recordSteerDeliveryState(session.id, ['reused'], 'queued', 'default', cancelled.id)).toBe(false)
+        expect(store.messages.lookupQueuedMessage(session.id, 'reused')).toMatchObject({ status: 'dispatching', resolvedId: replacement.id })
+
+        const scheduled = store.messages.addMessage(session.id, { text: 'scheduled' }, 'scheduled', Date.now() + 1000)
+        expect(store.recordSteerDeliveryState(session.id, ['scheduled'], 'queued', 'default', scheduled.id)).toBe(false)
+    } finally { engine.stop(); store.close() }
+})
+
 describe.each(['opencode', 'claude', 'pi'] as const)('%s pending delivery ownership', (flavor) => {
     it('holds only unconfirmed dispatches as unknown when the session ends', () => {
         const { store, engine, session, events } = createEngine(new Store(':memory:'), flavor)

@@ -1229,6 +1229,7 @@ export async function runPi(opts: {
                 images: prepared.images,
                 outboundSequence,
                 ...(localId ? { localId } : {}),
+                ...(message.hubMessageId ? { hubMessageId: message.hubMessageId } : {}),
             };
             if (deliveryMode === 'steer') {
                 steerDispatcher?.enqueue({ ...entry, targetStreamingGeneration });

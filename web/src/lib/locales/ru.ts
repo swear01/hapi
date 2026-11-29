@@ -832,7 +832,7 @@ export default {
   'queuedMessages.retryOutcome': 'Повторить неопределённую доставку',
   'queuedMessages.retryFailed': 'Повтор не удался',
   'queuedMessages.retryMissing': 'Сообщение больше недоступно',
-  'queuedMessages.retryUnavailable': 'Агент всё ещё обрабатывает эту доставку',
+  'queuedMessages.retryUnavailable': 'Повторная попытка для этого сообщения недоступна',
   'queuedMessages.steeredBadge': '↳ Направлено',
   'queuedMessages.steeredBadgeTitle': 'Направлено в активный ход',
 

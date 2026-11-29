@@ -964,7 +964,7 @@ export default {
   'queuedMessages.retryOutcome': 'Retry uncertain delivery',
   'queuedMessages.retryFailed': 'Retry failed',
   'queuedMessages.retryMissing': 'The message is no longer available',
-  'queuedMessages.retryUnavailable': 'The agent is still resolving this delivery',
+  'queuedMessages.retryUnavailable': 'Retry is unavailable for this message',
   'queuedMessages.steeredBadge': '↳ Steered',
   'queuedMessages.steeredBadgeTitle': 'Steered into the active turn',
 

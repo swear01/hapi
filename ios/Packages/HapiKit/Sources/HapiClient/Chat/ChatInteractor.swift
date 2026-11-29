@@ -278,7 +278,8 @@ public final class ChatInteractor {
     }
 
     public var canChooseFollowUpMode: Bool {
-        guard let detail = sessionStore.detail(for: sessionId), detail.active, detail.thinking else { return false }
+        guard let detail = sessionStore.detail(for: sessionId), detail.active, detail.thinking,
+              !composerText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else { return false }
         let agentState = detail.agentState
         return (agentState?.followUpSteerTurnId != nil
                 || (detail.metadata?.flavor == "pi" && agentState?.requests?.isEmpty != false))
@@ -782,7 +783,7 @@ public final class ChatInteractor {
                     await (windowController()).removeMessage(localIdOrId: messageId)
                     emit(.notice("Message is no longer available"))
                 } else if response.status == "retry-unavailable" {
-                    emit(.notice("Delivery is still being resolved"))
+                    emit(.notice("Retry is unavailable for this message"))
                 }
             } catch {
                 emit(.notice(Self.errorMessage(error, fallback: "Failed to retry message")))

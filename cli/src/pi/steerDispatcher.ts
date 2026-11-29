@@ -28,6 +28,7 @@ export class PiSteerDispatcher {
     private readonly entries: PiPreparedSteer[] = [];
     private active: ActiveSteer | null = null;
     private stopped = false;
+    private readonly restoreAbort = new AbortController();
 
     constructor(private readonly options: {
         session: PiSession;
@@ -79,6 +80,7 @@ export class PiSteerDispatcher {
     stop(): void {
         if (this.stopped) return;
         this.stopped = true;
+        this.restoreAbort.abort();
         this.entries.length = 0;
         const active = this.active;
         if (active) {
@@ -106,19 +108,29 @@ export class PiSteerDispatcher {
     }
 
     private async dispatch(active: ActiveSteer): Promise<void> {
-        const { expectedFollowUpTurnId, localId } = active.entry;
+        const { expectedFollowUpTurnId, localId, hubMessageId } = active.entry;
         const guarded = expectedFollowUpTurnId !== undefined && localId !== undefined;
         const canFollowUp = () => !guarded || this.options.canSteerFollowUp?.(expectedFollowUpTurnId) === true;
         const restore = async (): Promise<void> => {
-            if (guarded && active.claiming && !await this.options.session.client.setSteerDeliveryState([localId], 'queued')) {
-                this.options.session.client.emitSteerIndeterminate([localId]);
-                return;
+            if (guarded && active.claiming) {
+                const restored = active.nativeSent
+                    ? await this.options.session.client.requestSteerDeliveryState([localId], 'queued', hubMessageId)
+                    : await this.options.session.client.restoreUnsentSteer(localId, hubMessageId, this.restoreAbort.signal);
+                if (restored !== true) {
+                    if (restored === null) this.options.session.client.emitSteerIndeterminate([localId]);
+                    return;
+                }
             }
             if (!this.stopped && !active.cancelled) {
                 const { message, images, outboundSequence } = active.entry;
-                this.options.enqueuePrompt({ message, images, outboundSequence, ...(localId ? { localId } : {}) });
+                this.options.enqueuePrompt({
+                    message, images, outboundSequence,
+                    ...(localId ? { localId } : {}),
+                    ...(hubMessageId ? { hubMessageId } : {}),
+                });
             }
         };
+        let shouldRestore = false;
         try {
             await this.options.session.runRuntimeMutation(async () => {
                 if (this.stopped || active.cancelled) return;
@@ -134,18 +146,15 @@ export class PiSteerDispatcher {
                     || currentGeneration !== active.entry.targetStreamingGeneration
                     || !canFollowUp()
                 ) {
-                    await restore();
+                    shouldRestore = true;
                     return;
                 }
                 if (guarded) {
                     active.claiming = true;
-                    const persisted = await this.options.session.client.setSteerDeliveryState([localId], 'dispatching');
-                    if (!persisted) {
-                        this.options.session.client.emitSteerIndeterminate([localId]);
-                        return;
-                    }
-                    if (this.stopped || active.cancelled || !canFollowUp()) {
-                        await restore();
+                    const claimed = await this.options.session.client.requestSteerDeliveryState([localId], 'dispatching', hubMessageId);
+                    if (claimed === false) return;
+                    if (claimed === null || this.stopped || active.cancelled || !canFollowUp()) {
+                        shouldRestore = true;
                         return;
                     }
                 }
@@ -172,6 +181,8 @@ export class PiSteerDispatcher {
                     this.options.session.emitMessagesConsumed([localId], guarded && !handled ? { steered: true } : undefined);
                 }
             }, { poisonOnError: (error) => error instanceof PiRpcTimeoutError });
+            // Keep this FIFO entry pending across reconnect without holding Pi's runtime mutation lock.
+            if (shouldRestore) await restore();
         } catch (error) {
             // Transport teardown rejects outstanding RPCs. Its cleanup owns the
             // session terminal state, so do not emit an error/consume event or

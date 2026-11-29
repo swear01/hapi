@@ -186,6 +186,8 @@ function hasSameJsonValue(left: unknown, right: unknown): boolean {
     return JSON.stringify(left) === JSON.stringify(right)
 }
 
+type SessionUserMessage = UserMessage & { hubMessageId?: string }
+
 export class ApiSessionClient extends EventEmitter {
     private reconnectHandler: ((metadataRefreshed?: boolean) => void) | null = null
     onReconnect(handler: ((metadataRefreshed?: boolean) => void) | null): void { this.reconnectHandler = handler }
@@ -208,9 +210,9 @@ export class ApiSessionClient extends EventEmitter {
     private agentState: AgentState | null
     private agentStateVersion: number
     private readonly socket: Socket<ServerToClientEvents, ClientToServerEvents>
-    private pendingMessages: { message: UserMessage; localId?: string }[] = []
+    private pendingMessages: { message: SessionUserMessage; localId?: string }[] = []
     private pendingHubPromptEchoes: { text: string; localIds: string[] }[] = []
-    private pendingMessageCallback: ((message: UserMessage, localId?: string) => void) | null = null
+    private pendingMessageCallback: ((message: SessionUserMessage, localId?: string) => void) | null = null
     private cancelQueuedMessageCallback: ((localId: string, intent: QueueCancelIntent) => QueueCancelResult | Promise<QueueCancelResult>) | null = null
     private retryQueuedMessageCallback: ((localId: string) => boolean | Promise<boolean>) | null = null
     private readonly incomingFilter = new IncomingMessageFilter()
@@ -223,6 +225,7 @@ export class ApiSessionClient extends EventEmitter {
     private backfillInFlight: Promise<void> | null = null
     private needsBackfill = false
     private hasConnectedOnce = false
+    private connectionEpoch = 0
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
     readonly rpcHandlerManager: RpcHandlerManager
@@ -305,6 +308,7 @@ export class ApiSessionClient extends EventEmitter {
         })
 
         this.socket.on('connect', () => {
+            this.connectionEpoch += 1
             logger.debug('Socket connected successfully')
             this.emit('connection-start')
             this.awaitingMaterializedConnection = false
@@ -706,7 +710,7 @@ if (isReconnect) {
         this.pendingOutboundEvents.push({ emit, retention })
     }
 
-    onUserMessage(callback: (data: UserMessage, localId?: string) => void): void {
+    onUserMessage(callback: (data: SessionUserMessage, localId?: string) => void): void {
         this.pendingMessageCallback = callback
         while (this.pendingMessages.length > 0) {
             const pending = this.pendingMessages.shift()!
@@ -731,7 +735,7 @@ if (isReconnect) {
         return this.cancelQueuedMessageCallback?.(localId, intent) ?? false
     }
 
-    private enqueueUserMessage(message: UserMessage, localId?: string): void {
+    private enqueueUserMessage(message: SessionUserMessage, localId?: string): void {
         if (this.pendingMessageCallback) {
             this.pendingMessageCallback(message, localId)
         } else {
@@ -815,7 +819,7 @@ if (isReconnect) {
                     && message.localId)) {
                 return
             }
-            this.enqueueUserMessage(userResult.data, message.localId ?? undefined)
+            this.enqueueUserMessage({ ...userResult.data, hubMessageId: message.id }, message.localId ?? undefined)
             return
         }
 
@@ -1420,19 +1424,55 @@ if (isReconnect) {
     }
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */
-    async setSteerDeliveryState(localIds: string[], state: 'queued' | 'dispatching'): Promise<boolean> {
-        if (localIds.length === 0 || this.state !== 'active') return false
+    async setSteerDeliveryState(localIds: string[], state: 'queued' | 'dispatching', messageId?: string): Promise<boolean> {
+        return await this.requestSteerDeliveryState(localIds, state, messageId) === true
+    }
+
+    /** Null means the Hub acknowledgement is unknown. False means the Hub declined the request. */
+    async requestSteerDeliveryState(
+        localIds: string[], state: 'queued' | 'dispatching', messageId?: string
+    ): Promise<boolean | null> {
+        if (localIds.length === 0 || this.state !== 'active' || !this.allowReconnect) return false
+        if (!this.socket.connected) return null
         try {
             const response = await this.socket.timeout(5_000).emitWithAck('messages-steer-state', {
                 sid: this.sessionId,
                 localIds,
-                state
+                state,
+                ...(messageId ? { messageId } : {})
             })
             return response?.ok === true
         } catch (error) {
             logger.debug('[API] Failed to persist steer delivery state', error)
-            return false
+            return null
         }
+    }
+
+    /** An unsent native request may restore its original Hub row across a socket reconnect. */
+    async restoreUnsentSteer(localId: string, messageId: string | undefined, signal: AbortSignal): Promise<boolean> {
+        let connectionEpoch = this.connectionEpoch
+        let result = await this.requestSteerDeliveryState([localId], 'queued', messageId)
+        // An ACK may have timed out even though the connection is still usable.
+        if (result === null && messageId && !signal.aborted && this.socket.connected && this.connectionEpoch === connectionEpoch) {
+            result = await this.requestSteerDeliveryState([localId], 'queued', messageId)
+        }
+        while (result === null && messageId && !signal.aborted) {
+            if (!this.socket.connected || this.connectionEpoch === connectionEpoch) {
+                await new Promise<void>(resolve => {
+                    const resume = () => {
+                        this.socket.off('connect', resume)
+                        signal.removeEventListener('abort', resume)
+                        resolve()
+                    }
+                    this.socket.on('connect', resume)
+                    signal.addEventListener('abort', resume, { once: true })
+                })
+            }
+            if (signal.aborted) break
+            connectionEpoch = this.connectionEpoch
+            result = await this.requestSteerDeliveryState([localId], 'queued', messageId)
+        }
+        return !signal.aborted && result === true
     }
 
     /** Persist a steer whose transport completed ambiguously; no consumed ACK. */

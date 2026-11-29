@@ -261,6 +261,41 @@ describe('ApiSessionClient input buffered during initialization', () => {
         client.close()
     })
 
+    it.each([true, false])('waits for reconnect to restore the original unsent Hub row, accepted=%s', async (accepted) => {
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        const request = vi.fn(async () => ({ ok: accepted }))
+        socket.emitWithAckImpl = request
+        socket.connected = false
+        socket.trigger('disconnect', 'transport close')
+
+        const restore = client.restoreUnsentSteer('original-local', 'original-row', new AbortController().signal)
+        await vi.waitFor(() => expect(socket.listeners.get('connect')).toHaveLength(2))
+        expect(request).not.toHaveBeenCalled()
+
+        socket.triggerConnect()
+        await expect(restore).resolves.toBe(accepted)
+        expect(request).toHaveBeenCalledExactlyOnceWith('messages-steer-state', {
+            sid: client.sessionId, localIds: ['original-local'], state: 'queued', messageId: 'original-row',
+        })
+        expect(socket.listeners.get('connect')).toHaveLength(1)
+        client.close()
+    })
+
+    it('stops waiting for a steer restore when the provider closes', async () => {
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        socket.connected = false
+        const abort = new AbortController()
+
+        const restore = client.restoreUnsentSteer('original-local', 'original-row', abort.signal)
+        await vi.waitFor(() => expect(socket.listeners.get('connect')).toHaveLength(2))
+        abort.abort()
+        await expect(restore).resolves.toBe(false)
+        expect(socket.listeners.get('connect')).toHaveLength(1)
+        client.close()
+    })
+
     it('reports retry unavailable when the runner cannot safely replace an indeterminate message', async () => {
         socketHarness.sockets.length = 0
         const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))

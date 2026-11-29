@@ -554,12 +554,13 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
     })
 
     socket.on('messages-steer-state', (
-        data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching' },
+        data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching'; messageId?: string },
         ack?: (response: { ok: boolean }) => void
     ) => {
         const reply = typeof ack === 'function' ? ack : () => {}
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)
-            || (data.state !== 'queued' && data.state !== 'dispatching')) {
+            || (data.state !== 'queued' && data.state !== 'dispatching')
+            || (data.messageId !== undefined && (typeof data.messageId !== 'string' || !data.messageId))) {
             reply({ ok: false })
             return
         }
@@ -579,7 +580,8 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 data.sid,
                 localIds,
                 data.state,
-                sessionAccess.value.namespace
+                sessionAccess.value.namespace,
+                data.messageId
             )
             reply({ ok })
             if (ok) {

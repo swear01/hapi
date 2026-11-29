@@ -1723,7 +1723,7 @@ class ChatViewModel(
                     awaitWindowStore().removeMessage(messageId)
                     _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Message is no longer available")))
                 } else if (response.status == "retry-unavailable") {
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Delivery is still being resolved")))
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Retry is unavailable for this message")))
                 }
             } catch (error: Exception) {
                 _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed(error.message)))

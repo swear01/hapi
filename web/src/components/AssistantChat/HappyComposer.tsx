@@ -1428,7 +1428,7 @@ export function HappyComposer(props: {
         if (key === 'Enter' && e.altKey && !e.ctrlKey && !e.metaKey && followUpDefault) {
             e.preventDefault()
             if (!e.repeat) {
-                flushAndSend('alternate')
+                flushAndSend(followUpDefault === 'queue' ? 'steer' : 'queue')
                 setShowContinueHint(false)
             }
             return

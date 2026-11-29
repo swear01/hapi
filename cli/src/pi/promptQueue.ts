@@ -7,6 +7,7 @@ export type PiPreparedPrompt = {
     /** Monotonic arrival reservation assigned before asynchronous preparation. */
     outboundSequence: number;
     localId?: string;
+    hubMessageId?: string;
 };
 
 /**

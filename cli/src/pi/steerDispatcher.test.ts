@@ -9,7 +9,8 @@ function createHarness(options: { streaming?: boolean } = {}) {
     const client = {
         keepAlive: vi.fn(),
         emitMessagesConsumed: vi.fn(),
-        setSteerDeliveryState: vi.fn(async () => true),
+        requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
+        restoreUnsentSteer: vi.fn(async () => true),
         emitSteerIndeterminate: vi.fn(),
         sendSessionEvent: vi.fn(),
         updateMetadata: vi.fn(),
@@ -259,6 +260,31 @@ describe('PiSteerDispatcher', () => {
         expect(h.enqueuePrompt).not.toHaveBeenCalled();
     });
 
+    it('holds ordinary prompts while an unsent steer is restored without locking Pi runtime changes', async () => {
+        const h = createHarness();
+        const resumed = Promise.withResolvers<boolean>();
+        h.client.requestSteerDeliveryState.mockResolvedValueOnce(null);
+        h.client.restoreUnsentSteer.mockReturnValueOnce(resumed.promise);
+        h.dispatcher.enqueue({
+            message: 'first', localId: 'follow', hubMessageId: 'hub-follow', images: [], outboundSequence: 1,
+            expectedFollowUpTurnId: 'target', targetStreamingGeneration: h.session.currentStreamingGeneration,
+        });
+
+        await vi.waitFor(() => expect(h.client.restoreUnsentSteer)
+            .toHaveBeenCalledExactlyOnceWith('follow', 'hub-follow', expect.any(AbortSignal)));
+        expect(h.dispatcher.hasPending).toBe(true);
+        await h.session.runRuntimeMutation(async () => {});
+        expect(h.enqueuePrompt).not.toHaveBeenCalled();
+        expect(steerCommands(h.transport)).toHaveLength(0);
+
+        resumed.resolve(true);
+        await vi.waitFor(() => expect(h.dispatcher.hasPending).toBe(false));
+        expect(h.enqueuePrompt).toHaveBeenCalledExactlyOnceWith({
+            message: 'first', localId: 'follow', hubMessageId: 'hub-follow', images: [], outboundSequence: 1,
+        });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+    });
+
     it('leaves a guarded steer pending resolution when the native acceptance reply is lost', async () => {
         vi.useFakeTimers();
         const h = createHarness();
@@ -268,7 +294,7 @@ describe('PiSteerDispatcher', () => {
         });
         await vi.advanceTimersByTimeAsync(10_001);
         expect(steerCommands(h.transport)).toHaveLength(1);
-        expect(h.client.setSteerDeliveryState).toHaveBeenCalledWith(['follow'], 'dispatching');
+        expect(h.client.requestSteerDeliveryState).toHaveBeenCalledWith(['follow'], 'dispatching', undefined);
         expect(h.client.emitSteerIndeterminate).toHaveBeenCalledWith(['follow']);
         expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
         expect(h.enqueuePrompt).not.toHaveBeenCalled();
@@ -289,7 +315,7 @@ describe('PiSteerDispatcher', () => {
         h.session.rpcResolver!.rejectAll(new Error('Pi transport closed'));
         await h.session.runRuntimeMutation(async () => {});
 
-        expect(h.client.setSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow'], 'dispatching');
+        expect(h.client.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow'], 'dispatching', undefined);
         expect(h.client.emitSteerIndeterminate).toHaveBeenCalledExactlyOnceWith(['follow']);
         if (outcome === 'accepted') {
             expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['follow'], { steered: true });

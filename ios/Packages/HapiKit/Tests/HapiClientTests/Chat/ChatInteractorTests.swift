@@ -419,6 +419,15 @@ struct ChatInteractorTests {
         #expect((json["attachments"] as? [[String: Any]])?.first?["filename"] as? String == "shot.jpg")
     }
 
+    @Test func doesNotOfferFollowUpModeForSlashCommands() async throws {
+        let state = AgentState(followUpSteerTurnId: "active-turn")
+        let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))
+        harness.interactor.setComposerText("  /compact")
+        #expect(!harness.interactor.canChooseFollowUpMode)
+        harness.interactor.setComposerText("continue")
+        #expect(harness.interactor.canChooseFollowUpMode)
+    }
+
     @Test func pendingApprovalStillAllowsAnExplicitQueueFollowUp() async throws {
         let state = AgentState(requests: ["request": bashRequest()], followUpSteerTurnId: "active-turn")
         let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))

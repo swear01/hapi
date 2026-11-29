@@ -919,7 +919,7 @@ export default {
   'queuedMessages.retryOutcome': '不確かな配信を再試行',
   'queuedMessages.retryFailed': '再試行に失敗しました',
   'queuedMessages.retryMissing': 'メッセージはすでに存在しません',
-  'queuedMessages.retryUnavailable': 'エージェントがこの配信をまだ処理中です',
+  'queuedMessages.retryUnavailable': 'このメッセージは再試行できません',
   'queuedMessages.steeredBadge': '↳ ステア済み',
   'queuedMessages.steeredBadgeTitle': '実行中のターンにステアしました',
 

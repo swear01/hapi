@@ -12,7 +12,7 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
 
 The Hub owner can choose **Queue** or **Steer** under **Settings → Chat → Input → Follow-up default**. The setting applies to new and existing sessions across Web, iOS and Android. A new Hub starts with Steer. A saved Queue preference continues to apply.
 
-To choose how to send just one message, right-click **Send** on desktop Web or long-press it on a touchscreen. On desktop Web, **Alt/Option+Enter** sends that message with the other mode. The choice applies only to that send.
+To choose how to send just one message, right-click **Send** on desktop Web or long-press it on a touchscreen. On desktop Web, **Alt/Option+Enter** sends with the opposite of the draft’s displayed default. The choice applies only to that send.
 
 ### Queue
 
@@ -40,7 +40,7 @@ Each queued row has:
 
 Steer appears only while the session is active, a turn is running, and the session is controlled remotely (not from the local terminal). Scheduled messages cannot be steered.
 
-If HAPI cannot confirm whether a steer reached the agent, the row says so and offers **Retry** or **Cancel**. A failed steer leaves the message in the queue.
+If HAPI cannot confirm whether a steer reached the agent, the row says so. **Retry** is available when the runner can safely resend. **Cancel** can remove the row once the runner can confirm removal. A failed steer leaves the message in the queue.
 
 ### Steer when sending
 

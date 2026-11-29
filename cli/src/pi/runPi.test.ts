@@ -24,7 +24,8 @@ const harness = vi.hoisted(() => ({
         sendSessionEvent: vi.fn(),
         sendAgentMessage: vi.fn(),
         updateAgentState: vi.fn(),
-        setSteerDeliveryState: vi.fn(async (_localIds: string[], _state: string) => true),
+        requestSteerDeliveryState: vi.fn(async (_localIds: string[], _state: string) => true),
+        restoreUnsentSteer: vi.fn(async (_localId: string) => true),
         emitSteerIndeterminate: vi.fn(),
         updateMetadata: vi.fn(),
         getMetadata: vi.fn(() => null),
@@ -1207,13 +1208,13 @@ describe('Pi steer-queued-message RPC', () => {
         await vi.advanceTimersByTimeAsync(0);
         const follow = harness.rpcHandlers.get(RPC_METHODS.SteerFollowUpMessage)!;
         expect(await follow({ localId: 'follow', expectedFollowUpTurnId: 'old' })).toMatchObject({ steered: false });
-        harness.session.setSteerDeliveryState.mockImplementationOnce(async () => {
+        harness.session.requestSteerDeliveryState.mockImplementationOnce(async () => {
             harness.onEvent!({ type: 'extension_ui_request', id: 'decision', method: 'input', title: 'Answer?' });
             return true;
         });
         expect(await follow({ localId: 'follow', expectedFollowUpTurnId: turn })).toMatchObject({ steered: true });
         await vi.advanceTimersByTimeAsync(0);
-        expect(harness.session.setSteerDeliveryState).toHaveBeenCalledWith(['follow'], 'queued');
+        expect(harness.session.restoreUnsentSteer).toHaveBeenCalledWith('follow', undefined, expect.any(AbortSignal));
         expect(harness.sent).not.toContainEqual(expect.objectContaining({ type: 'steer' }));
         expect(harness.sent).not.toContainEqual(expect.objectContaining({ type: 'extension_ui_response' }));
         expect(harness.session.onCancelQueuedMessage.mock.calls.at(-1)![0]('follow')).toBe(true);

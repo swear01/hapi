@@ -111,7 +111,9 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         },
         rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
         sendSessionEvent: events, sendAgentMessage: send, emitSessionReady: sessionReady,
-        setSteerDeliveryState: vi.fn(async () => true), sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
+        setSteerDeliveryState: vi.fn(async () => true), requestSteerDeliveryState: vi.fn(async () => true),
+        restoreUnsentSteer: vi.fn(async () => true),
+        sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
         sendSessionDeath() {}, async flush() {}, close() {}
     } as unknown as ApiSessionClient;
     const end = opts?.end ?? (async () => { throw new Error('Unexpected root archive'); });
@@ -137,8 +139,8 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
 session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
         retry: (id: string) => retryMessage?.(id),
-        submit: (text: string, id: string, meta?: Parameters<NonNullable<typeof userMessage>>[0]['meta']) =>
-            userMessage?.({ role: 'user', content: { type: 'text', text }, meta }, id),
+        submit: (text: string, id: string, meta?: Parameters<NonNullable<typeof userMessage>>[0]['meta'], hubMessageId?: string) =>
+            userMessage?.({ role: 'user', content: { type: 'text', text }, meta, hubMessageId }, id),
         metadata: () => metadata, state: () => state, updateState,
         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
         drainWork: () => (root as unknown as { work: Promise<void> }).work,
@@ -888,7 +890,7 @@ describe('shared steering availability', () => {
         f.submit('Also lint', 'follow-up', { expectedFollowUpTurnId: 'turn' });
         await f.drainWork();
 
-        expect(f.session.setSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'dispatching');
+        expect(f.session.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow-up'], 'dispatching', undefined);
         expect(request).toHaveBeenCalledWith('turn/steer', expect.objectContaining({ expectedTurnId: 'turn' }));
         expect(request).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
         expect(f.consumed).not.toHaveBeenCalled();
@@ -908,7 +910,7 @@ describe('shared steering availability', () => {
         await f.drainWork();
 
         expect(f.state().followUpSteerTurnId).toBe('next');
-        expect(f.session.setSteerDeliveryState).not.toHaveBeenCalled();
+        expect(f.session.requestSteerDeliveryState).not.toHaveBeenCalled();
         expect(request).not.toHaveBeenCalledWith('turn/steer', expect.anything());
         expect(f.native.queue).toHaveLength(1);
     });
@@ -920,7 +922,7 @@ describe('shared steering availability', () => {
         const request = f.root.client.request.bind(f.root.client);
         const refuseSteer = Promise.withResolvers<void>();
         const restoreQueue = Promise.withResolvers<boolean>();
-        vi.mocked(f.session.setSteerDeliveryState)
+        vi.mocked(f.session.requestSteerDeliveryState)
             .mockResolvedValueOnce(true)
             .mockReturnValueOnce(restoreQueue.promise);
         const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
@@ -935,7 +937,7 @@ describe('shared steering availability', () => {
 
         f.submit('Later prompt', 'later', { fallbackModel: 'other' });
         refuseSteer.resolve();
-        await vi.waitFor(() => expect(f.session.setSteerDeliveryState).toHaveBeenNthCalledWith(2, ['follow-up'], 'queued'));
+        await vi.waitFor(() => expect(f.session.requestSteerDeliveryState).toHaveBeenNthCalledWith(2, ['follow-up'], 'queued', undefined));
         expect(spy).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
         restoreQueue.resolve(true);
         await f.drainWork();
@@ -946,6 +948,49 @@ describe('shared steering availability', () => {
         ]);
         expect(f.consumed).not.toHaveBeenCalled();
         expect(f.uncertain).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('fences later submissions while the Hub checks an unsent follow-up, restored=%s', async restored => {
+        const f = await fixture();
+        await f.root.activate();
+        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+        const resumed = Promise.withResolvers<boolean>();
+        vi.mocked(f.session.requestSteerDeliveryState).mockResolvedValueOnce(null);
+        vi.mocked(f.session.restoreUnsentSteer).mockReturnValueOnce(resumed.promise);
+        const request = vi.spyOn(f.root.client, 'request');
+
+        f.submit('First', 'first', { expectedFollowUpTurnId: 'turn' }, 'hub-first');
+        f.submit('Second', 'second', { fallbackModel: 'other' }, 'hub-second');
+        await vi.waitFor(() => expect(f.session.restoreUnsentSteer)
+            .toHaveBeenCalledExactlyOnceWith('first', 'hub-first', expect.any(AbortSignal)));
+        expect(f.session.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['first'], 'dispatching', 'hub-first');
+        expect(request).not.toHaveBeenCalledWith('turn/steer', expect.anything());
+        expect(request).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
+
+        resumed.resolve(restored);
+        await f.drainWork();
+
+        expect(f.native.queue.map(item => item.input)).toEqual([
+            ...(restored ? [[expect.objectContaining({ text: 'First' })]] : []),
+            [expect.objectContaining({ text: 'Second' })]
+        ]);
+        expect(f.uncertain).not.toHaveBeenCalled();
+    });
+
+    it('leaves a denied claim with its current Hub owner', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+        vi.mocked(f.session.requestSteerDeliveryState).mockResolvedValueOnce(false);
+        const request = vi.spyOn(f.root.client, 'request');
+
+        f.submit('First', 'first', { expectedFollowUpTurnId: 'turn' }, 'hub-first');
+        await f.drainWork();
+
+        expect(f.session.restoreUnsentSteer).not.toHaveBeenCalled();
+        expect(f.uncertain).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalledWith('turn/steer', expect.anything());
+        expect(request).not.toHaveBeenCalledWith('thread/queue/add', expect.anything());
     });
 
     it('leaves a previously native-queued follow-up in place without deleting or re-adding it', async () => {
@@ -965,7 +1010,7 @@ describe('shared steering availability', () => {
         expect(nativeQueue).toHaveLength(2);
         expect(f.native.queue).toEqual(nativeQueue);
         expect(request).not.toHaveBeenCalled();
-        expect(f.session.setSteerDeliveryState).not.toHaveBeenCalled();
+        expect(f.session.requestSteerDeliveryState).not.toHaveBeenCalled();
     });
 
     it('reconciles native and Hub reconnects without publishing on every refresh', async () => {

@@ -196,9 +196,16 @@ export class Store {
         sessionId: string,
         localIds: string[],
         state: 'queued' | 'dispatching' | 'indeterminate',
-        namespace: string
+        namespace: string,
+        messageId?: string
     ): boolean {
         return this.db.transaction(() => {
+            if (messageId) {
+                const row = this.messages.lookupQueuedMessage(sessionId, messageId)
+                if (!('resolvedId' in row) || row.resolvedId !== messageId || row.scheduledAt !== null
+                    || localIds.length !== 1 || row.localId !== localIds[0]) return false
+                if (state === 'dispatching' && row.status !== 'queued') return false
+            }
             const changes = this.messages.setMessagesDeliveryState(sessionId, localIds, state)
             const now = Date.now()
             if (changes > 0) {
@@ -208,7 +215,12 @@ export class Store {
             if (!session) {
                 throw new Error('session not found after steer delivery transition')
             }
-            return changes > 0
+            if (state !== 'queued') return changes > 0
+            // A prior restore may have succeeded even if the runner missed its ACK.
+            return localIds.length > 0 && localIds.every(localId => {
+                const row = this.messages.lookupQueuedMessage(sessionId, localId)
+                return row.status === 'queued' && row.localId === localId && row.scheduledAt === null
+            })
         })()
     }
 

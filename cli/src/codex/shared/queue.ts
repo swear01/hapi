@@ -71,6 +71,10 @@ function indeterminate(error: unknown): boolean {
     return isIndeterminateError(error) || error instanceof z.ZodError;
 }
 
+class FollowUpNotSentError extends Error {
+    constructor(message: string, readonly recovery: 'claim-denied' | 'restore-queue') { super(message); }
+}
+
 /** Native queue is the only drainer. The ledger records uncertainty, not a second queue. */
 export class SharedCodexQueue {
     private entries: Record<string, Entry> = {};
@@ -82,7 +86,7 @@ export class SharedCodexQueue {
         private readonly uncertain: (ids: string[]) => void,
         private readonly mirror?: (id: string, input: QueueInput | null) => void,
         private readonly requeued?: (ids: string[]) => Promise<unknown>,
-        private readonly dispatching?: (ids: string[]) => Promise<boolean>) {}
+        private readonly dispatching?: (ids: string[], messageId?: string) => Promise<boolean | null>) {}
 
     async load(): Promise<void> {
         let raw: unknown;
@@ -737,7 +741,9 @@ export class SharedCodexQueue {
         }
     }
 
-    steer(id: string, expectedTurnId: string, freshInput?: QueueInput, guard?: () => string | null): Promise<{ steered: boolean; indeterminate?: boolean; error?: string }> {
+    steer(
+        id: string, expectedTurnId: string, freshInput?: QueueInput, guard?: () => string | null, messageId?: string
+    ): Promise<{ steered: boolean; indeterminate?: boolean; error?: string; notSent?: FollowUpNotSentError['recovery'] }> {
         return this.serial(async () => {
             const refusal = guard?.();
             if (refusal) return { steered: false, error: refusal };
@@ -767,7 +773,7 @@ export class SharedCodexQueue {
                 entry = { input: freshInput, state: 'unknown' }; this.entries[id] = entry; await this.save();
             } else return { steered: false, error: 'Message not queued' };
             try {
-                await this.dispatchSteer(id, expectedTurnId, entry, entry.input, guard);
+                await this.dispatchSteer(id, expectedTurnId, entry, entry.input, guard, messageId);
                 return { steered: true };
             } catch (error) {
                 if (this.state(id) === 'consumed') return { steered: true };
@@ -785,7 +791,12 @@ export class SharedCodexQueue {
                         if (entry.state !== 'consumed') { entry.state = 'queued'; entry.nativeId = response.queuedSubmission.id; }
                     } catch { if (this.state(id) !== 'consumed') { entry.state = 'unknown'; this.uncertain([id]); } }
                 } else entry.state = 'rejected';
-                await this.save(); return { steered: false, error: error instanceof Error ? error.message : String(error) };
+                await this.save();
+                return {
+                    steered: false,
+                    error: error instanceof Error ? error.message : String(error),
+                    ...(error instanceof FollowUpNotSentError ? { notSent: error.recovery } : {})
+                };
             }
         });
     }
@@ -875,18 +886,23 @@ export class SharedCodexQueue {
         }
     }
 
-    private async dispatchSteer(id: string, expectedTurnId: string, entry: Entry, input: QueueInput, guard?: () => string | null): Promise<void> {
+    private async dispatchSteer(
+        id: string, expectedTurnId: string, entry: Entry, input: QueueInput, guard?: () => string | null, messageId?: string
+    ): Promise<void> {
         if (guard) {
             // Journal the target before sending. An item notification may race the
             // RPC reply, and only native user-message evidence acknowledges pickup.
-            if (this.dispatching && !await this.dispatching([id])) throw new Error('Cannot persist follow-up dispatch');
+            const claim = this.dispatching ? await this.dispatching([id], messageId) : true;
+            if (claim !== true) {
+                throw new FollowUpNotSentError('Cannot persist follow-up dispatch', claim === false ? 'claim-denied' : 'restore-queue');
+            }
             if (this.state(id) === 'consumed') return;
             entry.followUpTurnId = expectedTurnId;
             entry.state = 'awaitingPickup';
             await this.save();
             if (this.state(id) === 'consumed') return;
             const refusal = guard();
-            if (refusal) throw new Error(refusal);
+            if (refusal) throw new FollowUpNotSentError(refusal, 'restore-queue');
         }
         await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input, clientUserMessageId: id });
         if (!guard) {
