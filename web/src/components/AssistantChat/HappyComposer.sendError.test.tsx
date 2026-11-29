@@ -183,6 +183,7 @@ type HarnessControls = {
     remount: () => void
     programmaticSetText: (text: string) => void
     setSending: (sending: boolean) => void
+    setFollowUpTurnId: (turnId: string | undefined) => void
     setThreadDisabled: (disabled: boolean) => void
     getClearErrorCalls: () => number
 }
@@ -204,6 +205,9 @@ function ComposerHarness(props: {
     const [schedule, setSchedule] = useState<PendingSchedule | null>(props.initialSchedule ?? null)
     const [sendError, setSendError] = useState<ComposerSendError | null>(null)
     const [isSending, setIsSending] = useState(false)
+    const [followUpTurnId, setFollowUpTurnId] = useState(
+        props.followUpDefault || props.readFollowUpDefault ? 'active-observed-turn' : undefined,
+    )
     const [composerKey, setComposerKey] = useState('composer-a')
     const clearErrorCallsRef = useRef(0)
     const pendingSendIntentRef = useRef<ComposerSendSelection>({ intent: 'default' })
@@ -231,6 +235,7 @@ function ComposerHarness(props: {
             composer: { ...current.composer, text },
         })),
         setSending: setIsSending,
+        setFollowUpTurnId,
         setThreadDisabled: (disabled) => setSnapshot((current) => ({
             ...current,
             thread: { ...current.thread, isDisabled: disabled },
@@ -261,8 +266,8 @@ function ComposerHarness(props: {
                 agentFlavor="pi"
                 thinking={props.piRunning}
                 followUpDefault={props.followUpDefault}
-                readFollowUpDefault={props.readFollowUpDefault}
-                followUpTurnId={props.followUpDefault || props.readFollowUpDefault ? 'active-observed-turn' : undefined}
+                readFollowUpDefault={followUpTurnId ? props.readFollowUpDefault : undefined}
+                followUpTurnId={followUpTurnId}
                 model="pi-model"
                 piModels={[{ provider: 'pi', modelId: 'pi-model', name: 'Pi model' }]}
                 onModelChange={(model) => runtime.modelChanges.push(model)}
@@ -827,6 +832,33 @@ describe('HappyComposer send intent gestures', () => {
 
         expect(runtime.sentIntents).toEqual([])
         expect(input()).toHaveValue('replacement draft')
+    })
+
+    it.each([
+        { state: 'ends', turnId: undefined },
+        { state: 'changes', turnId: 'next-turn' },
+    ])('queues an unchanged draft when its observed turn $state during settings refresh', async ({ turnId }) => {
+        const refresh = Promise.withResolvers<'queue'>()
+        const controls = renderComposer('follow-up', null, true, 'newline', undefined, () => refresh.promise)
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+        act(() => controls.current!.setFollowUpTurnId(turnId))
+        await act(async () => { refresh.resolve('queue') })
+
+        expect(runtime.sentIntents).toEqual(['queue'])
+        expect(runtime.sentTurnIds).toEqual([undefined])
+    })
+
+    it('leaves the draft when the same turn is still active but sending becomes unavailable', async () => {
+        const refresh = Promise.withResolvers<'queue'>()
+        const controls = renderComposer('follow-up', null, true, 'newline', undefined, () => refresh.promise)
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+        act(() => controls.current!.setSending(true))
+        await act(async () => { refresh.resolve('queue') })
+
+        expect(runtime.sentIntents).toEqual([])
+        expect(input()).toHaveValue('follow-up')
     })
 
     it('marks Queue as the attachment default and still offers explicit Steer', async () => {

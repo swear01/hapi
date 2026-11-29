@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApiSessionClient } from '@/api/apiSession';
@@ -81,7 +81,7 @@ afterEach(async () => {
 
 async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'];
     attached?: boolean; beforeSubscribe?: RootHost['beforeSubscribe']; validateHistory?: RootHost['validateHistory']; initialState?: AgentState;
-    resumeSettings?: Record<string, unknown> }) {
+    resumeSettings?: Record<string, unknown>; initialLedger?: unknown }) {
     const directory = await mkdtemp(join(tmpdir(), 'hapi-shared-root-'));
     let state: AgentState = opts?.initialState ?? { steeringActive: true };
     let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex' };
@@ -89,6 +89,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
     let reconnect: (() => void) | null = null;
     let userMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
     let retryMessage: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0] | undefined;
+    let cancelMessage: Parameters<ApiSessionClient['onCancelQueuedMessage']>[0] | undefined;
     const updateState = vi.fn((fn: (value: AgentState) => AgentState) => { state = fn(state); });
     const rpc = new Map<string, (raw: unknown) => Promise<unknown>>();
     const send = vi.fn();
@@ -103,7 +104,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         updateMetadata: (fn: (value: Metadata) => Metadata) => { metadata = fn(metadata); },
         updateAgentState: updateState, keepAlive() {},
         onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
-        onCancelQueuedMessage() {},
+        onCancelQueuedMessage: (callback: Parameters<ApiSessionClient['onCancelQueuedMessage']>[0]) => { cancelMessage = callback; },
         onRetryQueuedMessage: (callback: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0]) => { retryMessage = callback; },
         onReconnect: (fn: (() => void) | null) => { reconnect = fn; },
         on(event: string, listener: () => void) {
@@ -124,6 +125,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         end
     } satisfies RootHost);
     cleanups.push(async () => { await root.close(false); await rm(directory, { recursive: true, force: true }); });
+    if (opts?.initialLedger) await writeFile(join(directory, 'sid.queue.json'), JSON.stringify(opts.initialLedger));
     await root.prepare();
     await root.bind('thread', { model: 'mock', thread: { turns: [] }, ...opts?.resumeSettings }, opts?.attached ?? false);
     const native = root.client as unknown as {
@@ -139,6 +141,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
 session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
         retry: (id: string) => retryMessage?.(id),
+        cancel: (id: string, intent: 'discard' | 'retry') => cancelMessage?.(id, intent),
         submit: (text: string, id: string, meta?: Parameters<NonNullable<typeof userMessage>>[0]['meta'], hubMessageId?: string) =>
             userMessage?.({ role: 'user', content: { type: 'text', text }, meta, hubMessageId }, id),
         metadata: () => metadata, state: () => state, updateState,
@@ -150,6 +153,114 @@ session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
         end,
     };
 }
+
+describe('shared root recovery before native follow-up dispatch', () => {
+    const initialLedger = {
+        version: 2, batches: {},
+        entries: {
+            first: {
+                state: 'awaitingClaim', input: [{ type: 'text', text: 'First' }],
+                hubMessageId: 'hub-first'
+            }
+        }
+    };
+
+    it('writes the exact unsent identity before asking the Hub to claim a follow-up', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+        const claim = Promise.withResolvers<boolean | null>();
+        vi.mocked(f.session.requestSteerDeliveryState).mockReturnValueOnce(claim.promise);
+        const method = vi.spyOn(f.root.client, 'request');
+
+        f.submit('First', 'first', { expectedFollowUpTurnId: 'turn' }, 'hub-first');
+        try {
+            await vi.waitFor(() => expect(f.session.requestSteerDeliveryState)
+                .toHaveBeenCalledExactlyOnceWith(['first'], 'dispatching', 'hub-first'));
+            expect((await f.ledger()).entries.first).toMatchObject(initialLedger.entries.first);
+            expect(method).not.toHaveBeenCalledWith('turn/steer', expect.anything());
+        } finally {
+            claim.resolve(false);
+            await f.drainWork();
+        }
+    });
+
+    it('restores the journaled row once before admitting later buffered input after restart', async () => {
+        const f = await fixture({ initialLedger });
+        const restore = Promise.withResolvers<boolean | null>();
+        vi.mocked(f.session.restoreUnsentSteer).mockReturnValueOnce(restore.promise);
+        f.submit('Later', 'later', undefined, 'hub-later');
+        f.submit('First', 'first', undefined, 'hub-first');
+        const activated = f.root.activate();
+        try {
+            await vi.waitFor(() => expect(f.session.restoreUnsentSteer)
+                .toHaveBeenCalledExactlyOnceWith('first', 'hub-first', expect.any(AbortSignal)));
+            expect(f.native.queue).toEqual([]);
+            expect(f.uncertain).not.toHaveBeenCalled();
+        } finally {
+            restore.resolve(true);
+            await activated;
+            await f.drainWork();
+        }
+
+        expect(f.native.queue.map(item => item.input)).toEqual([
+            [expect.objectContaining({ text: 'First' })],
+            [expect.objectContaining({ text: 'Later' })],
+        ]);
+        expect(f.native.queue[0]?.clientUserMessageId).toBe('first');
+    });
+
+    it('ignores a stale replay rejected by the Hub and accepts its replacement', async () => {
+        const f = await fixture({ initialLedger });
+        vi.mocked(f.session.restoreUnsentSteer).mockResolvedValueOnce(false);
+        f.submit('Stale replay', 'first', undefined, 'hub-first');
+        f.submit('Replacement', 'first', undefined, 'hub-replacement');
+
+        await f.root.activate();
+        await f.drainWork();
+
+        expect(f.native.queue.map(item => item.input)).toEqual([
+            [expect.objectContaining({ text: 'Replacement' })],
+        ]);
+        expect(f.uncertain).not.toHaveBeenCalled();
+    });
+
+    it('leaves a journal past the native checkpoint on the existing reconciliation path', async () => {
+        const f = await fixture({ initialLedger: {
+            ...initialLedger,
+            entries: { first: {
+                input: initialLedger.entries.first.input, state: 'awaitingPickup', followUpTurnId: 'turn'
+            } }
+        } });
+
+        await f.root.activate();
+
+        expect(f.session.restoreUnsentSteer).not.toHaveBeenCalled();
+        expect(f.native.queue).toEqual([]);
+        expect(f.uncertain).toHaveBeenCalledWith(['first']);
+        expect(await f.cancel('first', 'retry')).toBe('indeterminate');
+    });
+
+    it('keeps a proven unsent row explicitly recoverable if the Hub remains unconfirmed', async () => {
+        const f = await fixture({ initialLedger });
+        vi.mocked(f.session.restoreUnsentSteer).mockResolvedValueOnce(null);
+        f.submit('First', 'first', undefined, 'hub-first');
+        f.submit('Later', 'later', undefined, 'hub-later');
+
+        await f.root.activate();
+        await f.drainWork();
+        expect(f.native.queue.map(item => item.input)).toEqual([[expect.objectContaining({ text: 'Later' })]]);
+        expect(f.uncertain).toHaveBeenCalledExactlyOnceWith(['first'], 'hub-first');
+        expect(await f.cancel('first', 'retry')).toBe(true);
+        expect(await f.retry('first')).toBe(true);
+        f.submit('First', 'first', { fallbackModel: 'separate' }, 'hub-first');
+        await f.drainWork();
+        expect(f.native.queue.map(item => item.input)).toEqual([
+            [expect.objectContaining({ text: 'Later' })],
+            [expect.objectContaining({ text: 'First' })],
+        ]);
+    });
+});
 
 describe('shared root startup collaboration mode', () => {
     it.each(['default', 'plan'] as const)('keeps the reported %s mode without sending another update', async mode => {

@@ -753,9 +753,10 @@ export function HappyComposer(props: {
             scratchlistMode: props.scratchlistMode ?? false,
         })
     const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled
-    const followUpAvailable = canSend && pendingSchedule == null && !props.scratchlistMode && !sendError
-        && Boolean(props.followUpTurnId) && !trimmed.startsWith('/')
+    const followUpDraftReady = canSend && pendingSchedule == null && !props.scratchlistMode && !sendError
+        && !trimmed.startsWith('/')
         && effectiveVoiceStatus !== 'connected' && effectiveVoiceStatus !== 'connecting'
+    const followUpAvailable = followUpDraftReady && Boolean(props.followUpTurnId)
     const followUpDefault = followUpAvailable
         ? (hasAnyAttachments && props.followUpDefault === 'steer' ? 'queue' : props.followUpDefault)
         : undefined
@@ -1396,8 +1397,9 @@ export function HappyComposer(props: {
         void handleSend(intent)
     }, [handleSend])
 
-    const latestFollowUpRef = useRef({ sessionId, turnId: props.followUpTurnId, followUpOptionsAvailable, readFollowUpDefault, flushAndSend })
-    latestFollowUpRef.current = { sessionId, turnId: props.followUpTurnId, followUpOptionsAvailable, readFollowUpDefault, flushAndSend }
+    const latestFollowUp = { sessionId, turnId: props.followUpTurnId, followUpDraftReady, readFollowUpDefault, flushAndSend }
+    const latestFollowUpRef = useRef(latestFollowUp)
+    latestFollowUpRef.current = latestFollowUp
     const sendAlternateFollowUp = useCallback(() => {
         if (!readFollowUpDefault) {
             if (followUpDefault) flushAndSend(followUpDefault === 'queue' ? 'steer' : 'queue')
@@ -1415,14 +1417,18 @@ export function HappyComposer(props: {
         alternateSendRequestRef.current = request
         void request.then(mode => {
             const latest = latestFollowUpRef.current
-            if (!mode || alternateSendRequestRef.current !== request || !latest.followUpOptionsAvailable
-                || latest.readFollowUpDefault !== readFollowUpDefault
-                || latest.sessionId !== sessionId || latest.turnId !== turnId
+            if (alternateSendRequestRef.current !== request || !latest.followUpDraftReady
+                || latest.sessionId !== sessionId
                 || editGeneration !== userEditGenerationRef.current
                 || attachmentGeneration !== userAttachmentGenerationRef.current
                 || scheduleGeneration !== userScheduleGenerationRef.current
                 || !composerParkSnapshotUnchanged(snapshot, api.composer().getState())) return
-            latest.flushAndSend(mode === 'queue' ? 'steer' : 'queue')
+            if (latest.readFollowUpDefault && latest.readFollowUpDefault !== readFollowUpDefault) return
+            if (latest.turnId !== turnId) {
+                latest.flushAndSend('queue')
+            } else if (mode && latest.readFollowUpDefault) {
+                latest.flushAndSend(mode === 'queue' ? 'steer' : 'queue')
+            }
         }, () => {}).finally(() => {
             if (alternateSendRequestRef.current === request) alternateSendRequestRef.current = null
         })

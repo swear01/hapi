@@ -51,6 +51,7 @@ export class SharedCodexRoot {
     bridge!: HapiMcpBridge;
     threadId = '';
     private readonly followUpRestoreAbort = new AbortController();
+    private readonly deniedRecoveredRows = new Set<string>();
     private permissions!: SharedCodexPermissions;
     private asyncQuestions!: SharedCodexAsyncQuestions;
     private queue!: SharedCodexQueue;
@@ -142,7 +143,8 @@ export class SharedCodexRoot {
         this.session.onUserMessage((message, localId) => {
             this.work = this.work.catch(() => {}).then(async () => {
                 await this.bound;
-                if (this.closed || this.stopping) return;
+                if (this.closed || this.stopping
+                    || (message.hubMessageId && this.deniedRecoveredRows.has(message.hubMessageId))) return;
                 if (this.host.attached) await this.refresh();
                 if (this.closed || this.stopping) return;
                 const id = localId ?? randomUUID();
@@ -179,7 +181,7 @@ export class SharedCodexRoot {
                 }
                 // A definite refusal falls back here before later HAPI submissions.
                 await this.queue.enqueue(id, input, this.interrupted,
-                    text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
+                    text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey, message.hubMessageId);
             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
         });
         this.session.onCancelQueuedMessage(async (id, intent) => {
@@ -306,7 +308,9 @@ export class SharedCodexRoot {
                 this.session.emitMessagesConsumed(ids, { steered });
                 for (const id of ids) this.dequeuedInputs.delete(id);
                 this.publishCompaction();
-            }, ids => this.session.emitSteerIndeterminate(ids),
+            }, (ids, messageId) => messageId
+                ? this.session.emitSteerIndeterminate(ids, messageId)
+                : this.session.emitSteerIndeterminate(ids),
             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
             ids => this.session.setSteerDeliveryState(ids, 'queued'),
             (ids, messageId) => this.session.requestSteerDeliveryState(ids, 'dispatching', messageId));
@@ -336,6 +340,15 @@ export class SharedCodexRoot {
     async activate(options: SharedLaunchOptions = {}): Promise<void> {
         // Restored input cannot run before the cold-resume settings are applied.
         if (!this.host.attached) await this.initialSettings(options);
+        const signal = this.followUpRestoreAbort.signal;
+        await this.queue.recoverUnsentFollowUps(async (id, messageId) => {
+            const restored = await this.session.restoreUnsentSteer(id, messageId, signal);
+            // The Hub may have replayed this row before its cancellation or replacement.
+            if (restored === false && !signal.aborted) this.deniedRecoveredRows.add(messageId);
+            return restored;
+        }, this.interrupted, signal).catch(error => {
+            this.notice(`Message recovery failed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`);
+        });
         if (this.stopping) throw new Error('Codex execution is stopping');
         this.registerControls(); this.ready();
         this.heartbeat = setInterval(() => this.alive(), SESSION_KEEP_ALIVE_INTERVAL_MS); this.alive(); this.session.emitSessionReady();
