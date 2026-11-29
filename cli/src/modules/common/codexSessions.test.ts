@@ -467,9 +467,9 @@ describe('listLocalCodexSessionSummaries', () => {
             row(0, 'session_meta', { id: 'parent' }),
             row(1, 'response_item', { type: 'function_call', name: 'shell', call_id: 'malformed', arguments: {} }),
             row(2, 'response_item', { type: 'function_call_output', call_id: 'malformed', output: { content: 'invalid' } }),
-            row(3, 'response_item', { type: 'function_call', name: 'shell', call_id: 'valid', arguments: '{"cmd":"pwd"}' }),
-            row(4, 'response_item', { type: 'function_call_output', call_id: 'valid', output: [{ type: 'input_text', text: '/tmp' }] }),
-            row(5, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'exec-native', command: ['private command'], aggregated_output: 'private output' } }),
+            row(3, 'response_item', { type: 'function_call', name: 'exec_command', call_id: 'call-native', arguments: '{"cmd":"pwd"}' }),
+            row(4, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'call-native', command: ['private command'], aggregated_output: 'private output' } }),
+            row(5, 'response_item', { type: 'function_call_output', call_id: 'call-native', output: [{ type: 'input_text', text: '/tmp' }] }),
             ''
         ].join('\n')
         writeFileSync(join(sessionsDir, 'parent.jsonl'), prefix)
@@ -481,14 +481,14 @@ describe('listLocalCodexSessionSummaries', () => {
         try {
             const [session] = await listLocalCodexSessionsWithMessagesByIds(new Set(['fork']))
             expect(session).toMatchObject({ messages: [
-                { content: { data: { type: 'tool-call', callId: 'valid', input: { cmd: 'pwd' } } } },
-                { content: { data: { type: 'tool-call-result', callId: 'valid', output: [{ type: 'input_text', text: '/tmp' }] } } },
+                { content: { data: { type: 'tool-call', name: 'exec_command', callId: 'call-native', input: { cmd: 'pwd' } } } },
                 { content: { data: {
                     type: 'tool-call-result',
-                    callId: 'exec-native',
-                    output: { type: 'exec_command_end', call_id: 'exec-native' },
+                    callId: 'call-native',
+                    output: { type: 'exec_command_end', call_id: 'call-native' },
                     codexImportedComparisonOnly: true
                 } } },
+                { content: { data: { type: 'tool-call-result', callId: 'call-native', output: [{ type: 'input_text', text: '/tmp' }] } } },
                 { content: { text: 'after the fork' } }
             ] })
             expect(JSON.stringify(session)).not.toMatch(/private command|private output/)

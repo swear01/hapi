@@ -350,32 +350,43 @@ describe('generic local import', () => {
             type: 'tool-call-result', callId: id, codexImportedComparisonOnly: true,
             output: { type: 'exec_command_end', call_id: id }
         })
+        const rawCall = (id: string) => codexAgentContent({
+            type: 'tool-call', name: 'exec_command', callId: id, input: { cmd: 'pwd' }
+        })
+        const rawResult = (id: string) => codexAgentContent({
+            type: 'tool-call-result', callId: id, output: '/tmp/project\n'
+        })
+        const inherited = [prompt, rawCall(callId), resultMarker(callId), rawResult(callId)]
         const options = { store, engine, namespace: 'default', source: CODEX_LOCAL_SESSION_SOURCE, machine: machine() }
         const first = await importLocalTranscript({ ...options, transcript: codexTranscript(threadId, [prompt]) })
         const sessionId = first.hapiSessionId!
         store.messages.addMessage(sessionId, liveCall)
         store.messages.addMessage(sessionId, liveResult)
-        store.messages.addMessage(sessionId, reply)
+        const sameTurn = await importLocalTranscript({ ...options, transcript: codexTranscript(threadId, inherited) })
+        expect(sameTurn).toMatchObject({ hapiSessionId: sessionId, action: 'unchanged', appended: 0 })
 
         const next = userContent('check the logs')
         const nextReply = agentContent('next-reply', 'the logs look clean')
         const nextMarker = resultMarker('exec-7ad275a1-45fc-4ecc-af72-369c380d946c')
-        const transcript = codexTranscript(threadId, [prompt, resultMarker(callId), reply, next, nextMarker, nextReply])
+        const otherCall = rawCall('unrelated-model-call-id')
+        const otherResult = rawResult('unrelated-model-call-id')
+        const transcript = codexTranscript(threadId, [...inherited, reply, next, otherCall, nextMarker, otherResult, nextReply])
         const synced = await importLocalTranscript({ ...options, transcript })
         const syncedAgain = await importLocalTranscript({ ...options, transcript })
 
-        expect(synced).toMatchObject({ hapiSessionId: sessionId, action: 'updated', appended: 2 })
+        expect(synced).toMatchObject({ hapiSessionId: sessionId, action: 'updated', appended: 5 })
         expect(syncedAgain).toMatchObject({ hapiSessionId: sessionId, action: 'unchanged', appended: 0 })
         expect(store.sessions.getSessionsByNamespace('default')).toHaveLength(1)
         expect(store.messages.getAllMessages(sessionId).map((row) => row.content))
-            .toEqual([prompt, liveCall, liveResult, reply, next, nextReply])
+            .toEqual([prompt, liveCall, liveResult, reply, next, otherCall, otherResult, nextReply])
 
-        const newTranscript = codexTranscript('thread-new-shell', [prompt, resultMarker(callId), reply])
+        const newTranscript = codexTranscript('thread-new-shell', [...inherited, reply])
         const fresh = await importLocalTranscript({ ...options, transcript: newTranscript })
         const freshAgain = await importLocalTranscript({ ...options, transcript: newTranscript })
-        expect(fresh).toMatchObject({ action: 'created', appended: 2 })
+        expect(fresh).toMatchObject({ action: 'created', appended: 4 })
         expect(freshAgain).toMatchObject({ hapiSessionId: fresh.hapiSessionId, action: 'unchanged', appended: 0 })
-        expect(store.messages.getAllMessages(fresh.hapiSessionId!).map((row) => row.content)).toEqual([prompt, reply])
+        expect(store.messages.getAllMessages(fresh.hapiSessionId!).map((row) => row.content))
+            .toEqual([prompt, rawCall(callId), rawResult(callId), reply])
     })
 
     it('stamps the codex lifecycle as imported and writes both id keys', async () => {

@@ -25,6 +25,7 @@ import type { MachineCapability } from '@hapi/protocol/runnerCapabilities'
 import type { SyncEngine } from '../../../sync/syncEngine'
 import { truncateOversizedMessageContent } from '../../../store/contentCodec'
 import { normalizeComparableText, stableSerializeContent } from './compare'
+import type { FindRedundantTranscriptRows } from './matchContentPrefix'
 
 /**
  * Declarative hub-side source descriptors. Sources only describe
@@ -59,6 +60,8 @@ export type HubLocalSessionSource = {
             compareKey?: (content: unknown) => string | null
             /** Incoming markers can match stored rows without being persisted themselves. */
             isComparisonOnly?: (content: unknown) => boolean
+            /** Optional transcript rows already represented by a particular candidate. */
+            findRedundantRows?: FindRedundantTranscriptRows
             /** Identifies rows deduplicated separately from the prefix during an append. */
             appendKey?: (content: unknown) => string | null
         }
@@ -162,6 +165,42 @@ function codexShellEvent(payload: Record<string, unknown>): 'exec_command_begin'
     if (payload.type === 'tool-call-result' && isObject(payload.output)
         && payload.output.type === 'exec_command_end' && payload.output.call_id === callId) return 'exec_command_end'
     return null
+}
+
+const findRedundantCodexShellRows: FindRedundantTranscriptRows = (transcript, stored) => {
+    const completedIds = new Set<string>()
+    for (const row of stored) {
+        const data = codexAgentPayload(row.content)
+        if (isObject(data) && typeof data.callId === 'string' && data.codexImportedComparisonOnly !== true
+            && codexShellEvent(data) === 'exec_command_end') {
+            completedIds.add(data.callId)
+        }
+    }
+    const redundant = new Set<number>()
+    if (completedIds.size === 0) return redundant
+
+    const markerIds = new Set<string>()
+    const shellCallIds = new Set<string>()
+    const rawRows = new Map<number, string>()
+    transcript.forEach((row, index) => {
+        const data = codexAgentPayload(row.content)
+        if (!isObject(data) || typeof data.callId !== 'string' || !completedIds.has(data.callId)) return
+        if (data.type === 'tool-call' && (data.name === 'exec_command' || data.name === 'shell_command')) {
+            shellCallIds.add(data.callId)
+            rawRows.set(index, data.callId)
+        } else if (data.type === 'tool-call-result') {
+            if (codexShellEvent(data) === 'exec_command_end') {
+                if (data.codexImportedComparisonOnly === true) markerIds.add(data.callId)
+            } else {
+                rawRows.set(index, data.callId)
+            }
+        }
+    })
+    // Require both views of the same native id before skipping a raw shell row.
+    for (const [index, callId] of rawRows) {
+        if (shellCallIds.has(callId) && markerIds.has(callId)) redundant.add(index)
+    }
+    return redundant
 }
 
 /**
@@ -319,6 +358,7 @@ export const CODEX_LOCAL_SESSION_SOURCE: HubLocalSessionSource = {
         strategy: 'contentPrefix',
         compareKey: codexCompareKey,
         isComparisonOnly: isCodexComparisonOnly,
+        findRedundantRows: findRedundantCodexShellRows,
         appendKey: codexUsageAppendKey
     },
     lifecycleOnCreate: 'imported',

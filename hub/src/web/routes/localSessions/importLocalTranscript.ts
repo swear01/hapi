@@ -312,6 +312,7 @@ export function runLocalImportSync(options: {
                     sourceMachineId: machine.id,
                     compareKey: source.match.compareKey,
                     isComparisonOnly: source.match.isComparisonOnly,
+                    findRedundantRows: source.match.findRedundantRows,
                     getAllMessages: (sessionId) => store.messages.getAllMessages(sessionId)
                 })
                 if (result.status === 'session_active') {
@@ -331,7 +332,11 @@ export function runLocalImportSync(options: {
                 const storedMessages = target ? store.messages.getAllMessages(target.id) : []
                 let rows = transcript.messages.slice(result.deltaStartIndex)
                 const isComparisonOnly = source.match.isComparisonOnly
-                if (isComparisonOnly) rows = rows.filter((row) => !isComparisonOnly(row.content))
+                const redundantRows = result.redundantRows
+                if (isComparisonOnly || redundantRows?.size) {
+                    rows = rows.filter((row, index) => !isComparisonOnly?.(row.content)
+                        && !redundantRows?.has(result.deltaStartIndex + index))
+                }
                 const appendKey = target ? source.match.appendKey : undefined
                 if (appendKey) {
                     const seen = new Set(storedMessages.map((row) => appendKey(row.content)))

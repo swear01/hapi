@@ -12,8 +12,9 @@ import { stableSerializeContent } from './compare'
  *
  * Alignment rules (stored keys against transcript keys, left to right):
  * - Equal keys are consumed together. The matcher skips a comparison-only
- *   transcript marker when it differs from the next stored key. A rewritten
- *   middle or prepended conversation still fails to match.
+ *   transcript marker or a row already represented by a stored projection
+ *   when it differs from the next stored key. A rewritten middle or
+ *   prepended conversation still fails to match.
  * - Duplicate runs: runners from before the source-side dedupe change
  *   collapsed adjacent identical messages, so the same run can have a
  *   different length on each side. Inside the prefix, an extra copy of the
@@ -77,8 +78,18 @@ export function collectImportCandidates(
 }
 
 export type ContentPrefixMatchResult =
-    | { status: 'ok'; targetSessionId: string | null; deltaStartIndex: number }
+    | {
+        status: 'ok'
+        targetSessionId: string | null
+        deltaStartIndex: number
+        redundantRows?: ReadonlySet<number>
+    }
     | { status: 'session_active'; message: string }
+
+export type FindRedundantTranscriptRows = (
+    transcript: LocalTranscript['messages'],
+    stored: StoredMessage[]
+) => ReadonlySet<number>
 
 function defaultCompareKey(content: unknown): string | null {
     return stableSerializeContent(truncateOversizedMessageContent(content))
@@ -105,7 +116,11 @@ function comparableKeys(
  * (-1 when nothing was stored), or null when the stored session is not a
  * prefix of the transcript.
  */
-function alignStoredPrefix(stored: KeyEntry[], transcript: KeyEntry[]): number | null {
+function alignStoredPrefix(
+    stored: KeyEntry[],
+    transcript: KeyEntry[],
+    redundantRows?: ReadonlySet<number>
+): number | null {
     let storedIndex = 0
     let transcriptIndex = 0
     let lastConsumed = -1
@@ -113,7 +128,7 @@ function alignStoredPrefix(stored: KeyEntry[], transcript: KeyEntry[]): number |
     while (storedIndex < stored.length) {
         const storedKey = stored[storedIndex]!.key
         if (transcriptIndex < transcript.length) {
-            const { key: transcriptKey, comparisonOnly } = transcript[transcriptIndex]!
+            const { key: transcriptKey, messageIndex, comparisonOnly } = transcript[transcriptIndex]!
             if (storedKey === transcriptKey) {
                 lastConsumed = transcriptIndex
                 lastKey = storedKey
@@ -121,7 +136,7 @@ function alignStoredPrefix(stored: KeyEntry[], transcript: KeyEntry[]): number |
                 transcriptIndex += 1
                 continue
             }
-            if (transcriptKey === lastKey || comparisonOnly) {
+            if (transcriptKey === lastKey || comparisonOnly || redundantRows?.has(messageIndex)) {
                 transcriptIndex += 1
                 continue
             }
@@ -142,6 +157,7 @@ export function matchContentPrefix(options: {
     sourceMachineId?: string | null
     compareKey?: (content: unknown) => string | null
     isComparisonOnly?: (content: unknown) => boolean
+    findRedundantRows?: FindRedundantTranscriptRows
     getAllMessages: (sessionId: string) => StoredMessage[]
 }): ContentPrefixMatchResult {
     const { candidates, transcript, nativeIdKeys, sourceMachineId } = options
@@ -172,23 +188,27 @@ export function matchContentPrefix(options: {
 
     let bestSessionId: string | null = null
     let bestDeltaStart = -1
+    let bestRedundantRows: ReadonlySet<number> | undefined
 
     // Most recently updated first: on a tie the newest session wins.
     const ordered = [...related].sort((a, b) => b.updatedAt - a.updatedAt)
     for (const candidate of ordered) {
-        const storedKeys = comparableKeys(options.getAllMessages(candidate.sessionId), compareKey)
-        const lastConsumed = alignStoredPrefix(storedKeys, transcriptKeys)
+        const storedMessages = options.getAllMessages(candidate.sessionId)
+        const storedKeys = comparableKeys(storedMessages, compareKey)
+        const redundantRows = options.findRedundantRows?.(transcript.messages, storedMessages)
+        const lastConsumed = alignStoredPrefix(storedKeys, transcriptKeys, redundantRows)
         if (lastConsumed === null) continue
         const deltaStart = lastConsumed === -1 ? 0 : transcriptKeys[lastConsumed]!.messageIndex + 1
         // The candidate explaining the largest transcript prefix wins.
         if (deltaStart > bestDeltaStart) {
             bestDeltaStart = deltaStart
             bestSessionId = candidate.sessionId
+            bestRedundantRows = redundantRows
         }
     }
 
     if (bestSessionId === null || bestDeltaStart < 0) {
         return { status: 'ok', targetSessionId: null, deltaStartIndex: 0 }
     }
-    return { status: 'ok', targetSessionId: bestSessionId, deltaStartIndex: bestDeltaStart }
+    return { status: 'ok', targetSessionId: bestSessionId, deltaStartIndex: bestDeltaStart, redundantRows: bestRedundantRows }
 }
