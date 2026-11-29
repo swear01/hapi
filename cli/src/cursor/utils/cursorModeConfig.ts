@@ -1,5 +1,5 @@
 import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
-import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase } from '@hapi/protocol';
+import { CURSOR_AUTO_MODEL_ID, cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase } from '@hapi/protocol';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
 import { logger } from '@/ui/logger';
 
@@ -165,7 +165,7 @@ export async function setCursorModelOption(
 ): Promise<CursorModelReadback> {
     const receipt = await backend.setConfigOption(sessionId, option.id, value);
     if (receipt) {
-        return reconcileReportedCursorModel(modelReadback(receipt, option, options?.requireReadback), receipt.options);
+        return reconcileReportedCursorModel(modelReadback(receipt, option), receipt.options);
     }
     return { wireId: options?.requireReadback ? undefined : value };
 }
@@ -193,8 +193,7 @@ export function reportedCursorModelReadback(backend: AcpSdkBackend, sessionId: s
 }
 
 function modelReadback(
-    receipt: NonNullable<Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>>, option: ConfigOption,
-    requireReadback = false
+    receipt: NonNullable<Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>>, option: ConfigOption
 ): CursorModelReadback {
     const metadata = receipt.currentModelId?.trim();
     const configured = receipt.options?.find(entry => entry.id === option.id)?.currentValue?.trim();
@@ -205,7 +204,7 @@ function modelReadback(
         if (includesWireParameters(metadata, configured)) return { wireId: metadata };
     }
     // A literal Auto cannot override a contradictory fresh field.
-    return { wireId: requireReadback && configured === 'auto' ? metadata : configured, conflicted: true };
+    return { wireId: configured.toLowerCase() === CURSOR_AUTO_MODEL_ID ? metadata : configured, conflicted: true };
 }
 
 function includesWireParameters(actual: string, expected: string): boolean {
@@ -392,7 +391,6 @@ async function applyParameterizedCursorModel(
             ['thinking', params.thinking], ['context', params.context], ['fast', params.fast], ['effort', effort]
         ];
         const appliedParams = new Map<string, string>();
-        const confirmedWrites = new Map<string, string>();
         for (const [key, wanted] of dimensions) {
             if (wanted === undefined) continue;
             const choice = key === 'effort' ? findEffortConfigOption(backend, sessionId, wanted) : null;
@@ -424,9 +422,10 @@ async function applyParameterizedCursorModel(
                 }
                 confirmedParams = reportedParams;
             } else if (requireStoredParameters) {
-                // Only an advertised value actually written during this replay
-                // can use a legacy empty ACK. Opaque fields need fresh readback.
-                confirmedParams = new Map(confirmedWrites);
+                // The empty ACK adds evidence for the advertised write, but
+                // may only carry settings confirmed during this replay.
+                // Opaque settings still require fresh readback.
+                confirmedParams = new Map([...confirmedParams].filter(([name]) => MODEL_PARAMETER_KEYS.has(name)));
                 setReportedParameter(confirmedParams, parameter, value);
             } else {
                 setReportedParameter(confirmedParams, parameter, value);
@@ -441,7 +440,6 @@ async function applyParameterizedCursorModel(
             )) {
                 throw new Error(`Cursor did not confirm the requested parameters: ${partiallyAppliedWireId}`);
             }
-            if (requireStoredParameters) setReportedParameter(confirmedWrites, parameter, value);
         }
         if (requireStoredParameters && Object.entries(params).some(([key, value]) =>
             !confirmsModelParameter(confirmedParams, key, value)

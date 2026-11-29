@@ -312,6 +312,27 @@ describe('applyCursorAcpModel', () => {
         }
     });
 
+    it('keeps fresh thinking readback when the following speed write has a legacy empty ACK', async () => {
+        const base = 'agent-model';
+        const requested = `${base}[thinking=true,fast=false]`;
+        const options = separateOptions().filter(option => option.id !== 'thinking');
+        const setConfigOption = vi.fn()
+            .mockResolvedValueOnce({ currentModelId: `${base}[thinking=true,fast=true]` })
+            .mockResolvedValueOnce(undefined);
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => ({ availableModels: [], currentModelId: `${base}[thinking=false,fast=true]` }),
+            getSessionConfigOptions: () => options,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+
+        await expect(applyCursorAcpModel(backend, 's', requested, {
+            restoreStoredModel: true,
+            requireStoredParameters: true
+        })).resolves.toEqual({ applied: true, resolvedWireId: requested, requestedWireId: requested });
+        expect(setConfigOption.mock.calls).toEqual([['s', 'model', base], ['s', 'fast', 'false']]);
+    });
+
     it('rejects strict replay when a fresh options list drops a previously written value', async () => {
         const options = separateOptions();
         const setConfigOption = vi.fn(async (_session: string, id: string, value: string) => {
@@ -493,6 +514,24 @@ describe('applyCursorAcpModel', () => {
             applied: false, partiallyAppliedWireId: active
         });
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', active);
+    });
+
+    it.each([false, true])('does not publish unconfirmed Auto during a concrete model change (%s)', async (autoInMetadata) => {
+        const requested = 'composer-2.5[fast=true]';
+        const model = { id: 'model', options: [{ value: requested }, { value: 'auto' }] };
+        const backend = mockModelBackend({
+            setConfigOption: async () => ({
+                currentModelId: autoInMetadata ? 'auto' : requested,
+                options: [{ ...model, currentValue: autoInMetadata ? requested : 'auto' }]
+            }),
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: () => model
+        });
+
+        await expect(applyCursorAcpModel(backend, 's', requested)).resolves.toEqual({
+            applied: false, partiallyAppliedWireId: requested
+        });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', requested);
     });
 
     it.each([['auto', 'default[]'], ['default[]', 'auto']])(
