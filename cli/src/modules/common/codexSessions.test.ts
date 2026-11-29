@@ -456,6 +456,39 @@ describe('listLocalCodexSessionSummaries', () => {
         rmSync(root, { recursive: true, force: true })
     })
 
+    it('skips malformed inherited tool records and retains valid calls and results', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
+        process.env.CODEX_HOME = root
+        const sessionsDir = join(root, 'sessions')
+        mkdirSync(sessionsDir, { recursive: true })
+        const row = (ordinal: number, type: string, payload: Record<string, unknown>) =>
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal, type, payload })
+        const prefix = [
+            row(0, 'session_meta', { id: 'parent' }),
+            row(1, 'response_item', { type: 'function_call', name: 'shell', call_id: 'malformed', arguments: {} }),
+            row(2, 'response_item', { type: 'function_call_output', call_id: 'malformed', output: { content: 'invalid' } }),
+            row(3, 'response_item', { type: 'function_call', name: 'shell', call_id: 'valid', arguments: '{"cmd":"pwd"}' }),
+            row(4, 'response_item', { type: 'function_call_output', call_id: 'valid', output: [{ type: 'input_text', text: '/tmp' }] }),
+            ''
+        ].join('\n')
+        writeFileSync(join(sessionsDir, 'parent.jsonl'), prefix)
+        writeFileSync(join(sessionsDir, 'fork.jsonl'), [
+            row(5, 'session_meta', { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 5, end_byte_offset: Buffer.byteLength(prefix) } }),
+            row(6, 'event_msg', { type: 'user_message', message: 'after the fork' })
+        ].join('\n'))
+
+        try {
+            const [session] = await listLocalCodexSessionsWithMessagesByIds(new Set(['fork']))
+            expect(session).toMatchObject({ messages: [
+                { content: { data: { type: 'tool-call', callId: 'valid', input: { cmd: 'pwd' } } } },
+                { content: { data: { type: 'tool-call-result', callId: 'valid', output: [{ type: 'input_text', text: '/tmp' }] } } },
+                { content: { text: 'after the fork' } }
+            ] })
+        } finally {
+            rmSync(root, { recursive: true, force: true })
+        }
+    })
+
     it.each(['malformed', 'unsequenced'])('rejects a paginated tail with %s metadata', async (metadataKind) => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root

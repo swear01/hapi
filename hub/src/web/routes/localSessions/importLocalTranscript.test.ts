@@ -273,6 +273,32 @@ describe('generic local import', () => {
             .toEqual([question, answer, boundary, summary, afterCompaction, next])
     })
 
+    it('matches a live Codex reply and appends the new history only once', async () => {
+        const { store, engine } = harness()
+        stores.push(store)
+        const threadId = 'thread-live-reply'
+        const prompt = userContent('check the tests')
+        const reply = agentContent('live-reply', 'all tests passed')
+        const liveReply = {
+            ...reply,
+            content: { ...reply.content, data: { ...reply.content.data, turn_id: 'turn-1' } }
+        }
+        const next = userContent('check the logs')
+        const options = { store, engine, namespace: 'default', source: CODEX_LOCAL_SESSION_SOURCE, machine: machine() }
+        const first = await importLocalTranscript({ ...options, transcript: codexTranscript(threadId, [prompt]) })
+        const sessionId = first.hapiSessionId!
+        store.messages.addMessage(sessionId, liveReply)
+
+        const transcript = codexTranscript(threadId, [prompt, agentContent('imported-reply', 'all tests passed'), next])
+        const synced = await importLocalTranscript({ ...options, transcript })
+        const syncedAgain = await importLocalTranscript({ ...options, transcript })
+
+        expect(synced).toMatchObject({ hapiSessionId: sessionId, action: 'updated', appended: 1 })
+        expect(syncedAgain).toMatchObject({ hapiSessionId: sessionId, action: 'unchanged', appended: 0 })
+        expect(store.sessions.getSessionsByNamespace('default')).toHaveLength(1)
+        expect(store.messages.getAllMessages(sessionId).map((row) => row.content)).toEqual([prompt, liveReply, next])
+    })
+
     it('stamps the codex lifecycle as imported and writes both id keys', async () => {
         const { store, engine } = harness()
         stores.push(store)

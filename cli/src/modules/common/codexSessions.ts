@@ -39,6 +39,29 @@ const CodexMessageMetadataPassthroughSchema = z.object({
     create_time: z.number().nullish(),
     tool_calls_complete: z.boolean().nullish()
 }).nullish()
+const codexToolItemFields = {
+    id: z.string().nullish(),
+    namespace: z.string().nullish(),
+    internal_chat_message_metadata_passthrough: CodexMessageMetadataPassthroughSchema
+}
+const CodexFunctionCallSchema = z.object({
+    ...codexToolItemFields,
+    call_id: z.string(),
+    name: z.string(),
+    arguments: z.string(),
+    encrypted_function_args: z.array(z.string()).nullish()
+})
+const CodexFunctionCallOutputSchema = z.object({
+    ...codexToolItemFields,
+    call_id: z.string().nullish(),
+    name: z.string().nullish(),
+    output: z.union([z.string(), z.array(z.unknown()).refine((items) => items.every((value) => {
+        const item = asRecord(value)
+        return item?.type === 'encrypted_content'
+            ? typeof item.encrypted_content === 'string'
+            : item?.type !== 'output_text' && isCodexMessageContentItem(item)
+    }))])
+})
 const CodexRetainedSourceSchema = z.object({
     id: z.object({ message_id: z.string(), turn_id: z.string(), role: z.enum(['user', 'assistant']) }),
     revision: z.string(),
@@ -415,6 +438,8 @@ function decodeCodexRolloutOrdinal(
         const metadata = CodexHarnessMetadataSchema.safeParse(record?.metadata)
         if (!metadata.success) return undefined
         if (typeof payload.type !== 'string') return undefined
+        if (payload.type === 'function_call' && !CodexFunctionCallSchema.safeParse(payload).success) return undefined
+        if (payload.type === 'function_call_output' && !CodexFunctionCallOutputSchema.safeParse(payload).success) return undefined
         if (payload.type === 'message') {
             if (typeof payload.role !== 'string' || !Array.isArray(payload.content)
                 || !payload.content.every(isCodexMessageContentItem)) return undefined
