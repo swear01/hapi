@@ -24,6 +24,7 @@ vi.mock('../codexAppServerClient', () => ({
         children: Record<string, NativeTurn[]> = {};
         failReads = false;
         failChildren = false;
+        disconnectOnChildRead?: string;
         settings: Record<string, unknown> = { model: 'mock', collaborationMode: { mode: 'default' } };
         queue: Array<{ id: string; clientUserMessageId: unknown; input: unknown }> = [];
         notify?: (method: string, params: unknown) => void;
@@ -42,6 +43,11 @@ vi.mock('../codexAppServerClient', () => ({
             const childId = typeof params.threadId === 'string' ? params.threadId : undefined;
             const child = childId ? this.children[childId] : undefined;
             if (method === 'thread/read' && params.includeTurns && this.failReads && !child) throw new Error('read failed');
+            if (method === 'thread/read' && child && params.includeTurns && childId === this.disconnectOnChildRead) {
+                this.initialized = false;
+                this.abandoned?.();
+                throw new Error('Shared Codex connection closed');
+            }
             if (method === 'thread/read' && child && params.includeTurns && this.failChildren) throw new Error('child read failed');
             if ((method === 'thread/read' || method === 'thread/resume') && child) {
                 return { thread: { id: childId, parentThreadId: 'thread', turns: structuredClone(child) } };
@@ -87,7 +93,8 @@ afterEach(async () => {
 });
 
 type NativeSetup = {
-    turns?: NativeTurn[]; children?: Record<string, NativeTurn[]>; historyMode?: 'paginated'; failReads?: boolean; failChildren?: boolean
+    turns?: NativeTurn[]; children?: Record<string, NativeTurn[]>; historyMode?: 'paginated'; failReads?: boolean; failChildren?: boolean;
+    disconnectOnChildRead?: string;
 };
 type StoredMessages = Awaited<ReturnType<ApiClient['getSessionMessages']>>;
 /** What bootstrapping a pre-shared launcher row produces. */
@@ -149,6 +156,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         children: Record<string, NativeTurn[]>;
         failReads: boolean;
         failChildren: boolean;
+        disconnectOnChildRead?: string;
         queue: Array<{ id: string; clientUserMessageId: string; input: unknown }>;
         notify(method: string, params: unknown): void;
         abandoned(): void;
@@ -160,10 +168,15 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
     native.children = opts?.native?.children ?? {};
     native.failReads = opts?.native?.failReads ?? false;
     native.failChildren = opts?.native?.failChildren ?? false;
+    native.disconnectOnChildRead = opts?.native?.disconnectOnChildRead;
+    let bindError: unknown;
     await root.bind('thread', { model: 'mock', thread: { turns: [] }, ...opts?.resumeSettings }, opts?.attached ?? false)
-        .catch(error => { if (!opts?.bindMayFail) throw error; });
+        .catch(error => {
+            if (!opts?.bindMayFail) throw error;
+            bindError = error;
+        });
     return {
-        session, root, native, rpc, send, sendUser, events, consumed, uncertain, sessionReady,
+        session, root, native, rpc, send, sendUser, events, consumed, uncertain, sessionReady, bindError,
         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
         retry: (id: string) => retryMessage?.(id),
         submit: (text: string, id: string) => userMessage?.({ role: 'user', content: { type: 'text', text } }, id), metadata: () => metadata, state: () => state, updateState,
@@ -284,6 +297,57 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual(['codex:thread:stored:a:agent_message']);
     });
 
+    it('matches native history past a legacy HAPI-only status exchange', async () => {
+        const status = [
+            '**Codex status**', '',
+            '- permission: `default`', '- collaboration: `default`', '- model: `auto`',
+            '- reasoning: `default`', '- personality: `unset`',
+        ].join('\n');
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            storedUser(1, '/status', 'hapi-status'), storedAgent(2, status),
+            storedUser(3, 'look here', 'stored-user'), storedAgent(4, 'stored reply'),
+        ], native: { turns: [
+            { id: 'stored', status: 'completed', items: [
+                { id: 'user', type: 'userMessage', content: [{ type: 'text', text: 'look here' }] },
+                { id: 'a', type: 'agentMessage', text: 'stored reply' }
+            ] },
+            { id: 'offline', status: 'completed', items: [{ id: 'b', type: 'agentMessage', text: 'new reply' }] },
+        ] } });
+
+        expect(f.sendUser).not.toHaveBeenCalled();
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:b:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:user', 'codex:thread:stored:a:agent_message',
+        ]);
+    });
+
+    it('matches untitled legacy reasoning only alongside its verified reply', async () => {
+        const reasoning = { id: 'r', type: 'reasoning', text: 'Check the plan' };
+        const storedReasoning: StoredMessages[number] = {
+            ...storedAgent(1, reasoning.text),
+            content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE,
+                data: { type: 'reasoning', message: reasoning.text } } },
+        };
+        const f = await fixture({ metadata: legacy(), storedMessages: [storedReasoning, storedAgent(2, 'stored reply')], native: { turns: [
+            { id: 'partial', status: 'interrupted', items: [reasoning] },
+            { id: 'stored', status: 'completed', items: [
+                { ...reasoning, id: 'stored-r' }, { id: 'a', type: 'agentMessage', text: 'stored reply' },
+            ] },
+            { id: 'offline', status: 'completed', items: [
+                { ...reasoning, id: 'offline-r' }, { id: 'b', type: 'agentMessage', text: 'new reply' },
+            ] },
+        ] } });
+
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            'codex:thread:partial:r:agent_reasoning',
+            'codex:thread:offline:offline-r:agent_reasoning',
+            'codex:thread:offline:b:agent_message',
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:stored:stored-r:agent_reasoning', 'codex:thread:stored:a:agent_message',
+        ]);
+    });
+
     it('replays only the newest paginated turn during legacy migration and reads the full snapshot once', async () => {
         vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
         const request = vi.spyOn(CodexAppServerClient.prototype, 'request');
@@ -349,6 +413,18 @@ describe('legacy history baseline (#2086)', () => {
         f.native.failChildren = false; f.native.initialized = false; f.native.abandoned();
         await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({ messageIds: ['codex:child:child-turn:c:agent_message'], pending: [] }));
         expect(f.send).not.toHaveBeenCalled();
+    });
+
+    it('fails startup if the root socket closes during the final legacy child read', async () => {
+        const f = await fixture({ metadata: legacy(), bindMayFail: true, native: {
+            children: { child: [{ id: 'child-turn', status: 'completed', items: [] }] },
+            disconnectOnChildRead: 'child',
+        } });
+
+        expect(f.bindError).toEqual(new Error('Shared Codex connection closed during child reconciliation'));
+        expect(f.metadata().codexHistoryBaseline).toMatchObject({ capture: true });
+        await expect(f.root.activate()).rejects.toThrow('Shared Codex connection unavailable during activation');
+        expect(f.sessionReady).not.toHaveBeenCalled();
     });
 
     it('never absorbs a child turn started after the bind into a delayed capture', async () => {

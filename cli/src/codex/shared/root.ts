@@ -387,6 +387,7 @@ export class SharedCodexRoot {
         // Restored input cannot run before the cold-resume settings are applied.
         if (!this.host.attached) await this.initialSettings(options);
         if (this.stopping) throw new Error('Codex execution is stopping');
+        if (!this.client.isInitialized() || this.reconnecting) throw new Error('Shared Codex connection unavailable during activation');
         this.registerControls(); this.ready();
         this.heartbeat = setInterval(() => this.alive(), SESSION_KEEP_ALIVE_INTERVAL_MS); this.alive(); this.session.emitSessionReady();
     }
@@ -615,6 +616,9 @@ export class SharedCodexRoot {
                 logger.debug('[Codex shared] child history unavailable', { id, error });
             }
         }
+        // A single child can be unavailable without losing the root. A closed
+        // transport must instead fail startup or keep the reconnect loop alive.
+        if (!this.client.isInitialized()) throw new Error('Shared Codex connection closed during child reconciliation');
         if (pending && pending !== this.uncapturedChildren.size) this.persistBaseline();
     }
     nativeQueueDeleted(nativeId: string): Promise<void> { return this.queue.deleted(nativeId); }

@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename';
 import { registerGeneratedImageFromPath } from '@/modules/common/generatedImages';
-import { AppServerEventConverter } from '../utils/appServerEventConverter';
+import { AppServerEventConverter, extractItemText } from '../utils/appServerEventConverter';
+import { codexAssistantText } from '../utils/assistantText';
 import { record, string } from './gateway';
 import { codexPlanProposalId } from './plan';
 import { CodexCompactionSummaryLookup } from '../utils/codexCompactionSummary';
@@ -366,14 +367,30 @@ export class SharedCodexProjection {
             const startedAt = typeof turn.startedAt === 'number' ? turn.startedAt : undefined;
             const skip = Boolean(turnId && baseline?.turns.has(turnId));
             const captureOnly = replay === 'none' || (replay === 'latest' && index < turns.length - 1);
+            const followingReplies: Array<string | undefined> = [];
+            if (matchStored && !skip) {
+                let reply: string | undefined;
+                for (let itemIndex = turn.items.length - 1; itemIndex >= 0; itemIndex--) {
+                    const item = record(turn.items[itemIndex]);
+                    if (item.type === 'reasoning') followingReplies[itemIndex] = reply;
+                    else if (item.type === 'userMessage') reply = undefined;
+                    else if (item.type === 'agentMessage') {
+                        const text = string(item.id) && (turn.status !== 'inProgress' || item.status === 'completed')
+                            && extractItemText(item);
+                        reply = text ? codexAssistantText(text, item.phase) || undefined : undefined;
+                    }
+                }
+            }
+            let itemIndex = 0;
             const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body) => {
                 if (baseline.messageIds.has(id)) return true;
                 if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)
-                    || !matchStored(this.threadId, turnId, role, body)) return false;
+                    || !matchStored(this.threadId, turnId, role, body, followingReplies[itemIndex])) return false;
                 baseline.messageIds.add(id);
                 return true;
             });
-            for (const item of turn.items) {
+            for (const [nativeItemIndex, item] of turn.items.entries()) {
+                itemIndex = nativeItemIndex;
                 const params = { threadId: this.threadId, turnId: turn.id, item };
                 const titleKey = `${string(turn.id) ?? 'thread'}:${record(item).id}`;
                 const pendingTitle = requestedTitle(record(item));

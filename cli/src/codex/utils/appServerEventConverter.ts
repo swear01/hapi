@@ -119,7 +119,7 @@ function extractTextFromContent(value: unknown): string | null {
     return chunks.join('');
 }
 
-function extractItemText(item: Record<string, unknown>): string | null {
+export function extractItemText(item: Record<string, unknown>): string | null {
     return asString(item.text ?? item.message) ?? extractTextFromContent(item.content);
 }
 
