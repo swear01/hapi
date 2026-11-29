@@ -46,7 +46,7 @@ With **Steer** as the follow-up default, the web app does this for you: the mess
 
 ### On iOS and Android
 
-The queued-message bar works the same way, with **Steer**, **Edit**, and **Cancel** per row. The native apps also let you steer at send time: while a steerable turn is running, **long-press Send** and choose **Send & steer into current turn**. A normal tap queues.
+The queued-message bar works the same way, with **Steer**, **Edit**, and **Cancel** per row. The native apps also let you steer at send time: while a steerable turn is running, **long-press Send** and choose **Send & steer into current turn**. A normal tap queues on iOS; on Android it follows the hub's follow-up default (a hub without that setting queues), and the long-press menu also offers **Send & queue after current turn**.
 
 ## Scheduled send
 
