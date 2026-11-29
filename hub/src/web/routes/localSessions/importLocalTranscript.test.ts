@@ -273,7 +273,7 @@ describe('generic local import', () => {
             .toEqual([question, answer, boundary, summary, afterCompaction, next])
     })
 
-    it('matches a live Codex reply and appends the new history only once', async () => {
+    it('matches a live Codex turn and appends the new history only once', async () => {
         const { store, engine } = harness()
         stores.push(store)
         const threadId = 'thread-live-reply'
@@ -283,11 +283,16 @@ describe('generic local import', () => {
             ...reply,
             content: { ...reply.content, data: { ...reply.content.data, turn_id: 'turn-1' } }
         }
+        const duration = {
+            role: 'agent',
+            content: { type: 'codex', data: { type: 'turn_duration', flavor: 'codex', turn_id: 'turn-1', durationMs: 1000 } }
+        }
         const next = userContent('check the logs')
         const options = { store, engine, namespace: 'default', source: CODEX_LOCAL_SESSION_SOURCE, machine: machine() }
         const first = await importLocalTranscript({ ...options, transcript: codexTranscript(threadId, [prompt]) })
         const sessionId = first.hapiSessionId!
         store.messages.addMessage(sessionId, liveReply)
+        store.messages.addMessage(sessionId, duration)
 
         const transcript = codexTranscript(threadId, [prompt, agentContent('imported-reply', 'all tests passed'), next])
         const synced = await importLocalTranscript({ ...options, transcript })
@@ -296,7 +301,7 @@ describe('generic local import', () => {
         expect(synced).toMatchObject({ hapiSessionId: sessionId, action: 'updated', appended: 1 })
         expect(syncedAgain).toMatchObject({ hapiSessionId: sessionId, action: 'unchanged', appended: 0 })
         expect(store.sessions.getSessionsByNamespace('default')).toHaveLength(1)
-        expect(store.messages.getAllMessages(sessionId).map((row) => row.content)).toEqual([prompt, liveReply, next])
+        expect(store.messages.getAllMessages(sessionId).map((row) => row.content)).toEqual([prompt, liveReply, duration, next])
     })
 
     it('stamps the codex lifecycle as imported and writes both id keys', async () => {

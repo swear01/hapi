@@ -104,7 +104,7 @@ export function machineSupportsLocalSessionImport(source: HubLocalSessionSource,
  * Codex assistant replies compare by type and text because the
  * imported reply omits live metadata such as the turn id. Other agent payloads
  * ignore the generated id, and user text is trailing-whitespace insensitive.
- * Skip compaction markers because Codex history imports can omit them.
+ * Skip compaction and turn-duration markers because history imports can omit them.
  * Stored rows are truncated at ingest (contentCodec) while transcripts arrive
  * in full. Truncating both sides keeps the comparison consistent. The
  * matcher handles duplicate rows.
@@ -132,7 +132,7 @@ export function codexCompareKey(content: unknown): string | null {
             : body.data
         if (data && typeof data === 'object' && !Array.isArray(data)) {
             const payload = data as Record<string, unknown>
-            if (payload.type === 'compact-summary' || payload.type === 'context_compacted') return null
+            if (payload.type === 'compact-summary' || payload.type === 'context_compacted' || payload.type === 'turn_duration') return null
             if (payload.type === 'message' && typeof payload.message === 'string') {
                 return stableSerializeContent({ role: 'agent', data: { type: payload.type, message: payload.message } })
             }
