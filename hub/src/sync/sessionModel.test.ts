@@ -2615,7 +2615,11 @@ describe('session model', () => {
         }
     })
 
-    it('cursor ACP resume passes existingSessionId and reuses row without session-ready wait (#991)', async () => {
+    it.each([
+        [undefined, 'plan', 'yolo'],
+        ['default', 'plan', 'default'],
+        ['default', 'yolo', 'yolo']
+    ] as const)('reopens Cursor ACP with request %s and confirmed mode %s', async (permissionMode, confirmed, expected) => {
         const store = new Store(':memory:')
         const engine = new SyncEngine(
             store,
@@ -2633,7 +2637,9 @@ describe('session model', () => {
                     machineId: 'machine-1',
                     flavor: 'cursor',
                     cursorSessionId: 'cursor-csid-load-fail',
-                    cursorSessionProtocol: 'acp'
+                    cursorSessionProtocol: 'acp',
+                    preferredPermissionMode: confirmed,
+                    cursorPendingPermissionMode: 'yolo'
                 },
                 null,
                 'default'
@@ -2648,6 +2654,7 @@ describe('session model', () => {
             engine.handleSessionEnd({ sid: oldSession.id, time: Date.now() })
 
             let capturedExistingSessionId: string | undefined
+            let capturedPermissionMode: string | undefined
             let waitForSessionReadyCalls = 0
             let mergeCalls = 0
             const sessionCache = (engine as any).sessionCache
@@ -2668,11 +2675,12 @@ describe('session model', () => {
                 _worktreeName?: string,
                 _resumeSessionId?: string,
                 _effort?: string,
-                _permissionMode?: string,
+                spawnPermissionMode?: string,
                 _serviceTier?: string,
                 existingSessionId?: string
             ) => {
                 capturedExistingSessionId = existingSessionId
+                capturedPermissionMode = spawnPermissionMode
                 engine.handleSessionAlive({ sid: oldSession.id, time: Date.now() })
                 return { type: 'success', sessionId: oldSession.id }
             }
@@ -2683,10 +2691,11 @@ describe('session model', () => {
                 return 'timeout'
             }
 
-            const result = await engine.resumeSession(oldSession.id, 'default')
+            const result = await engine.resumeSession(oldSession.id, 'default', { permissionMode })
 
             expect(result).toEqual({ type: 'success', sessionId: oldSession.id })
             expect(capturedExistingSessionId).toBe(oldSession.id)
+            expect(capturedPermissionMode).toBe(expected)
             expect(waitForSessionReadyCalls).toBe(0)
             expect(mergeCalls).toBe(0)
             expect(store.sessions.getSession(oldSession.id)).not.toBeNull()

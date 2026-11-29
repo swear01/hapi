@@ -559,32 +559,48 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const previousSetModel = session.setModel.bind(session);
 
         const initialPermissionMode = session.getPermissionMode() ?? 'default';
+        const modelToApply = desiredModel ?? session.model;
+        const startup = {
+            permissionConfirmed: false,
+            modelConfirmed: false,
+            verifyModel: async () => {
+                try {
+                    if (modelToApply) {
+                        // A remapped spawn must still confirm the requested variant.
+                        const mustRestoreDesiredModel = Boolean(desiredModel && spawnModel && spawnModel !== desiredModel);
+                        await this.applyLiveModelLocked(modelToApply, previousSetModel, {
+                            optimistic: false,
+                            throwOnFailure: mustRestoreDesiredModel,
+                            allowRecoveryRelaunch: true
+                        });
+                    } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
+                        this.pushModelStatusLine(this.currentBackendModel);
+                    }
+                    return true;
+                } catch (error) {
+                    const detail = error instanceof Error ? error.message : String(error);
+                    this.surfacePromptFailure(`Cursor could not confirm the startup model. Select a supported model to continue. ${detail}`);
+                    return false;
+                }
+            }
+        };
         try {
             await applyCursorAcpMode(backend, acpSessionId, initialPermissionMode);
             this.backendPermissionMode = initialPermissionMode;
             session.advertiseConfirmedAcpPermissionMode(initialPermissionMode);
             this.applyDisplayMode(initialPermissionMode);
+            startup.permissionConfirmed = true;
         } catch (error) {
-            this.permissionModeRecovery = Promise.withResolvers<void>();
             const detail = error instanceof Error ? error.message : String(error);
             this.surfacePromptFailure(`Cursor could not start in ${initialPermissionMode} mode. Select a supported permission mode to continue. ${detail}`);
         }
-        const modelToApply = desiredModel ?? session.model;
-        const verifyStartupModel = async () => {
-            if (modelToApply) {
-                // A remapped spawn must still confirm the requested variant.
-                const mustRestoreDesiredModel = Boolean(desiredModel && spawnModel && spawnModel !== desiredModel);
-                await this.applyLiveModelLocked(modelToApply, previousSetModel, {
-                    optimistic: false,
-                    throwOnFailure: mustRestoreDesiredModel,
-                    allowRecoveryRelaunch: true
-                });
-            } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
-                this.pushModelStatusLine(this.currentBackendModel);
-            }
-        };
-        if (!this.permissionModeRecovery) await this.sessionConfigLock.inLock(verifyStartupModel);
-        this.installLiveSessionConfigSync(previousSetModel, this.permissionModeRecovery ? verifyStartupModel : undefined);
+        if (startup.permissionConfirmed) {
+            startup.modelConfirmed = await this.sessionConfigLock.inLock(startup.verifyModel);
+        }
+        if (!startup.permissionConfirmed || !startup.modelConfirmed) {
+            this.permissionModeRecovery = Promise.withResolvers<void>();
+        }
+        this.installLiveSessionConfigSync(previousSetModel, this.permissionModeRecovery ? startup : undefined);
 
         if (!this.permissionModeRecovery) session.client.emitSessionReady();
 
@@ -2318,9 +2334,20 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
     private installLiveSessionConfigSync(
         previousSetModel: CursorSession['setModel'],
-        verifyStartupModel?: () => Promise<void>
+        startup?: { permissionConfirmed: boolean; modelConfirmed: boolean; verifyModel: () => Promise<boolean> }
     ): void {
         const session = this.session;
+        const releaseRecovery = () => {
+            if (startup) {
+                if (!startup.permissionConfirmed || !startup.modelConfirmed) return;
+                startup = undefined;
+                session.client.emitSessionReady();
+            }
+            if (this.rejectedBatchItems.some(item => this.isPlanContinuation(item))) this.setPlanContinuationParked(false);
+            this.rejectedBatchItems = [];
+            this.permissionModeRecovery?.resolve();
+            this.permissionModeRecovery = null;
+        };
         this.unregisterPermissionModeApplyHandler = session.registerPermissionModeApplyHandler(async (mode, publishToHub) => {
             return await this.sessionConfigLock.inLock(async () => {
                 const backend = this.backend;
@@ -2349,25 +2376,29 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         throw new Error('Cursor changed permission mode, but HAPI could not confirm the update. Retry the command.');
                     }
                 }
-                if (verifyStartupModel) {
-                    await verifyStartupModel();
-                    verifyStartupModel = undefined;
-                    session.client.emitSessionReady();
+                if (startup) {
+                    startup.permissionConfirmed = true;
+                    if (!startup.modelConfirmed) startup.modelConfirmed = await startup.verifyModel();
                 }
-                if (this.rejectedBatchItems.some(item => this.isPlanContinuation(item))) this.setPlanContinuationParked(false);
-                this.rejectedBatchItems = [];
-                this.permissionModeRecovery?.resolve();
-                this.permissionModeRecovery = null;
+                releaseRecovery();
                 return mode;
             });
         });
 
-        this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) => (
-            await this.applyLiveModel(model, previousSetModel, {
-                optimistic: false,
-                throwOnFailure: true
+        this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) =>
+            await this.sessionConfigLock.inLock(async () => {
+                const applied = await this.applyLiveModelLocked(model, previousSetModel, {
+                    optimistic: false,
+                    throwOnFailure: true,
+                    allowRecoveryRelaunch: startup?.permissionConfirmed
+                });
+                if (startup) {
+                    startup.modelConfirmed = true;
+                    releaseRecovery();
+                }
+                return applied;
             })
-        ));
+        );
 
         session.setModel = (model: string | null | undefined) => {
             void this.applyLiveModel(model, previousSetModel, {

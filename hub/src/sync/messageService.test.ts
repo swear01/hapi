@@ -1408,6 +1408,31 @@ describe('MessageService.sendMessage deliveryMode', () => {
         })[0]?.content).toMatchObject({ meta: { cursorPermissionMode: 'ask' } })
     })
 
+    it('keeps the launch Default on a scheduled Cursor message delivered after switching to YOLO', async () => {
+        const store = makeStore()
+        const metadata = {
+            path: '/tmp/cursor-scheduled',
+            host: 'localhost',
+            flavor: 'cursor',
+            cursorPendingPermissionMode: 'default'
+        } as const
+        const session = store.sessions.getOrCreateSession('cursor-scheduled', metadata, null, 'default')
+        const service = new MessageService(store, makeTrackingIo().io, makePublisher() as any)
+        const scheduledAt = Date.now() + 60_000
+        await service.sendMessage(session.id, { text: 'startup prompt', localId: 'startup', scheduledAt })
+
+        const updated = store.sessions.updateSessionMetadata(
+            session.id,
+            { ...metadata, cursorPendingPermissionMode: undefined, preferredPermissionMode: 'yolo' },
+            session.metadataVersion,
+            'default'
+        )
+        expect(updated.result).toBe('success')
+        expect(service.getDeliverableMessagesAfter(session.id, {
+            afterSeq: 0, limit: 10, now: scheduledAt + 1
+        })[0]?.content).toMatchObject({ meta: { cursorPermissionMode: 'default' } })
+    })
+
     it('persists Pi steer provenance but downgrades every deferred CLI delivery to queue', async () => {
         const store = makeStore()
         const session = store.sessions.getOrCreateSession(

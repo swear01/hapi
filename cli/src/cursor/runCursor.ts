@@ -15,6 +15,7 @@ import {
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { getInvokedCwd } from '@/utils/invokedCwd';
 import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
+import { Flavors } from '@hapi/protocol/modes';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
 
@@ -41,9 +42,7 @@ export async function runCursor(opts: {
 }): Promise<void> {
     const workingDirectory = opts.workingDirectory ?? getInvokedCwd();
     const startedBy = opts.startedBy ?? 'terminal';
-    const startupMode = startedBy === 'runner' && opts.permissionMode !== undefined
-        ? { cursorPendingPermissionMode: opts.permissionMode }
-        : undefined;
+    const runnerLaunch = startedBy === 'runner';
 
     logger.debug(`[cursor] Starting with options: startedBy=${startedBy}`);
 
@@ -56,7 +55,17 @@ export async function runCursor(opts: {
             flavor: 'cursor',
             startedBy,
             workingDirectory,
-            ...(startupMode && { metadataOverrides: startupMode, requireMetadataFlush: () => true })
+            ...(runnerLaunch && {
+                metadataOverrides: (metadata) => {
+                    const confirmed = metadata?.preferredPermissionMode;
+                    return {
+                        cursorPendingPermissionMode: opts.permissionMode
+                            ?? metadata?.cursorPendingPermissionMode
+                            ?? (confirmed && Flavors.cursor.allowsPermissionMode(confirmed) ? confirmed : 'default')
+                    };
+                },
+                requireMetadataFlush: () => true
+            })
         })
         : await bootstrapSession({
             flavor: 'cursor',
@@ -65,7 +74,7 @@ export async function runCursor(opts: {
             agentState: state,
             model: opts.model,
             reservedSessionId: opts.reservedSessionId,
-            ...(startupMode && { metadataOverrides: startupMode })
+            ...(runnerLaunch && { metadataOverrides: { cursorPendingPermissionMode: opts.permissionMode ?? 'default' } })
         });
     const { api, session } = bootstrap;
 

@@ -3541,7 +3541,7 @@ describe('cursorAcpRemoteLauncher', () => {
         await runPromise;
     });
 
-    it('fails launch when remapped spawn cannot restore the desired variant (#1430)', async () => {
+    it('parks launch when remapped spawn cannot restore the desired variant (#1430)', async () => {
         _resetSharedCursorModelsCacheForTests();
         harness.failSetConfigOption = true;
         harness.newSessionError = new Error(
@@ -3567,9 +3567,11 @@ describe('cursorAcpRemoteLauncher', () => {
         session.onSessionFoundWithProtocol = vi.fn();
         queue.close();
 
-        await expect(cursorAcpRemoteLauncher(session)).rejects.toThrow(
-            /Cursor model is not available via ACP: composer-2\.5\[fast=true\]/
-        );
+        await cursorAcpRemoteLauncher(session);
+        expect(JSON.stringify(vi.mocked(client.sendAgentMessage).mock.calls))
+            .toContain('Select a supported model to continue');
+        expect(client.emitSessionReady).not.toHaveBeenCalled();
+        expect(harness.promptSends).toBe(0);
         expect(harness.newSessionAttempts).toBe(2);
         expect(harness.backendArgs?.args).toEqual(['--model', 'composer-2.5', 'acp']);
     });
@@ -4565,7 +4567,7 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('confirms the remapped startup model before releasing permission recovery', async () => {
+    it.each([false, true])('requires both permission and model startup confirmation (model first: %s)', async (modelFirst) => {
         _resetSharedCursorModelsCacheForTests();
         harness.newSessionError = new Error(
             'ACP process exited (code=1, signal=null). stderr: Cannot use this model: composer-2.5[fast=true]. Available models: auto, composer-2.5'
@@ -4578,14 +4580,28 @@ describe('cursorAcpRemoteLauncher', () => {
         const running = cursorAcpRemoteLauncher(session);
         try {
             await vi.waitFor(() => expect(harness.rejectedModeAttempts).toBeGreaterThan(0));
-            harness.rejectedModes.delete('plan');
-            await expect(session.applyPermissionModeConfig('plan')).rejects.toThrow('Cursor model is not available via ACP');
+            const replacement = 'composer-2.5[fast=false]';
+            if (modelFirst) {
+                harness.failSetConfigOption = false;
+                await expect(session.applyModelConfig(replacement)).resolves.toBe(replacement);
+            } else {
+                harness.rejectedModes.delete('plan');
+                await expect(session.applyPermissionModeConfig('plan')).resolves.toBe('plan');
+                expect(JSON.stringify(vi.mocked(session.client.sendAgentMessage).mock.calls))
+                    .toContain('Select a supported model to continue');
+            }
             expect(session.client.emitSessionReady).not.toHaveBeenCalled();
             expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
             expect(harness.promptSends).toBe(0);
 
-            harness.failSetConfigOption = false;
-            await expect(session.applyPermissionModeConfig('plan')).resolves.toBe('plan');
+            if (modelFirst) {
+                harness.failSetConfigOption = true;
+                harness.rejectedModes.delete('plan');
+                await expect(session.applyPermissionModeConfig('plan')).resolves.toBe('plan');
+            } else {
+                harness.failSetConfigOption = false;
+                await expect(session.applyModelConfig(replacement)).resolves.toBe(replacement);
+            }
             await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued']));
             expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1);
         } finally {

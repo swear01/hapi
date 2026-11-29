@@ -160,14 +160,31 @@ describe('runCursor', () => {
         );
     });
 
-    it('registers a remote launch mode and uses it for unstamped startup messages', async () => {
-        await runCursor({ startedBy: 'runner', permissionMode: 'plan' });
-        expect(harness.bootstrapArgs[0]).toMatchObject({ metadataOverrides: { cursorPendingPermissionMode: 'plan' } });
+    it.each([
+        [undefined, 'default'],
+        ['plan', 'plan']
+    ] as const)('registers a remote launch mode for requested mode %s', async (permissionMode, effectiveMode) => {
+        await runCursor({ startedBy: 'runner', permissionMode });
+        expect(harness.bootstrapArgs[0]).toMatchObject({ metadataOverrides: { cursorPendingPermissionMode: effectiveMode } });
         const receive = harness.session.onUserMessage.mock.calls[0][0];
         receive({ content: { text: 'queued while ACP starts' } }, 'startup');
         expect(enqueueCursorUserMessage).toHaveBeenCalledWith(
-            expect.anything(), 'queued while ACP starts', { permissionMode: 'plan', model: undefined }, 'startup'
+            expect.anything(), 'queued while ACP starts', { permissionMode: effectiveMode, model: undefined }, 'startup'
         );
+    });
+
+    it.each([
+        [undefined, 'yolo', 'plan', 'yolo'],
+        [undefined, undefined, 'plan', 'plan'],
+        ['default', 'yolo', 'plan', 'default'],
+        [undefined, undefined, undefined, 'default']
+    ] as const)('persists the effective reopen mode for explicit mode %s and pending mode %s', async (
+        permissionMode, cursorPendingPermissionMode, preferredPermissionMode, expected
+    ) => {
+        await runCursor({ startedBy: 'runner', existingSessionId: 'existing', permissionMode });
+        const resolve = harness.bootstrapArgs[0].metadataOverrides as (metadata: unknown) => unknown;
+        expect(resolve({ cursorPendingPermissionMode, preferredPermissionMode })).toEqual({ cursorPendingPermissionMode: expected });
+        expect(harness.bootstrapArgs[0].requireMetadataFlush).toEqual(expect.any(Function));
     });
 
     it('publishes mode and queues new turns only after native acknowledgement', async () => {

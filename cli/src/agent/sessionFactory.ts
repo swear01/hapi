@@ -409,7 +409,7 @@ export async function bootstrapExistingSession(options: {
     flavor: string
     startedBy?: SessionStartedBy
     workingDirectory: string
-    metadataOverrides?: Partial<Metadata>
+    metadataOverrides?: Partial<Metadata> | ((current: Metadata | null | undefined) => Partial<Metadata>)
     requireMetadataFlush?: (metadata: Metadata | null | undefined) => boolean
 }): Promise<SessionBootstrapResult> {
     const startedBy = options.startedBy ?? 'terminal'
@@ -422,8 +422,11 @@ export async function bootstrapExistingSession(options: {
     })
 
     const sessionInfo = await api.getSession(options.sessionId)
+    const resolveOverrides = (current: Metadata | null | undefined) => typeof options.metadataOverrides === 'function'
+        ? options.metadataOverrides(current)
+        : options.metadataOverrides
     if (sessionInfo.metadata?.codexRuntime?.kind === 'attached') {
-        if (options.metadataOverrides?.codexRuntime?.kind !== 'attached') {
+        if (resolveOverrides(sessionInfo.metadata)?.codexRuntime?.kind !== 'attached') {
             throw new Error('Externally attached Codex sessions require hapi attach, not an owned cold resume')
         }
         if (sessionInfo.metadata.conversationHistoryDiverged) {
@@ -455,14 +458,15 @@ export async function bootstrapExistingSession(options: {
     })
     const buildUpdatedMetadata = (current: Metadata | null | undefined): Metadata => {
         const preserved = pickExistingSessionMetadata(current)
+        const overrides = resolveOverrides(current)
         return {
             ...baseMetadata,
             ...preserved,
-            ...options.metadataOverrides,
+            ...overrides,
             capabilities: {
                 ...baseMetadata.capabilities,
                 ...preserved.capabilities,
-                ...options.metadataOverrides?.capabilities
+                ...overrides?.capabilities
             }
         }
     }
