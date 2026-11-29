@@ -238,19 +238,45 @@ describe('legacy history baseline (#2086)', () => {
     });
 
     it.each([
-        { storedId: 'second', missing: 'first', preserved: 'second' },
-        { storedId: '88249229-767e-43d7-af3a-c632c6569201', missing: 'second', preserved: 'first' },
-    ])('reserves identical assistant replies only for a verified native item ID ($storedId)', async ({ storedId, missing, preserved }) => {
+        { storedId: 'second', turnId: 'turn', missing: 'first', preserved: 'second' },
+        { storedId: 'second', turnId: undefined, missing: 'first', preserved: 'second' },
+        { storedId: '88249229-767e-43d7-af3a-c632c6569201', turnId: 'turn', missing: 'second', preserved: 'first' },
+    ])('reserves identical assistant replies only for a verified native item ID ($storedId, $turnId)',
+        async ({ storedId, turnId, missing, preserved }) => {
         const text = 'Same reply';
         const turn: NativeTurn = { id: 'turn', status: 'completed', items: [
             { id: 'first', type: 'agentMessage', text },
             { id: 'second', type: 'agentMessage', text },
         ] };
         const f = await fixture({ metadata: legacy(), native: { turns: [turn] },
-            storedMessages: [storedAgent(1, text, { turnId: 'turn', itemId: storedId })] });
+            storedMessages: [storedAgent(1, text, { turnId, itemId: storedId })] });
 
         expect(f.send.mock.calls.map(([, id]) => id)).toEqual([`codex:thread:turn:${missing}:agent_message`]);
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([`codex:thread:turn:${preserved}:agent_message`]);
+    });
+
+    it.each([undefined, 'stored-reply'])('uses identity to distinguish complete repeated turns with assistant item %s', async itemId => {
+        const turns = ['offline', 'stored', 'later'].map(id => ({
+            id, status: 'completed', items: [
+                { id: `${id}-input`, type: 'userMessage', content: [{ type: 'text', text: id === 'later' ? 'follow-up' : 'repeat' }] },
+                { id: `${id}-reply`, type: 'agentMessage', text: id === 'later' ? 'continued' : 'same reply' },
+            ],
+        }));
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+            storedUser(1, 'repeat', 'legacy-repeat'), storedAgent(2, 'same reply', { itemId }),
+            storedUser(3, 'follow-up', 'legacy-follow-up'), storedAgent(4, 'continued'),
+        ] });
+
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
+            'codex:thread:user:offline-input', ...(itemId ? [] : ['codex:thread:user:stored-input']),
+        ]));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            'codex:thread:offline:offline-reply:agent_message', ...(itemId ? [] : ['codex:thread:stored:stored-reply:agent_message']),
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.promptIds).toEqual({
+            ...(itemId ? { 'codex:thread:user:stored-input': 'legacy-repeat' } : {}),
+            'codex:thread:user:later-input': 'legacy-follow-up',
+        });
     });
 
     it.each([undefined, null, 1])('replays a repeated native suffix with import label %s during reconnect', async (codexImportedAt) => {
@@ -1131,6 +1157,77 @@ describe('legacy history baseline (#2086)', () => {
             expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:during-gap:b:agent_message']);
         } finally {
             finishRead();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it.each(['overlapping', 'stale', 'missing', 'terminal'] as const)(
+        'preserves terminal startup history during a reconnect with a %s deferred snapshot', async mode => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        let releaseScan!: () => void;
+        const blockedScan = new Promise<void>(resolve => { releaseScan = resolve; });
+        try {
+            const storedMessages = mode === 'missing' ? [] : [storedAgent(1, 'stored commentary')];
+            const turn: NativeTurn = { id: 'startup', status: 'inProgress', items: mode === 'missing' ? [] : [
+                { id: 'a', type: 'agentMessage', status: 'completed', text: 'stored commentary' },
+            ] };
+            const staleTurn = structuredClone(turn);
+            const scan = vi.fn(() => blockedScan);
+            const f = await fixture({ metadata: legacy(), storedMessages, duringStoredRead: mode === 'overlapping' ? undefined : scan,
+                native: { historyMode: 'paginated', turns: [turn] } });
+            const request = f.root.client.request.bind(f.root.client);
+            vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+                if (method === 'thread/turns/list' && (params as { sortDirection?: string })?.sortDirection === 'asc') {
+                    if (mode === 'stale') return { data: [staleTurn] } as never;
+                    if (mode === 'missing') return { data: [{ id: 'unrelated', status: 'completed',
+                        items: [{ id: 'hidden', type: 'agentMessage', text: 'unrelated old reply' }] }] } as never;
+                    if (mode === 'terminal') return { data: [{ ...staleTurn, status: 'completed',
+                        items: [...staleTurn.items, { id: 'b', type: 'agentMessage', text: 'canonical full reply' }] }] } as never;
+                    const snapshot = structuredClone(await request(method, params));
+                    await scan();
+                    return snapshot as never;
+                }
+                return await request(method, params) as never;
+            });
+            await f.root.activate();
+            f.root.startDeferredHistory();
+            await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce());
+
+            f.native.initialized = false;
+            turn.status = 'completed';
+            turn.items.push({ id: 'b', type: 'agentMessage', text: 'finished while disconnected' });
+            f.native.abandoned();
+            await vi.waitFor(() => expect(f.metadata().capabilities?.conversationHistory?.forkLatestCompleted).toBe(true));
+
+            releaseScan();
+            await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({
+                capture: false, messageIds: mode === 'missing' ? [] : ['codex:thread:startup:a:agent_message'],
+            }));
+            expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:startup:b:agent_message']);
+            expect(f.send.mock.calls[0]?.[0].message).toBe(mode === 'terminal' ? 'canonical full reply' : 'finished while disconnected');
+        } finally {
+            releaseScan();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('retries a transient deferred transcript failure on the same active root', async () => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            const duringStoredRead = vi.fn(async () => {}).mockRejectedValueOnce(new Error('transient Hub read failure'));
+            const f = await fixture({ metadata: legacy(), duringStoredRead, storedMessages: [storedAgent(1, 'stored reply')], native: {
+                historyMode: 'paginated',
+                turns: [{ id: 'startup', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'stored reply' }] }],
+            } });
+            await f.root.activate();
+            f.root.startDeferredHistory();
+            await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({
+                capture: false, messageIds: ['codex:thread:startup:a:agent_message'],
+            }), { timeout: 3_000 });
+            expect(duringStoredRead).toHaveBeenCalledTimes(2);
+            expect(f.sessionReady).toHaveBeenCalledOnce();
+            expect(f.send).not.toHaveBeenCalled();
+        } finally {
             vi.unstubAllEnvs();
         }
     });

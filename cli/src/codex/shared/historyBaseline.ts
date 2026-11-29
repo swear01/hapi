@@ -10,7 +10,8 @@ const storedAttachmentsSchema = AttachmentMetadataSchema.array().optional();
 const legacyImageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const legacyStartFailure = 'Process exited unexpectedly';
 
-export type HistoryAssistantText = { text: string; legacyText?: string };
+export type HistoryAssistantText = { id: string; text: string; legacyText?: string };
+type NativeAssistantItems = ReadonlyMap<string, HistoryAssistantText | null>;
 export type HistoryPromptEvidence = {
     text: string; input: unknown; replies: HistoryAssistantText[]; clientId?: string; turnId?: string;
 };
@@ -23,6 +24,7 @@ type HistoryMatchContext = {
     legacyAssistantText?: string;
     nativeAssistantItemId?: string;
     nativeAssistantItemIds?: ReadonlySet<string>;
+    nativeAssistantItems?: NativeAssistantItems;
     clientId?: string;
     nativeClientIds: ReadonlySet<string>;
 };
@@ -34,7 +36,7 @@ export type MatchStoredHistory = (
 
 type StoredItem = {
     key: string; order: number; turnId?: string; used: boolean;
-    precedingReasoning?: StoredReasoning[]; compactionId?: string; assistantItemId?: string;
+    precedingReasoning?: StoredReasoning[]; compactionId?: string; assistantItemId?: string; importedIndex?: number;
 };
 type StoredPrompt = StoredItem & {
     text: string; invokedAt: number; localId?: string; storedLocalId?: string;
@@ -305,25 +307,33 @@ function mentionInput(input: unknown): { text: string; parts: string } | undefin
 }
 
 function storedAssistantSegment(sequence: StoredSequence, end: number, turnId: string | undefined) {
-    const storedReplies: string[] = [];
+    const storedReplies: StoredItem[] = [];
     for (let index = end; index < sequence.items.length; index++) {
         const item = sequence.items[index]!;
         if ('text' in item) return { storedReplies, nextPrompt: index };
         if (item.key === legacyStartFailure || (item.turnId !== undefined && item.turnId !== turnId)) break;
-        if (!item.used && item.key.startsWith('message:')) storedReplies.push(item.key);
+        if (!item.used && item.key.startsWith('message:')) storedReplies.push(item);
     }
     return { storedReplies, nextPrompt: undefined };
 }
 
+function verifiedAssistantItem(item: StoredItem, nativeItems: NativeAssistantItems | undefined): boolean {
+    const reply = item.assistantItemId ? nativeItems?.get(item.assistantItemId) : undefined;
+    return Boolean(reply && matchesAssistantKey(item.key, reply));
+}
+
 function matchesAssistantSegment(
-    storedReplies: readonly string[], nativeReplies: readonly HistoryAssistantText[] | undefined, allowMissing = false
+    storedReplies: readonly StoredItem[], evidence: HistoryPromptEvidence | undefined,
+    nativeItems: NativeAssistantItems | undefined, allowMissing = false
 ): boolean {
-    if (!nativeReplies || !storedReplies.length) return false;
+    if (!evidence || !storedReplies.length) return false;
     let index = 0;
     let matchedText = false;
-    for (const reply of nativeReplies) {
-        const key = storedReplies[index];
-        if (key && matchesAssistantKey(key, reply)) {
+    for (const reply of evidence.replies) {
+        const stored = storedReplies[index];
+        if (stored && (stored.turnId === undefined || stored.turnId === evidence.turnId)
+            && (stored.assistantItemId === reply.id || !verifiedAssistantItem(stored, nativeItems))
+            && matchesAssistantKey(stored.key, reply)) {
             index++;
             matchedText ||= Boolean(reply.text);
         } else if (reply.text && !allowMissing) return false;
@@ -354,8 +364,8 @@ function afterFailedSubmission(sequence: StoredSequence, index: number, nativeCl
 
 function consumeStoredPrompt(
     sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
-    { clientId, nativeClientIds, repeatedPrompt, promptEvidence, nativePrompts, nativeInput }: HistoryMatchContext,
-    requiredEvidence?: 'complete' | 'unique-complete'
+    { clientId, nativeClientIds, repeatedPrompt, promptEvidence, nativePrompts, nativeInput, nativeAssistantItems }: HistoryMatchContext,
+    requireComplete = false
 ): { end: number; storedLocalId?: string } | undefined {
     const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
         : turnId ? sequence.firstPromptByTurn.get(turnId) : undefined;
@@ -374,11 +384,11 @@ function consumeStoredPrompt(
         const expansion = first.expansion;
         if (!matchesExpansion(text, expansion)) return;
         const { storedReplies, nextPrompt } = storedAssistantSegment(sequence, end, turnId);
-        if (!matchesAssistantSegment(storedReplies, promptEvidence?.replies)) return;
+        if (!matchesAssistantSegment(storedReplies, promptEvidence, nativeAssistantItems)) return;
         let candidates = 0;
         for (const candidate of nativePrompts ?? []) {
             if (matchesExpansion(mentionInput(candidate.input)?.text ?? candidate.text, expansion)
-                && matchesAssistantSegment(storedReplies, candidate.replies) && ++candidates > 1) {
+                && matchesAssistantSegment(storedReplies, candidate, nativeAssistantItems) && ++candidates > 1) {
                 sequence.ambiguousPrompts.set(position, nextPrompt);
                 return;
             }
@@ -411,18 +421,22 @@ function consumeStoredPrompt(
             }
         }
     }
-    if (identifiedPosition === undefined && (repeatedPrompt || requiredEvidence) && !first.expansion) {
+    if (identifiedPosition === undefined && (repeatedPrompt || requireComplete) && !first.expansion) {
         const { storedReplies, nextPrompt } = storedAssistantSegment(sequence, end, turnId);
         if (!storedReplies.length) {
             if (repeatedPrompt && nextPrompt !== undefined) sequence.ambiguousPrompts.set(position, nextPrompt);
             return;
         }
-        const complete = matchesAssistantSegment(storedReplies, promptEvidence?.replies);
-        if (requiredEvidence && !complete) return;
-        if (!complete || requiredEvidence === 'unique-complete' || sequence.ambiguousPrompts.has(position)) {
+        const complete = matchesAssistantSegment(storedReplies, promptEvidence, nativeAssistantItems);
+        if (requireComplete && !complete) return;
+        // The desktop importer numbers a same-thread transcript from its
+        // beginning. A complete initial segment can prove the first turn.
+        const importedPrefix = complete && !requireComplete && position === 0 && end === 1
+            && first.importedIndex === 0 && nativePrompts?.[0] === promptEvidence
+            && storedReplies.every((reply, index) => reply.importedIndex === index + 1);
+        if (!importedPrefix) {
             if (!promptEvidence || !nativePrompts) return;
-            // Extra native output may be missing from the Hub. Only use the
-            // partial sequence when no other unreserved prompt can explain it.
+            // Even a complete reply sequence may also fit another turn.
             const couldMatch = (candidate: HistoryPromptEvidence) => {
                 if (candidate.text !== displayText) return false;
                 if (candidate.clientId) {
@@ -431,7 +445,7 @@ function consumeStoredPrompt(
                     return false;
                 }
                 return mentionInput(candidate.input)?.parts === mention?.parts
-                    && matchesAssistantSegment(storedReplies, candidate.replies, true);
+                    && matchesAssistantSegment(storedReplies, candidate, nativeAssistantItems, true);
             };
             if (!couldMatch(promptEvidence)) return;
             if (nativePrompts.some(candidate => candidate !== promptEvidence && couldMatch(candidate))) {
@@ -465,11 +479,14 @@ export function matchStoredHistory(
             }
             continue;
         }
+        const importPrefix = `codex-desktop:${threadId}:`;
+        const importedIndex = row.localId?.startsWith(importPrefix) ? row.localId.slice(importPrefix.length) : undefined;
         const item: StoredItem = {
             key: status ? legacyStartFailure : key, order, turnId, used: status === true,
             ...(body.type === 'context_compacted' ? { compactionId: string(body.id) } : {}),
-            ...(role === 'agent' && body.type === 'message' && turnId && row.localId == null
+            ...(role === 'agent' && body.type === 'message' && row.localId == null
                 ? { assistantItemId: string(body.id) } : {}),
+            ...(importedIndex !== undefined && /^\d+$/.test(importedIndex) ? { importedIndex: Number(importedIndex) } : {}),
         };
         const callId = string(body.callId);
         if (role === 'user' || body.type === 'message' || body.type === 'context_compacted'
@@ -518,7 +535,7 @@ export function matchStoredHistory(
                 }
             }
         }
-        if (role === 'agent' && (turnId || typeof body.callId === 'string')) {
+        if (role === 'agent' && (turnId || item.assistantItemId || typeof body.callId === 'string')) {
             const identity = JSON.stringify([threadId, turnId, key]);
             const exact = exactItems.get(identity) ?? [];
             exact.push(item);
@@ -526,7 +543,7 @@ export function matchStoredHistory(
         }
     }
     return (threadId, turnId, role, body, context) => {
-        const { followingReply, legacyAssistantText, nativeAssistantItemId, nativeAssistantItemIds } = context;
+        const { followingReply, legacyAssistantText, nativeAssistantItemId, nativeAssistantItemIds, nativeAssistantItems } = context;
         const key = messageKey(role, body);
         if (!key) return false;
         if (body.type === 'generated-image') {
@@ -539,19 +556,21 @@ export function matchStoredHistory(
         const compaction = key === 'context_compacted';
         const legacyKey = role === 'agent' && body.type === 'message' && legacyAssistantText !== undefined
             ? `message:${normalizeStoredAgentString(legacyAssistantText)}` : undefined;
-        const exactKey = JSON.stringify([threadId, turnId, key]);
-        const exact = exactItems.get(exactKey);
-        const legacy = legacyKey ? exactItems.get(JSON.stringify([threadId, turnId, legacyKey])) : undefined;
-        const firstUnused = (eligible: (item: StoredItem) => boolean) => {
+        const firstUnused = (scope: string | undefined, eligible: (item: StoredItem) => boolean) => {
+            const exact = exactItems.get(JSON.stringify([threadId, scope, key]));
+            const legacy = legacyKey ? exactItems.get(JSON.stringify([threadId, scope, legacyKey])) : undefined;
             const currentText = exact?.find(item => !item.used && eligible(item));
             const legacyText = legacy?.find(item => !item.used && eligible(item));
             return legacyText && (!currentText || legacyText.order < currentText.order) ? legacyText : currentText;
         };
-        // Older notifications also used random display IDs. Reserve only
-        // IDs that exist as assistant items in this exact native turn.
-        const identified = nativeAssistantItemId ? firstUnused(item => item.assistantItemId === nativeAssistantItemId) : undefined;
+        // Older notifications also used random display IDs. With no turn
+        // scope, verify both item identity and text in this native thread.
+        const identified = nativeAssistantItemId
+            ? (turnId ? firstUnused(turnId, item => item.assistantItemId === nativeAssistantItemId) : undefined)
+                ?? firstUnused(undefined, item => item.assistantItemId === nativeAssistantItemId && verifiedAssistantItem(item, nativeAssistantItems))
+            : undefined;
         const matched = identified
-            ?? firstUnused(item => !item.assistantItemId || !nativeAssistantItemIds?.has(item.assistantItemId))
+            ?? firstUnused(turnId, item => !item.assistantItemId || (turnId !== undefined && !nativeAssistantItemIds?.has(item.assistantItemId)))
             ?? (typeof body.callId === 'string'
                 ? exactItems.get(JSON.stringify([threadId, undefined, key]))?.find(item => !item.used) : undefined);
         if (matched && !compaction) {
@@ -588,13 +607,13 @@ export function matchStoredHistory(
             // A transport failure can also follow native acceptance. Only
             // move past its submission with independent prompt/reply proof.
             const recovered = recoveryIndex === index ? undefined
-                : consumeStoredPrompt(sequence, recoveryIndex, turnId, body.text, context, 'complete');
+                : consumeStoredPrompt(sequence, recoveryIndex, turnId, body.text, context, true);
             let matched = recovered ?? consumeStoredPrompt(sequence, index, turnId, body.text, context);
             // Leave ambiguous rows unclaimed. An independently proven
             // later prompt can still resume the ordered comparison.
             let nextPrompt = sequence.ambiguousPrompts.get(index);
             while (!matched && nextPrompt !== undefined) {
-                matched = consumeStoredPrompt(sequence, nextPrompt, turnId, body.text, context, 'unique-complete');
+                matched = consumeStoredPrompt(sequence, nextPrompt, turnId, body.text, context, true);
                 nextPrompt = sequence.ambiguousPrompts.get(nextPrompt);
             }
             turn.promptMatched = matched !== undefined;
@@ -617,7 +636,8 @@ export function matchStoredHistory(
             for (const item of matched.items) item.used = true;
             return true;
         }
-        if (!next || (next.key !== key && next.key !== legacyKey) || next.turnId !== undefined) return false;
+        if (!next || (next.key !== key && next.key !== legacyKey) || next.turnId !== undefined
+            || verifiedAssistantItem(next, nativeAssistantItems)) return false;
         next.used = true;
         turn.index = index + 1;
         sequence.index = Math.max(sequence.index, turn.index);

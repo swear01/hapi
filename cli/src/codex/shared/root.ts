@@ -69,9 +69,11 @@ export class SharedCodexRoot {
     private readonly children = new Map<string, SharedCodexProjection>();
     private readonly historyBaseline: HistoryBaseline = { turns: new Set(), messageIds: new Set(), before: 0 };
     private capturingHistory = false;
-    private deferredReplay?: { turnId?: string; storedBefore: number };
+    private deferredReplay?: { turnId?: string; storedBefore: number; observedTurn?: Record<string, unknown> };
     private deferredHistoryEnabled = false;
     private deferredHistory?: Promise<void>;
+    private deferredHistoryRetry?: ReturnType<typeof setTimeout>;
+    private deferredHistoryRetryDelay = 1_000;
     private bindingReady = false;
     private pendingHubReplay = false;
     /** Legacy children whose history could not be read yet; captured on a later read. */
@@ -404,7 +406,7 @@ export class SharedCodexRoot {
         this.resumeDeferredHistory();
     }
     private resumeDeferredHistory(): void {
-        if (!this.deferredHistoryEnabled || !this.lazyHistory() || this.deferredHistory || this.stopping
+        if (!this.deferredHistoryEnabled || !this.lazyHistory() || this.deferredHistory || this.deferredHistoryRetry || this.stopping
             || !this.client.isInitialized() || (!this.capturingHistory && !this.uncapturedChildren.size)) return;
         this.deferredHistory = this.reconcileDeferredHistory()
             .catch(error => logger.debug('[Codex shared] history reconciliation deferred', error))
@@ -413,20 +415,60 @@ export class SharedCodexRoot {
     private async reconcileDeferredHistory(): Promise<void> {
         let matchStored: MatchStoredHistory | undefined;
         if (this.capturingHistory) {
-            matchStored = await this.readStoredHistory(this.deferredReplay?.storedBefore);
+            const boundary = this.deferredReplay;
+            try {
+                matchStored = await this.readStoredHistory(boundary?.storedBefore);
+                this.deferredHistoryRetryDelay = 1_000;
+            } catch (error) {
+                if (!this.stopping) {
+                    this.deferredHistoryRetry = setTimeout(() => {
+                        this.deferredHistoryRetry = undefined;
+                        this.resumeDeferredHistory();
+                    }, this.deferredHistoryRetryDelay);
+                    this.deferredHistoryRetry.unref();
+                    this.deferredHistoryRetryDelay = Math.min(this.deferredHistoryRetryDelay * 2, 30_000);
+                }
+                throw error;
+            }
             if (this.stopping || !this.client.isInitialized()) return;
+            let observed = boundary?.observedTurn;
             const thread = await this.readThread(this.threadId, true);
             if (this.stopping || !this.client.isInitialized()) return;
+            const terminal = (turn: Record<string, unknown> | undefined) =>
+                ['completed', 'interrupted', 'failed'].includes(string(turn?.status) ?? '');
             // Unscoped rows need an oldest-first comparison. Keep the
             // startup turn for replay even if a new turn started after Ready.
             let replay: HistoryReplayScope = 'all';
-            if (thread.historyMode === 'paginated' && Array.isArray(thread.turns)) {
-                const id = this.deferredReplay?.turnId;
-                const index = id === undefined ? -1 : thread.turns.findIndex(turn => record(turn).id === id);
-                if (index >= 0) thread.turns = thread.turns.slice(0, index + 1);
-                replay = index >= 0 ? 'latest' : 'none';
+            let replayedTurn: Record<string, unknown> | undefined;
+            if (Array.isArray(thread.turns)) {
+                const index = boundary?.turnId === undefined ? -1 : thread.turns.findIndex(turn => record(turn).id === boundary.turnId);
+                if (index >= 0) {
+                    const fresh = boundary?.observedTurn;
+                    replayedTurn = record(thread.turns[index]);
+                    if (fresh && !terminal(replayedTurn) && (terminal(fresh) || fresh !== observed)) {
+                        replayedTurn = fresh;
+                        thread.turns[index] = fresh;
+                    }
+                    observed = fresh;
+                } else {
+                    observed = undefined;
+                    if (boundary?.turnId) replay = 'none';
+                }
+                if (thread.historyMode === 'paginated') {
+                    if (index >= 0) thread.turns = thread.turns.slice(0, index + 1);
+                    replay = index >= 0 ? 'latest' : 'none';
+                }
             }
             await this.projectHistory(this.projection, thread, matchStored, replay);
+            // A same-turn reconnect may finish while the scan is replaying.
+            while (!this.stopping && this.client.isInitialized() && boundary?.observedTurn && boundary.observedTurn !== observed) {
+                observed = boundary.observedTurn;
+                if (terminal(replayedTurn) || (!replayedTurn && !terminal(observed))) continue;
+                // Without the startup turn in the full scan, replay only
+                // the observed turn and leave unscoped history unclaimed.
+                await this.projectHistory(this.projection, { ...thread, turns: [observed] }, replayedTurn ? matchStored : undefined);
+                replayedTurn = observed;
+            }
             if (this.stopping || !this.client.isInitialized()) return;
             this.deferredReplay = undefined;
             for (const id of this.children.keys()) this.uncapturedChildren.add(id);
@@ -629,6 +671,7 @@ export class SharedCodexRoot {
                 // never arrived. Replay it without changing the legacy cut.
                 await this.projectHistory(this.projection, { ...thread, turns: [newest] });
             } else {
+                if (newest && newestId) boundary.observedTurn = newest;
                 // Transcript replay can wait. Persist native acceptance
                 // before activation releases queued Hub redelivery.
                 for (const turn of turns) {
@@ -1066,6 +1109,8 @@ export class SharedCodexRoot {
     }
     stopAccepting(): void {
         this.stopping = true; this.ready();
+        clearTimeout(this.deferredHistoryRetry);
+        this.deferredHistoryRetry = undefined;
         this.publishSteering();
         this.publishPlan();
         this.session.onReconnect(null); this.client.setTransportAbandonedHandler(null);

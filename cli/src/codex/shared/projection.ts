@@ -30,12 +30,13 @@ export function userMessageDisplayText(item: Record<string, unknown>): string {
 }
 
 function historyAssistantReply(turn: Record<string, unknown>, item: Record<string, unknown>): HistoryAssistantText | undefined {
-    if (!string(item.id) || (turn.status === 'inProgress' && item.status !== 'completed')) return;
+    const id = string(item.id);
+    if (!id || (turn.status === 'inProgress' && item.status !== 'completed')) return;
     const raw = extractItemText(item);
     if (!raw) return;
     const text = codexAssistantText(raw, item.phase);
     // Older launchers stored the same interim item with its footer.
-    return text === raw ? { text } : { text, legacyText: raw };
+    return text === raw ? { id, text } : { id, text, legacyText: raw };
 }
 
 function requestedTitle(item: Record<string, unknown>): string | undefined {
@@ -418,7 +419,8 @@ export class SharedCodexProjection {
         const repeatedPrompts = new Set<string>();
         const promptEvidence = new Map<unknown, HistoryPromptEvidence>();
         const nativePrompts: HistoryPromptEvidence[] = [];
-        if (matchStored && !this.parentThreadId) {
+        const nativeAssistantItems = new Map<string, HistoryAssistantText | null>();
+        if (matchStored) {
             const promptTurns = new Map<string, number>();
             for (const [turnIndex, value] of turns.entries()) {
                 const turn = record(value);
@@ -429,13 +431,15 @@ export class SharedCodexProjection {
                 let evidence: HistoryPromptEvidence | undefined;
                 for (const value of turn.items) {
                     const item = record(value);
-                    if (item.type !== 'userMessage') {
-                        if (evidence && item.type === 'agentMessage') {
-                            const reply = historyAssistantReply(turn, item);
-                            if (reply) evidence.replies.push(reply);
+                    if (item.type === 'agentMessage') {
+                        const reply = historyAssistantReply(turn, item);
+                        if (reply) {
+                            nativeAssistantItems.set(reply.id, nativeAssistantItems.has(reply.id) ? null : reply);
+                            evidence?.replies.push(reply);
                         }
                         continue;
                     }
+                    if (this.parentThreadId || item.type !== 'userMessage') continue;
                     evidence = undefined;
                     const clientId = string(item.clientId ?? item.clientUserMessageId);
                     if (clientId) nativeClientIds.add(clientId);
@@ -490,7 +494,7 @@ export class SharedCodexProjection {
                     legacyAssistantText: legacyReplies[itemIndex]?.legacyText,
                     repeatedPrompt: role === 'user' && typeof body.text === 'string' && repeatedPrompts.has(body.text),
                     promptEvidence: promptEvidence.get(items[itemIndex]), nativeInput, nativePrompts,
-                    nativeAssistantItemIds,
+                    nativeAssistantItemIds, nativeAssistantItems,
                     nativeAssistantItemId: body.type === 'message' && item.type === 'agentMessage' ? string(item.id) : undefined,
                 });
                 if (!stored) return false;
