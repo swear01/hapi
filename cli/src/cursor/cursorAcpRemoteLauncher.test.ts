@@ -4044,6 +4044,44 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1);
     });
 
+    it.each(['accepts', 'rejects'] as const)('emits fork readiness only after Cursor %s initial Smart Auto', async outcome => {
+        const session = makeSession('loaded-acp-session');
+        vi.mocked(session.client.getMetadata).mockReturnValue({ path: session.path, host: 'localhost', forkedFrom: 'source' });
+        session.setPermissionMode('autoReview');
+        const mode = Promise.withResolvers<void>();
+        const create = vi.mocked(createCursorAcpBackend);
+        const backend = create.getMockImplementation()!({ cwd: session.path });
+        create.mockReturnValueOnce(backend);
+        let currentValue = 'agent';
+        const readOption = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
+        vi.mocked(backend.getConfigOptionByCategory).mockImplementation((id, category) =>
+            category === 'mode' ? {
+                id: 'mode-opt', currentValue, options: [{ value: 'agent' }, { value: 'auto-review' }]
+            } : readOption(id, category)
+        );
+        vi.mocked(backend.setConfigOption).mockImplementation(async () => {
+            await mode.promise;
+            currentValue = 'auto-review';
+        });
+        const running = cursorAcpRemoteLauncher(session).then(() => null, error => error);
+        try {
+            await vi.waitFor(() => expect(backend.setConfigOption).toHaveBeenCalledWith('loaded-acp-session', 'mode-opt', 'auto-review'));
+            expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            if (outcome === 'rejects') {
+                mode.reject(new Error('Smart Auto rejected during fork startup'));
+                expect(await running).toEqual(new Error('Smart Auto rejected during fork startup'));
+                expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            } else {
+                mode.resolve();
+                expect(await running).toBeNull();
+                expect(session.client.emitSessionReady).toHaveBeenCalledOnce();
+            }
+        } finally {
+            mode.resolve();
+            await running;
+        }
+    });
+
     it('emits session-ready after session/load succeeds', async () => {
         const session = makeSession('resume-thread-ready');
         await cursorAcpRemoteLauncher(session);

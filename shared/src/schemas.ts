@@ -247,6 +247,7 @@ export const MetadataSchema = z.object({
     cursorSessionId: z.string().optional(),
     cursorHistoryGapSessionId: z.string().optional(),
     cursorHistoryPendingSessionId: z.string().optional(),
+    cursorHistoryTrustedSessionId: z.string().optional(),
     cursorSessionProtocol: z.enum(['acp', 'stream-json']).optional(),
     // Drives the web `CursorMigrationBanner`:
     //   'in_progress' = legacy-to-ACP transplant currently running; banner shows spinner + "Upgrading..."

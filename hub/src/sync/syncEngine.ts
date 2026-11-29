@@ -3212,6 +3212,9 @@ export class SyncEngine {
         } else if (flavor === 'cursor') {
             childMetadata.cursorSessionId = rpcResult.nativeSessionId
             childMetadata.cursorSessionProtocol = 'acp'
+            if (source.metadata?.cursorHistoryTrustedSessionId === cursorSourceId) {
+                childMetadata.cursorHistoryTrustedSessionId = rpcResult.nativeSessionId
+            }
             // Cursor checkpoints belong to the parent launcher instance.
             childMetadata.conversationHistoryPoints = {}
         } else if (flavor === 'grok') {
@@ -3743,6 +3746,7 @@ export class SyncEngine {
                 }
                 const update = this.store.sessions.updateSessionMetadata(sessionId, {
                     ...metadata, cursorSessionId: childId, cursorHistoryGapSessionId: undefined, cursorHistoryPendingSessionId: undefined,
+                    cursorHistoryTrustedSessionId: metadata.cursorHistoryTrustedSessionId === sourceId ? childId : undefined,
                     conversationHistoryPoints: {}, lastModelError: null
                 }, version, namespace)
                 if (update.result !== 'success') throw new Error('Cursor session binding changed during rewind')

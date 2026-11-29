@@ -17,7 +17,7 @@ function fixture(plans?: { retained: CursorTodoSnapshot; discarded: CursorTodoSn
     const source = engine.getOrCreateSession('cursor-history', {
         path: '/tmp/synthetic', host: 'localhost', machineId: 'machine', flavor: 'cursor',
         cursorSessionId: 'original', cursorSessionProtocol: 'acp',
-        cursorHistoryGapSessionId: 'original', cursorHistoryPendingSessionId: 'original',
+        cursorHistoryGapSessionId: 'original', cursorHistoryPendingSessionId: 'original', cursorHistoryTrustedSessionId: 'original',
         capabilities: { conversationHistory: { forkCurrent: true, forkAtMessage: true, rewindToMessage: true } },
         conversationHistoryPoints: { second: true },
         lastModelError: { eventId: 'discarded', transient: true, kind: 'model', rawSnippet: '', atTs: 1, priorAssistantClaimsDone: false }
@@ -85,7 +85,8 @@ describe('Cursor native history', () => {
             expect(args[8]).toBe('copy')
             const childId = args[12]!
             expect(f.engine.getSession(childId)?.metadata).toMatchObject({
-                cursorSessionId: 'copy', cursorSessionProtocol: 'acp', conversationHistoryPoints: {}, forkedFrom: f.id
+                cursorSessionId: 'copy', cursorSessionProtocol: 'acp', cursorHistoryTrustedSessionId: 'copy',
+                conversationHistoryPoints: {}, forkedFrom: f.id
             })
             expect(f.store.sessions.getSession(childId)?.agentState).toMatchObject({
                 cursorTodoRevision: 'copy', cursorTodoSnapshot: retained
@@ -167,6 +168,7 @@ describe('Cursor native history', () => {
             expect(f.engine.getSession(f.id)?.metadata?.lastModelError).toBeUndefined()
             expect(f.engine.getSession(f.id)?.metadata?.cursorHistoryGapSessionId).toBeUndefined()
             expect(f.engine.getSession(f.id)?.metadata?.cursorHistoryPendingSessionId).toBeUndefined()
+            expect(f.engine.getSession(f.id)?.metadata?.cursorHistoryTrustedSessionId).toBe('copy')
             expect(f.rows()).toEqual(['first'])
             calls.push('activate')
             return { success: true, truncateFromLocalId: 'second' }

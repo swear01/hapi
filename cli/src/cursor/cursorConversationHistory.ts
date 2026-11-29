@@ -31,6 +31,7 @@ export class CursorConversationHistory {
     private latest: { localId: string; root: string } | undefined
     private skippedInvokedPromptSessionId: string | undefined
     private pendingInvokedPromptSessionId: string | undefined
+    private trustedSessionId: string | undefined
 
     constructor(
         private readonly session: CursorSession,
@@ -63,7 +64,7 @@ export class CursorConversationHistory {
     }
 
     confirm(sessionId: string, localId: string, before: string, prompt: string): boolean {
-        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return false
+        if (!this.store || this.trustedSessionId !== sessionId || this.skippedInvokedPromptSessionId === sessionId) return false
         let result: ReturnType<HistoryStore['confirmCursorHistoryTurn']>
         try {
             result = this.store.confirmCursorHistoryTurn(homedir(), this.session.path, sessionId, before, prompt)
@@ -85,10 +86,13 @@ export class CursorConversationHistory {
         this.publish()
     }
 
-    reset(sessionId: string): void {
+    reset(sessionId: string, verifiedReplacement = false): void {
         this.points.clear()
         this.latest = undefined
         const saved = this.session.client.getMetadata?.()
+        const trusted = (this.store && (this.freshSessionId === sessionId || verifiedReplacement))
+            || saved?.cursorHistoryTrustedSessionId === sessionId
+        this.trustedSessionId = trusted ? sessionId : undefined
         this.skippedInvokedPromptSessionId = saved?.cursorHistoryGapSessionId === sessionId
             || saved?.cursorHistoryPendingSessionId === sessionId ? sessionId : undefined
         this.pendingInvokedPromptSessionId = undefined
@@ -96,7 +100,9 @@ export class CursorConversationHistory {
     }
 
     async beginPromptVerification(sessionId: string): Promise<boolean> {
-        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return true
+        // A launch without a verifier still invalidates a previously trusted prefix
+        // before it acknowledges work. Older, untrusted sessions remain usable.
+        if (this.trustedSessionId !== sessionId || this.skippedInvokedPromptSessionId === sessionId) return true
         this.pendingInvokedPromptSessionId = sessionId
         this.publish()
         const client = this.session.client
@@ -112,7 +118,7 @@ export class CursorConversationHistory {
     }
 
     private publish(): void {
-        const enabled = this.materialized
+        const enabled = this.materialized && this.trustedSessionId !== undefined
         const points = Object.fromEntries([...this.points.keys()].map(id => [id, true as const]))
         this.session.client.updateMetadata((metadata: Metadata) => ({
             ...metadata,
@@ -126,6 +132,7 @@ export class CursorConversationHistory {
             },
             cursorHistoryGapSessionId: this.skippedInvokedPromptSessionId,
             cursorHistoryPendingSessionId: this.pendingInvokedPromptSessionId,
+            cursorHistoryTrustedSessionId: this.trustedSessionId,
             conversationHistoryPoints: points
         }))
     }

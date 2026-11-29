@@ -561,7 +561,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.extensionAdapter?.bindTodoSession(acpSessionId);
         this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
 
-        if (resumeSessionId && acpSessionId !== resumeSessionId && session.client.getMetadata?.()?.forkedFrom) {
+        const savedMetadata = session.client.getMetadata?.();
+        const loadingFork = Boolean(resumeSessionId && savedMetadata?.forkedFrom);
+        if (loadingFork && acpSessionId !== resumeSessionId) {
             throw new Error('Cursor loaded a different native fork');
         }
         if (acpSessionId !== resumeSessionId) {
@@ -583,7 +585,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const store = !session.cursorWorktree && !session.cursorAddDirs?.length && backend.supportsLoadSession()
             ? await loadCursorHistoryStore() : null;
         this.history = new CursorConversationHistory(session, store, resumeSessionId ? undefined : acpSessionId);
-        if (store || session.client.getMetadata?.()?.capabilities?.conversationHistory) {
+        if (store || savedMetadata?.cursorHistoryTrustedSessionId || savedMetadata?.capabilities?.conversationHistory) {
             this.history.reset(acpSessionId);
             this.history.refresh(acpSessionId);
         }
@@ -615,7 +617,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         });
         session.client.rpcHandlerManager.registerHandler(RPC_METHODS.RewindConversation, (payload: CursorRewindRpcParams) => this.rewindConversation(payload));
 
-        session.client.emitSessionReady();
+        if (!loadingFork) session.client.emitSessionReady();
 
         syncCursorModelsFromAcp(backend, acpSessionId);
 
@@ -638,7 +640,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             );
             await this.applyLiveModel(modelToApply, previousSetModel, {
                 optimistic: false,
-                throwOnFailure: mustRestoreDesiredModel
+                throwOnFailure: mustRestoreDesiredModel || loadingFork
             });
         } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
             this.pushModelStatusLine(this.currentBackendModel);
@@ -864,6 +866,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 return { steered: true };
             }
         );
+
+        if (this.shouldExit) return;
+        if (loadingFork) session.client.emitSessionReady();
 
         // Restart / resume: hub metadata may still hold an unresolved error from
         // the previous process. Hydrate before the queue loop so the first newer
@@ -1639,7 +1644,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.lastUserMessage = null;
                 this.lastAssistantText = null;
                 clearPostCloseGateForNewUserPrompt(this.postCloseHarnessGate);
-                this.history?.reset(prepared.id);
+                this.history?.reset(prepared.id, true);
                 this.preparedRewind = null;
                 this.historyGate?.resolve();
                 this.historyGate = null;
