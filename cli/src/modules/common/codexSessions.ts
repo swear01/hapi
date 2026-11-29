@@ -536,7 +536,12 @@ async function resolveCodexRolloutSegments(
 ): Promise<Record<string, unknown>[][]> {
     const metadata = findCodexSessionMetadata(records)
     const meta = metadata?.payload
-    const currentRollout = cutoff?.rolloutId ?? asString(meta?.id) ?? 'selected fork'
+    const threadId = asString(meta?.id)
+    const currentRollout = cutoff?.rolloutId ?? threadId ?? 'selected fork'
+    if ((!threadId || metadata?.ordinal === undefined)
+        && (metadata?.paginated || records.some((record) => readCodexRolloutOrdinal(record) !== undefined))) {
+        throw new Error(`Codex fork history is incomplete: paginated rollout has invalid session metadata (${currentRollout})`)
+    }
     if (meta?.history_base == null) {
         if (metadata?.paginated && metadata.ordinal !== 0) {
             throw new Error(`Codex fork history is incomplete: paginated rollout has no parent cutoff and does not start at zero (${currentRollout})`)
@@ -558,9 +563,9 @@ async function resolveCodexRolloutSegments(
         throw new Error(`Codex fork history is incomplete: cycle at rollout ${rolloutId}`)
     }
     seen.add(rolloutId)
-    const { threadId, records: parentRecords, boundaryOrdinal } = await readCodexAncestor(rolloutId, endByteOffset, end)
+    const { threadId: parentThreadId, records: parentRecords, boundaryOrdinal } = await readCodexAncestor(rolloutId, endByteOffset, end)
     const parentMeta = findCodexSessionMetadata(parentRecords)?.payload
-    if (parentMeta?.id !== threadId) {
+    if (parentMeta?.id !== parentThreadId) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
     }
     ancestorCwds?.push(asString(parentMeta.cwd))

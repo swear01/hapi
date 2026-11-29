@@ -449,6 +449,29 @@ describe('listLocalCodexSessionSummaries', () => {
         rmSync(root, { recursive: true, force: true })
     })
 
+    it.each(['malformed', 'unsequenced'])('rejects a paginated tail with %s metadata', async (metadataKind) => {
+        const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
+        process.env.CODEX_HOME = root
+        const sessionsDir = join(root, 'sessions')
+        const sessionId = '55555555-5555-5555-5555-555555555555'
+        mkdirSync(sessionsDir, { recursive: true })
+        const metadata = metadataKind === 'malformed' ? '{"type":"session_meta","payload":'
+            : JSON.stringify({ type: 'session_meta', payload: { id: sessionId } })
+        writeFileSync(join(sessionsDir, `rollout-2026-06-27T11-00-00-${sessionId}.jsonl`), [
+            metadata,
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 4, type: 'event_msg',
+                payload: { type: 'user_message', message: 'tail without its inherited history' } })
+        ].join('\n'))
+
+        try {
+            const [session] = await listLocalCodexSessionsWithMessagesByIds(new Set([sessionId]))
+            expect(session).toMatchObject({ loadError: expect.stringContaining('paginated rollout has invalid session metadata') })
+            expect(session).not.toHaveProperty('messages')
+        } finally {
+            rmSync(root, { recursive: true, force: true })
+        }
+    })
+
     it.each([undefined, null])('rejects a paginated fork with history_base=%j and a nonzero start', async (historyBase) => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
