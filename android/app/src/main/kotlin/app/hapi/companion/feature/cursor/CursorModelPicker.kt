@@ -9,7 +9,7 @@ import app.hapi.companion.feature.newsession.OptionItem
 import app.hapi.protocol.wire.CursorModelsResponse
 
 /** The value of every option is an actual runner ID, including when several parameters travel together. */
-internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: String) {
+internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: String, live: Boolean = false) {
     private data class Variant(val id: String, val base: String, val params: Map<String, String>)
     private val groups: Map<String, List<Variant>>
     val models: List<OptionItem>
@@ -25,9 +25,13 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
         }
         val skusByBase = catalog.cliModelSkus.orEmpty().map { parse(it.modelId) }.groupBy { advertisedBase(it.base) }
         groups = wiresByBase.mapValues { (base, wires) ->
-            // A parameterized runner applies SKU suffixes through separate ACP options, even for bare bases.
-            val supportsVariants = catalog.parameterized == true || wires.any { '[' in it.id }
-            val offers = if (supportsVariants) skusByBase[base].orEmpty() else emptyList()
+            // A live wire-only model must keep the ACP combinations exactly as advertised.
+            val acceptsSkuVariants = if (live) {
+                catalog.parameterized == true && wires.any { it.id == base }
+            } else {
+                catalog.parameterized == true || wires.any { '[' in it.id }
+            }
+            val offers = if (live || acceptsSkuVariants) skusByBase[base].orEmpty() else emptyList()
             // Keep ACP combinations, then add only SKU choices not already
             // represented by a wire. Preserve the exact selected ID on readback.
             val choices = wires.distinctBy { it.id }.toMutableList()
@@ -42,7 +46,9 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
                 }
                 val wireIndex = index?.let { i -> choices.indexOfFirst { it.id == wires[i].id } } ?: -1
                 if (wireIndex < 0) {
-                    if (choices.none { it.id == sku.id }) choices.add(sku)
+                    if (acceptsSkuVariants && (!live || "thinking" !in sku.params) && choices.none { it.id == sku.id }) {
+                        choices.add(sku)
+                    }
                 } else if (sku.id == selected) {
                     choices[wireIndex] = sku.copy(params = choices[wireIndex].params)
                 }
@@ -56,7 +62,9 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
         }
         models = buildList {
             add(OptionItem("auto", "Auto"))
-            if (selected != "auto" && picked == null) add(OptionItem(selected, selected))
+            if (selected != "auto" && picked == null) {
+                add(OptionItem(selected, if (parse(selected).base == "default") "Default" else selected))
+            }
             addAll(options)
         }
         fields = if (rows.size > 1 && picked != null) parameters(rows, picked) else emptyMap()
@@ -123,9 +131,10 @@ internal fun CursorModelControls(
     catalog: CursorModelsResponse,
     selected: String,
     enabled: Boolean,
+    live: Boolean = false,
     onSelect: (String) -> Unit,
 ) {
-    val picker = remember(catalog, selected) { CursorModelPicker(catalog, selected) }
+    val picker = remember(catalog, selected, live) { CursorModelPicker(catalog, selected, live) }
     val choose = { id: String -> if (id != selected) onSelect(id) }
     OptionDropdown(stringResource(R.string.new_session_model), picker.models, selected, enabled, choose)
     for ((axis, options) in picker.fields) {

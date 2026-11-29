@@ -257,7 +257,9 @@ class NewSessionViewModel(
             // backing out never loses input (web `newSessionFormDraft.ts`).
             launch {
                 form.drop(1).collectLatest { current ->
-                    runCatching { prefs.writeDraft(current) }
+                    // Legacy Cursor drafts use yolo=true for native permission migration.
+                    val draft = if (current.agent == "cursor") current.copy(yolo = false) else current
+                    runCatching { prefs.writeDraft(draft) }
                 }
             }
 
@@ -385,7 +387,6 @@ class NewSessionViewModel(
         form.update {
             it.copy(
                 agent = agent,
-                yolo = if (agent == "cursor") false else it.yolo,
                 model = "auto",
                 effort = "auto",
                 modelReasoningEffort = "default",
@@ -411,7 +412,7 @@ class NewSessionViewModel(
 
     fun setModelReasoningEffort(value: String) = form.update { it.copy(modelReasoningEffort = value) }
 
-    fun setPermissionMode(mode: String) = form.update { it.copy(permissionMode = mode, yolo = if (it.agent == "cursor") false else it.yolo) }
+    fun setPermissionMode(mode: String) = form.update { it.copy(permissionMode = mode) }
 
     fun setYolo(enabled: Boolean) = form.update { it.copy(yolo = enabled) }
 

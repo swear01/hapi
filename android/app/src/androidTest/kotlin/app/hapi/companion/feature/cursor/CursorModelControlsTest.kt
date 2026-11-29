@@ -58,6 +58,26 @@ class CursorModelControlsTest {
         verifySpeedChange(response, alias, fast)
     }
 
+    @Test fun accountDefaultAllowsAnExplicitAutoSelection() {
+        val config = SessionConfigUi(
+            flavor = "cursor", active = true, controlledByUser = false,
+            permissionMode = "default", permissionModes = emptyList(),
+            model = null, modelOptions = null, modelOptionsLoading = false,
+            effort = null, effortOptions = null,
+            cursorCatalog = CursorModelsResponse(true, currentModelId = "default[]"),
+        )
+        val changes = mutableListOf<String?>()
+        compose.setContent {
+            HapiTheme {
+                SessionConfigSheet(config, contextUsage = null, onDismiss = {},
+                    onSetPermissionMode = {}, onSetModel = { changes.add(it) }, onSetEffort = {}, onLoadModelOptions = {})
+            }
+        }
+        compose.onNodeWithText("Default", useUnmergedTree = true).performClick()
+        compose.onNodeWithText("Auto", useUnmergedTree = true).performClick()
+        compose.runOnIdle { assertEquals(listOf("auto"), changes) }
+    }
+
     @Test fun parameterizedBareFamilySendsTheAdvertisedFastSku() {
         val high = "cursor-grok-4.5-high"
         val fast = "$high-fast"

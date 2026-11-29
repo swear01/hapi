@@ -2012,7 +2012,7 @@ class ChatViewModel(
      * the switcher (web withholds the callback, SessionChat.tsx:2159-2163).
      */
     fun setPermissionMode(mode: PermissionMode) {
-        if (currentFlavor() in setOf("copilot", "cursor") && terminalControlled(currentDetail())) return
+        if (currentFlavor() == "copilot" && terminalControlled(currentDetail())) return
         runConfigChange(
             confirmed = { it.copy(permissionMode = mode.wireId) },
             call = { api.setPermissionMode(sessionId, mode.wireId) },

@@ -101,7 +101,7 @@ internal fun SessionConfigSheetContent(
         // passes `allowSendWhenInactive` unconditionally (SessionChat.tsx:
         // 2140) and the send path auto-resumes, so the offline notice above
         // stays informational only.
-        val permissionSwitchWithheld = config.flavor in setOf("copilot", "cursor") && config.controlledByUser
+        val permissionSwitchWithheld = config.flavor == "copilot" && config.controlledByUser
         if (config.permissionModes.isNotEmpty() && !permissionSwitchWithheld) {
             SectionTitle(stringResource(R.string.chat_config_permission_mode))
             config.permissionModes.forEach { mode ->
@@ -115,7 +115,10 @@ internal fun SessionConfigSheetContent(
         }
 
         config.cursorCatalog?.let { catalog ->
-            CursorModelControls(catalog, config.model ?: catalog.currentModelId?.takeUnless { it in setOf("default", "default[]") } ?: "auto", !config.pending) { onSetModel(it) }
+            CursorModelControls(
+                catalog, config.model ?: catalog.currentModelId ?: "auto",
+                enabled = !config.pending, live = true, onSelect = onSetModel,
+            )
         }
         val modelOptions = config.modelOptions
         if (modelOptions != null || config.modelOptionsLoading) {

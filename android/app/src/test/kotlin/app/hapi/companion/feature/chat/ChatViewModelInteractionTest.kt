@@ -1637,6 +1637,18 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
+    fun terminalControlledCursorAllowsPermissionSwitchButBlocksModelSwitch() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "cursor", agentState = AgentState(controlledByUser = true)))
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        harness.viewModel.setModel("auto")
+        harness.viewModel.setPermissionMode(PermissionMode.Plan)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("mode:plan"), harness.api.configCalls.value)
+    }
+
+    @Test
     fun `model and effort switches route per flavor`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "claude", model = "sonnet", effort = null))
         harness.viewModel.start()

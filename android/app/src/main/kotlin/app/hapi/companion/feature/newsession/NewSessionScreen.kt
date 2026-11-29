@@ -179,7 +179,7 @@ internal fun NewSessionContent(
         AgentSection(state, onAgentSelected, onRetryAgentAvailability)
 
         state.cursorCatalog?.let { catalog ->
-            CursorModelControls(catalog, form.model, !state.isSpawning, onModelSelected)
+            CursorModelControls(catalog, form.model, !state.isSpawning, onSelect = onModelSelected)
         }
         state.modelOptions?.let { options ->
             OptionDropdown(

@@ -1135,6 +1135,25 @@ class NewSessionViewModelTest {
     }
 
     @Test
+    fun cursorKeepsAnotherAgentsYoloToggleAndSavesOnlyItsOwnPermission() = runTest {
+        val prefs = FakePrefs()
+        val vm = buildViewModel(FakeGateway(), FakeMachineStore(listOf(machine("m1"))), prefs)
+        advanceUntilIdle()
+
+        vm.setAgent("antigravity")
+        vm.setYolo(true)
+        vm.setAgent("cursor")
+        vm.setPermissionMode("ask")
+        advanceUntilIdle()
+        assertEquals("ask", prefs.draft?.permissionMode)
+        assertEquals(false, prefs.draft?.yolo)
+
+        vm.setAgent("antigravity")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.form.yolo)
+    }
+
+    @Test
     fun cursorOpensACPCatalogAndSpawnsTheSelectedWireAndMode() = runTest {
         val wire = "grok-4.7[reasoning_effort=high,fast=true]"
         val gateway = FakeGateway().apply {
