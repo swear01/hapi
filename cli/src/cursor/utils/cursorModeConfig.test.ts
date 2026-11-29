@@ -368,6 +368,62 @@ describe('applyCursorAcpModel', () => {
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', selected);
     });
 
+    it('prefers fresh same-base config wire over bare model metadata', async () => {
+        const requested = 'composer-2.5[fast=false]';
+        const option = { id: 'model-opt', options: [{ value: requested }] };
+        const backend = mockModelBackend({
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: () => option,
+            setConfigOption: async () => ({
+                currentModelId: 'composer-2.5',
+                options: [{ ...option, currentValue: requested }]
+            })
+        });
+        expect(await applyCursorAcpModel(backend, 's', requested)).toEqual({
+            applied: true, requestedWireId: requested, resolvedWireId: requested
+        });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', requested);
+    });
+
+    it.each(['true', 'false'])('checks previously confirmed thinking on the next reply (%s)', async (thinking) => {
+        const options = separateOptions().filter(option => option.id !== 'thinking');
+        const setConfigOption = vi.fn()
+            .mockResolvedValueOnce({ currentModelId: 'agent-model[thinking=true,fast=true]' })
+            .mockResolvedValueOnce({ currentModelId: `agent-model[thinking=${thinking},fast=false]` });
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+        const requested = 'agent-model[thinking=true,fast=false]';
+        expect(await applyCursorAcpModel(backend, 's', requested)).toEqual(thinking === 'true'
+            ? { applied: true, requestedWireId: requested, resolvedWireId: requested }
+            : { applied: false, partiallyAppliedWireId: 'agent-model[thinking=false,fast=false]' });
+        expect(setConfigOption.mock.calls).toEqual([
+            ['s', 'model', 'agent-model'], ['s', 'fast', 'false']
+        ]);
+    });
+
+    it.each(['model', 'fast'])('preserves unrelated wire parameters if the base changes at %s', async (changedAt) => {
+        const options = separateOptions();
+        const setConfigOption = vi.fn(async (_session: string, id: string) => id === changedAt
+            ? {
+                currentModelId: 'other-model[fast=true,context=1m,quota=standard]',
+                options: [{ ...options[4], currentValue: 'false' }]
+            }
+            : { currentModelId: 'agent-model' });
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+        const actual = 'other-model[context=1m,fast=false,quota=standard]';
+        expect(await applyCursorAcpModel(backend, 's', 'agent-model[fast=false]')).toEqual({
+            applied: false, partiallyAppliedWireId: actual
+        });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', actual);
+    });
+
     it.each(['default[]', undefined])('requires fresh confirmation before applying parameters (%s)', async (currentModelId) => {
         const options = separateOptions();
         const setConfigOption = vi.fn(async () => ({

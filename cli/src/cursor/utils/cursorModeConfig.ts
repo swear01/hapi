@@ -155,16 +155,24 @@ function optionHasValue(option: ConfigOption | undefined, value: string): boolea
 
 /** ACP acknowledgements may be empty. Only use values explicitly refreshed by this request. */
 export async function setCursorModelOption(
-    backend: AcpSdkBackend, sessionId: string, option: ConfigOption, value: string
+    backend: AcpSdkBackend, sessionId: string, option: ConfigOption, value: string,
+    options?: { requireReadback: boolean }
 ): Promise<string | undefined> {
     const receipt = await backend.setConfigOption(sessionId, option.id, value);
-    return receipt ? modelReadback(receipt, option) : value;
+    if (receipt) return modelReadback(receipt, option);
+    return options?.requireReadback ? undefined : value;
 }
 
 function modelReadback(
     receipt: NonNullable<Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>>, option: ConfigOption
 ): string | undefined {
-    return receipt.currentModelId ?? receipt.options?.find(entry => entry.id === option.id)?.currentValue;
+    const metadata = receipt.currentModelId;
+    const configured = receipt.options?.find(entry => entry.id === option.id)?.currentValue;
+    if (metadata && configured?.includes('[') && !metadata.includes('[')
+        && !isCursorAutoModelId(metadata) && cursorModelBaseMatches(metadata, cursorModelBaseId(configured))) {
+        return configured;
+    }
+    return metadata ?? configured;
 }
 
 function cursorRequestBaseId(modelId: string, modelOption?: ConfigOption): string {
@@ -210,7 +218,7 @@ function setReportedParameter(params: Map<string, string>, key: string, value: s
 }
 
 function reportedModelParameters(wireId: string, options: readonly ConfigOption[] | undefined): Map<string, string> {
-    const params = new Map(Object.entries(parseCursorWireParams(wireId)).filter(([key]) => MODEL_PARAMETER_KEYS.has(key)));
+    const params = new Map(Object.entries(parseCursorWireParams(wireId)));
     for (const option of options ?? []) {
         const key = modelParameterKey(option);
         if (key === undefined || option.currentValue === undefined) continue;
@@ -226,11 +234,11 @@ function confirmsModelParameter(params: ReadonlyMap<string, string>, key: string
     return reported !== undefined && (EFFORT_OPTION_VALUES[value] ?? [value]).includes(reported);
 }
 
-function modelWireWithParameters(base: string, params: ReadonlyMap<string, string>): string {
-    if (params.size === 0 || base.includes('[')) return base;
-    const settings = [...MODEL_PARAMETER_KEYS].filter(key => params.has(key))
-        .map(key => `${key}=${params.get(key)}`);
-    return `${base}[${settings.join(',')}]`;
+function modelWireWithParameters(modelId: string, params: ReadonlyMap<string, string>): string {
+    if (params.size === 0 || isCursorAutoModelId(modelId)) return modelId;
+    const keys = new Set([...MODEL_PARAMETER_KEYS, ...params.keys()]);
+    const settings = [...keys].filter(key => params.has(key)).map(key => `${key}=${params.get(key)}`);
+    return `${cursorModelBaseId(modelId)}[${settings.join(',')}]`;
 }
 
 function resolveOptionValue(option: ConfigOption | undefined, candidates: readonly string[]): string | null {
@@ -314,6 +322,10 @@ async function applyParameterizedCursorModel(
             const option = key === 'effort' ? choice?.option : findConfigOption(backend, sessionId, key);
             const value = choice?.value ?? wanted;
             if (!optionHasValue(option, value) || !option) {
+                if (confirmsModelParameter(confirmedParams, key, wanted)) {
+                    appliedParams.set(key, wanted);
+                    continue;
+                }
                 // CLI SKUs assume normal speed, including on models without a speed switch.
                 if (!explicitWire && key === 'fast' && wanted === 'false') continue;
                 throw new Error(`Cursor model ${baseModel} does not offer ${key}=${wanted}`);

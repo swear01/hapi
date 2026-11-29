@@ -4848,54 +4848,28 @@ describe('cursorAcpRemoteLauncher', () => {
         await runPromise;
     });
 
-    it('applies Auto via ACP when the catalog advertises auto', async () => {
-        harness.modelOptionValues = ['auto', 'composer-2.5[fast=false]'];
-        const queue = new MessageQueue2<EnhancedMode>((mode) => mode.permissionMode);
-        const client = {
-            rpcHandlerManager: { registerHandler: vi.fn() },
-            updateMetadata: vi.fn(),
-            getMetadata: vi.fn(() => null),
-            flushMetadata: vi.fn(async () => true),
-            sendSessionEvent: vi.fn(),
-            sendAgentMessage: vi.fn(),
-            keepAlive: vi.fn(),
-            emitSessionReady: vi.fn()
-        } as unknown as ApiSessionClient;
+    it.each([true, false])('requires fresh Auto readback to avoid relaunch (confirmed=%s)', async (confirmed) => {
+        const prior = 'composer-2.5[fast=false]';
+        harness.modelOptionValues = ['auto', prior];
+        const session = makeSession(null, { keepQueueOpen: true });
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            await session.applyModelConfig(prior);
+            const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            if (confirmed) {
+                vi.mocked(backend.setConfigOption).mockResolvedValueOnce({ currentModelId: 'auto' });
+            }
 
-        const session = new CursorSession({
-            api: {} as never,
-            client,
-            path: '/tmp/project',
-            logPath: '/tmp/log',
-            sessionId: null,
-            messageQueue: queue,
-            onModeChange: vi.fn(),
-            mode: 'remote',
-            startedBy: 'runner',
-            startingMode: 'remote',
-            permissionMode: 'default'
-        });
-        session.onSessionFoundWithProtocol = vi.fn();
-        queue.push('hold-open', { permissionMode: 'default' });
-
-        const runPromise = cursorAcpRemoteLauncher(session);
-        await vi.waitFor(() => expect(harness.newSessionCalled).toBe(true));
-        await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
-
-        await session.applyModelConfig('composer-2.5[fast=false]');
-        harness.setConfigOptionCalls.length = 0;
-
-        await session.applyModelConfig('auto');
-
-        expect(session.model).toBe('auto');
-        expect(
-            harness.setConfigOptionCalls.some(
-                (call) => call.configId === 'model-opt' && call.value === 'auto'
-            )
-        ).toBe(true);
-
-        queue.close();
-        await runPromise;
+            await expect(session.applyModelConfig('auto')).resolves.toBe('auto');
+            expect(session.model).toBe('auto');
+            expect(backend.setConfigOption).toHaveBeenCalledWith(expect.any(String), 'model-opt', 'auto');
+            expect(harness.loadSessionCalled).toBe(!confirmed);
+            if (!confirmed) expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'auto', 'acp'] });
+        } finally {
+            session.queue.close();
+            await run;
+        }
     });
 
     it('falls back to in-place relaunch when advertised auto cannot be set via ACP', async () => {

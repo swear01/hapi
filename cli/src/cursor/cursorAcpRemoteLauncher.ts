@@ -2343,17 +2343,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             let appliedLive = false;
             if (modelOption && autoWire) {
                 try {
-                    const actual = await setCursorModelOption(backend, acpSessionId, modelOption, autoWire);
-                    appliedLive = actual?.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID;
+                    const actual = await setCursorModelOption(backend, acpSessionId, modelOption, autoWire, { requireReadback: true });
+                    appliedLive = actual?.trim() === CURSOR_AUTO_MODEL_ID;
                     if (appliedLive) {
                         backend.pinSessionModelWireId(acpSessionId, autoWire);
-                    } else {
+                    } else if (actual) {
                         this.spawnedWithCliAuto = false;
-                        if (actual) {
-                            this.currentBackendModel = actual;
-                            previousSetModel(actual);
-                            this.session.pushKeepAlive();
-                        }
+                        this.currentBackendModel = actual;
+                        previousSetModel(actual);
+                        this.session.pushKeepAlive();
                     }
                 } catch (error) {
                     logger.debug('[cursor-acp] Failed to set auto model via ACP', error);
