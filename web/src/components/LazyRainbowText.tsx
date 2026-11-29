@@ -102,7 +102,13 @@ function processChildrenForRainbow(children: React.ReactNode): React.ReactNode {
     })
 }
 
-export function LazyRainbowText(props: { text: string; inline?: boolean; preserveSingleLineBreaks?: boolean; standalone?: boolean }) {
+const sharePreviewComponents = {
+    a: ({ children }: { children?: React.ReactNode }) => (
+        <span className="aui-md-a font-medium text-[var(--app-link)] underline decoration-[color:var(--app-link-muted)] underline-offset-3">{children}</span>
+    ),
+}
+
+export function LazyRainbowText(props: { text: string; inline?: boolean; preserveSingleLineBreaks?: boolean; sharePreview?: boolean }) {
     const text = props.text
     const ref = useRef<HTMLElement>(null)
     const [hasBeenVisible, setHasBeenVisible] = useState(false)
@@ -144,17 +150,14 @@ export function LazyRainbowText(props: { text: string; inline?: boolean; preserv
         }
     }, [props.inline])
 
+    const textComponents = hasSpecialWord && hasBeenVisible ? rainbowComponents : inlineComponents
     const content = (
         <MarkdownRenderer
             content={text}
-            standalone={props.standalone}
+            standalone={props.sharePreview}
             className={props.inline ? 'inline' : undefined}
             preserveSingleLineBreaks={props.preserveSingleLineBreaks}
-            components={
-                hasSpecialWord && hasBeenVisible
-                    ? rainbowComponents
-                    : inlineComponents
-            }
+            components={props.sharePreview ? { ...textComponents, ...sharePreviewComponents } : textComponents}
         />
     )
 

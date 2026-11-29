@@ -371,6 +371,7 @@ export function MermaidDiagram(props: SyntaxHighlighterProps) {
                 code={props.code}
                 error={errorReason}
                 data-mermaid-diagram
+                data-mermaid-pending={renderError ? undefined : ''}
                 data-rendered="false"
             />
         )

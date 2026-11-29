@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import html2canvas from 'html2canvas-pro'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ShareTurnDialog, inlineBlobImageSources } from './ShareTurnDialog'
 
@@ -11,6 +12,16 @@ vi.mock('html2canvas-pro', () => ({
         })
         return canvas
     }),
+}))
+
+const renderMermaid = vi.hoisted(() => vi.fn())
+vi.mock('mermaid', () => ({
+    default: {
+        initialize: vi.fn(),
+        setParseErrorHandler: vi.fn(),
+        parse: vi.fn(async () => ({ diagramType: 'flowchart-v2' })),
+        render: renderMermaid,
+    },
 }))
 
 const snapshots = [{
@@ -45,8 +56,41 @@ afterEach(() => {
     vi.unstubAllGlobals()
 })
 
+it('waits for the live Mermaid diagram before preparing the shared PNG', async () => {
+    let resolveDiagram!: (result: { svg: string }) => void
+    renderMermaid.mockReturnValueOnce(new Promise((resolve) => { resolveDiagram = resolve }))
+    const text = '```mermaid\ngraph TD\nA --> B\n```\n\n' + 'long prompt '.repeat(500)
+    render(
+        <I18nProvider>
+            <ShareTurnDialog
+                isOpen
+                title="Delayed diagram"
+                metadataItems={[]}
+                sourceSnapshots={[{
+                    html: '<div data-hapi-message-role="user"><div data-hapi-user-prompt-preview="true">Prompt preview</div></div>',
+                    text,
+                }]}
+                onClose={vi.fn()}
+            />
+        </I18nProvider>
+    )
+
+    await waitFor(() => expect(renderMermaid).toHaveBeenCalled(), { timeout: 5000 })
+    expect(document.querySelector('[data-mermaid-pending]')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Download' })).toBeDisabled()
+    expect(document.querySelector('iframe')).toBeNull()
+
+    await act(async () => {
+        resolveDiagram({ svg: '<svg data-test-diagram="true" viewBox="0 0 20 20"></svg>' })
+    })
+    await waitFor(() => {
+        expect(vi.mocked(html2canvas).mock.calls[0]?.[0].querySelector('[data-test-diagram]')).toBeTruthy()
+        expect(screen.getByRole('button', { name: 'Download' })).toBeEnabled()
+    }, { timeout: 8000 })
+}, 20_000)
+
 it('renders full collapsed prompts with the same code block and directive structure as expanded prompts', async () => {
-    const text = '$plan\n\n' + '```typescript\nconst answer = 42\n```\n\n' + 'long prompt '.repeat(500)
+    const text = '$plan\n\n' + '```typescript\nconst answer = 42\n```\n\n' + '[Project site](https://example.com/docs)\n\n' + 'long prompt '.repeat(500)
     render(
         <I18nProvider>
             <ShareTurnDialog
@@ -67,6 +111,8 @@ it('renders full collapsed prompts with the same code block and directive struct
         const prompt = dialog.querySelector('[data-hapi-user-prompt-preview="true"]')
         expect(prompt?.querySelector('pre [data-code-cell]')).toHaveTextContent('const answer = 42')
         expect(prompt?.querySelector('[aria-label="$plan"]')).toBeInTheDocument()
+        expect(prompt?.querySelector('[href]')).toBeNull()
+        expect(prompt?.textContent).toContain('Project site')
         expect(prompt?.textContent).toContain('long prompt '.repeat(499))
     }, { timeout: 5000 })
 }, 15_000)

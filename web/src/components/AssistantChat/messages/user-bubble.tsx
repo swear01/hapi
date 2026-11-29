@@ -58,7 +58,7 @@ export function DirectiveChip(props: { value: string }) {
     )
 }
 
-export function UserBubbleContent(props: { text: string; standalone?: boolean }) {
+export function UserBubbleContent(props: { text: string; sharePreview?: boolean }) {
     const { directives, body } = extractLeadingDirectives(props.text)
     const hasBody = body.trim().length > 0
     const shouldRenderInline = directives.length > 0 && hasBody && !/[\r\n]/.test(body)
@@ -68,7 +68,7 @@ export function UserBubbleContent(props: { text: string; standalone?: boolean })
             <div className="happy-chat-text min-w-0">
                 <div className="inline-flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1.5 align-top">
                     {directives.map((directive) => <DirectiveChip key={directive} value={directive} />)}
-                    <LazyRainbowText text={body} standalone={props.standalone} inline preserveSingleLineBreaks />
+                    <LazyRainbowText text={body} sharePreview={props.sharePreview} inline preserveSingleLineBreaks />
                 </div>
             </div>
         )
@@ -81,7 +81,7 @@ export function UserBubbleContent(props: { text: string; standalone?: boolean })
                     {directives.map((directive) => <DirectiveChip key={directive} value={directive} />)}
                 </div>
             ) : null}
-            {hasBody ? <LazyRainbowText text={body} standalone={props.standalone} preserveSingleLineBreaks /> : null}
+            {hasBody ? <LazyRainbowText text={body} sharePreview={props.sharePreview} preserveSingleLineBreaks /> : null}
         </div>
     )
 }

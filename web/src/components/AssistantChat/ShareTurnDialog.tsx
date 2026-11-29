@@ -713,6 +713,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
     const [error, setError] = useState<string | null>(null)
     const [copied, setCopied] = useState(false)
     const [ready, setReady] = useState(false)
+    const [diagramsReady, setDiagramsReady] = useState(false)
     const [userPrompts, setUserPrompts] = useState<Array<{ text: string; target: HTMLElement }>>([])
     const [preparedBlob, setPreparedBlob] = useState<Blob | null>(null)
     const [previewRevision, setPreviewRevision] = useState(0)
@@ -723,6 +724,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
         naturalHeight: number
     } | null>(null)
     const showNativeShareButton = true
+    const canCapture = ready && diagramsReady
     const usesCoarsePrimaryPointer = window.matchMedia('(pointer: coarse)').matches
     const preserveSourceLayout = Boolean(
         props.sourceContentWidth
@@ -777,6 +779,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                 if (snapshot.html.trim().length === 0) appendTextFallback(body, snapshot)
             }
         }
+        setDiagramsReady(false)
         setUserPrompts(prompts)
         setReady(true)
 
@@ -790,9 +793,30 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
         return () => revokePreviewMediaUrls(previewMediaUrlsRef.current)
     }, [])
 
+    useLayoutEffect(() => {
+        // Cloned snapshots cannot change. Wait only for Mermaid output from the
+        // live prompts rendered when the share dialog opens.
+        const syncPendingDiagrams = () => {
+            setDiagramsReady(!userPrompts.some(({ target }) => target.querySelector('[data-mermaid-pending]')))
+        }
+        syncPendingDiagrams()
+        if (userPrompts.length === 0) return
+
+        const observer = new MutationObserver(syncPendingDiagrams)
+        for (const { target } of userPrompts) {
+            observer.observe(target, {
+                subtree: true,
+                childList: true,
+                attributes: true,
+                attributeFilter: ['data-mermaid-pending'],
+            })
+        }
+        return () => observer.disconnect()
+    }, [userPrompts])
+
     useEffect(() => {
         const capture = captureRef.current
-        if (!props.isOpen || !ready || !capture) {
+        if (!props.isOpen || !canCapture || !capture) {
             setPreparedBlob(null)
             return undefined
         }
@@ -807,7 +831,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
         return () => {
             cancelled = true
         }
-    }, [props.isOpen, props.title, props.sourceSnapshots, props.metadataItems, ready, body, previewRevision, exportWidth, preserveSourceLayout])
+    }, [props.isOpen, props.title, props.sourceSnapshots, props.metadataItems, canCapture, body, previewRevision, exportWidth, preserveSourceLayout])
 
     const handlePreviewClick = (event: ReactMouseEvent<HTMLElement>) => {
         const target = event.target
@@ -954,12 +978,13 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
     }
 
     const withPng = async (action: (blob: Blob) => Promise<void> | void, mode: 'copy' | 'download') => {
+        if (!canCapture) return
         if (preparedBlob) {
             runBlobAction(preparedBlob, action, mode)
             return
         }
         const capture = captureRef.current
-        if (!capture || !ready) return
+        if (!capture) return
         setBusy(mode)
         setError(null)
         try {
@@ -1033,7 +1058,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                         </div>
                         <div ref={setBody} data-hapi-share-body="true" className="flex flex-col gap-3" />
                         {userPrompts.map(({ text, target }, index) =>
-                            createPortal(<UserBubbleContent text={text} standalone />, target, index)
+                            createPortal(<UserBubbleContent text={text} sharePreview />, target, index)
                         )}
                         <div className="mt-4 border-t border-[var(--app-divider)] pt-3 text-right text-[10px] text-[var(--app-hint)]">
                             {t('shareTurn.generated')}
@@ -1070,7 +1095,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                     <button
                         type="button"
                         onClick={() => { void withPng(copyImageBlob, 'copy') }}
-                        disabled={busy !== null || !ready}
+                        disabled={busy !== null || !canCapture}
                         className="hidden rounded-md border border-[var(--app-border)] px-3 py-2 text-sm text-[var(--app-fg)] hover:bg-[var(--app-secondary-bg)] disabled:opacity-50 sm:inline-block sm:w-32"
                     >
                         {copied ? t('shareTurn.copied') : t('shareTurn.copy')}
@@ -1079,7 +1104,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                         <button
                             type="button"
                             onClick={() => {
-                                if (preparedBlob) {
+                                if (canCapture && preparedBlob) {
                                     runBlobAction(
                                         preparedBlob,
                                         (blob) => shareImageBlob(blob, getShareFileName(props.title)),
@@ -1087,7 +1112,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                                     )
                                 }
                             }}
-                            disabled={busy !== null || !preparedBlob}
+                            disabled={busy !== null || !canCapture || !preparedBlob}
                             className="rounded-md border border-[var(--app-border)] px-3 py-2 text-sm text-[var(--app-fg)] hover:bg-[var(--app-secondary-bg)] disabled:opacity-50 sm:w-32"
                         >
                             {busy === 'share' ? t('shareTurn.sharing') : t('shareTurn.share')}
@@ -1098,7 +1123,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                         onClick={() => {
                             void withPng((blob) => downloadBlob(blob, getShareFileName(props.title)), 'download')
                         }}
-                        disabled={busy !== null || !ready}
+                        disabled={busy !== null || !canCapture}
                         className="rounded-md bg-[var(--app-button)] px-3 py-2 text-sm text-[var(--app-button-text)] disabled:opacity-50 sm:w-32"
                     >
                         {busy === 'download' ? t('shareTurn.saving') : t('shareTurn.download')}
