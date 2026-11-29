@@ -30,6 +30,7 @@ import { CursorExtensionAdapter } from './utils/cursorExtensionAdapter';
 import {
     applyCursorAcpMode,
     applyCursorAcpModel,
+    cursorAcpModelMatchesRequest,
     isCursorAutoReviewMode,
     resolveCursorModeAfterPlanApproval,
     wireIdForCursorSessionState
@@ -585,6 +586,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 optimistic: false,
                 throwOnFailure: mustRestoreDesiredModel
             });
+            if (branchRequestsModel && !isCursorAutoModelId(modelToApply)
+                && !cursorAcpModelMatchesRequest(backend, acpSessionId, modelToApply)) {
+                throw new Error(`Cursor did not confirm the selected model variant: ${modelToApply}`);
+            }
         } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
             this.pushModelStatusLine(this.currentBackendModel);
         }

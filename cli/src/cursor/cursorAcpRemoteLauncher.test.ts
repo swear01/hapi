@@ -563,7 +563,11 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('withholds portable-branch readiness when Cursor rejects the selected SKU variant', async () => {
+    it.each([
+        { fast: 'rejected', error: 'Cursor model is not available via ACP: composer-2.5-fast' },
+        { fast: 'unavailable', error: 'Cursor did not confirm the selected model variant: composer-2.5-fast' },
+        { fast: 'confirmed', error: undefined }
+    ])('requires confirmed portable-branch SKU parameters when fast is $fast', async ({ fast, error }) => {
         const session = makeSession(null, { model: 'composer-2.5-fast' });
         vi.mocked(session.client.getMetadata).mockReturnValue({
             path: '/tmp/project',
@@ -580,13 +584,36 @@ describe('cursorAcpRemoteLauncher', () => {
             }
         });
         harness.modelOptionValues = ['composer-2.5'];
-        harness.failFastConfigOption = true;
-        await expect(cursorAcpRemoteLauncher(session)).rejects.toThrow('Cursor model is not available via ACP: composer-2.5-fast');
+        harness.failFastConfigOption = fast === 'rejected';
+        const factory = vi.mocked(createCursorAcpBackend).getMockImplementation()!;
+        vi.mocked(createCursorAcpBackend).mockImplementationOnce((...args) => {
+            const backend = factory(...args);
+            const config = backend.getConfigOptionByCategory.bind(backend);
+            backend.getConfigOptionByCategory = (id, category) => {
+                const option = config(id, category);
+                if (category === 'model' && option) return { ...option, currentValue: 'composer-2.5' };
+                if (category !== 'fast' || fast === 'rejected') return option;
+                const values = fast === 'confirmed' ? ['false', 'true'] : ['false'];
+                return {
+                    id: 'fast',
+                    options: values.map(value => ({ value })),
+                    currentValue: harness.setConfigOptionCalls.some(call => call.configId === 'fast' && call.value === 'true')
+                        ? 'true' : 'false'
+                };
+            };
+            return backend;
+        });
+        const running = cursorAcpRemoteLauncher(session);
+        if (error) {
+            await expect(running).rejects.toThrow(error);
+        } else {
+            await running;
+        }
         expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'composer-2.5-fast', 'acp'] });
         expect(harness.setConfigOptionCalls).toContainEqual({
             sessionId: 'new-acp-session', configId: 'model-opt', value: 'composer-2.5'
         });
-        expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+        expect(session.client.emitSessionReady).toHaveBeenCalledTimes(error ? 0 : 1);
     });
 
     it('waits for initial native permission configuration before signaling readiness', async () => {

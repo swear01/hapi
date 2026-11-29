@@ -225,6 +225,34 @@ function findEffortConfigOption(
     return thoughtLevel && value ? { option: thoughtLevel, value } : null;
 }
 
+/** Verify a branch selection against native ACP config, before any model-cache pin is trusted. */
+export function cursorAcpModelMatchesRequest(backend: AcpSdkBackend, sessionId: string, requested: string): boolean {
+    const current = findConfigOption(backend, sessionId, 'model')?.currentValue;
+    if (!current || !cursorModelBaseMatches(
+        resolveCursorLegacyModelBase(cursorCliSkuBaseId(current)),
+        resolveCursorLegacyModelBase(cursorCliSkuBaseId(requested))
+    )) return false;
+
+    const wireRequest = requested.includes('[');
+    const expected = wireRequest ? parseCursorWireParams(requested) : parseCursorSkuParamHints(requested);
+    const native = current.includes('[') ? parseCursorWireParams(current)
+        : cursorCliSkuBaseId(current) !== current ? parseCursorSkuParamHints(current) : {};
+    const effort = effortHintForCursorSkuOrWire(requested);
+    if (effort) {
+        const effortParams = EFFORT_OPTION_IDS.map(id => native[id]).find(value => value !== undefined);
+        const reportedEffort = EFFORT_OPTION_IDS.map(id => findConfigOption(backend, sessionId, id)?.currentValue)
+            .find(value => value !== undefined);
+        const actual = findEffortConfigOption(backend, sessionId, effort)?.option.currentValue ?? reportedEffort ?? effortParams;
+        if (!actual || !(EFFORT_OPTION_VALUES[effort] ?? [effort]).includes(actual)) return false;
+    }
+    return Object.entries(expected).every(([id, value]) => {
+        if (effort && EFFORT_OPTION_IDS.some(key => key === id)) return true;
+        const actual = findConfigOption(backend, sessionId, id)?.currentValue ?? native[id];
+        // Bare SKUs select ordinary speed on models that expose the speed axis.
+        return actual === value || (!wireRequest && id === 'fast' && value === 'false' && actual === undefined);
+    });
+}
+
 async function applyParameterizedCursorModel(
     backend: AcpSdkBackend,
     sessionId: string,
