@@ -60,7 +60,8 @@ export {
     WorkGraphValidationError
 } from './workGraph'
 
-const SCHEMA_VERSION: number = 36
+const SCHEMA_VERSION: number = 37
+const SESSION_FOLDERS_TABLE_SQL = 'CREATE TABLE IF NOT EXISTS session_folders (namespace TEXT PRIMARY KEY, data TEXT NOT NULL);'
 const REQUIRED_TABLES = [
     'sessions',
     'machines',
@@ -80,7 +81,8 @@ const REQUIRED_TABLES = [
     'event_links',
     'session_turns',
     'session_redirects',
-    'passkey_credentials'
+    'passkey_credentials',
+    'session_folders'
 ] as const
 
 export class Store {
@@ -405,7 +407,7 @@ export class Store {
             // upstream read-state at v29→v30;
             // #1404 session_jobs at v31→v32 (after upstream FTS v30→v31); run_id fence at v32→v33;
             // #1489 wake-on-terminal at v33→v34; session_redirects at v34→v35;
-            // passkey_credentials at v35→v36
+            // passkey_credentials at v35→v36; session_folders at v36→v37
             // (jobs remapped again after upstream took 28/29/30).
             21: () => this.migrateFromV21ToV22(),
             22: () => this.migrateFromV22ToV23(),
@@ -422,6 +424,7 @@ export class Store {
             33: () => this.migrateFromV33ToV34(),
             34: () => this.migrateFromV34ToV35(),
             35: () => this.migrateFromV35ToV36(),
+            36: () => this.db.exec(SESSION_FOLDERS_TABLE_SQL),
         }
 
         if (currentVersion !== 0 && (currentVersion > SCHEMA_VERSION || !stepMigrations[currentVersion])) {
@@ -452,6 +455,7 @@ export class Store {
             this.migrateFromV33ToV34()
             this.migrateFromV34ToV35()
             this.migrateFromV35ToV36()
+            this.db.exec(SESSION_FOLDERS_TABLE_SQL)
         } else {
             for (let v = currentVersion; v < SCHEMA_VERSION; v++) {
                 const step = stepMigrations[v]
@@ -636,6 +640,7 @@ export class Store {
                 ON session_redirects(namespace, new_id);
 
             ${PASSKEY_CREDENTIALS_TABLE_SQL}
+            ${SESSION_FOLDERS_TABLE_SQL}
 
             CREATE TABLE IF NOT EXISTS usage_events (
                 session_id TEXT NOT NULL,
@@ -1388,6 +1393,18 @@ export class Store {
     /** v35→v36: WebAuthn credentials that can be exchanged for a web JWT. */
     private migrateFromV35ToV36(): void {
         this.db.exec(PASSKEY_CREDENTIALS_TABLE_SQL)
+    }
+
+    /** Web chat-folder tree for a namespace, stored as one JSON document. */
+    getSessionFolders(namespace: string): string | null {
+        const row = this.db.prepare('SELECT data FROM session_folders WHERE namespace = ?').get(namespace) as { data: string } | null
+        return row?.data ?? null
+    }
+
+    setSessionFolders(namespace: string, data: string): void {
+        this.db.prepare(
+            'INSERT INTO session_folders (namespace, data) VALUES (?, ?) ON CONFLICT(namespace) DO UPDATE SET data = excluded.data'
+        ).run(namespace, data)
     }
 
     private ensureUsageScanParserVersion(): void {
