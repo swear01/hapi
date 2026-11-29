@@ -136,8 +136,9 @@ selection the catalog no longer offers falls back to Default, and Create waits
 while a non-default selection is still being validated.
 
 Cursor uses the same model controls in Create and chat. Live chat uses the complete
-IDs advertised by ACP and offers CLI variants for matching families when ACP
-advertises a parameterized catalog. Create lists ACP and CLI combinations as
+IDs advertised by ACP. Parameterized catalogs also offer CLI variants that the
+live session can apply. Opening a family with multiple variants lets you browse
+them before changing the session. Create lists ACP and CLI combinations as
 complete variants when both formats are available.
 Create preserves a draft's selected model during catalog errors. Retry reloads the
 catalog. If the saved model is unavailable, choose an available model or Auto.

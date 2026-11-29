@@ -144,7 +144,26 @@ struct CursorModelCatalogTests {
         response.availableModels?.append(.init(modelId: contextWire))
         let context = CursorModelCatalog(response: response, live: true)
         #expect(context.displayWire(for: selected) == contextWire)
+        #expect(context.displayWire(for: "composer-2.5-fast") == "composer-2.5")
         #expect(context.fields(for: contextWire).first?.choices.contains { $0.wire == selected } == true)
+    }
+
+    @Test func liveOmitsThinkingSKUsButKeepsSpawnChoicesAndExplicitWires() {
+        let base = "claude-opus-4-8"
+        let thinkingSKU = base + "-thinking-high-fast"
+        let supportedSKU = base + "-high-fast"
+        let thinkingWire = base + "[thinking=true]"
+        let response = AgentModelsResponse(
+            success: true,
+            availableModels: [.init(modelId: base), .init(modelId: thinkingWire), .init(modelId: "thinking-machine")],
+            cliModelSkus: [.init(modelId: thinkingSKU), .init(modelId: supportedSKU), .init(modelId: "thinking-machine-high")],
+            parameterized: true
+        )
+        let live = CursorModelCatalog(response: response, live: true)
+        #expect(live.variants(forFamily: base).compactMap(\.wire) == [base, thinkingWire, supportedSKU])
+        #expect(!live.contains(thinkingSKU))
+        #expect(live.contains("thinking-machine-high"))
+        #expect(CursorModelCatalog(response: response).contains(thinkingSKU))
     }
 
     @Test func liveBareModelsWithoutPerModelOptionsDoNotOfferSKUs() {

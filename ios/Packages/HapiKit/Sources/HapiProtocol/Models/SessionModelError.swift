@@ -10,6 +10,7 @@ public struct SessionModelError: Codable, Equatable, Sendable {
     public var priorAssistantClaimsDone: Bool
     public var bridgedForEventId: String?
     public var cancelledBridgeAttemptId: UUID?
+    public var droppedBridgeAttemptId: UUID?
     public var retriedAndFailed: Bool?
     public var supersededByUserTurn: Bool?
     public var bridgeable: Bool?

@@ -6095,7 +6095,9 @@ describe('cursorAcpRemoteLauncher', () => {
 
         const bridgeHandler = client.rpcHandlerManager.handlers.get(RPC_METHODS.BridgeModelError) as
             ((payload: unknown) => Promise<{ ok: boolean; reason?: string }>) | undefined;
+        const attemptId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
         expect(await bridgeHandler!({
+            attemptId,
             eventId: recorded!.eventId,
             kind: recorded!.kind,
             transient: true,
@@ -6107,8 +6109,18 @@ describe('cursorAcpRemoteLauncher', () => {
 
         client.flushMetadata.mockResolvedValue(false);
         nextWait.release?.();
-        await vi.waitFor(() => expect(client.flushMetadata).toHaveBeenCalled());
-        await new Promise((r) => setTimeout(r, 30));
+        await vi.waitFor(() => {
+            const metadata = client.updateMetadata.mock.calls.reduce(
+                (current, [update]) => update(current),
+                {} as { lastModelError?: Record<string, unknown> }
+            );
+            expect(metadata.lastModelError).toMatchObject({
+                eventId: recorded!.eventId,
+                bridgeable: false,
+                droppedBridgeAttemptId: attemptId
+            });
+            expect(metadata.lastModelError?.cancelledBridgeAttemptId).toBeUndefined();
+        });
 
         expect(harness.promptCalls).toBe(1);
         expect(JSON.stringify(harness.prompts)).not.toContain('[HAPI bridge');

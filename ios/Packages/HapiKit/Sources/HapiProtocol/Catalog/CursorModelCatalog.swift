@@ -52,6 +52,8 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 let alias = base.hasPrefix("cursor-") ? String(base.dropFirst(7)) : "cursor-" + base
                 let family = acpGroups[base] != nil || acpGroups[alias] == nil ? base : alias
                 if live {
+                    // ACP live model changes do not apply the separate thinking toggle.
+                    guard Self.parameters(id)["thinking"] != "true" else { continue }
                     let wires = acpGroups[family] ?? []
                     let current = response.currentModelId
                     let confirmedWire = wires.first { $0.modelId == current }?.modelId
@@ -62,7 +64,7 @@ public struct CursorModelCatalog: Equatable, Sendable {
                     if response.parameterized == true, wires.contains(where: { $0.modelId == family }) {
                         // The session can retain its requested SKU even when ACP skipped an option.
                         let hasContext = current.map { Self.parameters($0)["context"] != nil } == true
-                        aliases[id] = confirmedWire ?? (confirmedSKU && !hasContext ? id : family)
+                        aliases[id] = confirmedSKU ? (confirmedWire ?? (hasContext ? family : id)) : family
                     } else {
                         if confirmedSKU, let confirmedWire { aliases[id] = confirmedWire }
                         continue
@@ -111,6 +113,11 @@ public struct CursorModelCatalog: Equatable, Sendable {
 
     public func defaultWire(for family: String) -> String? {
         byFamily[family]?.first?.modelId
+    }
+
+    /// Exact catalog choices for browsing a family without selecting its first row.
+    public func variants(forFamily family: String) -> [Field.Choice] {
+        Self.variantChoices(byFamily[family] ?? [])
     }
 
     private static let axes = [
@@ -215,7 +222,11 @@ public struct CursorModelCatalog: Equatable, Sendable {
     }
 
     private static func variantMenu(_ variants: [AgentModelSummary]) -> [Field] {
-        let choices = variants.map { variant -> Field.Choice in
+        [Field(title: "Variant", choices: variantChoices(variants))]
+    }
+
+    private static func variantChoices(_ variants: [AgentModelSummary]) -> [Field.Choice] {
+        variants.map { variant in
             let id = variant.modelId
             let label: String
             if let opening = id.firstIndex(of: "[") {
@@ -229,6 +240,5 @@ public struct CursorModelCatalog: Equatable, Sendable {
             }
             return .init(label: label, wire: id)
         }
-        return [Field(title: "Variant", choices: choices)]
     }
 }

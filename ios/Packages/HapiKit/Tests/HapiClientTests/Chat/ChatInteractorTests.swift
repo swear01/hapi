@@ -1107,6 +1107,31 @@ struct ChatInteractorTests {
         ])
     }
 
+    @Test func cursorBrowsingFamilyAndThenSelectingStandardOnlySendsTheExactVariant() async throws {
+        let harness = try await ChatInteractionHarness(
+            detail: chatDetail(flavor: "cursor", model: "previous"), activate: false
+        )
+        await harness.performer.serve("GET", "/api/sessions/sess-1/cursor-models",
+            json: #"{"success":true,"currentModelId":"previous","availableModels":[{"modelId":"previous"},{"modelId":"gpt[fast=true]"},{"modelId":"gpt[fast=false]"}]}"#)
+        let interactor = harness.interactor
+        interactor.loadModelOptions()
+        #expect(await eventually {
+            if case .loaded = interactor.agentModels { return true }
+            return false
+        })
+        guard case .loaded(let response) = interactor.agentModels else { return }
+
+        let family = CursorModelCatalog(response: response, live: true).variants(forFamily: "gpt")
+        #expect(family.compactMap(\.wire) == ["gpt[fast=true]", "gpt[fast=false]"])
+        #expect(await harness.performer.bodies("POST", pathSuffix: "/model").isEmpty)
+        #expect(interactor.config.model == "previous")
+
+        let standard = try #require(family.last?.wire)
+        interactor.setModel(standard)
+        #expect(await eventually { !interactor.configOpPending })
+        #expect(await harness.performer.bodies("POST", pathSuffix: "/model") == [#"{"model":"gpt[fast=false]"}"#])
+    }
+
     @Test func cursorParameterizedRequestRefreshesTheConfirmedModel() async throws {
         let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "cursor"), activate: false)
         let path = "/api/sessions/sess-1/cursor-models"
@@ -1118,12 +1143,59 @@ struct ChatInteractorTests {
 
         await harness.performer.serve("GET", path,
             json: #"{"success":true,"parameterized":true,"currentModelId":"gpt[fast=true]","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"}]}"#)
+        await harness.performer.gate("POST", pathSuffix: "/model")
         interactor.setModel("gpt-fast")
+        interactor.loadModelOptions() // The sheet sees the optimistic model change.
+        #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/model") == 1 })
+        #expect(await harness.performer.count("GET", pathSuffix: "/cursor-models") == 1)
+        await harness.performer.openGates()
         #expect(await eventually {
             guard case .loaded(let response) = interactor.agentModels else { return false }
             return response.currentModelId == "gpt[fast=true]"
         })
         #expect(await harness.performer.bodies("POST", pathSuffix: "/model") == [#"{"model":"gpt-fast"}"#])
+    }
+
+    @Test func cursorRemoteSelectionInvalidatesConfirmationAndRefetchesAfterOvertakingGET() async throws {
+        let harness = try await ChatInteractionHarness(
+            detail: chatDetail(flavor: "cursor", model: "gpt-high-fast"), activate: false
+        )
+        let path = "/api/sessions/sess-1/cursor-models"
+        let old = #"{"success":true,"parameterized":true,"currentModelId":"gpt[fast=true,thought_level=high]","availableModels":[{"modelId":"gpt"},{"modelId":"gpt[fast=true,thought_level=high]"}],"cliModelSkus":[{"modelId":"gpt-high-fast"},{"modelId":"gpt-medium"},{"modelId":"gpt-low"}]}"#
+        let latest = #"{"success":true,"parameterized":true,"currentModelId":"gpt[fast=false,thought_level=low]","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-high-fast"},{"modelId":"gpt-medium"},{"modelId":"gpt-low"}]}"#
+        await harness.performer.script("GET", path, json: old)
+        await harness.performer.script("GET", path, json: old)
+        await harness.performer.serve("GET", path, json: latest)
+        let interactor = harness.interactor
+        func receiveRemoteModel(_ model: String) {
+            harness.store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: chatSessionID,
+                data: .patch(SessionPatch(model: .value(model)))))
+        }
+        interactor.loadModelOptions()
+        #expect(await eventually {
+            guard case .loaded(let response) = interactor.agentModels else { return false }
+            return response.currentModelId == "gpt[fast=true,thought_level=high]"
+        })
+
+        receiveRemoteModel("gpt-medium")
+        guard case .loaded(let unconfirmed) = interactor.agentModels else {
+            Issue.record("The catalog options should survive invalidation")
+            return
+        }
+        #expect(unconfirmed.currentModelId == nil)
+        #expect(CursorModelCatalog(response: unconfirmed, live: true).displayWire(for: "gpt-medium") == "gpt")
+
+        await harness.performer.gate("GET", pathSuffix: "/cursor-models")
+        interactor.loadModelOptions() // The sheet sees the remote model patch.
+        #expect(await eventually { await harness.performer.count("GET", pathSuffix: "/cursor-models") == 2 })
+        receiveRemoteModel("gpt-low")
+        interactor.loadModelOptions()
+        await harness.performer.openGates()
+        #expect(await eventually {
+            guard case .loaded(let response) = interactor.agentModels else { return false }
+            return response.currentModelId == "gpt[fast=false,thought_level=low]"
+        })
+        #expect(await harness.performer.count("GET", pathSuffix: "/cursor-models") == 3)
     }
 
     @Test func modelAndEffortSwitchesRoutePerFlavor() async throws {

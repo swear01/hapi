@@ -210,9 +210,11 @@ function preserveModelErrorHubFields(
         preserved.bridgedForEventId = oldError.bridgedForEventId
         changed = true
     }
-    if (typeof oldError.cancelledBridgeAttemptId === 'string' && newError.cancelledBridgeAttemptId === undefined) {
-        preserved.cancelledBridgeAttemptId = oldError.cancelledBridgeAttemptId
-        changed = true
+    for (const field of ['cancelledBridgeAttemptId', 'droppedBridgeAttemptId'] as const) {
+        if (typeof oldError[field] === 'string' && newError[field] === undefined) {
+            preserved[field] = oldError[field]
+            changed = true
+        }
     }
     if (oldError.retriedAndFailed === true && newError.retriedAndFailed !== true) {
         preserved.retriedAndFailed = true

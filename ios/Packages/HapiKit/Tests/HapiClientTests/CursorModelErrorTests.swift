@@ -80,7 +80,8 @@ struct CursorModelErrorTests {
         }
     }
 
-    @MainActor @Test func remoteCancellationClearsOnlyTheMatchingBridgeAttempt() throws {
+    @MainActor @Test(arguments: [false, true])
+    func remoteOutcomeClearsOnlyTheMatchingBridgeAttempt(dropped: Bool) throws {
         let harness = try makeHarness(jwt: freshJWT())
         let store = SessionListStore(api: harness.client)
         var session = try makeSession()
@@ -102,7 +103,11 @@ struct CursorModelErrorTests {
         #expect(store.acceptedModelErrorRetry(sessionId: session.id) == eventId)
 
         store.releaseDetail(session.id)
-        session.metadata?.lastModelError?.cancelledBridgeAttemptId = second
+        if dropped {
+            session.metadata?.lastModelError?.droppedBridgeAttemptId = second
+        } else {
+            session.metadata?.lastModelError?.cancelledBridgeAttemptId = second
+        }
         let patch = SessionPatch(metadata: .init(version: session.metadataVersion + 1, value: session.metadata))
         store.applySessionEvent(.sessionUpdated(namespace: nil, sessionId: session.id, data: .patch(patch)))
         #expect(store.acceptedModelErrorRetry(sessionId: session.id) == nil)

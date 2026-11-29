@@ -1086,10 +1086,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         // session/prompt. SIGTERM / runnerLifecycle archive
                         // skips handleAbort, so an in-memory-only gate would
                         // reopen still-bridgeable after tools ran.
-                        const gateConsumed = await this.persistBridgeReplayGateBeforeDispatch(
-                            this.bridgingForEventId
-                        );
+                        const eventId = this.bridgingForEventId;
+                        const attempt = this.bridgeAttempt;
+                        const gateConsumed = await this.persistBridgeReplayGateBeforeDispatch(eventId);
                         if (!gateConsumed) {
+                            if (attempt?.eventId === eventId && this.bridgeAttempt === attempt) {
+                                this.recordBridgeAttemptOutcome('droppedBridgeAttemptId');
+                            }
                             this.bridgingForEventId = null;
                             this.bridgingSource = null;
                             continue;
@@ -1636,7 +1639,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.closeBridgeReplayGateIfToolActivityDuringBridge();
                 this.userAbortRequested = true;
                 if (this.bridgeAttempt?.eventId === this.bridgingForEventId) {
-                    this.recordBridgeAttemptCancellation();
+                    this.recordBridgeAttemptOutcome('cancelledBridgeAttemptId');
                 }
             }
         }
@@ -2752,14 +2755,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         }
     }
 
-    private recordBridgeAttemptCancellation(): void {
+    private recordBridgeAttemptOutcome(field: 'cancelledBridgeAttemptId' | 'droppedBridgeAttemptId'): void {
         const attempt = this.bridgeAttempt;
         this.bridgeAttempt = null;
         if (!attempt) return;
         this.session.client.updateMetadata((metadata) => {
             const error = metadata.lastModelError;
             if (error?.eventId !== attempt.eventId) return metadata;
-            return { ...metadata, lastModelError: { ...error, cancelledBridgeAttemptId: attempt.id } };
+            return { ...metadata, lastModelError: { ...error, [field]: attempt.id } };
         });
     }
 
@@ -2778,7 +2781,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             || this.session.queue.queue.some((item) =>
                 item.internal?.kind === 'model-error-bridge' && item.internal.eventId === attempt.eventId)
         )) {
-            this.recordBridgeAttemptCancellation();
+            this.recordBridgeAttemptOutcome('cancelledBridgeAttemptId');
         } else {
             this.bridgeAttempt = null;
         }

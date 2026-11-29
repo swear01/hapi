@@ -1140,10 +1140,12 @@ describe('updateSessionMetadata: protocol resume token preservation', () => {
         expect(metadata?.lifecycleState).toBe('archived')
     })
 
-    it('preserves lastModelError.acknowledgedAt against stale CLI rewrite of same eventId', () => {
+    it('preserves model-error acknowledgement and attempt outcomes against stale CLI rewrite of same eventId', () => {
         const store = makeStore()
         const eventId = 'evt-ack-1700000000111'
         const atTs = 1_700_000_000_111
+        const cancelledBridgeAttemptId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        const droppedBridgeAttemptId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
         const session = store.sessions.getOrCreateSession(
             'cursor-model-error-ack-survives',
             {
@@ -1158,14 +1160,16 @@ describe('updateSessionMetadata: protocol resume token preservation', () => {
                     rawSnippet: 'Error: T: [resource_exhausted]',
                     atTs,
                     priorAssistantClaimsDone: false,
-                    acknowledgedAt: 1_700_000_000_222
+                    acknowledgedAt: 1_700_000_000_222,
+                    cancelledBridgeAttemptId,
+                    droppedBridgeAttemptId
                 }
             },
             null,
             'default'
         )
 
-        // CLI local snapshot still has the same error without acknowledgedAt.
+        // A stale CLI snapshot can omit updates already stored for this event.
         store.sessions.updateSessionMetadata(
             session.id,
             {
@@ -1187,10 +1191,17 @@ describe('updateSessionMetadata: protocol resume token preservation', () => {
         )
 
         const metadata = getMetadata(store, session.id) as {
-            lastModelError?: { atTs?: number; acknowledgedAt?: number }
+            lastModelError?: {
+                atTs?: number
+                acknowledgedAt?: number
+                cancelledBridgeAttemptId?: string
+                droppedBridgeAttemptId?: string
+            }
         } | null
         expect(metadata?.lastModelError?.atTs).toBe(atTs)
         expect(metadata?.lastModelError?.acknowledgedAt).toBe(1_700_000_000_222)
+        expect(metadata?.lastModelError?.cancelledBridgeAttemptId).toBe(cancelledBridgeAttemptId)
+        expect(metadata?.lastModelError?.droppedBridgeAttemptId).toBe(droppedBridgeAttemptId)
     })
 
     it('preserves lastModelError.notifiedAt against stale CLI rewrite of same eventId', () => {

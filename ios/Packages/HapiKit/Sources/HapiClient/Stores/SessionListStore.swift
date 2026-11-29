@@ -202,6 +202,7 @@ public final class SessionListStore: SessionListStoring {
         } else if let metadata, metadata.version >= retry.metadataVersion {
             guard metadata.value?.flavor == "cursor", let error = metadata.value?.lastModelError,
                   error.eventId == retry.eventId, error.cancelledBridgeAttemptId != retry.token,
+                  error.droppedBridgeAttemptId != retry.token,
                   error.canShowRetryProgress(sessionActive: true) else {
                 clearModelErrorRetry(sessionId: sessionId)
                 return

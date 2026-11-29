@@ -75,6 +75,51 @@ struct SessionConfigView: View {
             )
         )
         .onAppear { model.loadModels() }
+        .onChange(of: model.interactor.requestedCursorModel) { _, _ in model.loadModels() }
+        .onChange(of: model.isApplying) { _, applying in
+            if !applying, model.config.flavor == "cursor" { model.loadModels() }
+        }
+    }
+
+    private func cursorModelMenu(_ catalog: CursorModelCatalog) -> some View {
+        let selected = catalog.displayWire(for: model.currentModel)
+        let value: Text = switch selected {
+        case "auto": Text("Auto")
+        case "default": Text("Default")
+        default: Text(verbatim: catalog.family(for: selected).map(catalog.label(for:)) ?? selected)
+        }
+        return SessionConfigMenu(title: "Model", value: value) {
+            cursorModelChoice("auto", title: Text("Auto"), selected: selected)
+            ForEach(catalog.families, id: \.self) { family in
+                let variants = catalog.variants(forFamily: family)
+                let title = Text(verbatim: catalog.label(for: family))
+                if variants.count == 1, let wire = variants.first?.wire {
+                    cursorModelChoice(wire, title: title, selected: selected)
+                } else {
+                    Menu {
+                        ForEach(variants, id: \.wire) { variant in
+                            if let wire = variant.wire {
+                                cursorModelChoice(wire, title: Text(LocalizedStringKey(variant.label)), selected: selected)
+                            }
+                        }
+                    } label: {
+                        title
+                    }
+                }
+            }
+        }
+    }
+
+    private func cursorModelChoice(_ wire: String, title: Text, selected: String) -> some View {
+        Button {
+            model.selectModel(wire)
+        } label: {
+            if wire == selected {
+                Label { title } icon: { Image(systemName: "checkmark") }
+            } else {
+                title
+            }
+        }
     }
 
     private var settingsForm: some View {
@@ -89,7 +134,11 @@ struct SessionConfigView: View {
                 Section {
                     if model.showsModel {
                         if let catalog = model.cursorCatalog {
-                            CursorModelControls(catalog: catalog, selection: model.currentModel, onSelect: model.selectModel)
+                            cursorModelMenu(catalog)
+                            CursorModelControls(
+                                catalog: catalog, selection: model.currentModel,
+                                showsFamilyPicker: false, onSelect: model.selectModel
+                            )
                         } else {
                             modelRow
                         }

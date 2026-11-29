@@ -69,8 +69,25 @@ public final class ChatInteractor {
     public private(set) var windowState: MessageWindowState?
     /// Codex model catalog load state (feeds ``config``).
     public private(set) var codexModels: CodexModelsState = .idle
+    private var agentCatalog: AgentCatalogLoadState = .idle
+    private var cursorCatalogRequestModel: String?
+
+    /// The requested model from session sync, before catalog defaults or aliases.
+    public var requestedCursorModel: String? {
+        guard currentFlavor() == "cursor" else { return nil }
+        return sessionStore.detail(for: sessionId)?.model
+    }
+
     /// Discovered-agent model catalog (feeds ``config``).
-    public private(set) var agentModels: AgentCatalogLoadState = .idle
+    public var agentModels: AgentCatalogLoadState {
+        if case .loaded(var response) = agentCatalog, response.parameterized == true,
+           cursorCatalogRequestModel != requestedCursorModel {
+            // Keep the advertised choices while awaiting fresh confirmation.
+            response.currentModelId = nil
+            return .loaded(response)
+        }
+        return agentCatalog
+    }
     /// Grok/opencode in-session effort options (feeds ``config``).
     public private(set) var agentEfforts: ReasoningEffortOptionsResponse?
     /// `GET /slash-commands` result: nil until loaded; a failure retries on
@@ -1026,6 +1043,8 @@ public final class ChatInteractor {
     /// copilot also skip terminal-controlled ones (web query gates).
     public func loadModelOptions() {
         if let flavor = currentFlavor(), flavor != "codex" {
+            // An optimistic Cursor model write is visible before its POST resolves.
+            guard flavor != "cursor" || !configOpPending else { return }
             loadAgentModels(AgentFlavor(rawValue: flavor))
             return
         }
@@ -1057,19 +1076,22 @@ public final class ChatInteractor {
     private func loadAgentModels(_ agent: AgentFlavor, force: Bool = false) {
         guard AgentModelCatalog.scope(for: agent) != nil, catalogQueriesAllowed(agent) else { return }
         loadEffortOptions(force: false)
-        switch agentModels {
+        let requestedModel = agent == .cursor ? requestedCursorModel : nil
+        switch agentCatalog {
         case .loading:
             return
-        case .loaded where !force:
-            return
-        case .idle, .failed, .loaded:
+        case .loaded(let response):
+            let changedCursorModel = agent == .cursor && response.parameterized == true
+                && cursorCatalogRequestModel != requestedModel
+            guard force || changedCursorModel else { return }
+        case .idle, .failed:
             break
         }
         let machineId = sessionStore.detail(for: sessionId)?.metadata?.machineId
             ?? sessionStore.sessions.first { $0.id == sessionId }?.metadata?.machineId
         // agy has no session route; its catalog is the machine's.
         if agent == .agy, machineId == nil { return }
-        agentModels = .loading
+        agentCatalog = .loading
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -1078,15 +1100,20 @@ public final class ChatInteractor {
                 } else {
                     try await self.api.sessionAgentModels(sessionId: self.sessionId, flavor: agent)
                 }
-                if response.success {
-                    self.agentModels = .loaded(response)
+                if agent == .cursor, response.parameterized == true, requestedModel != self.requestedCursorModel {
+                    // Sync overtook this GET. Fetch against the latest request instead.
+                    self.agentCatalog = .idle
+                    self.loadAgentModels(agent)
+                } else if response.success {
+                    self.cursorCatalogRequestModel = requestedModel
+                    self.agentCatalog = .loaded(response)
                 } else {
                     self.emit(.notice(response.error ?? "Failed to load models"))
-                    self.agentModels = .failed
+                    self.agentCatalog = .failed
                 }
             } catch {
                 self.emit(.notice(Self.errorMessage(error, fallback: "Failed to load models")))
-                self.agentModels = .failed
+                self.agentCatalog = .failed
             }
         }
     }
