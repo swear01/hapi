@@ -330,7 +330,6 @@ struct NewSessionView: View {
         Section("Options") {
             if let catalog = model.cursorCatalog {
                 CursorModelControls(catalog: catalog, selection: model.form.model, onSelect: model.setModel)
-                    .disabled(model.modelsLoading || model.modelsError != nil)
             } else if let options = model.modelOptions {
                 optionPicker(
                     "Model",

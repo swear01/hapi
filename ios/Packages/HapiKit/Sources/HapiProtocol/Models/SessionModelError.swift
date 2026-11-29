@@ -14,9 +14,13 @@ public struct SessionModelError: Codable, Equatable, Sendable {
 
     public var recovered: Bool { bridgedForEventId == eventId && retriedAndFailed != true }
 
-    public func canBridge(sessionActive: Bool) -> Bool {
+    public func canShowRetryProgress(sessionActive: Bool) -> Bool {
         sessionActive && acknowledgedAt == nil && !eventId.isEmpty && transient
-            && !recovered && retriedAndFailed != true && supersededByUserTurn != true && bridgeable != false
+            && !recovered && retriedAndFailed != true && supersededByUserTurn != true
+    }
+
+    public func canBridge(sessionActive: Bool) -> Bool {
+        canShowRetryProgress(sessionActive: sessionActive) && bridgeable != false
     }
 }
 

@@ -145,8 +145,8 @@ public enum AgentModelCatalog {
     // MARK: - Session settings
 
     /// The current model as a picker value. Pi resolves `provider/modelId`
-    /// (metadata first, then the bare id); cursor collapses its auto
-    /// aliases; flavors without a Default row show the running model.
+    /// (metadata first, then the bare id); Cursor preserves the account
+    /// default reported by the catalog when no explicit model is set.
     public static func sessionCurrentModel(
         flavor: AgentFlavor,
         response: AgentModelsResponse,
@@ -164,8 +164,7 @@ public enum AgentModelCatalog {
                 .map { modelValue($0, flavor: .pi) } ?? id
         case .cursor:
             if let sessionModel, !sessionModel.isEmpty { return sessionModel }
-            let hint = response.currentModelId
-            return ["default", "default[]"].contains(hint ?? "") ? "auto" : hint ?? "auto"
+            return response.currentModelId ?? "auto"
         case .opencode, .agy:
             return sessionModel ?? response.currentModelId
         default:
@@ -181,7 +180,9 @@ public enum AgentModelCatalog {
         response: AgentModelsResponse,
         currentModel: String?
     ) -> [CatalogOption] {
-        let rows = listedModels(response, flavor: flavor).map { model in
+        let listed = flavor == .cursor ? CursorModelCatalog(response: response, live: true).options
+            : listedModels(response, flavor: flavor)
+        let rows = listed.map { model in
             CatalogOption(value: modelValue(model, flavor: flavor), label: modelLabel(model, flavor: flavor))
         }
         let options: [CatalogOption]

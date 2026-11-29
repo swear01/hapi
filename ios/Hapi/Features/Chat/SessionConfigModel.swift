@@ -25,7 +25,7 @@ final class SessionConfigModel {
 
     var cursorCatalog: CursorModelCatalog? {
         guard config.flavor == "cursor", case .loaded(let response) = interactor.agentModels else { return nil }
-        return CursorModelCatalog(response: response)
+        return CursorModelCatalog(response: response, live: true)
     }
 
     var currentModel: String? {

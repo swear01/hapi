@@ -126,6 +126,24 @@ final class NewSessionDirectoryTests: XCTestCase {
         XCTAssertNil(spawns.first?.yolo)
     }
 
+    func testCursorDraftSurvivesFailedDiscoveryAndCanBeRetried() async throws {
+        let harness = try NewSessionDirectoryHarness()
+        defer { harness.model.stopDirectoryWork() }
+        await harness.http.setCursorModelsAvailable(false)
+        let model = "sonic-high-fast"
+        harness.prefs.writeDraft(NewSessionForm(machineId: "m1", directory: "/repo", agent: .cursor, model: model))
+        await harness.model.start()
+        try await newSessionEventually { harness.model.modelsError != nil }
+        XCTAssertEqual(harness.model.form.model, model)
+        XCTAssertEqual(harness.prefs.readDraft()?.model, model)
+        XCTAssertFalse(harness.model.canCreate)
+
+        await harness.http.setCursorModelsAvailable(true)
+        harness.model.retryModels()
+        try await newSessionEventually { harness.model.canCreate }
+        XCTAssertEqual(harness.model.form.model, model)
+    }
+
     func testMachineGoingOfflineDuringCreatePreflightDoesNotSpawnElsewhere() async throws {
         let harness = try NewSessionDirectoryHarness()
         defer { harness.model.stopDirectoryWork() }
@@ -184,6 +202,9 @@ private actor NewSessionDirectoryHTTP: HTTPPerforming {
     private(set) var waitingPaths: Set<String> = []
     private var heldPaths: Set<String> = []
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var cursorModelsAvailable = true
+
+    func setCursorModelsAvailable(_ available: Bool) { cursorModelsAvailable = available }
 
     func holdPath(_ path: String) { heldPaths.insert(path) }
     func releasePaths() {
@@ -210,7 +231,9 @@ private actor NewSessionDirectoryHTTP: HTTPPerforming {
         } else if url.path.hasSuffix("/agent-availability") {
             data = Data(#"{"agents":[{"agent":"claude","available":true},{"agent":"cursor","available":true}]}"#.utf8)
         } else if url.path.hasSuffix("/cursor-models") {
-            data = Data(#"{"success":true,"cliModelSkus":[{"modelId":"sonic-high-fast"}]}"#.utf8)
+            data = cursorModelsAvailable
+                ? Data(#"{"success":true,"cliModelSkus":[{"modelId":"sonic-high-fast"}]}"#.utf8)
+                : Data(#"{"success":false,"error":"Catalog unavailable"}"#.utf8)
         } else if url.path.hasSuffix("/list-directory") {
             data = Data(#"{"success":true,"entries":[]}"#.utf8)
         } else if url.path.hasSuffix("/paths/exists") {

@@ -134,9 +134,11 @@ thinking levels and OpenCode variants follow the selected model; a restored
 selection the catalog no longer offers falls back to Default, and Create waits
 while a non-default selection is still being validated.
 
-Cursor uses the same model controls in Create and chat. Changing effort, thinking,
-context or fast mode selects a complete advertised ACP ID or CLI SKU. Catalogs
-with coupled settings offer complete variants. Create sends `auto` explicitly.
+Cursor uses the same model controls in Create and chat. Live chat uses the complete
+IDs advertised by ACP, and also offers CLI SKUs when the live catalog supports
+separate model parameters. Catalogs with coupled settings offer complete variants.
+Create preserves a draft's selected model during catalog errors. Retry loads the
+catalog to validate it, or the operator can select Auto.
 The permission menu offers Default, Plan Mode, Ask Mode, Debug Mode, Auto and Yolo.
 `AgentModelCatalogTests` covers the option builders and reconciliation.
 

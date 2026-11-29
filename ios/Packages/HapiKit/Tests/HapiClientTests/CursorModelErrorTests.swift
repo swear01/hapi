@@ -38,9 +38,12 @@ struct CursorModelErrorTests {
         error.transient = true
         error.bridgeable = false
         #expect(!error.canBridge(sessionActive: true))
+        #expect(error.canShowRetryProgress(sessionActive: true))
+        #expect(!error.canShowRetryProgress(sessionActive: false))
         error.bridgeable = nil
         error.supersededByUserTurn = true
         #expect(!error.canBridge(sessionActive: true))
+        #expect(!error.canShowRetryProgress(sessionActive: true))
 
         session.metadata?.lastModelError?.acknowledgedAt = 0
         #expect(session.visibleCursorModelError == nil)

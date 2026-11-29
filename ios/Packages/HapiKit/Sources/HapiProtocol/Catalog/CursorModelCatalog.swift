@@ -17,12 +17,14 @@ public struct CursorModelCatalog: Equatable, Sendable {
     public let options: [AgentModelSummary]
     private let familiesWithCLI: Set<String>
     private let byFamily: [String: [AgentModelSummary]]
+    private let currentAliases: [String: String]
     public let families: [String]
 
-    public init(response: AgentModelsResponse?) {
+    public init(response: AgentModelsResponse?, live: Bool = false) {
         var groups: [String: [AgentModelSummary]] = [:]
         var rows: [AgentModelSummary] = []
         var cliFamilies = Set<String>()
+        var aliases: [String: String] = [:]
         var seen = Set<String>()
         func add(_ row: AgentModelSummary, family: String) {
             guard !family.isEmpty, seen.insert(row.modelId).inserted else { return }
@@ -49,11 +51,26 @@ public struct CursorModelCatalog: Equatable, Sendable {
                 let base = AgentModelCatalog.cursorCliSkuBaseId(id)
                 let alias = base.hasPrefix("cursor-") ? String(base.dropFirst(7)) : "cursor-" + base
                 let family = acpFamilies.contains(base) || !acpFamilies.contains(alias) ? base : alias
+                if live {
+                    let wires = groups[family] ?? []
+                    let canApplySKU = response.parameterized == true
+                        && wires.contains { $0.modelId == family }
+                        && !wires.contains { $0.modelId.contains("[") }
+                        && Self.parameters(id)["thinking"] == nil
+                    if !canApplySKU {
+                        // An equivalent SKU can describe the existing selection, but new
+                        // changes on a wire-only session must send the exact ACP ID.
+                        let matches = wires.filter { $0.modelId.contains("[") && Self.matchingSKU(for: $0.modelId, cli: [row]) == id }
+                        if matches.count == 1 { aliases[id] = matches[0].modelId }
+                        continue
+                    }
+                }
                 cliFamilies.insert(family)
                 add(row, family: family)
             }
         }
         familiesWithCLI = cliFamilies
+        currentAliases = aliases
         options = rows
         byFamily = groups
         families = groups.keys.sorted()
@@ -71,6 +88,11 @@ public struct CursorModelCatalog: Equatable, Sendable {
 
     public func contains(_ wire: String) -> Bool {
         wire == "auto" || options.contains { $0.modelId == wire }
+    }
+
+    public func displayWire(for selection: String?) -> String {
+        let wire = Self.selectionValue(selection)
+        return currentAliases[wire] ?? wire
     }
 
     public func family(for wire: String) -> String? {

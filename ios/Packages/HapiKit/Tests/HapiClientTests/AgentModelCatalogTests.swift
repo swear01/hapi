@@ -186,6 +186,9 @@ struct AgentSessionConfigTests {
             == CatalogOption(value: "auto", label: "Auto"))
         #expect(AgentModelCatalog.sessionCurrentModel(flavor: .cursor, response: response, sessionModel: "default[]", piSelectedModel: nil)
             == "default[]")
+        let accountDefault = AgentModelsResponse(success: true, currentModelId: "default[]")
+        #expect(AgentModelCatalog.sessionCurrentModel(flavor: .cursor, response: accountDefault,
+            sessionModel: nil, piSelectedModel: nil) == "default[]")
         #expect(AgentModelCatalog.sessionCurrentModel(flavor: .opencode, response: response, sessionModel: nil, piSelectedModel: nil)
             == "b")
     }

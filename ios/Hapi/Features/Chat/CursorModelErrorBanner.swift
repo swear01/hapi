@@ -16,6 +16,7 @@ struct CursorModelErrorBanner: View {
     @State private var failure: String?
 
     var body: some View {
+        let canShowRetry = error.canShowRetryProgress(sessionActive: active)
         if !dismissed {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
@@ -42,13 +43,11 @@ struct CursorModelErrorBanner: View {
                             .lineLimit(2)
                     }
                 }
-                if error.canBridge(sessionActive: active) {
-                    if queuedAtAbortRevision == abortRevision {
-                        Text("Bridge retry queued")
-                    } else {
-                        Button("Bridge & retry") { submit(.bridge) }
-                            .disabled(busy)
-                    }
+                if canShowRetry, queuedAtAbortRevision == abortRevision {
+                    Text("Bridge retry queued")
+                } else if error.canBridge(sessionActive: active) {
+                    Button("Bridge & retry") { submit(.bridge) }
+                        .disabled(busy)
                 }
                 if let failure { Text(verbatim: failure) }
             }
@@ -57,8 +56,8 @@ struct CursorModelErrorBanner: View {
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.bar)
-            .onChange(of: active) { _, active in
-                if !active { queuedAtAbortRevision = nil }
+            .onChange(of: canShowRetry) { _, canShowRetry in
+                if !canShowRetry { queuedAtAbortRevision = nil }
             }
         }
     }

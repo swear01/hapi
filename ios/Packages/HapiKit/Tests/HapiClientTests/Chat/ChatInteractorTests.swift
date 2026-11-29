@@ -1086,26 +1086,24 @@ struct ChatInteractorTests {
     }
 
     @Test func cursorAcceptsOnlyAdvertisedIdsAndExplicitAuto() async throws {
-        var detail = chatDetail(flavor: "cursor", model: "default[]")
-        detail.metadata?.machineId = "runner"
+        let detail = chatDetail(flavor: "cursor")
         let harness = try await ChatInteractionHarness(detail: detail, activate: false)
         await harness.performer.serve("GET", "/api/sessions/sess-1/cursor-models",
-            json: #"{"success":true,"availableModels":[{"modelId":"gpt[fast=true]"}]}"#)
-        await harness.performer.serve("GET", "/api/machines/runner/cursor-models",
-            json: #"{"success":true,"cliModelSkus":[{"modelId":"gpt-high-fast"}]}"#)
+            json: #"{"success":true,"currentModelId":"default[]","availableModels":[{"modelId":"gpt[fast=true]"}],"cliModelSkus":[{"modelId":"gpt-high-fast"}]}"#)
         let interactor = harness.interactor
         interactor.loadModelOptions()
-        #expect(await eventually { interactor.config.modelOptions?.contains { $0.value == "gpt-high-fast" } == true })
+        #expect(await eventually { interactor.config.modelOptions?.contains { $0.value == "gpt[fast=true]" } == true })
         #expect(interactor.config.model == "default[]")
         interactor.setModel("gpt-high")
+        interactor.setModel("gpt-high-fast")
         interactor.setModel(nil)
-        for wire in ["auto", "gpt[fast=true]", "gpt-high-fast"] {
+        for wire in ["auto", "gpt[fast=true]"] {
             interactor.setModel(wire)
             #expect(interactor.config.model == wire)
             #expect(await eventually { !interactor.configOpPending })
         }
         #expect(await harness.performer.bodies("POST", pathSuffix: "/model") == [
-            #"{"model":"auto"}"#, #"{"model":"gpt[fast=true]"}"#, #"{"model":"gpt-high-fast"}"#,
+            #"{"model":"auto"}"#, #"{"model":"gpt[fast=true]"}"#,
         ])
     }
 

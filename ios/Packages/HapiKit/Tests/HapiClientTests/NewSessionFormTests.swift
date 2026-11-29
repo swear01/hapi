@@ -95,7 +95,7 @@ struct NewSessionSpawnBodyTests {
                 let restored = NewSessionLogic.reconcileAgentModelSelections(form, response: response, variants: nil)
                 let request = NewSessionLogic.buildSpawnRequest(form: form, codexFastTierVisible: false, cursorCatalog: catalog)
                 let expectedModel = model == wire || model == sku ? model : "auto"
-                #expect(restored.model == expectedModel)
+                #expect(restored.model == model)
                 #expect(request.model == expectedModel)
                 #expect(request.permissionMode == mode)
                 #expect(request.yolo == nil)

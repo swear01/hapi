@@ -218,10 +218,7 @@ public enum NewSessionLogic {
         let agent = form.agent
         guard AgentModelCatalog.scope(for: agent) != nil else { return form }
         var next = form
-        if agent == .cursor {
-            if !CursorModelCatalog(response: response).contains(next.model) { next.model = "auto" }
-            return next
-        }
+        if agent == .cursor { return form }
         let models = AgentModelCatalog.newSessionModelOptions(flavor: agent, response: response)
         if !models.contains(where: { $0.value == next.model }) {
             next.model = "auto"

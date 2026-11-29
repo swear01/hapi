@@ -505,6 +505,7 @@ final class NewSessionModel {
             && worktreeNameError == nil
             && !codexValidationPending
             && !agentModelsValidationPending
+            && (form.agent != .cursor || cursorCatalog?.contains(form.model) == true)
     }
 
     private var selectedMachine: Machine? {
@@ -1010,9 +1011,6 @@ final class NewSessionModel {
             if case .loaded(let response) = state {
                 self.agentModelsCache[request] = CachedAgentModels(response: response, variants: variants)
                 self.form = self.reconcileAgentModelSelections(self.form)
-                self.persistDraft()
-            } else if request.flavor == .cursor {
-                self.form.model = "auto"
                 self.persistDraft()
             }
         }

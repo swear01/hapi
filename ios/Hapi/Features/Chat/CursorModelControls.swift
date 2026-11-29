@@ -7,7 +7,7 @@ struct CursorModelControls: View {
     let onSelect: (String) -> Void
 
     var body: some View {
-        let wire = CursorModelCatalog.selectionValue(selection)
+        let wire = catalog.displayWire(for: selection)
         let family = catalog.family(for: wire)
         Picker("Model", selection: Binding(
             get: { wire == "auto" ? "auto" : family },

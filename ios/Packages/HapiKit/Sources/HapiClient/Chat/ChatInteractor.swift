@@ -962,7 +962,7 @@ public final class ChatInteractor {
         let agent = currentFlavor().map(AgentFlavor.init(rawValue:))
         if agent == .cursor {
             guard let model, case .loaded(let response) = agentModels,
-                  CursorModelCatalog(response: response).contains(model) else { return }
+                  CursorModelCatalog(response: response, live: true).contains(model) else { return }
         }
         var selection = model.map(ModelSelection.id)
         var reference: PiModelReference?
@@ -1075,15 +1075,6 @@ public final class ChatInteractor {
                 }
                 if response.success {
                     self.agentModels = .loaded(response)
-                    // The live ACP session and runner can advertise different variants.
-                    if agent == .cursor, let machineId,
-                       let machine = try? await self.api.machineAgentModels(machineId: machineId, flavor: agent),
-                       machine.success {
-                        var merged = response
-                        merged.availableModels = (response.availableModels ?? []) + (machine.availableModels ?? [])
-                        merged.cliModelSkus = (response.cliModelSkus ?? []) + (machine.cliModelSkus ?? [])
-                        self.agentModels = .loaded(merged)
-                    }
                 } else {
                     self.emit(.notice(response.error ?? "Failed to load models"))
                     self.agentModels = .failed
