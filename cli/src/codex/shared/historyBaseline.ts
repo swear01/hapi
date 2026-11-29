@@ -69,7 +69,7 @@ function messageKey(role: 'user' | 'agent', body: Record<string, unknown>): stri
     if (role !== 'agent') return undefined;
     const type = body.type;
     if (type === 'message' && typeof body.message === 'string') return `message:${normalizeStoredAgentString(body.message)}`;
-    if (type === 'reasoning' && typeof body.message === 'string') return `reasoning:${body.message}`;
+    if (type === 'reasoning' && typeof body.message === 'string') return `reasoning:${normalizeStoredAgentString(body.message)}`;
     if (type === 'context_compacted') return type;
     if (type === 'generated-image' && string(body.sourceImageId)) return `generated-image:${body.sourceImageId}`;
     if ((type === 'tool-call' || type === 'tool-call-result') && typeof body.callId === 'string') return `${type}:${body.callId}`;
@@ -276,12 +276,12 @@ function nativeTranscript(
 }
 
 function titledReasoningKey(title: string, content: string): string {
-    return JSON.stringify([title, content.trim()]);
+    return JSON.stringify([normalizeStoredAgentString(title), normalizeStoredAgentString(content.trim())]);
 }
 
 function legacyReasoningKey(text: string): string {
     const titleEnd = text.startsWith('**') ? text.indexOf('**', 2) : -1;
-    return titleEnd < 0 ? `reasoning:${text}` : titledReasoningKey(text.slice(2, titleEnd), text.slice(titleEnd + 2));
+    return titleEnd < 0 ? `reasoning:${normalizeStoredAgentString(text)}` : titledReasoningKey(text.slice(2, titleEnd), text.slice(titleEnd + 2));
 }
 
 function matchesAssistantKey(key: string, reply: HistoryAssistantText): boolean {
@@ -522,7 +522,7 @@ export function matchStoredHistory(
             } else if (body.type === 'context_compacted') {
                 sequence.items.push(item);
             } else if (body.type === 'reasoning' && typeof body.callId !== 'string' && typeof body.message === 'string') {
-                sequence.reasoning.push({ key: legacyReasoningKey(body.message), items: [item] });
+                sequence.reasoning.push({ key: legacyReasoningKey(normalizeStoredAgentString(body.message)), items: [item] });
             } else if (callId && body.type === 'tool-call' && body.name === 'CodexReasoning') {
                 const title = string(record(body.input).title);
                 if (title) sequence.reasoningCalls.set(callId, { title, item });
@@ -630,8 +630,11 @@ export function matchStoredHistory(
             && matchesAssistantKey(next.key, followingReply)
             && (next.turnId === undefined || next.turnId === turnId) && next.precedingReasoning) {
             const reasoningKey = legacyReasoningKey(body.message);
+            // A plain row stores one string. CodexReasoning stores the
+            // title and trimmed body in separate fields.
+            const plainKey = legacyReasoningKey(normalizeStoredAgentString(body.message));
             const matched = next.precedingReasoning.find(candidate =>
-                candidate.key === reasoningKey && candidate.items.every(item => !item.used));
+                (candidate.key === reasoningKey || candidate.key === plainKey) && candidate.items.every(item => !item.used));
             if (!matched) return false;
             for (const item of matched.items) item.used = true;
             return true;

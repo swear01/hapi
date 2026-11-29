@@ -992,12 +992,14 @@ describe('legacy history baseline (#2086)', () => {
         expect(getGeneratedImage(legacyId)?.content).toEqual(png);
     });
 
-    it('matches untitled legacy reasoning only alongside its verified reply', async () => {
-        const reasoning = { id: 'r', type: 'reasoning', text: 'Check the plan' };
+    it.each(['short', 'truncated', 'truncated with title'] as const)('matches %s plain legacy reasoning alongside its verified reply', async length => {
+        const long = `Check the plan in detail. ${'x'.repeat(TRUNCATE_STRING_LIMIT)} Last step.`;
+        const text = length === 'short' ? 'Check the plan' : length === 'truncated' ? long : `**Check the plan**\n\n ${long}`;
+        const reasoning = { id: 'r', type: 'reasoning', text };
         const storedReasoning: StoredMessages[number] = {
             ...storedAgent(1, reasoning.text),
             content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE,
-                data: { type: 'reasoning', message: reasoning.text } } },
+                data: { type: 'reasoning', message: normalizeStoredAgentString(text) } } },
         };
         const f = await fixture({ metadata: legacy(), storedMessages: [storedReasoning, storedAgent(2, 'stored reply')], native: { turns: [
             { id: 'partial', status: 'interrupted', items: [reasoning] },
@@ -1019,15 +1021,20 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
-    it.each(['completed', 'canceled'] as const)('matches titled legacy reasoning only if its tool result was %s', async (status) => {
-        const reasoning = { type: 'reasoning', text: '**Look ahead**\n\n First step' };
+    it.each([
+        { status: 'completed', truncated: false },
+        { status: 'completed', truncated: true },
+        { status: 'canceled', truncated: false },
+    ])('matches titled legacy reasoning only if its tool result was $status (truncated=$truncated)', async ({ status, truncated }) => {
+        const content = truncated ? `First step: ${'a'.repeat(TRUNCATE_STRING_LIMIT)}. Last step.` : 'First step';
+        const reasoning = { type: 'reasoning', text: `**Look ahead**\n\n ${content}\n` };
         const store = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
             ...storedAgent(seq, ''),
             content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data } },
         });
         const f = await fixture({ metadata: legacy(), storedMessages: [
             store(1, { type: 'tool-call', name: 'CodexReasoning', callId: 'legacy-reasoning', input: { title: 'Look ahead' } }),
-            store(2, { type: 'tool-call-result', callId: 'legacy-reasoning', output: { status, content: 'First step' } }),
+            store(2, { type: 'tool-call-result', callId: 'legacy-reasoning', output: { status, content: normalizeStoredAgentString(content) } }),
             storedAgent(3, 'stored reply'),
         ], native: { turns: [
             { id: 'stored', status: 'completed', items: [
@@ -1225,6 +1232,36 @@ describe('legacy history baseline (#2086)', () => {
                 capture: false, messageIds: ['codex:thread:startup:a:agent_message'],
             }), { timeout: 3_000 });
             expect(duringStoredRead).toHaveBeenCalledTimes(2);
+            expect(f.sessionReady).toHaveBeenCalledOnce();
+            expect(f.send).not.toHaveBeenCalled();
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('restarts deferred reconciliation after an older native history page fails', async () => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            const older = { id: 'old', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'old reply' }] };
+            const startup = { id: 'startup', status: 'completed', items: [{ id: 'b', type: 'agentMessage', text: 'stored reply' }] };
+            const f = await fixture({ metadata: legacy(), storedMessages: [storedAgent(1, 'old reply'), storedAgent(2, 'stored reply')],
+                native: { historyMode: 'paginated', turns: [older, startup] } });
+            const request = f.root.client.request.bind(f.root.client);
+            const page = vi.fn(async (cursor?: string) =>
+                cursor ? { data: [startup] } : { data: [older], nextCursor: 'next' });
+            page.mockImplementationOnce(async () => ({ data: [older], nextCursor: 'next' }))
+                .mockRejectedValueOnce(new Error('transient native history failure'));
+            vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+                const options = params as { sortDirection?: string; cursor?: string } | undefined;
+                if (method === 'thread/turns/list' && options?.sortDirection === 'asc') return await page(options.cursor) as never;
+                return await request(method, params) as never;
+            });
+            await f.root.activate();
+            f.root.startDeferredHistory();
+            await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({
+                capture: false, messageIds: ['codex:thread:old:a:agent_message', 'codex:thread:startup:b:agent_message'],
+            }), { timeout: 3_000 });
+            expect(page.mock.calls).toEqual([[undefined], ['next'], [undefined], ['next']]);
             expect(f.sessionReady).toHaveBeenCalledOnce();
             expect(f.send).not.toHaveBeenCalled();
         } finally {

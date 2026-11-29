@@ -409,27 +409,24 @@ export class SharedCodexRoot {
         if (!this.deferredHistoryEnabled || !this.lazyHistory() || this.deferredHistory || this.deferredHistoryRetry || this.stopping
             || !this.client.isInitialized() || (!this.capturingHistory && !this.uncapturedChildren.size)) return;
         this.deferredHistory = this.reconcileDeferredHistory()
-            .catch(error => logger.debug('[Codex shared] history reconciliation deferred', error))
+            .then(() => { this.deferredHistoryRetryDelay = 1_000; })
+            .catch(error => {
+                logger.debug('[Codex shared] history reconciliation deferred', error);
+                if (this.stopping) return;
+                this.deferredHistoryRetry = setTimeout(() => {
+                    this.deferredHistoryRetry = undefined;
+                    this.resumeDeferredHistory();
+                }, this.deferredHistoryRetryDelay);
+                this.deferredHistoryRetry.unref();
+                this.deferredHistoryRetryDelay = Math.min(this.deferredHistoryRetryDelay * 2, 30_000);
+            })
             .finally(() => { this.deferredHistory = undefined; });
     }
     private async reconcileDeferredHistory(): Promise<void> {
         let matchStored: MatchStoredHistory | undefined;
         if (this.capturingHistory) {
             const boundary = this.deferredReplay;
-            try {
-                matchStored = await this.readStoredHistory(boundary?.storedBefore);
-                this.deferredHistoryRetryDelay = 1_000;
-            } catch (error) {
-                if (!this.stopping) {
-                    this.deferredHistoryRetry = setTimeout(() => {
-                        this.deferredHistoryRetry = undefined;
-                        this.resumeDeferredHistory();
-                    }, this.deferredHistoryRetryDelay);
-                    this.deferredHistoryRetry.unref();
-                    this.deferredHistoryRetryDelay = Math.min(this.deferredHistoryRetryDelay * 2, 30_000);
-                }
-                throw error;
-            }
+            matchStored = await this.readStoredHistory(boundary?.storedBefore);
             if (this.stopping || !this.client.isInitialized()) return;
             let observed = boundary?.observedTurn;
             const thread = await this.readThread(this.threadId, true);
