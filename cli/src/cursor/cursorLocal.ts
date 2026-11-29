@@ -1,7 +1,7 @@
 import { logger } from '@/ui/logger';
 import { spawnWithTerminalGuard } from '@/utils/spawnWithTerminalGuard';
 import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
-import { resolveCursorTerminalResumeModel } from './utils/cursorStaleModelRemap';
+import { resolveCursorResumeSpawnModel } from './utils/cursorStaleModelRemap';
 
 /**
  * Filter out 'resume' subcommand which is managed internally by hapi.
@@ -41,7 +41,7 @@ export async function cursorLocal(opts: {
         opts.onChatFound?.(opts.chatId);
     }
 
-    const model = opts.chatId ? resolveCursorTerminalResumeModel(opts.model) : opts.model;
+    const model = opts.chatId ? resolveCursorResumeSpawnModel(opts.model) : opts.model;
     if (model) {
         args.push('--model', model);
     }

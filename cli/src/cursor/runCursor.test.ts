@@ -149,7 +149,8 @@ describe('runCursor', () => {
             'hello',
             {
                 permissionMode: 'default',
-                model: 'cursor-grok-4.5-medium'
+                model: 'cursor-grok-4.5-medium',
+                modelIsInherited: true
             },
             'local-1'
         );

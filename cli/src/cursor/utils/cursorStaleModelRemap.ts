@@ -2,10 +2,12 @@ import type { CursorModelsResponse } from '@hapi/protocol/apiTypes';
 import {
     CURSOR_AUTO_MODEL_ID,
     cursorModelBaseId,
+    cursorModelBaseMatches,
     cursorSpawnModelId,
     isCursorAcpWireModelId,
     isCursorAutoModelId,
     parseCursorAvailableModelsFromRejection,
+    parseCursorWireParams,
     remapStaleCursorModelId,
     resolveCursorLegacyModelBase
 } from '@hapi/protocol';
@@ -59,7 +61,7 @@ export function isCursorAccountDefaultModel(model: string | null | undefined): b
     return normalized === 'default' || normalized === 'default[]';
 }
 
-export function resolveCursorTerminalResumeModel(model: string | null | undefined): string | undefined {
+export function resolveCursorResumeSpawnModel(model: string | null | undefined): string | undefined {
     if (!model?.trim() || isCursorAccountDefaultModel(model)) {
         return undefined;
     }
@@ -67,11 +69,23 @@ export function resolveCursorTerminalResumeModel(model: string | null | undefine
         return model;
     }
 
-    // A live ACP readback can contain only some of the parameters Cursor requires.
-    const catalog = catalogEntriesFromCursorModelsResponse(readSharedCursorModelsCache())
+    const base = cursorModelBaseId(model);
+    const params = parseCursorWireParams(model);
+    const snapshot = readSharedCursorModelsCache();
+    // Cursor's legacy catalog advertises complete wires. With no catalog, retain
+    // the complete forms known to work with the CLI (#1818).
+    const hasSpeed = params.fast === 'true' || params.fast === 'false';
+    const isComplete = cursorModelBaseMatches(base, 'grok-4.6')
+        ? Boolean(params.effort && hasSpeed)
+        : (base === 'composer-2.5' && hasSpeed)
+            || (Object.keys(params).length > 0 && snapshot?.parameterized !== true
+                && snapshot?.availableModels?.some(entry => entry.modelId === model));
+    if (isComplete) return model;
+
+    // Partial ACP readbacks are suitable for display and replay, but may not spawn.
+    const catalog = catalogEntriesFromCursorModelsResponse(snapshot)
         .filter(({ modelId }) => !isCursorAcpWireModelId(modelId));
-    return remapStaleCursorModelId(model, catalog)
-        ?? resolveCursorLegacyModelBase(cursorModelBaseId(model));
+    return remapStaleCursorModelId(model, catalog) ?? resolveCursorLegacyModelBase(base);
 }
 
 export function tryRemapCursorSpawnModelFromError(

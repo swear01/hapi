@@ -5,7 +5,7 @@ import {
 } from '@/modules/common/cursorModelsSharedCache';
 import {
     resolveCursorSpawnModel,
-    resolveCursorTerminalResumeModel,
+    resolveCursorResumeSpawnModel,
     tryRemapCursorSpawnModelFromConnectError,
     tryRemapCursorSpawnModelFromError
 } from './cursorStaleModelRemap';
@@ -27,7 +27,7 @@ describe('cursorStaleModelRemap', () => {
         });
 
         expect(resolveCursorSpawnModel('grok-4.5[fast=false]')).toBe('cursor-grok-4.5-medium');
-        expect(resolveCursorTerminalResumeModel('grok-4.5[fast=false]')).toBe('cursor-grok-4.5-medium');
+        expect(resolveCursorResumeSpawnModel('grok-4.5[fast=false]')).toBe('cursor-grok-4.5-medium');
     });
 
     it('pins default aliases to CLI auto before spawn remap', () => {

@@ -110,7 +110,8 @@ export async function runCursor(opts: {
         const queuedModel = sessionWrapperRef.current?.getModel() ?? currentModel;
         const enhancedMode: EnhancedMode = {
             permissionMode: currentPermissionMode ?? 'default',
-            model: queuedModel
+            model: queuedModel,
+            modelIsInherited: true
         };
         const formattedText = formatMessageWithAttachments(message.content.text, message.content.attachments);
         enqueueCursorUserMessage(messageQueue, formattedText, enhancedMode, localId);

@@ -13,6 +13,7 @@ export type PermissionMode = PermissionModeOf<typeof Flavors.cursor>;
 export interface EnhancedMode {
     permissionMode: PermissionMode;
     model?: string;
+    modelIsInherited?: true;
 }
 
 interface LoopOptions {

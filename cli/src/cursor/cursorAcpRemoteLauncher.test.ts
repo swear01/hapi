@@ -237,7 +237,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 currentModelId: 'composer-2.5[fast=true]'
             })),
             getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) => {
-                if (category === 'fast' && harness.failFastConfigOption) {
+                if (category === 'fast' && (harness.failFastConfigOption || harness.modelOptionValues.includes('grok-4.6'))) {
                     return {
                         id: 'fast',
                         options: [{ value: 'false' }, { value: 'true' }]
@@ -3410,6 +3410,21 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(session.onSessionFoundWithProtocol).toHaveBeenCalledWith('loaded-acp-session', 'acp');
     });
 
+    it('loads a session with a bare spawn and restores parameters from a partial wire without a catalog', async () => {
+        harness.modelOptionValues = ['grok-4.6'];
+        const session = makeSession('grok-thread');
+        session.setModel('grok-4.6[fast=false]');
+
+        await cursorAcpRemoteLauncher(session);
+
+        expect(harness.backendArgs?.args).toEqual(['--model', 'grok-4.6', 'acp']);
+        expect(harness.loadSessionCalled).toBe(true);
+        expect(harness.setConfigOptionCalls).toContainEqual({
+            sessionId: 'loaded-acp-session', configId: 'fast', value: 'false'
+        });
+        expect(session.model).toBe('grok-4.6[fast=false]');
+    });
+
     it('throws when session/load fails instead of falling back to stream-json', async () => {
         harness.loadSessionError = new Error('session not found');
         const session = makeSession('old-stream-json-id');
@@ -4850,6 +4865,51 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(harness.loadSessionCalled).toBe(true);
         expect(harness.promptCalls).toBeGreaterThanOrEqual(1);
         expect(harness.prompts.at(-1)).toEqual([{ type: 'text', text: 'switch-to-auto-turn' }]);
+    });
+
+    it('dispatches an inherited queued model on the final Auto backend after a delayed load', async () => {
+        const prior = 'composer-2.5[fast=false]';
+        const contradicted = 'composer-2.5[fast=true]';
+        harness.modelOptionValues = ['auto', prior, contradicted];
+        const session = makeSession(null, { keepQueueOpen: true });
+        const run = cursorAcpRemoteLauncher(session);
+        let releaseLoad!: () => void;
+        let autoSwitch: ReturnType<CursorSession['applyModelConfig']> | undefined;
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            await session.applyModelConfig(prior);
+            const firstBackend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(firstBackend.setConfigOption).mockResolvedValueOnce({ currentModelId: contradicted });
+            harness.deferLoadSession = new Promise(resolve => { releaseLoad = resolve; });
+
+            autoSwitch = session.applyModelConfig('auto');
+            await vi.waitFor(() => expect(harness.loadSessionCalled).toBe(true));
+            expect(session.model).toBe(prior);
+            session.queue.push('queued during Auto', {
+                permissionMode: 'default', model: session.model, modelIsInherited: true
+            });
+            expect(harness.promptCalls).toBe(0);
+
+            const autoBackend: ReturnType<typeof createCursorAcpBackend> = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            const sendPrompt = vi.mocked(autoBackend.prompt).getMockImplementation()!;
+            const modelAtDispatch: Array<string | undefined> = [];
+            vi.mocked(autoBackend.prompt).mockImplementationOnce((...args) => {
+                modelAtDispatch.push(session.model);
+                return sendPrompt(...args);
+            });
+            releaseLoad();
+            await expect(autoSwitch).resolves.toBe('auto');
+            await vi.waitFor(() => expect(autoBackend.prompt).toHaveBeenCalledOnce());
+            expect(modelAtDispatch).toEqual(['auto']);
+            expect(autoBackend.setConfigOption).not.toHaveBeenCalledWith(expect.any(String), 'model-opt', expect.anything());
+            expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'auto', 'acp'] });
+            expect(session.model).toBe('auto');
+        } finally {
+            releaseLoad?.();
+            await autoSwitch?.catch(() => {});
+            session.queue.close();
+            await run;
+        }
     });
 
     it('keeps the launcher alive when a message arrives mid Auto relaunch', async () => {

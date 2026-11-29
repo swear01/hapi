@@ -34,7 +34,7 @@ import {
     setCursorModelOption,
     wireIdForCursorSessionState
 } from './utils/cursorModeConfig';
-import { CURSOR_AUTO_MODEL_ID, cursorModelBaseId, cursorSpawnModelId, isCursorAutoModelId } from '@hapi/protocol';
+import { CURSOR_AUTO_MODEL_ID, cursorModelBaseId, cursorSpawnModelId, isCursorAcpWireModelId, isCursorAutoModelId } from '@hapi/protocol';
 import { CURSOR_PLAN_CONTINUE } from './utils/cursorPlanContinue';
 import { cursorPassThroughStatusMessage, parseCursorSpecialCommand } from './cursorSpecialCommands';
 import { buildCursorModelsSeedPayload, seedCursorModelsCache } from '@/modules/common/cursorModels';
@@ -55,6 +55,7 @@ import {
 } from './utils/cursorNotifyRuleOverlay';
 import {
     isCursorAccountDefaultModel,
+    resolveCursorResumeSpawnModel,
     resolveCursorSpawnModel,
     tryRemapCursorSpawnModelFromConnectError
 } from './utils/cursorStaleModelRemap';
@@ -304,7 +305,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const requestedSpawnModel = session.sessionId && isCursorAccountDefaultModel(desiredModel)
             ? undefined
             : desiredModel;
-        let spawnModel = resolveCursorSpawnModel(requestedSpawnModel);
+        let spawnModel = session.sessionId && requestedSpawnModel && isCursorAcpWireModelId(requestedSpawnModel)
+            ? resolveCursorResumeSpawnModel(requestedSpawnModel)
+            : resolveCursorSpawnModel(requestedSpawnModel);
         let backend: AcpSdkBackend | null = null;
         let recentStderrHint: string | null = null;
 
@@ -910,7 +913,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 : batch.mode.model;
 
             const modelChanged = Boolean(
-                requestedModel && !isCursorAccountDefaultModel(requestedModel)
+                !batch.mode.modelIsInherited && requestedModel && !isCursorAccountDefaultModel(requestedModel)
                 && requestedModel !== this.currentBackendModel
             );
             if (modelChanged) {
@@ -2352,6 +2355,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 (option) => option.value.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID
             )?.value;
             let appliedLive = false;
+            let contradictedModel: string | null = null;
             if (modelOption && autoWire) {
                 try {
                     const { wireId: actual, conflicted } = await setCursorModelOption(
@@ -2362,9 +2366,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         backend.pinSessionModelWireId(acpSessionId, autoWire);
                     } else if (actual) {
                         this.spawnedWithCliAuto = false;
-                        this.currentBackendModel = actual;
-                        previousSetModel(actual);
-                        this.session.pushKeepAlive();
+                        contradictedModel = actual;
                     }
                 } catch (error) {
                     logger.debug('[cursor-acp] Failed to set auto model via ACP', error);
@@ -2374,6 +2376,17 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             // Live ACP catalogs usually advertise `default[]`, which is not CLI
             // Auto (#1817). When ACP cannot confirm Auto, relaunch the same hub
             // session under `--model auto` + session/load (#1908).
+            const publishAutoModel = () => {
+                previousSetModel(CURSOR_AUTO_MODEL_ID);
+                this.currentBackendModel = CURSOR_AUTO_MODEL_ID;
+                this.pushModelStatusLine(CURSOR_AUTO_MODEL_ID);
+                this.session.pushKeepAlive();
+                const liveBackend = this.backend;
+                const liveSessionId = this.acpSessionId;
+                if (liveBackend && liveSessionId) {
+                    syncCursorModelsFromAcp(liveBackend, liveSessionId);
+                }
+            };
             if (!appliedLive && !this.spawnedWithCliAuto) {
                 try {
                     await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID, rollbackSpawnModel, async () => {
@@ -2394,9 +2407,16 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         previousSetModel(this.currentBackendModel);
                         this.session.pushKeepAlive();
                         syncCursorModelsFromAcp(restoredBackend, restoredSessionId);
-                    });
+                    }, publishAutoModel);
                 } catch (error) {
                     logger.warn('[cursor-acp] In-place Auto relaunch failed', error);
+                    // If recovery could not replace the original process,
+                    // report its last confirmed model after the attempt ends.
+                    if (contradictedModel && (!this.backend || this.backend === backend)) {
+                        this.currentBackendModel = contradictedModel;
+                        previousSetModel(contradictedModel);
+                        this.session.pushKeepAlive();
+                    }
                     if (options.throwOnFailure) {
                         const detail = error instanceof Error ? error.message : String(error);
                         throw new Error(
@@ -2405,15 +2425,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     }
                     return this.currentBackendModel ?? previousModel;
                 }
-            }
-            previousSetModel(CURSOR_AUTO_MODEL_ID);
-            this.currentBackendModel = CURSOR_AUTO_MODEL_ID;
-            this.pushModelStatusLine(CURSOR_AUTO_MODEL_ID);
-            this.session.pushKeepAlive();
-            const liveBackend = this.backend;
-            const liveSessionId = this.acpSessionId;
-            if (liveBackend && liveSessionId) {
-                syncCursorModelsFromAcp(liveBackend, liveSessionId);
+            } else {
+                publishAutoModel();
             }
             return CURSOR_AUTO_MODEL_ID;
         }
@@ -2481,11 +2494,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async relaunchAcpWithSpawnModel(
         spawnModel: string,
         rollbackSpawnModel: string | null | undefined,
-        restoreModel: () => Promise<void>
+        restoreModel: () => Promise<void>,
+        publishModel: () => void
     ): Promise<void> {
         if (this.acpRelaunchPromise) {
             await this.acpRelaunchPromise;
             if (this.spawnedWithCliAuto && cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID) {
+                publishModel();
                 return;
             }
         }
@@ -2498,6 +2513,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         try {
             await this.relaunchAcpWithSpawnModelLocked(spawnModel, rollbackSpawnModel, restoreModel);
+            publishModel();
         } finally {
             settleRelaunch();
             if (this.acpRelaunchPromise === relaunchDone) {
