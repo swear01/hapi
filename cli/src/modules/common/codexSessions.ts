@@ -493,21 +493,24 @@ function projectCodexRolloutRecords(
     const projected: Record<string, unknown>[] = []
     const unvalidatedRanges: Array<{ start: number; end: number }> = []
     let nextOrdinal = start
+    let unvalidatedCutoffStart: number | undefined
     for (const record of records) {
         const decoded = decodeCodexRolloutOrdinal(record)
         if (!decoded) continue
         const { ordinal, validatedMessage } = decoded
-        // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
-        if (ordinal < nextOrdinal) {
-            // The remaining native payload shapes vary by Codex version. A collision
-            // with a transcript record can otherwise silently remove imported text.
-            if (unvalidatedRanges.some((range) => range.start <= ordinal && ordinal < range.end)
-                && convertCodexRecordToImportedMessage(record)) {
-                throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in rollout ${rolloutId}`)
-            }
+        if (cutoff && ordinal >= cutoff.end) {
+            if (validatedMessage) break
+            // An uncertain record past the saved cutoff cannot end the scan.
+            unvalidatedCutoffStart ??= nextOrdinal
             continue
         }
-        if (cutoff && ordinal >= cutoff.end) break
+        const mayBeSuppressed = (unvalidatedCutoffStart !== undefined && ordinal >= unvalidatedCutoffStart)
+            || (ordinal < nextOrdinal && unvalidatedRanges.some((range) => range.start <= ordinal && ordinal < range.end))
+        if (mayBeSuppressed && convertCodexRecordToImportedMessage(record)) {
+            throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in rollout ${rolloutId}`)
+        }
+        // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
+        if (ordinal < nextOrdinal) continue
         if (!validatedMessage) unvalidatedRanges.push({ start: nextOrdinal, end: ordinal + 1 })
         projected.push(record)
         nextOrdinal = ordinal + 1

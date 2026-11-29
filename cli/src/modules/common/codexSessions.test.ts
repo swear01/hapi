@@ -499,6 +499,17 @@ describe('listLocalCodexSessionSummaries', () => {
                 loadError: expect.stringContaining('ambiguous ordinal 1')
             })
         }
+
+        const uncertainCutoffPrefix = [
+            parentMeta, parentMessage(1, 'inherited'),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 3, type: 'event_msg', payload: { type: 'new_native_event' } }),
+            parentMessage(2, 'must not silently disappear'), ''
+        ].join('\n')
+        writeFileSync(parentFile, uncertainCutoffPrefix + parentMessage(3, 'outside the fork') + '\n')
+        writeFork(uncertainCutoffPrefix)
+        expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
+            loadError: expect.stringContaining('ambiguous ordinal 2')
+        })
         rmSync(root, { recursive: true, force: true })
     })
 })
