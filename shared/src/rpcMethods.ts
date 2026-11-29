@@ -12,6 +12,7 @@ export const RPC_METHODS = {
     HandoffLocal: 'handoff-local',
     SpawnHappySession: 'spawn-happy-session',
     SpawnCursorWorktreeBranch: 'spawn-cursor-worktree-branch',
+    SpawnCursorModelBranch: 'spawn-cursor-model-branch',
     StopSession: 'stop-session',
     StopRunner: 'stop-runner',
     ListMachineDirectory: 'list-directory',

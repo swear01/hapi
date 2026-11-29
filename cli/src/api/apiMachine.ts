@@ -700,14 +700,25 @@ export class ApiMachineClient {
             }
         }
         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnHappySession, params => handleSpawn(params))
-        // An older runner cannot ignore the binding and spawn on an unverified path.
-        this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorWorktreeBranch, async (params: unknown) => {
+        const spawnWithCursorBranchChecks = async (params: unknown, requireWorktree: boolean) => {
             const candidate = (params as { cursorBranchWorktree?: unknown } | null)?.cursorBranchWorktree
+            if (!requireWorktree && candidate === undefined) return await handleSpawn(params)
             const parsed = CursorBranchWorktreeBindingSchema.safeParse(candidate)
             if (!parsed.success || !await this.pathPolicy.allowsSpawn(parsed.data.basePath)) {
                 return { type: 'error', errorMessage: 'Cursor source worktree could not be verified', childStarted: false }
             }
             return await handleSpawn(params, parsed.data)
+        }
+        // An older runner cannot ignore the binding and spawn on an unverified path.
+        this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorWorktreeBranch, params => spawnWithCursorBranchChecks(params, true))
+        // An ordinary spawn does not promise to verify the explicit model before readiness.
+        this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorModelBranch, async (params: unknown) => {
+            const request = params as { agent?: unknown; model?: unknown; reservedSessionId?: unknown } | null
+            if (request?.agent !== 'cursor' || typeof request.model !== 'string' || !request.model.trim()
+                || typeof request.reservedSessionId !== 'string' || !request.reservedSessionId) {
+                return { type: 'error', errorMessage: 'Cursor branch model verification requires a reserved Cursor session and model', childStarted: false }
+            }
+            return await spawnWithCursorBranchChecks({ ...request, approvedNewDirectoryCreation: false }, false)
         })
 
         this.rpcHandlerManager.registerHandler(RPC_METHODS.StopSession, async (params: any) => {

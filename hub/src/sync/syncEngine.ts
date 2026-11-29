@@ -2729,7 +2729,8 @@ export class SyncEngine {
                     undefined, undefined, undefined, 'remote', undefined, childId, undefined,
                     // Cursor branches reuse the selected checkout, which may have been removed.
                     sourceAgent === 'cursor' || request.agent === 'cursor' ? false : undefined,
-                    cursorBranchWorktree
+                    cursorBranchWorktree,
+                    request.agent === 'cursor' && Boolean(request.model)
                 )
                 if (spawn.type !== 'success') {
                     if (spawn.childStarted === false && hasUntouchedBranchInput()) {

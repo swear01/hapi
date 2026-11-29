@@ -82,6 +82,27 @@ describe('RpcGateway RPC timeouts', () => {
         })
     })
 
+    it('requires model-verification capability for explicit Cursor branches even without a worktree binding', async () => {
+        const { gateway, calls } = createGateway()
+        const registry = new RpcRegistry()
+        const socket = { id: 'old-socket' } as Socket
+        registry.register(socket, `machine-1:${RPC_METHODS.SpawnHappySession}`)
+        registry.register(socket, `machine-1:${RPC_METHODS.SpawnCursorWorktreeBranch}`)
+        const oldRunner = new RpcGateway({} as Server, registry)
+        const spawn = (target: RpcGateway) => target.spawnSession(
+            'machine-1', '/checkout', 'cursor', 'composer-2.5-fast', undefined, undefined, 'simple',
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            undefined, 'remote', undefined, 'child-id', undefined, false, undefined, true
+        )
+        await expect(spawn(oldRunner)).resolves.toEqual({
+            type: 'error', message: 'Update the source runner to verify the selected Cursor branch model', childStarted: false
+        })
+        await spawn(gateway)
+        expect(calls).toHaveLength(1)
+        expect(calls[0].method).toBe(`machine-1:${RPC_METHODS.SpawnCursorModelBranch}`)
+        expect(JSON.parse(calls[0].params)).toMatchObject({ directory: '/checkout', model: 'composer-2.5-fast' })
+    })
+
     it('uses the archive stop budget without putting timeout options on the wire', async () => {
         const { gateway, timeouts, calls } = createGateway()
         expect(await gateway.stopRunnerSession('machine-1', 'session-1', { timeoutMs: 75_000 })).toBe('already_gone')

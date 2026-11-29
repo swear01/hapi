@@ -174,6 +174,7 @@ describe('portable branch lifecycle', () => {
             ])
             expect(args[19]).toBe(false)
             expect(args[20]).toEqual({ basePath: '/tmp/work', identity: cursorBinding })
+            expect(args[21]).toBe(true)
             return { type: 'success', sessionId: args[17]! }
         }
         try {

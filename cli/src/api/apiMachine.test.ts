@@ -791,13 +791,14 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
     async function callSpawnHappySession(
         client: ApiMachineClient,
         machineId: string,
-        params: Record<string, unknown>
+        params: Record<string, unknown>,
+        method = 'spawn-happy-session'
     ): Promise<unknown> {
         const manager = (client as unknown as {
             rpcHandlerManager: { handleRequest: (req: { method: string; params: string }) => Promise<string> }
         }).rpcHandlerManager
         const raw = await manager.handleRequest({
-            method: `${machineId}:spawn-happy-session`,
+            method: `${machineId}:${method}`,
             params: JSON.stringify(params)
         })
         return JSON.parse(raw) as unknown
@@ -828,6 +829,32 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
                 agent: 'codex',
                 serviceTier: 'fast',
                 collaborationMode: 'plan'
+            }))
+        } finally {
+            client.shutdown()
+        }
+    })
+
+    it('only forwards an explicit reserved Cursor model to the verified branch handler', async () => {
+        const machine = makeMachine('machine-cursor-branch')
+        const client = new ApiMachineClient('cli-token', machine, [workspaceRoot])
+        const spawnSession = vi.fn(async () => ({ type: 'success' as const, sessionId: 'child-id' }))
+        client.setRPCHandlers({
+            spawnSession,
+            stopSession: vi.fn(async () => 'stopped' as const),
+            requestShutdown: vi.fn()
+        })
+        try {
+            const params = { directory: workspaceRoot, agent: 'cursor', reservedSessionId: 'child-id' }
+            expect(await callSpawnHappySession(client, machine.id, params, 'spawn-cursor-model-branch'))
+                .toMatchObject({ type: 'error', childStarted: false })
+            expect(spawnSession).not.toHaveBeenCalled()
+            expect(await callSpawnHappySession(client, machine.id, {
+                ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: true
+            }, 'spawn-cursor-model-branch')).toEqual({ type: 'success', sessionId: 'child-id' })
+            expect(spawnSession).toHaveBeenCalledOnce()
+            expect(spawnSession).toHaveBeenCalledWith(expect.objectContaining({
+                ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: false
             }))
         } finally {
             client.shutdown()
