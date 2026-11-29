@@ -69,7 +69,7 @@ export class SharedCodexRoot {
     private readonly children = new Map<string, SharedCodexProjection>();
     private readonly historyBaseline: HistoryBaseline = { turns: new Set(), messageIds: new Set(), before: 0 };
     private capturingHistory = false;
-    private deferredReplay?: { thread: Record<string, unknown>; storedBefore: number };
+    private deferredReplay?: { turnId?: string; storedBefore: number };
     private deferredHistoryEnabled = false;
     private deferredHistory?: Promise<void>;
     private bindingReady = false;
@@ -413,16 +413,15 @@ export class SharedCodexRoot {
     private async reconcileDeferredHistory(): Promise<void> {
         let matchStored: MatchStoredHistory | undefined;
         if (this.capturingHistory) {
-            const thread = await this.readThread(this.threadId, true);
             matchStored = await this.readStoredHistory(this.deferredReplay?.storedBefore);
+            if (this.stopping || !this.client.isInitialized()) return;
+            const thread = await this.readThread(this.threadId, true);
             if (this.stopping || !this.client.isInitialized()) return;
             // Unscoped rows need an oldest-first comparison. Keep the
             // startup turn for replay even if a new turn started after Ready.
             let replay: HistoryReplayScope = 'all';
             if (thread.historyMode === 'paginated' && Array.isArray(thread.turns)) {
-                const startupTurns = this.deferredReplay?.thread.turns;
-                const latest = Array.isArray(startupTurns) ? startupTurns.at(-1) : undefined;
-                const id = string(record(latest).id);
+                const id = this.deferredReplay?.turnId;
                 const index = id === undefined ? -1 : thread.turns.findIndex(turn => record(turn).id === id);
                 if (index >= 0) thread.turns = thread.turns.slice(0, index + 1);
                 replay = index >= 0 ? 'latest' : 'none';
@@ -622,8 +621,26 @@ export class SharedCodexRoot {
             }));
         }
         if (!startup && this.capturingHistory && this.lazyHistory()) {
-            this.deferredReplay ??= { thread, storedBefore };
-            this.asyncQuestions.history(this.threadId, thread);
+            const newest = turns.at(-1);
+            const newestId = string(newest?.id);
+            const boundary = this.deferredReplay ??= { turnId: newestId, storedBefore };
+            if (newest && newestId && newestId !== boundary.turnId) {
+                // A reconnect can discover a newer turn whose live events
+                // never arrived. Replay it without changing the legacy cut.
+                await this.projectHistory(this.projection, { ...thread, turns: [newest] });
+            } else {
+                // Transcript replay can wait. Persist native acceptance
+                // before activation releases queued Hub redelivery.
+                for (const turn of turns) {
+                    if (!Array.isArray(turn.items)) continue;
+                    for (const value of turn.items) {
+                        const item = record(value);
+                        const id = string(item.clientId ?? item.clientUserMessageId);
+                        if (item.type === 'userMessage' && id) await this.queue.committed(id, item.content);
+                    }
+                }
+                this.asyncQuestions.history(this.threadId, thread);
+            }
         } else {
             await this.projectHistory(this.projection, thread, startup?.matchStored);
         }

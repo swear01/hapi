@@ -1103,6 +1103,90 @@ describe('legacy history baseline (#2086)', () => {
         }
     });
 
+    it('replays a reconnect-only turn while the original legacy capture is still pending', async () => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        let finishRead!: () => void;
+        const blockedRead = new Promise<void>(resolve => { finishRead = resolve; });
+        try {
+            const duringStoredRead = vi.fn(() => blockedRead);
+            const f = await fixture({ metadata: legacy(), duringStoredRead, storedMessages: [storedAgent(1, 'stored reply')], native: {
+                historyMode: 'paginated',
+                turns: [{ id: 'startup', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'stored reply' }] }],
+            } });
+            await f.root.activate();
+            f.root.startDeferredHistory();
+            await vi.waitFor(() => expect(duringStoredRead).toHaveBeenCalledOnce());
+
+            f.native.initialized = false;
+            f.native.thread.turns.push({ id: 'during-gap', status: 'completed',
+                items: [{ id: 'b', type: 'agentMessage', text: 'native-only reply' }] });
+            f.native.abandoned();
+            await vi.waitFor(() => expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:during-gap:b:agent_message']));
+            expect(f.metadata().codexHistoryBaseline?.capture).toBe(true);
+
+            finishRead();
+            await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({
+                capture: false, messageIds: ['codex:thread:startup:a:agent_message'],
+            }));
+            expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:during-gap:b:agent_message']);
+        } finally {
+            finishRead();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('acknowledges a native startup input before releasing pending Hub deliveries', async () => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            const f = await fixture({ metadata: legacy(), native: { historyMode: 'paginated', turns: [
+                { id: 'startup', status: 'completed', items: [
+                    { id: 'a', type: 'userMessage', clientUserMessageId: 'accepted-id', content: [{ type: 'text', text: 'accepted' }] },
+                ] },
+            ] } });
+            expect(f.consumed).toHaveBeenCalledExactlyOnceWith(['accepted-id'], { steered: undefined });
+            expect(f.sendUser).not.toHaveBeenCalled();
+            expect((await f.ledger()).entries['accepted-id'].state).toBe('consumed');
+
+            f.submit('accepted', 'accepted-id');
+            await f.root.activate();
+            await vi.waitFor(() => expect(f.consumed).toHaveBeenCalledTimes(2));
+            expect(f.native.queue).toHaveLength(0);
+            expect(f.metadata().codexHistoryBaseline?.capture).toBe(true);
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it.each([true, false])('acknowledges only an exact native batch version in deferred startup (%s)', async exact => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            const clientId = 'hapi-batch-startup';
+            const members = ['part-a', 'part-b'].map(id => ({ id, input: [{ type: 'text', text: id }] }));
+            const input = members.flatMap(member => member.input);
+            const f = await fixture({ metadata: legacy(), native: { historyMode: 'paginated', turns: [
+                { id: 'startup', status: 'completed', items: [
+                    { id: 'a', type: 'userMessage', clientId, content: exact ? input : input.slice(0, 1) },
+                ] },
+            ] }, prepareDirectory: async directory => {
+                await writeFile(join(directory, 'sid.queue.json'), JSON.stringify({
+                    version: 2,
+                    entries: Object.fromEntries(members.map(member => [member.id, { input: member.input, state: 'unknown', batchId: clientId }])),
+                    batches: { [clientId]: { clientId, nativeId: 'native-batch', key: 'test', state: 'unknown',
+                        versions: [{ input, members, status: 'eligible' }] } },
+                }));
+            } });
+            if (exact) {
+                expect(f.consumed).toHaveBeenCalledExactlyOnceWith(['part-a', 'part-b'], { steered: undefined });
+            } else {
+                expect(f.consumed).not.toHaveBeenCalled();
+                expect(f.uncertain).toHaveBeenCalledWith(['part-a', 'part-b']);
+            }
+            expect(f.sendUser).not.toHaveBeenCalled();
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('imports native history into a newly bound session', async () => {
         const f = await fixture({ native: { turns: [{ id: 'old', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'native only' }] }] } });
         expect(f.send.mock.calls.map(([body]) => body.message)).toEqual(['native only']);
