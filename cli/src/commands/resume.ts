@@ -6,6 +6,7 @@ import type {
     Flavors
 } from '@hapi/protocol/types'
 import { ApiClient } from '@/api/api'
+import { isCursorAccountDefaultModel } from '@/cursor/utils/cursorStaleModelRemap'
 import type { ReasoningEffort } from '@/codex/appServerTypes'
 import { authAndSetupMachineIfNeeded } from '@/ui/auth'
 import { initializeToken } from '@/ui/tokenInit'
@@ -210,14 +211,13 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
     }
 
     const { runCursor } = await import('@/cursor/runCursor')
-    const normalizedModel = target.model?.trim().toLowerCase()
     await runCursor({
         existingSessionId: base.existingSessionId,
         workingDirectory: base.workingDirectory,
         resumeSessionId: base.resumeSessionId,
         startedBy: base.startedBy,
         permissionMode: base.permissionMode as PermissionModeOf<typeof Flavors.cursor> | undefined,
-        model: normalizedModel === 'default' || normalizedModel === 'default[]' ? undefined : target.model ?? undefined
+        model: isCursorAccountDefaultModel(target.model) ? undefined : target.model ?? undefined
     })
 }
 

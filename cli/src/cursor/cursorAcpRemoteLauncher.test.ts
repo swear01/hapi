@@ -2,6 +2,7 @@ import * as shutdown from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { expectAcpKill } from '@/test/expectAcpKill';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
+import { spawnWithTerminalGuard } from '@/utils/spawnWithTerminalGuard';
 import type { EnhancedMode } from './loop';
 import type { AgentMessage } from '@/agent/types';
 import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport';
@@ -118,6 +119,8 @@ vi.mock('@/agent/acpSessionTitle', async (importOriginal) => {
 });
 
 const legacyLauncher = vi.hoisted(() => vi.fn());
+
+vi.mock('@/utils/spawnWithTerminalGuard', () => ({ spawnWithTerminalGuard: vi.fn() }));
 
 vi.mock('./cursorLegacyRemoteLauncher', () => ({
     cursorLegacyRemoteLauncher: legacyLauncher
@@ -410,6 +413,7 @@ vi.mock('@/ui/logger', () => ({
 }));
 
 import { classifyCursorAcpLoadError, cursorAcpRemoteLauncher } from './cursorAcpRemoteLauncher';
+import { cursorLocalLauncher } from './cursorLocalLauncher';
 import { createCursorAcpBackend } from './utils/cursorAcpBackend';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { CursorSession } from './session';
@@ -4010,6 +4014,54 @@ describe('cursorAcpRemoteLauncher', () => {
             finish();
             session.queue.close();
             await run;
+        }
+    });
+
+    it.each(['default', 'default[]'])('preserves %s through a remote-local-remote handoff after rejected Auto', async (accountDefault) => {
+        const session = makeSession('cursor-thread', { keepQueueOpen: true });
+        const handlers = (session.client as unknown as {
+            rpcHandlerManager: { handlers: Map<string, (payload?: unknown) => Promise<unknown>> };
+        }).rpcHandlerManager.handlers;
+        harness.modelOptionValues = ['auto'];
+        let finishPrompt!: () => void;
+        harness.deferPrompt = new Promise(resolve => { finishPrompt = resolve; });
+        session.queue.push('active before handoff', { permissionMode: 'default' });
+
+        const firstRun = cursorAcpRemoteLauncher(session);
+        let secondRun: ReturnType<typeof cursorAcpRemoteLauncher> | undefined;
+        try {
+            await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
+            const firstBackend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(firstBackend.setConfigOption).mockResolvedValueOnce({ currentModelId: accountDefault });
+            await expect(session.applyModelConfig('auto')).rejects.toThrow(/in flight/);
+            expect(session.model).toBe(accountDefault);
+
+            harness.deferPrompt = null;
+            finishPrompt();
+            await handlers.get(RPC_METHODS.Switch)!();
+            await expect(firstRun).resolves.toBe('switch');
+
+            vi.mocked(spawnWithTerminalGuard).mockImplementationOnce(async () => {
+                void handlers.get(RPC_METHODS.Switch)!();
+            });
+            await expect(cursorLocalLauncher(session)).resolves.toBe('switch');
+            expect(spawnWithTerminalGuard).toHaveBeenCalledWith(expect.objectContaining({
+                args: ['--resume', 'cursor-thread']
+            }));
+
+            session.queue.push('remote again', { permissionMode: 'default', model: session.model });
+            secondRun = cursorAcpRemoteLauncher(session);
+            await vi.waitFor(() => expect(harness.promptCalls).toBe(2));
+            expect(harness.backendArgs).toEqual({ command: 'agent', args: ['acp'] });
+            expect(createCursorAcpBackend).toHaveBeenCalledTimes(2);
+            const secondBackend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            expect(secondBackend.setConfigOption).not.toHaveBeenCalledWith(expect.any(String), 'model-opt', 'auto');
+            expect(session.model).toBe(accountDefault);
+        } finally {
+            harness.deferPrompt = null;
+            finishPrompt();
+            session.queue.close();
+            await Promise.all([firstRun, secondRun]);
         }
     });
 

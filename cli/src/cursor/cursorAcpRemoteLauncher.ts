@@ -54,6 +54,7 @@ import {
     type CursorNotifyRuleOverlay
 } from './utils/cursorNotifyRuleOverlay';
 import {
+    isCursorAccountDefaultModel,
     resolveCursorSpawnModel,
     tryRemapCursorSpawnModelFromConnectError
 } from './utils/cursorStaleModelRemap';
@@ -300,7 +301,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // `agent --model`, but applyLiveModel must reapply this original so variants
         // like composer-2.5[fast=true] are not silently coerced to fast=false (#1430).
         const desiredModel = session.model;
-        const requestedSpawnModel = desiredModel;
+        const requestedSpawnModel = session.sessionId && isCursorAccountDefaultModel(desiredModel)
+            ? undefined
+            : desiredModel;
         let spawnModel = resolveCursorSpawnModel(requestedSpawnModel);
         let backend: AcpSdkBackend | null = null;
         let recentStderrHint: string | null = null;
@@ -569,7 +572,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         await applyCursorAcpMode(backend, acpSessionId, session.getPermissionMode() as PermissionMode);
         const modelToApply = desiredModel ?? session.model;
-        if (modelToApply) {
+        if (modelToApply && !(resumeSessionId && isCursorAccountDefaultModel(modelToApply))) {
             // If we remapped --model for spawn, restoring the original variant is
             // mandatory — continuing on whatever ACP defaulted to silently changes
             // capabilities/cost (#1430).
@@ -907,7 +910,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 : batch.mode.model;
 
             const modelChanged = Boolean(
-                requestedModel && requestedModel !== this.currentBackendModel
+                requestedModel && !isCursorAccountDefaultModel(requestedModel)
+                && requestedModel !== this.currentBackendModel
             );
             if (modelChanged) {
                 const appliedModel = await this.applyLiveModel(

@@ -1,10 +1,13 @@
 import type { CursorModelsResponse } from '@hapi/protocol/apiTypes';
 import {
     CURSOR_AUTO_MODEL_ID,
+    cursorModelBaseId,
     cursorSpawnModelId,
+    isCursorAcpWireModelId,
     isCursorAutoModelId,
     parseCursorAvailableModelsFromRejection,
-    remapStaleCursorModelId
+    remapStaleCursorModelId,
+    resolveCursorLegacyModelBase
 } from '@hapi/protocol';
 import { readSharedCursorModelsCache } from '@/modules/common/cursorModelsSharedCache';
 
@@ -49,6 +52,26 @@ export function resolveCursorSpawnModel(
     }
 
     return remapStaleCursorModelId(trimmed, cached) ?? model;
+}
+
+export function isCursorAccountDefaultModel(model: string | null | undefined): boolean {
+    const normalized = model?.trim().toLowerCase();
+    return normalized === 'default' || normalized === 'default[]';
+}
+
+export function resolveCursorTerminalResumeModel(model: string | null | undefined): string | undefined {
+    if (!model?.trim() || isCursorAccountDefaultModel(model)) {
+        return undefined;
+    }
+    if (!isCursorAcpWireModelId(model)) {
+        return model;
+    }
+
+    // A live ACP readback can contain only some of the parameters Cursor requires.
+    const catalog = catalogEntriesFromCursorModelsResponse(readSharedCursorModelsCache())
+        .filter(({ modelId }) => !isCursorAcpWireModelId(modelId));
+    return remapStaleCursorModelId(model, catalog)
+        ?? resolveCursorLegacyModelBase(cursorModelBaseId(model));
 }
 
 export function tryRemapCursorSpawnModelFromError(
