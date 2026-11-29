@@ -310,12 +310,20 @@ function* parseCodexRecords(lines: Iterable<string>): Generator<Record<string, u
     }
 }
 
+function readCodexRolloutOrdinal(record: Record<string, unknown> | undefined): number | undefined {
+    const ordinal = record?.ordinal
+    if (typeof record?.timestamp !== 'string' || typeof ordinal !== 'number'
+        || !Number.isSafeInteger(ordinal) || ordinal < 0) return undefined
+    return ordinal
+}
+
 function findCodexSessionMetadata(records: Iterable<Record<string, unknown>>): Record<string, unknown> | null {
     let legacyMetadata: Record<string, unknown> | null = null
     for (const record of records) {
         if (record.type !== 'session_meta') continue
         const payload = asRecord(record.payload)
-        if (asString(payload?.id)) return payload
+        const paginated = record.ordinal !== undefined || payload?.history_mode === 'paginated' || payload?.history_base != null
+        if (asString(payload?.id) && (!paginated || readCodexRolloutOrdinal(record) !== undefined)) return payload
         legacyMetadata ??= payload
     }
     return legacyMetadata
@@ -359,8 +367,8 @@ function isCodexMessageContentItem(value: unknown): boolean {
 function decodeCodexRolloutOrdinal(
     record: Record<string, unknown> | undefined
 ): { ordinal: number; validatedMessage: boolean } | undefined {
-    const ordinal = record?.ordinal
-    if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 0) return undefined
+    const ordinal = readCodexRolloutOrdinal(record)
+    if (ordinal === undefined) return undefined
     const type = record?.type
     const payload = asRecord(record?.payload)
     if (typeof type !== 'string' || !CODEX_ROLLOUT_RECORD_TYPES.has(type) || !payload) return undefined
@@ -477,15 +485,51 @@ async function readCodexAncestor(rolloutId: string, endByteOffset: number, endOr
     throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} not found`)
 }
 
+type CodexRolloutCutoff = { rolloutId: string; end: number; boundaryOrdinal?: number }
+
+function projectCodexRolloutRecords(
+    records: Record<string, unknown>[], rolloutId: string, start: number, cutoff?: CodexRolloutCutoff
+): Record<string, unknown>[] {
+    const projected: Record<string, unknown>[] = []
+    const unvalidatedOrdinals = new Set<number>()
+    let nextOrdinal = start
+    for (const record of records) {
+        const decoded = decodeCodexRolloutOrdinal(record)
+        if (!decoded) continue
+        const { ordinal, validatedMessage } = decoded
+        // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
+        if (ordinal < nextOrdinal) {
+            // The remaining native payload shapes vary by Codex version. A collision
+            // with a transcript record can otherwise silently remove imported text.
+            if (unvalidatedOrdinals.has(ordinal) && convertCodexRecordToImportedMessage(record)) {
+                throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in rollout ${rolloutId}`)
+            }
+            continue
+        }
+        if (cutoff && ordinal >= cutoff.end) break
+        if (!validatedMessage) unvalidatedOrdinals.add(ordinal)
+        projected.push(record)
+        nextOrdinal = ordinal + 1
+    }
+    if (cutoff && (nextOrdinal > cutoff.end || (nextOrdinal !== cutoff.end && cutoff.boundaryOrdinal !== cutoff.end))) {
+        throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} is missing records before the fork point`)
+    }
+    return projected
+}
+
 // Paginated Codex forks persist only their own records; inherited history stays in the
 // history_base rollout, bounded by its saved byte position and exclusive ordinal.
 async function resolveCodexForkRecords(
     records: Record<string, unknown>[],
     ancestorCwds: Array<string | null> | undefined,
-    seen = new Set<string>()
+    seen = new Set<string>(),
+    cutoff?: CodexRolloutCutoff
 ): Promise<Record<string, unknown>[]> {
     const meta = findCodexSessionMetadata(records)
-    if (meta?.history_base == null) return records
+    const currentRollout = cutoff?.rolloutId ?? asString(meta?.id) ?? 'selected fork'
+    if (meta?.history_base == null) {
+        return cutoff || meta?.history_mode === 'paginated' ? projectCodexRolloutRecords(records, currentRollout, 0, cutoff) : records
+    }
     const base = asRecord(meta.history_base)
     const rolloutId = asString(base?.thread_id)
     const end = base?.end_ordinal_exclusive
@@ -504,31 +548,8 @@ async function resolveCodexForkRecords(
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
     }
     ancestorCwds?.push(asString(parentMeta.cwd))
-    const inherited: Record<string, unknown>[] = []
-    const unvalidatedOrdinals = new Set<number>()
-    let nextOrdinal = 0
-    for (const record of await resolveCodexForkRecords(parentRecords, ancestorCwds, seen)) {
-        const decoded = decodeCodexRolloutOrdinal(record)
-        if (!decoded) continue
-        const { ordinal, validatedMessage } = decoded
-        // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
-        if (ordinal < nextOrdinal) {
-            // The remaining native payload shapes vary by Codex version. A collision
-            // with a transcript record can otherwise silently remove imported text.
-            if (unvalidatedOrdinals.has(ordinal) && convertCodexRecordToImportedMessage(record)) {
-                throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in parent rollout ${rolloutId}`)
-            }
-            continue
-        }
-        if (ordinal >= end) break
-        if (!validatedMessage) unvalidatedOrdinals.add(ordinal)
-        inherited.push(record)
-        nextOrdinal = ordinal + 1
-    }
-    if (nextOrdinal !== end && boundaryOrdinal !== end) {
-        throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} is missing records before the fork point`)
-    }
-    return [...inherited, ...records]
+    const inherited = await resolveCodexForkRecords(parentRecords, ancestorCwds, seen, { rolloutId, end, boundaryOrdinal })
+    return [...inherited, ...projectCodexRolloutRecords(records, currentRollout, end, cutoff)]
 }
 
 function readCodexLocalSession(

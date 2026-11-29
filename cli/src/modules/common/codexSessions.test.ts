@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 import { archiveLocalCodexSession, listLocalCodexSessionSummaries, listLocalCodexSessionsWithMessagesByIds } from './codexSessions'
 
+const rolloutTimestamp = '2026-06-26T10:00:00.000Z'
+
 vi.mock('node:fs', async (importOriginal) => {
     const actual = await importOriginal<typeof import('node:fs')>()
     return { ...actual, createReadStream: vi.fn(actual.createReadStream), readFileSync: vi.fn(actual.readFileSync) }
@@ -252,11 +254,13 @@ describe('listLocalCodexSessionSummaries', () => {
         const rootRolloutId = replaced ? replacementId : rootId
         const rootFileId = replaced ? `${rootId}_${replacementId}` : rootId
         const user = (ordinal: number, text: string) => JSON.stringify({
+            timestamp: rolloutTimestamp,
             ordinal,
             type: 'response_item',
             payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
         })
         const meta = (ordinal: number, id: string, base?: { thread_id: string; end_ordinal_exclusive: number; end_byte_offset: number }) => JSON.stringify({
+            timestamp: rolloutTimestamp,
             ordinal,
             type: 'session_meta',
             payload: { id, cwd: '/tmp/project', history_mode: 'paginated', ...(base ? { forked_from_id: base.thread_id, forked_from_ordinal_exclusive: base.end_ordinal_exclusive, history_base: base } : {}) }
@@ -264,16 +268,17 @@ describe('listLocalCodexSessionSummaries', () => {
 
         // The saved offset counts decoded bytes, including multibyte text.
         const rootPrefix = [
-            '{}', meta(0, rootId), JSON.stringify({ ordinal: 1, type: 'future_item', payload: {} }),
-            JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user' } }),
-            JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text' }] } }),
-            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message' } }),
-            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'invalid images', images: 'not an array' } }),
-            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'task_started' } }),
-            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一',
+            '{}', meta(0, rootId), JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'future_item', payload: {} }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user' } }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text' }] } }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'user_message' } }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'invalid images', images: 'not an array' } }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'task_started' } }),
+            JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'missing timestamp' } }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一',
                 images: ['https://example.invalid/image.png'], image_details: ['low'], image_order: ['inline'], text_elements: [] } }),
             user(1, 'duplicate inside fork'),
-            JSON.stringify({ ordinal: 2, type: 'future_item', payload: {} }), user(3, 'root two'), ''
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 2, type: 'future_item', payload: {} }), user(3, 'root two'), ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootFileId}.jsonl.zst`),
             zstdCompressSync(rootPrefix + user(3, 'regressed ordinal after fork')))
@@ -285,8 +290,9 @@ describe('listLocalCodexSessionSummaries', () => {
         writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(6, 'parent after fork'))
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl`), [
             '{}',
+            JSON.stringify({ ordinal: 6, type: 'session_meta', payload: { id: childId } }),
             meta(6, childId, { thread_id: parentId, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(parentPrefix) }),
-            user(7, 'child one')
+            user(7, 'child one'), user(7, 'duplicate in selected fork'), user(5, 'regressed behind child cutoff')
         ].join('\n'))
 
         const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set([childId]))
@@ -309,10 +315,10 @@ describe('listLocalCodexSessionSummaries', () => {
                 const sessionsDir = join(root, 'sessions')
                 mkdirSync(sessionsDir)
                 writeFileSync(join(sessionsDir, 'rollout-parent.jsonl'),
-                    JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id: 'parent' } }))
+                    JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 0, type: 'session_meta', payload: { id: 'parent' } }))
                 writeFileSync(join(sessionsDir, 'fork.jsonl'), [
-                    JSON.stringify({ ordinal: 1, type: 'session_meta', payload: { id: 'fork', cwd: '/tmp/project', history_base: historyBase } }),
-                    JSON.stringify({ ordinal: 2, type: 'event_msg', payload: { type: 'user_message', message: 'later' } })
+                    JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'session_meta', payload: { id: 'fork', cwd: '/tmp/project', history_base: historyBase } }),
+                    JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 2, type: 'event_msg', payload: { type: 'user_message', message: 'later' } })
                 ].join('\n'))
 
                 expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork'])))[0]).toMatchObject({
@@ -330,10 +336,11 @@ describe('listLocalCodexSessionSummaries', () => {
         try {
             const sessionsDir = join(root, 'sessions')
             mkdirSync(sessionsDir)
-            const parent = JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id: 'different-parent' } })
+            const parent = JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 0, type: 'session_meta', payload: { id: 'different-parent' } })
             writeFileSync(join(sessionsDir, 'rollout-parent.jsonl'), parent)
             writeFileSync(join(sessionsDir, 'fork.jsonl'),
                 JSON.stringify({
+                    timestamp: rolloutTimestamp,
                     ordinal: 1,
                     type: 'session_meta',
                     payload: { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 1, end_byte_offset: Buffer.byteLength(parent) } }
@@ -354,9 +361,9 @@ describe('listLocalCodexSessionSummaries', () => {
         mkdirSync(sessionsDir, { recursive: true })
         const missingId = '44444444-4444-4444-4444-444444444444'
         writeFileSync(join(sessionsDir, 'fork.jsonl'), [
-            JSON.stringify({ ordinal: 2, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 2, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
                 history_base: { thread_id: missingId, end_ordinal_exclusive: 2, end_byte_offset: 1 } } }),
-            JSON.stringify({ ordinal: 3, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'later' }] } })
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 3, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'later' }] } })
         ].join('\n'))
 
         expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
@@ -380,13 +387,14 @@ describe('listLocalCodexSessionSummaries', () => {
             mkdirSync(archived)
             const parent = join(archived, 'rollout-parent.jsonl')
             const prefix = [
-                JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id: 'parent' } }),
-                JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'inherited' } }),
+                JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 0, type: 'session_meta', payload: { id: 'parent' } }),
+                JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'inherited' } }),
                 ''
             ].join('\n')
             const compressed = Buffer.concat([zstdCompressSync(prefix), zstdCompressSync(randomBytes(1024 * 1024))])
             writeFileSync(parent, prefix)
             writeFileSync(join(sessions, 'fork.jsonl'), JSON.stringify({
+                timestamp: rolloutTimestamp,
                 ordinal: 2, type: 'session_meta', payload: { id: 'fork',
                     history_base: { thread_id: 'parent', end_ordinal_exclusive: 2, end_byte_offset: Buffer.byteLength(prefix) } }
             }))
@@ -422,6 +430,7 @@ describe('listLocalCodexSessionSummaries', () => {
         const firstId = '66666666-6666-6666-6666-666666666666'
         const secondId = '77777777-7777-7777-7777-777777777777'
         const rollout = (id: string, parentId: string, offset: number) => JSON.stringify({
+            timestamp: rolloutTimestamp,
             ordinal: 2,
             type: 'session_meta',
             payload: {
@@ -447,18 +456,19 @@ describe('listLocalCodexSessionSummaries', () => {
         mkdirSync(sessionsDir, { recursive: true })
         const parentId = '55555555-5555-5555-5555-555555555555'
         const parentFile = join(sessionsDir, `rollout-2026-06-27T11-00-00-${parentId}.jsonl`)
-        const parentMeta = JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id: parentId, cwd: '/tmp/project' } })
+        const parentMeta = JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 0, type: 'session_meta', payload: { id: parentId, cwd: '/tmp/project' } })
         const parentMessage = (ordinal: number, text: string) => JSON.stringify({
+            timestamp: rolloutTimestamp,
             ordinal, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
         })
         const prefix = [
             parentMeta,
-            parentMessage(1, 'inherited'), JSON.stringify({ ordinal: 2, type: 'future_item', payload: {} }), ''
+            parentMessage(1, 'inherited'), JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 2, type: 'future_item', payload: {} }), ''
         ].join('\n')
         writeFileSync(parentFile, parentMeta)
         const forkFile = join(sessionsDir, 'fork.jsonl')
         const writeFork = (savedPrefix: string) => writeFileSync(forkFile, [
-            JSON.stringify({ ordinal: 3, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 3, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
                 history_base: { thread_id: parentId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(savedPrefix) } } }),
             parentMessage(4, 'later')
         ].join('\n'))
@@ -479,7 +489,7 @@ describe('listLocalCodexSessionSummaries', () => {
         })
 
         const ambiguousPrefix = [
-            parentMeta, JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'new_native_event' } }),
+            parentMeta, JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'new_native_event' } }),
             parentMessage(1, 'possible retry'), parentMessage(2, 'second inherited message'), ''
         ].join('\n')
         writeFileSync(parentFile, ambiguousPrefix)

@@ -257,8 +257,9 @@ function writeCodexTranscript(
     mkdirSync(sessionDir, { recursive: true })
     const file = join(sessionDir, fileName)
     writeFileSync(file, [
-        JSON.stringify({ ordinal: firstOrdinal, type: 'session_meta', payload }),
+        JSON.stringify({ timestamp: '2026-06-28T00:00:00.000Z', ordinal: firstOrdinal, type: 'session_meta', payload }),
         JSON.stringify({
+            timestamp: '2026-06-28T00:00:00.000Z',
             ordinal: firstOrdinal === undefined ? undefined : firstOrdinal + 1,
             type: 'response_item',
             payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: userText }] }
