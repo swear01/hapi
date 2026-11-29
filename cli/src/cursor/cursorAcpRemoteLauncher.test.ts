@@ -801,10 +801,20 @@ describe('cursorAcpRemoteLauncher', () => {
         let metadata: Metadata = { path: session.path, host: 'localhost' };
         vi.mocked(session.client.getMetadata).mockImplementation(() => metadata);
         vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata) });
+        const persisted = Promise.withResolvers<boolean>();
+        vi.mocked(session.client.flushMetadata).mockImplementation(async () => metadata.cursorHistoryPendingSessionId
+            ? persisted.promise : true);
         const running = cursorAcpRemoteLauncher(session);
         try {
             session.queue.push('earlier input', { permissionMode: 'default' }, 'earlier');
-            await vi.waitFor(() => expect(metadata.conversationHistoryPoints).toEqual({ earlier: true }));
+            await vi.waitFor(() => expect(metadata.cursorHistoryPendingSessionId).toBe('new-acp-session'));
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
+            expect(harness.promptSends).toBe(0);
+            persisted.resolve(true);
+            await vi.waitFor(() => {
+                expect(metadata.conversationHistoryPoints).toEqual({ earlier: true });
+                expect(metadata.cursorHistoryPendingSessionId).toBeUndefined();
+            });
             if (reject) harness.promptErrors.push(new Error('Prompt rejected before it was recorded'));
             session.queue.push(unverifiedInput, { permissionMode: 'default' }, 'unverified');
             await vi.waitFor(() => expect(metadata.cursorHistoryGapSessionId).toBe('new-acp-session'));
@@ -819,10 +829,61 @@ describe('cursorAcpRemoteLauncher', () => {
             expect(metadata.conversationHistoryPoints).toEqual({ earlier: true });
             expect(metadata.capabilities?.conversationHistory?.forkCurrent).toBe(false);
         } finally {
+            persisted.resolve(true);
             await session.kill();
             await running;
             root.mockRestore();
             load.mockRestore();
+        }
+    });
+
+    it.each(['cancel', 'retry'] as const)('keeps the Cursor session usable after native Smart Auto rejection and %s', async recovery => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const create = vi.mocked(createCursorAcpBackend);
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.setConfigOptionCalls).toContainEqual({
+                sessionId: 'new-acp-session', configId: 'mode-opt', value: 'agent'
+            }));
+            const backend = create.mock.results.at(-1)!.value;
+            const readOption = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
+            let nativeMode = 'agent';
+            let reject = true;
+            backend.getConfigOptionByCategory = vi.fn((id: string, category: string) => category === 'mode' ? {
+                id: 'mode-opt', currentValue: nativeMode, options: [{ value: 'agent' }, { value: 'auto-review' }]
+            } : readOption(id, category));
+            backend.setConfigOption = vi.fn(async (_id: string, option: string, value: string) => {
+                if (option !== 'mode-opt') return;
+                if (reject && value === 'auto-review') throw new Error('Smart Auto refused');
+                nativeMode = value;
+            });
+
+            await expect(session.applyPermissionModeConfig('autoReview')).rejects.toThrow('Smart Auto refused');
+            expect(session.getPermissionMode()).toBe('default');
+            session.queue.push('parked prompt', { permissionMode: 'autoReview' }, 'parked');
+            await vi.waitFor(() => {
+                expect(session.queue.peekByLocalId('parked')).not.toBeNull();
+                expect(session.thinking).toBe(false);
+                expect(backend.setConfigOption).toHaveBeenCalledTimes(2);
+            });
+            expect(harness.promptSends).toBe(0);
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
+            expect(backend.disconnect).not.toHaveBeenCalled();
+
+            if (recovery === 'cancel') {
+                expect(session.queue.cancelByLocalId('parked')).toBe(true);
+                session.queue.push('replacement prompt', { permissionMode: 'default' }, 'replacement');
+            } else {
+                reject = false;
+                await session.applyPermissionModeConfig('autoReview');
+                expect(session.getPermissionMode()).toBe('autoReview');
+            }
+            const expectedId = recovery === 'cancel' ? 'replacement' : 'parked';
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith([expectedId]));
+            expect(harness.promptSends).toBe(1);
+        } finally {
+            await session.kill();
+            await running;
         }
     });
 

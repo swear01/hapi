@@ -64,6 +64,7 @@ export class MessageQueue2<T> {
     private closed = false;
     private onMessageHandler: ((message: string, mode: T) => void) | null = null;
     onBatchConsumed: ((localIds: string[]) => void) | null = null;
+    onPendingRemoval: (() => void) | null = null;
     /** Optional synchronous admission, before removing or acknowledging a batch. */
     beforeDequeue: (() => void) | null = null;
     modeHasher: (mode: T) => string;
@@ -389,6 +390,7 @@ export class MessageQueue2<T> {
         );
         if (idx === -1) return false;
         this.queue.splice(idx, 1);
+        this.onPendingRemoval?.();
         return true;
     }
 
@@ -403,6 +405,7 @@ export class MessageQueue2<T> {
         const idx = this.queue.findIndex(item => item.localId === localId);
         if (idx !== -1) {
             this.queue.splice(idx, 1);
+            this.onPendingRemoval?.();
             return true;
         }
         if (this.inFlightLocalIds.has(localId)) {
@@ -624,6 +627,7 @@ export class MessageQueue2<T> {
         this.inFlightLocalIds.clear();
         this.cancelReservations(options?.preserveDispatchingReservations === true);
         this.closed = false;
+        this.onPendingRemoval?.();
 
         // Clear waiter without calling it since we're not closing
         this.waiter = null;
@@ -668,6 +672,7 @@ export class MessageQueue2<T> {
             }
         }
         this.queue = kept;
+        if (removed > 0) this.onPendingRemoval?.();
         return removed;
     }
 
@@ -679,6 +684,7 @@ export class MessageQueue2<T> {
         this.closed = true;
         this.inFlightLocalIds.clear();
         this.cancelReservations();
+        this.onPendingRemoval?.();
 
         // Notify any waiting caller
         if (this.waiter) {

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockCursorSession = vi.hoisted(() => ({
     setPermissionMode: vi.fn(),
+    applyPermissionModeConfig: vi.fn(async (mode: unknown) => { mockCursorSession.setPermissionMode(mode); }),
     setModel: vi.fn(),
     getModel: vi.fn(() => undefined as string | undefined),
     pushKeepAlive: vi.fn(),

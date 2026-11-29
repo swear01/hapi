@@ -170,6 +170,7 @@ function pickExistingSessionMetadata(metadata: Metadata | null | undefined): Par
     if (metadata.agySessionId !== undefined) preserved.agySessionId = metadata.agySessionId
     if (metadata.cursorSessionId !== undefined) preserved.cursorSessionId = metadata.cursorSessionId
     if (metadata.cursorHistoryGapSessionId !== undefined) preserved.cursorHistoryGapSessionId = metadata.cursorHistoryGapSessionId
+    if (metadata.cursorHistoryPendingSessionId !== undefined) preserved.cursorHistoryPendingSessionId = metadata.cursorHistoryPendingSessionId
     if (metadata.cursorSessionProtocol !== undefined) preserved.cursorSessionProtocol = metadata.cursorSessionProtocol
     if (metadata.kimiSessionId !== undefined) preserved.kimiSessionId = metadata.kimiSessionId
     if (metadata.copilotSessionId !== undefined) preserved.copilotSessionId = metadata.copilotSessionId

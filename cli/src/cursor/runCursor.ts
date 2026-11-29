@@ -169,8 +169,10 @@ export async function runCursor(opts: {
         if (nextPermissionMode !== undefined) {
             const sessionInstance = sessionWrapperRef.current;
             if (sessionInstance) {
-                sessionInstance.setPermissionMode(nextPermissionMode);
+                await sessionInstance.applyPermissionModeConfig(nextPermissionMode);
                 sessionInstance.pushKeepAlive();
+            } else if (nextPermissionMode === 'autoReview') {
+                throw new Error('Cursor session is not ready to apply Smart Auto');
             }
             currentPermissionMode = nextPermissionMode;
             applied.permissionMode = currentPermissionMode;

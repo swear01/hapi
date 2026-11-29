@@ -121,6 +121,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private currentBackendModel: string | null = null;
     private defaultBackendModel: string | null = null;
     private unregisterModelApplyHandler: (() => void) | null = null;
+    private unregisterPermissionModeApplyHandler: (() => void) | null = null;
+    private permissionRecovery: {
+        mode: PermissionMode;
+        ready: ReturnType<typeof Promise.withResolvers<void>>;
+    } | null = null;
     private readonly modelApplyLock = new AsyncLock();
     private activePromptModeHash: string | null = null;
     /** Concurrent soft-steer session/prompt RPCs still running after kickoff. */
@@ -876,6 +881,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         try {
         while (!this.shouldExit) {
             await this.waitForAbortBarrier();
+            if (this.permissionRecovery) await this.permissionRecovery.ready.promise;
             if (this.shouldExit) break;
             const waitSignal = this.abortController.signal;
             if (this.acpRelaunchPromise) {
@@ -1086,8 +1092,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.pendingTextFailure = null;
             this.pendingStderrFailure = null;
             this.promptInFlight = true;
-            session.client.updateAgentState?.((state) => ({ ...state, steeringActive: true }));
-            this.activePromptModeHash = batch.hash;
 
             let requeueBatch = false;
             try {
@@ -1106,16 +1110,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     requeueBatch = true;
                 } else {
                     try {
-                        await applyCursorAcpMode(
-                            liveBackend, liveSessionId, batch.mode.permissionMode as PermissionMode, this.rewindRequiresNativeSmartAuto
-                        );
+                        await this.modelApplyLock.inLock(() => applyCursorAcpMode(
+                            liveBackend, liveSessionId, batch.mode.permissionMode, this.rewindRequiresNativeSmartAuto
+                        ));
                     } catch (error) {
+                        if (this.shouldExit) break;
                         if (!session.queue.isClosed()) {
-                            session.queue.unshiftBatch(batch);
+                            this.parkRejectedBatch(batch, waitSignal);
                             batchSettled = true;
                         }
-                        this.surfacePromptFailure(error instanceof Error ? error.message : String(error));
-                        break;
+                        this.surfacePromptFailure('Cursor could not confirm the queued permission mode. Retry that mode or cancel the queued prompt.');
+                        logger.warn('[cursor-acp] Failed to confirm queued permission mode', error);
+                        continue;
                     }
                     this.applyDisplayMode(batch.mode.permissionMode as PermissionMode);
                     if (this.shouldExit) {
@@ -1197,8 +1203,29 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         this.markModelErrorSupersededByUserTurn();
                     }
 
+                    // Protect the native prefix before acknowledging either the
+                    // foreground batch or any soft steer that follows it.
+                    const historyArmed = await this.history?.beginPromptVerification(liveSessionId);
+                    if (historyArmed === false) {
+                        this.history?.finishPromptVerification(true);
+                        if (this.shouldExit) break;
+                        if (!session.queue.isClosed()) {
+                            this.parkRejectedBatch(batch, waitSignal);
+                            batchSettled = true;
+                        }
+                        this.surfacePromptFailure('Cursor could not save the pending history verification. Retry the current permission mode or cancel the queued prompt.');
+                        continue;
+                    }
+                    if (waitSignal.aborted || this.userAbortRequested || this.shouldExit) {
+                        this.history?.finishPromptVerification(true);
+                        if (!this.shouldExit) requeueAborted();
+                        continue;
+                    }
+
                     // Hub ack: every pre-dispatch bail-out above requeued the
                     // never-ACKed batch instead of losing it.
+                    this.activePromptModeHash = batch.hash;
+                    session.client.updateAgentState?.((state) => ({ ...state, steeringActive: true }));
                     batchSettled = true;
                     this.session.queue.commitBatch(batch);
                     this.lastUserMessage = batch.message;
@@ -1453,9 +1480,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     // the original root after all retries settle before accepting later cuts.
                     const verified = pointId !== undefined && historyBefore !== undefined && !this.turnHasSteeredInput
                         && this.history?.confirm(liveSessionId, pointId, historyBefore, batch.message);
-                    if (hasInvokedUserPrompt && !verified) {
-                        this.history?.markSkippedInvokedPrompt(liveSessionId);
-                    }
+                    this.history?.finishPromptVerification(Boolean(verified)
+                        || (!hasInvokedUserPrompt && !this.turnHasSteeredInput));
                     this.history?.refresh(liveSessionId);
                 }
             } finally {
@@ -1707,6 +1733,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.softSteerWaiters = [];
             this.unregisterModelApplyHandler?.();
             this.unregisterModelApplyHandler = null;
+            this.unregisterPermissionModeApplyHandler?.();
+            this.unregisterPermissionModeApplyHandler = null;
+            this.permissionRecovery?.ready.resolve();
 
             if (this.acpRelaunchPromise) {
                 await this.acpRelaunchPromise.catch(() => {});
@@ -2508,6 +2537,26 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.maybeQueueAutoReviewSlash(mode);
         };
 
+        this.unregisterPermissionModeApplyHandler = session.registerPermissionModeApplyHandler(mode => (
+            this.modelApplyLock.inLock(async () => {
+                if (this.historyGate) throw new Error('Cursor rewind is pending');
+                if (this.promptInFlight && this.activePromptModeHash === null) {
+                    throw new Error('Cursor is preparing a queued prompt; retry the mode change after dispatch');
+                }
+                const backend = this.backend;
+                const acpSessionId = this.acpSessionId;
+                if (!backend || !acpSessionId || this.shouldExit) throw new Error('Cursor ACP session is not ready to change permission mode');
+                await applyCursorAcpMode(backend, acpSessionId, mode, this.rewindRequiresNativeSmartAuto);
+                if (this.backend !== backend || this.acpSessionId !== acpSessionId || this.shouldExit) {
+                    throw new Error('Cursor ACP session changed while applying permission mode');
+                }
+                previousSetPermissionMode(mode);
+                this.applyDisplayMode(mode);
+                this.maybeQueueAutoReviewSlash(mode);
+                if (this.permissionRecovery?.mode === mode) this.permissionRecovery.ready.resolve();
+            })
+        ));
+
         this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) => (
             await this.applyLiveModel(model, previousSetModel, {
                 optimistic: false,
@@ -2939,6 +2988,22 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             }
         }));
         this.messageBuffer.addMessage(`Cursor worktree: ${worktreePath}`, 'status');
+    }
+
+    private parkRejectedBatch(batch: { mode: EnhancedMode; isolate: boolean; items: CollectedQueueItem[] }, signal: AbortSignal): void {
+        const queue = this.session.queue;
+        queue.unshiftBatch(batch);
+        const recovery = { mode: batch.mode.permissionMode, ready: Promise.withResolvers<void>() };
+        this.permissionRecovery = recovery;
+        const release = () => recovery.ready.resolve();
+        queue.onPendingRemoval = release;
+        signal.addEventListener('abort', release, { once: true });
+        if (signal.aborted) release();
+        void recovery.ready.promise.then(() => {
+            signal.removeEventListener('abort', release);
+            if (queue.onPendingRemoval === release) queue.onPendingRemoval = null;
+            if (this.permissionRecovery === recovery) this.permissionRecovery = null;
+        });
     }
 
     /**

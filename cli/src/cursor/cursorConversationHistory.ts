@@ -30,6 +30,7 @@ export class CursorConversationHistory {
     private materialized = false
     private latest: { localId: string; root: string } | undefined
     private skippedInvokedPromptSessionId: string | undefined
+    private pendingInvokedPromptSessionId: string | undefined
 
     constructor(
         private readonly session: CursorSession,
@@ -87,14 +88,26 @@ export class CursorConversationHistory {
     reset(sessionId: string): void {
         this.points.clear()
         this.latest = undefined
-        const saved = this.session.client.getMetadata?.()?.cursorHistoryGapSessionId
-        this.skippedInvokedPromptSessionId = saved === sessionId ? saved : undefined
+        const saved = this.session.client.getMetadata?.()
+        this.skippedInvokedPromptSessionId = saved?.cursorHistoryGapSessionId === sessionId
+            || saved?.cursorHistoryPendingSessionId === sessionId ? sessionId : undefined
+        this.pendingInvokedPromptSessionId = undefined
         this.publish()
     }
 
-    markSkippedInvokedPrompt(sessionId: string): void {
-        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return
-        this.skippedInvokedPromptSessionId = sessionId
+    async beginPromptVerification(sessionId: string): Promise<boolean> {
+        if (!this.store || this.skippedInvokedPromptSessionId === sessionId) return true
+        this.pendingInvokedPromptSessionId = sessionId
+        this.publish()
+        const client = this.session.client
+        return await client.flushMetadata() && client.getMetadata()?.cursorHistoryPendingSessionId === sessionId
+    }
+
+    finishPromptVerification(verified: boolean): void {
+        const pending = this.pendingInvokedPromptSessionId
+        if (pending === undefined) return
+        if (!verified) this.skippedInvokedPromptSessionId = pending
+        this.pendingInvokedPromptSessionId = undefined
         this.publish()
     }
 
@@ -106,12 +119,13 @@ export class CursorConversationHistory {
             capabilities: {
                 ...metadata.capabilities,
                 conversationHistory: {
-                    forkCurrent: enabled && this.latest !== undefined && !this.skippedInvokedPromptSessionId,
+                    forkCurrent: enabled && this.latest !== undefined && !this.skippedInvokedPromptSessionId && !this.pendingInvokedPromptSessionId,
                     forkAtMessage: enabled,
                     rewindToMessage: enabled
                 }
             },
             cursorHistoryGapSessionId: this.skippedInvokedPromptSessionId,
+            cursorHistoryPendingSessionId: this.pendingInvokedPromptSessionId,
             conversationHistoryPoints: points
         }))
     }

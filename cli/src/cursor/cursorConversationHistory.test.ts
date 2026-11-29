@@ -3,12 +3,13 @@ import type { Metadata } from '@/api/types'
 import type { CursorSession } from './session'
 import { CursorConversationHistory } from './cursorConversationHistory'
 
-it('keeps earlier checkpoints and blocks new ones after a known gap, including after resume', () => {
+it.each(['failed', 'interrupted'] as const)('blocks new checkpoints after a %s pending prompt, including after resume', async outcome => {
     let metadata: Metadata = { path: '/tmp/workspace', host: 'localhost' }
     const session = {
         path: metadata.path,
         client: {
             getMetadata: () => metadata,
+            flushMetadata: async () => true,
             updateMetadata: (update: (previous: Metadata) => Metadata) => { metadata = update(metadata) }
         }
     } as unknown as CursorSession
@@ -18,9 +19,13 @@ it('keeps earlier checkpoints and blocks new ones after a known gap, including a
 
     history.confirm('native', 'earlier', 'previous', 'ordinary prompt')
     expect(metadata.conversationHistoryPoints).toEqual({ earlier: true })
-    history.markSkippedInvokedPrompt('native')
-    history.confirm('native', 'later', 'checkpoint', 'ordinary prompt')
-    expect(metadata.conversationHistoryPoints).toEqual({ earlier: true })
+    expect(await history.beginPromptVerification('native')).toBe(true)
+    expect(metadata.cursorHistoryPendingSessionId).toBe('native')
+    if (outcome === 'failed') {
+        history.finishPromptVerification(false)
+        history.confirm('native', 'later', 'checkpoint', 'ordinary prompt')
+        expect(metadata.conversationHistoryPoints).toEqual({ earlier: true })
+    }
     expect(metadata.capabilities?.conversationHistory?.forkCurrent).toBe(false)
     expect(confirmCursorHistoryTurn).toHaveBeenCalledTimes(1)
 

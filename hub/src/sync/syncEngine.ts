@@ -3742,7 +3742,7 @@ export class SyncEngine {
                     throw new Error('Cursor source changed during rewind')
                 }
                 const update = this.store.sessions.updateSessionMetadata(sessionId, {
-                    ...metadata, cursorSessionId: childId, cursorHistoryGapSessionId: undefined,
+                    ...metadata, cursorSessionId: childId, cursorHistoryGapSessionId: undefined, cursorHistoryPendingSessionId: undefined,
                     conversationHistoryPoints: {}, lastModelError: null
                 }, version, namespace)
                 if (update.result !== 'success') throw new Error('Cursor session binding changed during rewind')

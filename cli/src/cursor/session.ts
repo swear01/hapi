@@ -11,6 +11,7 @@ type LocalLaunchFailure = {
 };
 
 type CursorModelApplyHandler = (model: string | null | undefined) => Promise<string | null>;
+type CursorPermissionModeApplyHandler = (mode: PermissionMode) => Promise<void>;
 type CursorPermissionModeChangedHandler = (mode: PermissionMode) => void;
 
 export class CursorSession extends AgentSessionBase<EnhancedMode> {
@@ -24,6 +25,7 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
     readonly startingMode: 'local' | 'remote';
     localLaunchFailure: LocalLaunchFailure | null = null;
     private modelApplyHandler: CursorModelApplyHandler | null = null;
+    private permissionModeApplyHandler: CursorPermissionModeApplyHandler | null = null;
     private permissionModeChangedHandler: CursorPermissionModeChangedHandler | null = null;
 
     constructor(opts: {
@@ -77,6 +79,24 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
         this.permissionMode = mode;
         // Keep runCursor's enqueue source of truth in sync (CreatePlan accept, ACP mode sync).
         this.permissionModeChangedHandler?.(mode);
+    };
+
+    registerPermissionModeApplyHandler = (handler: CursorPermissionModeApplyHandler): (() => void) => {
+        this.permissionModeApplyHandler = handler;
+        return () => {
+            if (this.permissionModeApplyHandler === handler) this.permissionModeApplyHandler = null;
+        };
+    };
+
+    applyPermissionModeConfig = async (mode: PermissionMode): Promise<void> => {
+        if (this.permissionModeApplyHandler) {
+            await this.permissionModeApplyHandler(mode);
+        } else {
+            if (mode === 'autoReview' && this.mode === 'remote' && this.client.getMetadata()?.cursorSessionProtocol !== 'stream-json') {
+                throw new Error('Cursor ACP session is not ready to apply Smart Auto');
+            }
+            this.setPermissionMode(mode);
+        }
     };
 
     setModel = (model: string | null | undefined): void => {

@@ -16,7 +16,8 @@ function fixture(plans?: { retained: CursorTodoSnapshot; discarded: CursorTodoSn
     const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
     const source = engine.getOrCreateSession('cursor-history', {
         path: '/tmp/synthetic', host: 'localhost', machineId: 'machine', flavor: 'cursor',
-        cursorSessionId: 'original', cursorSessionProtocol: 'acp', cursorHistoryGapSessionId: 'original',
+        cursorSessionId: 'original', cursorSessionProtocol: 'acp',
+        cursorHistoryGapSessionId: 'original', cursorHistoryPendingSessionId: 'original',
         capabilities: { conversationHistory: { forkCurrent: true, forkAtMessage: true, rewindToMessage: true } },
         conversationHistoryPoints: { second: true },
         lastModelError: { eventId: 'discarded', transient: true, kind: 'model', rawSnippet: '', atTs: 1, priorAssistantClaimsDone: false }
@@ -165,6 +166,7 @@ describe('Cursor native history', () => {
             expect(f.engine.getSession(f.id)?.metadata).toMatchObject({ cursorSessionId: 'copy', conversationHistoryPoints: {} })
             expect(f.engine.getSession(f.id)?.metadata?.lastModelError).toBeUndefined()
             expect(f.engine.getSession(f.id)?.metadata?.cursorHistoryGapSessionId).toBeUndefined()
+            expect(f.engine.getSession(f.id)?.metadata?.cursorHistoryPendingSessionId).toBeUndefined()
             expect(f.rows()).toEqual(['first'])
             calls.push('activate')
             return { success: true, truncateFromLocalId: 'second' }
