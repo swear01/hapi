@@ -16,7 +16,7 @@ export type LocalSessionSourceListItem = LocalTranscriptSummary | LocalTranscrip
 
 export type CliLocalSessionSource = {
     flavor: LocalSessionFlavor
-    list(params: LocalSessionSourceListParams):
+    list(params: LocalSessionSourceListParams, isSessionWithinWorkspaceRoots: LocalSessionHandlerDeps['isSessionWithinWorkspaceRoots']):
         | LocalSessionSourceListItem[]
         | Promise<LocalSessionSourceListItem[]>
 }

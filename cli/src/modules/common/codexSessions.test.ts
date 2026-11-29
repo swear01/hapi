@@ -166,7 +166,7 @@ describe('listLocalCodexSessionSummaries', () => {
         rmSync(root, { recursive: true, force: true })
     })
 
-    it('loads messages only for requested session ids', () => {
+    it('loads messages only for requested session ids', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const sessionsDir = join(root, 'sessions', '2026', '06', '27')
@@ -181,14 +181,14 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'other' }] } })
         ].join('\n'))
 
-        const sessions = listLocalCodexSessionsWithMessagesByIds(new Set(['wanted-session-id']))
+        const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set(['wanted-session-id']))
 
         expect(sessions.map((session) => session.id)).toEqual(['wanted-session-id'])
         expect(sessions[0]).toMatchObject({ messages: [expect.any(Object)] })
         rmSync(root, { recursive: true, force: true })
     })
 
-    it('selects the latest matching session without mistaking child transcripts for it', () => {
+    it('selects the latest matching session without mistaking child transcripts for it', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const dir = join(root, 'sessions')
@@ -204,14 +204,14 @@ describe('listLocalCodexSessionSummaries', () => {
         make('old.jsonl', 'cli', 'old', 100)
         make('new.jsonl', 'cli', 'new', 200)
         make('child.jsonl', { subagent: 'worker' }, 'child', 300)
-        const sessions = listLocalCodexSessionsWithMessagesByIds(new Set(['wanted']))
+        const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set(['wanted']))
         expect(sessions).toHaveLength(1)
         expect(sessions[0]?.file).toBe(join(dir, 'new.jsonl'))
         expect(sessions[0]).toMatchObject({ messages: [{ content: { text: 'new' } }] })
         rmSync(root, { recursive: true, force: true })
     })
 
-    it('does not fully read unrelated large session files', () => {
+    it('does not fully read unrelated large session files', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const dir = join(root, 'sessions')
@@ -223,7 +223,7 @@ describe('listLocalCodexSessionSummaries', () => {
         const spy = vi.mocked(readFileSync)
         spy.mockClear()
         try {
-            expect(listLocalCodexSessionsWithMessagesByIds(new Set(['wanted'])).map(session => session.id)).toEqual(['wanted'])
+            expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['wanted']))).map(session => session.id)).toEqual(['wanted'])
             expect(spy.mock.calls.some(call => call[0] === unrelated)).toBe(false)
         } finally {
             spy.mockClear()
@@ -231,7 +231,7 @@ describe('listLocalCodexSessionSummaries', () => {
         }
     })
 
-    it('includes inherited history from nested paginated fork ancestors', () => {
+    it.each([false, true])('includes inherited history from nested paginated forks (replacement rollout: %s)', async (replaced) => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const sessionsDir = join(root, 'sessions', '2026', '06', '27')
@@ -241,6 +241,9 @@ describe('listLocalCodexSessionSummaries', () => {
         const rootId = '11111111-1111-1111-1111-111111111111'
         const parentId = '22222222-2222-2222-2222-222222222222'
         const childId = '33333333-3333-3333-3333-333333333333'
+        const replacementId = '44444444-4444-4444-4444-444444444444'
+        const rootRolloutId = replaced ? replacementId : rootId
+        const rootFileId = replaced ? `${rootId}_${replacementId}` : rootId
         const user = (ordinal: number, text: string) => JSON.stringify({
             ordinal,
             type: 'response_item',
@@ -253,17 +256,18 @@ describe('listLocalCodexSessionSummaries', () => {
         })
 
         // The saved offset counts decoded bytes, including multibyte text.
-        const rootPrefix = [meta(0, rootId), user(1, 'root 一'), user(2, 'root two'), ''].join('\n')
-        writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootId}.jsonl.zst`),
+        const rootPrefix = [meta(0, rootId), user(1, 'root 一'), user(1, 'duplicate inside fork'), user(2, 'root two'), ''].join('\n')
+        writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootFileId}.jsonl.zst`),
             zstdCompressSync(rootPrefix + user(2, 'regressed ordinal after fork')))
         writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), [
-            meta(3, parentId, { thread_id: rootId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(rootPrefix) }), user(4, 'parent one'), user(5, 'parent after fork')
+            meta(3, parentId, { thread_id: rootRolloutId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(rootPrefix) }),
+            user(4, 'parent one'), user(5, 'parent after fork')
         ].join('\n'))
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl`), [
             meta(5, childId, { thread_id: parentId, end_ordinal_exclusive: 5 }), user(6, 'child one')
         ].join('\n'))
 
-        const sessions = listLocalCodexSessionsWithMessagesByIds(new Set([childId]))
+        const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set([childId]))
 
         expect(sessions[0]).toMatchObject({
             messages: ['root 一', 'root two', 'parent one', 'child one'].map((text) => ({ content: { text } }))
@@ -273,7 +277,7 @@ describe('listLocalCodexSessionSummaries', () => {
 
     it.each(['bad pointer', false, [], { thread_id: 'parent', end_ordinal_exclusive: 0 }].map((value) => [value]))(
         'rejects malformed fork pointer %j before importing the tail',
-        (historyBase) => {
+        async (historyBase) => {
             const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
             process.env.CODEX_HOME = root
             try {
@@ -286,7 +290,7 @@ describe('listLocalCodexSessionSummaries', () => {
                     JSON.stringify({ ordinal: 2, type: 'event_msg', payload: { type: 'user_message', message: 'later' } })
                 ].join('\n'))
 
-                expect(listLocalCodexSessionsWithMessagesByIds(new Set(['fork']))[0]).toMatchObject({
+                expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork'])))[0]).toMatchObject({
                     loadError: 'Codex fork history is incomplete: invalid history_base'
                 })
             } finally {
@@ -295,7 +299,7 @@ describe('listLocalCodexSessionSummaries', () => {
         }
     )
 
-    it('rejects a parent filename match with a different thread ID', () => {
+    it('rejects a parent filename match with a different thread ID', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         try {
@@ -310,7 +314,7 @@ describe('listLocalCodexSessionSummaries', () => {
                     payload: { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 1 } }
                 }))
 
-            expect(listLocalCodexSessionsWithMessagesByIds(new Set(['fork']))[0]).toMatchObject({
+            expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork'])))[0]).toMatchObject({
                 loadError: 'Codex fork history is incomplete: parent rollout parent has invalid session metadata'
             })
         } finally {
@@ -318,7 +322,7 @@ describe('listLocalCodexSessionSummaries', () => {
         }
     })
 
-    it('refuses to load a fork whose ancestor rollout is missing', () => {
+    it('refuses to load a fork whose ancestor rollout is missing', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const sessionsDir = join(root, 'sessions', '2026', '06', '27')
@@ -329,13 +333,13 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ ordinal: 3, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'later' }] } })
         ].join('\n'))
 
-        expect(listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id']))[0]).toMatchObject({
+        expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
             loadError: expect.stringContaining(missingId)
         })
         rmSync(root, { recursive: true, force: true })
     })
 
-    it('refuses to load a fork whose history_base chain cycles', () => {
+    it('refuses to load a fork whose history_base chain cycles', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const sessionsDir = join(root, 'sessions', '2026', '06', '27')
@@ -354,13 +358,13 @@ describe('listLocalCodexSessionSummaries', () => {
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${firstId}.jsonl`), `${rollout(firstId, secondId)}\n`)
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-01-${secondId}.jsonl`), `${rollout(secondId, firstId)}\n`)
 
-        expect(listLocalCodexSessionsWithMessagesByIds(new Set([firstId]))[0]).toMatchObject({
+        expect((await listLocalCodexSessionsWithMessagesByIds(new Set([firstId])))[0]).toMatchObject({
             loadError: expect.stringContaining(`cycle at rollout ${secondId}`)
         })
         rmSync(root, { recursive: true, force: true })
     })
 
-    it('refuses to load a fork whose ancestor rollout is truncated or has gaps', () => {
+    it('refuses to load a fork whose ancestor rollout is truncated or has gaps', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const sessionsDir = join(root, 'sessions', '2026', '06', '27')
@@ -374,7 +378,7 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ ordinal: 4, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'later' }] } })
         ].join('\n'))
 
-        expect(listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id']))[0]).toMatchObject({
+        expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
             loadError: expect.stringContaining('missing records before the fork point')
         })
 
@@ -382,7 +386,7 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id: parentId, cwd: '/tmp/project' } }),
             JSON.stringify({ ordinal: 2, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'gap before me' }] } })
         ].join('\n'))
-        expect(listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id']))[0]).toMatchObject({
+        expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
             loadError: expect.stringContaining('missing records before the fork point')
         })
         rmSync(root, { recursive: true, force: true })
@@ -442,8 +446,8 @@ describe('Codex transcript import parity', () => {
         writeFileSync(join(dir, name), `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`, 'utf-8')
     }
 
-    function importMessages(sessionId: string) {
-        const sessions = listLocalCodexSessionsWithMessagesByIds(new Set([sessionId]))
+    async function importMessages(sessionId: string) {
+        const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set([sessionId]))
         const session = sessions.find((item) => item.id === sessionId)
         if (!session || !('messages' in session)) throw new Error(`Codex transcript ${sessionId} was not loaded`)
         return session.messages
@@ -455,7 +459,7 @@ describe('Codex transcript import parity', () => {
         return codexHome
     }
 
-    it('imports normal response_item chat messages', () => {
+    it('imports normal response_item chat messages', async () => {
         useCodexHome()
         writeTranscript('normal.jsonl', 'normal-session-id', [
             sessionMetaLine('normal-session-id'),
@@ -463,7 +467,7 @@ describe('Codex transcript import parity', () => {
             responseAssistantLine('normal assistant message')
         ])
 
-        const messages = importMessages('normal-session-id')
+        const messages = await importMessages('normal-session-id')
 
         expect(messages).toHaveLength(2)
         expect(messages[0]).toEqual({
@@ -481,7 +485,7 @@ describe('Codex transcript import parity', () => {
         })
     })
 
-    it('deduplicates mirrored event_msg and response_item user messages', () => {
+    it('deduplicates mirrored event_msg and response_item user messages', async () => {
         useCodexHome()
         writeTranscript('mirrored.jsonl', 'mirrored-session-id', [
             sessionMetaLine('mirrored-session-id'),
@@ -489,7 +493,7 @@ describe('Codex transcript import parity', () => {
             responseUserLine('mirrored user message\n')
         ])
 
-        const messages = importMessages('mirrored-session-id')
+        const messages = await importMessages('mirrored-session-id')
 
         expect(messages).toHaveLength(1)
         expect(messages[0]).toEqual({
@@ -499,7 +503,7 @@ describe('Codex transcript import parity', () => {
         })
     })
 
-    it('deduplicates adjacent mirrored agent messages with different ids', () => {
+    it('deduplicates adjacent mirrored agent messages with different ids', async () => {
         useCodexHome()
         writeTranscript('mirrored-agent.jsonl', 'mirrored-agent-session-id', [
             sessionMetaLine('mirrored-agent-session-id'),
@@ -507,7 +511,7 @@ describe('Codex transcript import parity', () => {
             responseAssistantLine('duplicated assistant message')
         ])
 
-        const messages = importMessages('mirrored-agent-session-id')
+        const messages = await importMessages('mirrored-agent-session-id')
 
         expect(messages).toHaveLength(1)
         expect(messages[0]).toEqual({
@@ -520,7 +524,7 @@ describe('Codex transcript import parity', () => {
         })
     })
 
-    it('skips injected response_item user context messages', () => {
+    it('skips injected response_item user context messages', async () => {
         useCodexHome()
         writeTranscript('injected.jsonl', 'injected-session-id', [
             sessionMetaLine('injected-session-id'),
@@ -529,7 +533,7 @@ describe('Codex transcript import parity', () => {
             eventUserLine('real event user message')
         ])
 
-        const messages = importMessages('injected-session-id')
+        const messages = await importMessages('injected-session-id')
 
         expect(messages).toHaveLength(1)
         expect(messages[0]).toEqual({
@@ -539,14 +543,14 @@ describe('Codex transcript import parity', () => {
         })
     })
 
-    it('preserves a real response_item user prompt containing embedded environment_context text', () => {
+    it('preserves a real response_item user prompt containing embedded environment_context text', async () => {
         useCodexHome()
         writeTranscript('embedded-env.jsonl', 'embedded-env-session-id', [
             sessionMetaLine('embedded-env-session-id'),
             responseUserLine('Please inspect this transcript block:\n<environment_context>\n<current_date>2026-07-07</current_date>\n</environment_context>\nThis is part of my prompt.')
         ])
 
-        const messages = importMessages('embedded-env-session-id')
+        const messages = await importMessages('embedded-env-session-id')
 
         expect(messages).toHaveLength(1)
         expect(messages[0]).toMatchObject({
@@ -555,7 +559,7 @@ describe('Codex transcript import parity', () => {
         })
     })
 
-    it('preserves adjacent duplicate messages from the same transcript source', () => {
+    it('preserves adjacent duplicate messages from the same transcript source', async () => {
         useCodexHome()
         writeTranscript('same-source.jsonl', 'same-source-session-id', [
             sessionMetaLine('same-source-session-id'),
@@ -565,13 +569,13 @@ describe('Codex transcript import parity', () => {
             responseAssistantLine('same source assistant message')
         ])
 
-        const messages = importMessages('same-source-session-id')
+        const messages = await importMessages('same-source-session-id')
 
         expect(messages).toHaveLength(4)
         expect(messages.map((message) => message.role)).toEqual(['user', 'user', 'agent', 'agent'])
     })
 
-    it('keeps a later response_item-only user turn with the same text', () => {
+    it('keeps a later response_item-only user turn with the same text', async () => {
         useCodexHome()
         writeTranscript('repeat-user.jsonl', 'repeat-user-session-id', [
             sessionMetaLine('repeat-user-session-id'),
@@ -581,7 +585,7 @@ describe('Codex transcript import parity', () => {
             responseUserLine('repeat user message')
         ])
 
-        const messages = importMessages('repeat-user-session-id')
+        const messages = await importMessages('repeat-user-session-id')
 
         expect(messages.map((message) => message.role)).toEqual(['user', 'agent', 'user'])
         expect(messages[0]).toMatchObject({
@@ -594,7 +598,7 @@ describe('Codex transcript import parity', () => {
         })
     })
 
-    it('keeps distinct user turns while deduplicating mirrored user events', () => {
+    it('keeps distinct user turns while deduplicating mirrored user events', async () => {
         useCodexHome()
         writeTranscript('distinct-user.jsonl', 'distinct-user-session-id', [
             sessionMetaLine('distinct-user-session-id'),
@@ -603,7 +607,7 @@ describe('Codex transcript import parity', () => {
             eventUserLine('second user message')
         ])
 
-        const messages = importMessages('distinct-user-session-id')
+        const messages = await importMessages('distinct-user-session-id')
 
         expect(messages).toHaveLength(2)
         expect(messages.map((message) => message.content)).toEqual([
@@ -649,14 +653,14 @@ describe('Codex transcript import parity', () => {
         expect(listLocalCodexSessionSummaries()[0]?.title).toBe('normal user message')
     })
 
-    it('keeps event_msg user messages that only look like injected context', () => {
+    it('keeps event_msg user messages that only look like injected context', async () => {
         useCodexHome()
         writeTranscript('event-injected.jsonl', 'event-injected-session-id', [
             sessionMetaLine('event-injected-session-id'),
             eventUserLine('# AGENTS.md instructions for /repo')
         ])
 
-        const messages = importMessages('event-injected-session-id')
+        const messages = await importMessages('event-injected-session-id')
 
         expect(messages).toHaveLength(1)
         expect(messages[0]).toEqual({
@@ -666,14 +670,14 @@ describe('Codex transcript import parity', () => {
         })
     })
 
-    it('keeps a response_item user prompt with an unclosed environment_context block', () => {
+    it('keeps a response_item user prompt with an unclosed environment_context block', async () => {
         useCodexHome()
         writeTranscript('unclosed-env.jsonl', 'unclosed-env-session-id', [
             sessionMetaLine('unclosed-env-session-id'),
             responseUserLine('<environment_context>\n<current_date>2026-07-07</current_date>')
         ])
 
-        const messages = importMessages('unclosed-env-session-id')
+        const messages = await importMessages('unclosed-env-session-id')
 
         expect(messages).toHaveLength(1)
         expect(messages[0]).toMatchObject({

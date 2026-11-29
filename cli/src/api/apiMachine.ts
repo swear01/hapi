@@ -479,7 +479,9 @@ export class ApiMachineClient {
                 let allSessions
                 try {
                     allSessions = requestedIds
-                        ? listLocalCodexSessionsWithMessagesByIds(requestedIds)
+                        ? await listLocalCodexSessionsWithMessagesByIds(
+                            requestedIds, (session) => this.isLocalSessionWithinWorkspaceRoots(session)
+                        )
                         : listLocalCodexSessionSummaries()
                 } catch (error) {
                     return { success: false, error: error instanceof Error ? error.message : 'Failed to list local Codex sessions' }

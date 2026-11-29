@@ -12,9 +12,9 @@ function toItem(session: CodexLocalSessionSummary | CodexLocalSessionWithMessage
 
 export const codexLocalSessionSource: CliLocalSessionSource = {
     flavor: 'codex',
-    list: ({ sessionIds }) => {
+    list: async ({ sessionIds }, isSessionWithinWorkspaceRoots) => {
         const sessions = sessionIds
-            ? listLocalCodexSessionsWithMessagesByIds(new Set(sessionIds))
+            ? await listLocalCodexSessionsWithMessagesByIds(new Set(sessionIds), isSessionWithinWorkspaceRoots)
             : listLocalCodexSessionSummaries()
         return sessions.map((session) => toItem(session)) as Array<LocalTranscriptSummary | LocalTranscript>
     }

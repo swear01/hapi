@@ -250,13 +250,19 @@ async function callArchiveCodexSession(client: ApiMachineClient, machineId: stri
     return JSON.parse(raw) as unknown
 }
 
-function writeCodexTranscript(codexHome: string, fileName: string, payload: Record<string, unknown>, userText: string): string {
+function writeCodexTranscript(
+    codexHome: string, fileName: string, payload: Record<string, unknown>, userText: string, firstOrdinal?: number
+): string {
     const sessionDir = join(codexHome, 'sessions', '2026', '06', '29')
     mkdirSync(sessionDir, { recursive: true })
     const file = join(sessionDir, fileName)
     writeFileSync(file, [
-        JSON.stringify({ type: 'session_meta', payload }),
-        JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: userText }] } })
+        JSON.stringify({ ordinal: firstOrdinal, type: 'session_meta', payload }),
+        JSON.stringify({
+            ordinal: firstOrdinal === undefined ? undefined : firstOrdinal + 1,
+            type: 'response_item',
+            payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: userText }] }
+        })
     ].join('\n'))
     return file
 }
@@ -746,6 +752,41 @@ describe('ApiMachineClient Codex transcript handlers', () => {
                 })
                 if (result.success) {
                     expect(result.sessions.find((session) => session.id === 'fork-session-id')).not.toHaveProperty('messages')
+                }
+            }
+        } finally {
+            client.shutdown()
+        }
+    })
+
+    it.each([true, false])('applies workspace roots to inherited Codex transcripts (parent allowed: %s)', async (parentAllowed) => {
+        const parentId = 'aabbccdd-1111-2222-3333-444455556666'
+        writeCodexTranscript(codexHome, `rollout-2026-06-29T12-00-00-${parentId}.jsonl`, {
+            id: parentId,
+            cwd: parentAllowed ? workspaceRoot : outsideRoot
+        }, 'parent prompt', 0)
+        writeCodexTranscript(codexHome, 'fork.jsonl', {
+            id: 'fork-session-id',
+            cwd: workspaceRoot,
+            history_base: { thread_id: parentId, end_ordinal_exclusive: 2 }
+        }, 'fork prompt', 2)
+        const machine = makeMachine('codex-machine-fork-workspace')
+        const client = new ApiMachineClient('cli-token', machine, [workspaceRoot])
+
+        try {
+            const sessionIds = ['fork-session-id']
+            const legacy = await callListCodexSessions(client, machine.id, { sessionIds })
+            const generic = await callListLocalSessions(client, machine.id, { flavor: 'codex', sessionIds })
+            for (const result of [ListCodexSessionsRpcResponseSchema.parse(legacy), ListLocalSessionsRpcResponseSchema.parse(generic)]) {
+                expect(result.success).toBe(true)
+                if (!result.success) continue
+                expect(result.sessions).toHaveLength(1)
+                const session = result.sessions[0]
+                if (parentAllowed) {
+                    expect(session).toMatchObject({ messages: [expect.any(Object), expect.any(Object)] })
+                } else {
+                    expect(session).toMatchObject({ loadError: 'Codex fork history is incomplete: an ancestor is outside workspace roots' })
+                    expect(session).not.toHaveProperty('messages')
                 }
             }
         } finally {

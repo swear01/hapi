@@ -14,6 +14,11 @@ import {
 import { isCodexSubagentSource } from '@/codex/utils/codexSessionMetadata'
 
 const DEFAULT_CODEX_SESSION_SCAN_LIMIT = 200
+const CODEX_UUID_PATTERN = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+const CODEX_ROLLOUT_FILENAME = new RegExp(
+    `^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${CODEX_UUID_PATTERN})(?:_(${CODEX_UUID_PATTERN}))?\\.jsonl(?:\\.zst)?$`,
+    'i'
+)
 
 type CodexSessionIndexTitle = {
     threadName: string
@@ -272,12 +277,23 @@ function parseCodexRecords(lines: string[]): Record<string, unknown>[] {
     return records
 }
 
-function findCodexRolloutFile(rolloutId: string): string | null {
+function findCodexRolloutFile(rolloutId: string): { file: string; threadId: string } | null {
     const files: string[] = []
     for (const root of [join(getCodexHome(), 'sessions'), join(getCodexHome(), 'archived_sessions')]) {
         collectJsonlFiles(root, files, /\.jsonl(\.zst)?$/i)
     }
-    return files.find((file) => basename(file).replace(/\.jsonl(\.zst)?$/i, '').endsWith(rolloutId)) ?? null
+    for (const file of files) {
+        const name = basename(file)
+        const match = CODEX_ROLLOUT_FILENAME.exec(name)
+        if (match) {
+            const [, threadId, replacementId] = match
+            if ((replacementId ?? threadId) === rolloutId) return { file, threadId }
+        } else {
+            const stem = name.replace(/\.jsonl(\.zst)?$/i, '')
+            if (stem === rolloutId || stem.endsWith(`-${rolloutId}`)) return { file, threadId: rolloutId }
+        }
+    }
+    return null
 }
 
 function readCodexRolloutLines(filePath: string, endByteOffset: number | undefined): string[] {
@@ -291,7 +307,11 @@ function readCodexRolloutLines(filePath: string, endByteOffset: number | undefin
 
 // Paginated Codex forks persist only their own records; inherited history stays in the
 // history_base rollout, bounded by its saved byte position and exclusive ordinal.
-function resolveCodexForkRecords(records: Record<string, unknown>[], seen = new Set<string>()): Record<string, unknown>[] {
+function resolveCodexForkRecords(
+    records: Record<string, unknown>[],
+    ancestorCwds: Array<string | null> | undefined,
+    seen = new Set<string>()
+): Record<string, unknown>[] {
     const meta = records[0]?.type === 'session_meta' ? asRecord(records[0].payload) : null
     if (meta?.history_base == null) return records
     const base = asRecord(meta.history_base)
@@ -306,17 +326,23 @@ function resolveCodexForkRecords(records: Record<string, unknown>[], seen = new 
         throw new Error(`Codex fork history is incomplete: cycle at rollout ${rolloutId}`)
     }
     seen.add(rolloutId)
-    const parentFile = findCodexRolloutFile(rolloutId)
-    if (!parentFile) throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} not found`)
-    const parentRecords = parseCodexRecords(readCodexRolloutLines(parentFile, endByteOffset))
+    const parent = findCodexRolloutFile(rolloutId)
+    if (!parent) throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} not found`)
+    const parentRecords = parseCodexRecords(readCodexRolloutLines(parent.file, endByteOffset))
     const parentMeta = parentRecords[0]?.type === 'session_meta' ? asRecord(parentRecords[0].payload) : null
-    if (parentMeta?.id !== rolloutId) {
+    if (parentMeta?.id !== parent.threadId) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
     }
-    const inherited = resolveCodexForkRecords(parentRecords, seen)
-        .filter((record) => typeof record.ordinal === 'number' && record.ordinal < end)
-    // Ordinals are contiguous across the lineage, so a complete prefix is exactly 0..end-1.
-    if (inherited.length !== end || inherited.some((record, index) => record.ordinal !== index)) {
+    ancestorCwds?.push(asString(parentMeta.cwd))
+    const inherited: Record<string, unknown>[] = []
+    for (const record of resolveCodexForkRecords(parentRecords, ancestorCwds, seen)) {
+        const ordinal = record.ordinal
+        // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
+        if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < inherited.length) continue
+        if (ordinal !== inherited.length || ordinal >= end) break
+        inherited.push(record)
+    }
+    if (inherited.length !== end) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} is missing records before the fork point`)
     }
     return [...inherited, ...records]
@@ -325,7 +351,8 @@ function resolveCodexForkRecords(records: Record<string, unknown>[], seen = new 
 function parseCodexLocalSession(
     filePath: string,
     includeMessages: boolean,
-    sessionIndexTitles = new Map<string, CodexSessionIndexTitle>()
+    sessionIndexTitles = new Map<string, CodexSessionIndexTitle>(),
+    ancestorCwds?: Array<string | null>
 ): LocalCodexSessionWithMessages | LocalCodexSessionSummary | null {
     let content: string
     try { content = readFileSync(filePath, 'utf-8') } catch { return null }
@@ -389,7 +416,7 @@ function parseCodexLocalSession(
 
     let records: Record<string, unknown>[]
     try {
-        records = resolveCodexForkRecords(parseCodexRecords(lines))
+        records = resolveCodexForkRecords(parseCodexRecords(lines), ancestorCwds)
     } catch (error) {
         return { ...summary, loadError: error instanceof Error ? error.message : String(error) }
     }
@@ -423,7 +450,10 @@ export function listLocalCodexSessionsWithMessages(limit = DEFAULT_CODEX_SESSION
     return listLocalCodexSessions(true, limit).filter((session): session is LocalCodexSessionWithMessages => 'messages' in session)
 }
 
-export function listLocalCodexSessionsWithMessagesByIds(ids: Set<string>): Array<LocalCodexSessionWithMessages | LocalCodexSessionSummary> {
+export async function listLocalCodexSessionsWithMessagesByIds(
+    ids: Set<string>,
+    isSessionWithinWorkspaceRoots?: (session: { cwd?: string | null }) => Promise<boolean>
+): Promise<Array<LocalCodexSessionWithMessages | LocalCodexSessionSummary>> {
     if (ids.size === 0) return []
     const sessionIndexTitles = readCodexSessionIndexTitles()
     const files: string[] = []
@@ -466,8 +496,19 @@ export function listLocalCodexSessionsWithMessagesByIds(ids: Set<string>): Array
     for (const [id, entries] of candidates) {
         entries.sort((a, b) => b.modifiedAt - a.modifiedAt)
         for (const entry of entries) {
-            const session = parseCodexLocalSession(entry.file, true, sessionIndexTitles)
-            if (session && session.id === id) { result.push(session); break }
+            const ancestorCwds: Array<string | null> = []
+            const session = parseCodexLocalSession(entry.file, true, sessionIndexTitles, ancestorCwds)
+            if (!session || session.id !== id) continue
+            if ('messages' in session && isSessionWithinWorkspaceRoots && ancestorCwds.length > 0) {
+                const withinRoots = await Promise.all(ancestorCwds.map((cwd) => isSessionWithinWorkspaceRoots({ cwd })))
+                if (withinRoots.includes(false)) {
+                    const { messages: _, ...summary } = session
+                    result.push({ ...summary, loadError: 'Codex fork history is incomplete: an ancestor is outside workspace roots' })
+                    break
+                }
+            }
+            result.push(session)
+            break
         }
     }
     return result.sort((a, b) => b.modifiedAt - a.modifiedAt)
