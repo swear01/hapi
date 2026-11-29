@@ -895,6 +895,16 @@ export class SyncEngine {
                 return
             }
         }
+        const firstReady = !this.sessionReadyIds.has(payload.sid)
+        // Cursor emits its first ready after ACP startup confirmation. An
+        // ordinary heartbeat with the saved mode cannot settle a live picker.
+        const metadata = session?.metadata
+        const launchMode = metadata?.cursorPendingPermissionMode
+        if (firstReady && session?.active && metadata?.flavor === 'cursor' && metadata.cursorSessionProtocol === 'acp'
+            && launchMode !== undefined && launchMode === metadata.preferredPermissionMode
+            && launchMode === session.permissionMode && !this.cursorPermissionChangesInFlight.has(payload.sid)) {
+            this.sessionCache.setCursorPendingPermissionMode(payload.sid, undefined)
+        }
         this.sessionReadyIds.add(payload.sid)
         if (session?.active && session.metadata?.codexResumePending
             && session.metadata.codexResumePending.nativeSessionId === session.metadata.codexSessionId) {

@@ -2718,6 +2718,39 @@ describe('session model', () => {
         }
     })
 
+    it('admits a direct send after Cursor reopens in its saved mode', async () => {
+        const store = new Store(':memory:')
+        const emit = mock(() => {})
+        const engine = new SyncEngine(store, { of: () => ({ to: () => ({ emit }) }) } as never,
+            new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('cursor-same-mode-reopen', {
+                path: '/tmp/project', host: 'localhost', flavor: 'cursor', cursorSessionProtocol: 'acp',
+                preferredPermissionMode: 'default', cursorPendingPermissionMode: 'default'
+            }, null, 'default')
+            const ready = () => engine.handleSessionReady({ sid: session.id, time: Date.now() })
+            const alive = () => engine.handleSessionAlive({ sid: session.id, time: Date.now(), permissionMode: 'default' })
+            alive()
+            await expect(engine.sendMessage(session.id, { text: 'wait before ready' })).rejects.toThrow('confirm the permission mode')
+            ready()
+            await engine.sendMessage(session.id, { text: 'send after reopen', localId: 'reopened' })
+            expect(emit).toHaveBeenCalledWith('update', expect.objectContaining({
+                body: expect.objectContaining({ message: expect.objectContaining({ localId: 'reopened' }) })
+            }))
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBeUndefined()
+
+            ;(engine as any).rpcGateway.requestSessionConfig = async (_id: string, config: Record<string, unknown>) =>
+                config.permissionMode === undefined ? { applied: config } : { error: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE }
+            await expect(engine.applySessionConfig(session.id, { permissionMode: 'default' }))
+                .rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE)
+            alive()
+            ready()
+            await expect(engine.sendMessage(session.id, { text: 'wait for picker' })).rejects.toThrow('confirm the permission mode')
+        } finally {
+            engine.stop()
+        }
+    })
+
     it.each([
         [undefined, 'plan', 'yolo'],
         ['default', 'plan', 'default'],
