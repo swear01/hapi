@@ -1378,6 +1378,36 @@ describe('MessageService.sendMessage deliveryMode', () => {
         expect(gateChecks).toBe(0)
     })
 
+    it('preserves the submitted Cursor permission mode on live delivery and replay', async () => {
+        const store = makeStore()
+        const metadata = {
+            path: '/tmp/cursor-queue',
+            host: 'localhost',
+            flavor: 'cursor',
+            preferredPermissionMode: 'ask'
+        } as const
+        const session = store.sessions.getOrCreateSession('cursor-queue', metadata, null, 'default')
+        const publisher = makePublisher()
+        const { io, cliEmitted } = makeTrackingIo()
+        const service = new MessageService(store, io, publisher as any)
+
+        await service.sendMessage(session.id, { text: 'queued prompt', localId: 'cursor-queued' })
+        const expected = { body: { message: { content: { meta: { cursorPermissionMode: 'ask' } } } } }
+        expect(cliEmitted[0]).toMatchObject(expected)
+
+        const updated = store.sessions.updateSessionMetadata(
+            session.id, { ...metadata, preferredPermissionMode: 'plan' }, session.metadataVersion, 'default'
+        )
+        expect(updated.result).toBe('success')
+
+        const reattached = new MessageService(store, io, publisher as any)
+        expect(reattached.replayImmediateQueuedMessages(session.id)).toBe(1)
+        expect(cliEmitted[1]).toMatchObject(expected)
+        expect(reattached.getDeliverableMessagesAfter(session.id, {
+            afterSeq: 0, limit: 10, now: Date.now()
+        })[0]?.content).toMatchObject({ meta: { cursorPermissionMode: 'ask' } })
+    })
+
     it('persists Pi steer provenance but downgrades every deferred CLI delivery to queue', async () => {
         const store = makeStore()
         const session = store.sessions.getOrCreateSession(

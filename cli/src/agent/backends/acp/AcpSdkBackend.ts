@@ -511,7 +511,8 @@ export class AcpSdkBackend implements AgentBackend {
             throw new Error('ACP agent does not support session/set_mode and no mode config option is available');
         }
 
-        return await this.setConfigOption(sessionId, modeOption.id, modeId);
+        // Undefined denotes a successful legacy set_mode acknowledgement.
+        return (await this.setConfigOption(sessionId, modeOption.id, modeId)) ?? [];
     }
 
     async newSession(config: AgentSessionConfig): Promise<string> {

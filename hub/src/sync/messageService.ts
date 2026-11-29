@@ -12,6 +12,7 @@ import {
     unwrapRoleWrappedRecordEnvelope
 } from '@hapi/protocol/messages'
 import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject } from '@hapi/protocol'
+import { Flavors, type PermissionModeOf } from '@hapi/protocol/modes'
 import type {
     MessageContextResponse,
     MessageDeliveryMode,
@@ -975,6 +976,13 @@ export class MessageService {
         }
     ): Promise<{ actualSessionId: string; createdAt: number }> {
         const metadata = this.store.sessions.getSession(sessionId)?.metadata
+        const permissionMode = isObject(metadata) ? metadata.preferredPermissionMode : undefined
+        const cursorPermissionMode = isObject(metadata) && metadata.flavor === 'cursor'
+            ? typeof permissionMode === 'string' && Flavors.cursor.allowsPermissionMode(permissionMode)
+                ? permissionMode
+                : 'default'
+            : undefined
+
         // An explicit per-session choice wins; otherwise the hub-wide default
         // decides (read inside the chain so it cannot reorder prompts).
         const explicit = isObject(metadata) && typeof metadata.translateInput === 'boolean'
@@ -983,7 +991,7 @@ export class MessageService {
         const mayTranslate = explicit
             ?? (this.inputTranslation?.available === true && this.readTranslateInputDefault !== undefined)
         if (!mayTranslate && !this.translationSendChains.has(sessionId)) {
-            return await this.sendMessageNow(sessionId, payload)
+            return await this.sendMessageNow(sessionId, payload, cursorPermissionMode)
         }
 
         const previous = this.translationSendChains.get(sessionId) ?? Promise.resolve()
@@ -995,6 +1003,7 @@ export class MessageService {
             return await this.sendMessageNow(
                 sessionId,
                 translation?.translated ? { ...payload, text: translation.text } : payload,
+                cursorPermissionMode,
                 translation?.translated
                     ? { translatedFrom: translation.original }
                     : translation?.reason !== undefined ? { translationFailed: true } : undefined
@@ -1037,6 +1046,7 @@ export class MessageService {
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
         },
+        cursorPermissionMode: PermissionModeOf<typeof Flavors.cursor> | undefined,
         translation?: { translatedFrom: string } | { translationFailed: true }
     ): Promise<{ actualSessionId: string; createdAt: number }> {
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
@@ -1068,6 +1078,7 @@ export class MessageService {
             meta: {
                 sentFrom,
                 deliveryMode,
+                ...(cursorPermissionMode === undefined ? {} : { cursorPermissionMode }),
                 // `translatedFrom`: what the user typed; `content.text` holds the English
                 // sent to the agent. `translationFailed`: the provider failed, so the
                 // original text was sent as-is.

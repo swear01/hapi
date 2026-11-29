@@ -871,38 +871,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.userAbortRequested = false;
             this.turnHasSteeredInput = false;
 
-            // Handle the native toggle as a confirmed HAPI mode change. Forwarding
-            // it as plain prompt text cannot tell us whether approval policy changed.
             const specialCommand = batch.items.length === 1 ? parseCursorSpecialCommand(batch.message) : null;
-            if (specialCommand?.type === 'pass-through' && specialCommand.command === 'auto-review') {
-                if (waitSignal.aborted || this.userAbortRequested) {
-                    requeueAborted();
-                    continue;
-                }
-                session.queue.commitBatch(batch);
-                batchSettled = true;
-                try {
-                    const argument = specialCommand.message.slice('/auto-review'.length).trim();
-                    const native = this.acpSessionId ? this.backend?.getConfigOptionByCategory(this.acpSessionId, 'mode') : undefined;
-                    const smart = cursorSmartAutoOption(native);
-                    if (argument === 'status') {
-                        const status = smart && native?.currentValue
-                            ? (native.currentValue === smart.value ? 'on' : 'off')
-                            : 'not reported by Cursor ACP';
-                        session.sendSessionEvent({ type: 'message', message: `Smart Auto: ${status}` });
-                    } else {
-                        if (!['', 'on', 'off'].includes(argument)) throw new Error('Use /auto-review [on|off|status]');
-                        if (!smart) throw new Error('This Cursor ACP session does not offer Smart Auto. Use /auto-review in the Cursor terminal.');
-                        const enable = argument === 'on' || (argument === '' && session.getPermissionMode() !== 'autoReview');
-                        if (enable || session.getPermissionMode() === 'autoReview' || native?.currentValue === smart.value) {
-                            await session.applyPermissionModeConfig(enable ? 'autoReview' : 'default');
-                        }
-                    }
-                } catch (error) {
-                    this.surfacePromptFailure(error instanceof Error ? error.message : String(error));
-                }
-                continue;
-            }
+            const smartAutoCommand = specialCommand?.type === 'pass-through' && specialCommand.command === 'auto-review'
+                ? specialCommand
+                : null;
 
             // Activate bridge attribution only from queue-owned provenance —
             // never from caller-controlled localId (which can forge `bridge:`).
@@ -938,7 +910,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 : batch.mode.model;
 
             const modelChanged = Boolean(
-                requestedModel && requestedModel !== this.currentBackendModel
+                !smartAutoCommand && requestedModel && requestedModel !== this.currentBackendModel
             );
             if (modelChanged) {
                 const appliedModel = await this.applyLiveModel(
@@ -1008,6 +980,34 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 continue;
             }
 
+            // Handle the native toggle as a confirmed HAPI mode change. Forwarding
+            // it as plain prompt text cannot tell us whether approval policy changed.
+            if (smartAutoCommand) {
+                const native = liveBackend.getConfigOptionByCategory(liveSessionId, 'mode');
+                const smart = cursorSmartAutoOption(native);
+                session.queue.commitBatch(batch);
+                batchSettled = true;
+                try {
+                    const argument = smartAutoCommand.message.slice('/auto-review'.length).trim();
+                    if (argument === 'status') {
+                        const status = smart && native?.currentValue
+                            ? (native.currentValue === smart.value ? 'on' : 'off')
+                            : 'not reported by Cursor ACP';
+                        session.sendSessionEvent({ type: 'message', message: `Smart Auto: ${status}` });
+                    } else {
+                        if (!['', 'on', 'off'].includes(argument)) throw new Error('Use /auto-review [on|off|status]');
+                        if (!smart) throw new Error('This Cursor ACP session does not offer Smart Auto. Use /auto-review in the Cursor terminal.');
+                        const enable = argument === 'on' || (argument === '' && session.getPermissionMode() !== 'autoReview');
+                        if (enable || session.getPermissionMode() === 'autoReview' || native?.currentValue === smart.value) {
+                            await session.applyPermissionModeConfig(enable ? 'autoReview' : 'default');
+                        }
+                    }
+                } catch (error) {
+                    this.surfacePromptFailure(error instanceof Error ? error.message : String(error));
+                }
+                continue;
+            }
+
             // applyLiveModel can take time after dequeue. `shouldSend` re-checks
             // this immediately before the send, so the mode-apply window below
             // stays covered too.
@@ -1067,9 +1067,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     if (this.shouldExit || waitSignal.aborted || this.userAbortRequested) return null;
 
                     const requestedMode = batch.mode.permissionMode;
-                    const planContinue = batch.items.length === 1
-                        && batch.items[0]?.internal?.kind === 'control'
-                        && batch.message === CURSOR_PLAN_CONTINUE;
+                    const planContinue = batch.items.length === 1 && this.isPlanContinuation(batch.items[0]);
                     const selectedMode = session.getPermissionMode();
                     const mode = planContinue ? resolveCursorModeAfterPlanApproval(selectedMode ?? requestedMode) : requestedMode;
                     try {
@@ -1079,8 +1077,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         this.rejectedBatchItems = batch.items;
                         this.permissionModeRecovery ??= Promise.withResolvers<void>();
                         const detail = error instanceof Error ? error.message : String(error);
+                        const recoveryAction = planContinue ? 'use Stop to abandon the plan' : 'cancel the rejected queued messages to continue';
                         this.surfacePromptFailure(
-                            `Cursor could not apply ${mode} mode. Retry the permission mode, or cancel the rejected queued messages to continue. ${detail}`,
+                            `Cursor could not apply ${mode} mode. Retry the permission mode, or ${recoveryAction}. ${detail}`,
                             { deferFooter: true }
                         );
                         return null;
@@ -2728,7 +2727,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const check = () => {
             const rejectedItemsRemoved = this.rejectedBatchItems.length > 0 && this.rejectedBatchItems.every((item) => {
                 if (item.localId) return !queue.peekByLocalId(item.localId);
-                return item.internal?.kind === 'model-error-bridge' && !queue.hasPendingModelErrorBridge(item.internal.eventId);
+                if (item.internal?.kind === 'model-error-bridge') {
+                    return !queue.hasPendingModelErrorBridge(item.internal.eventId);
+                }
+                // The queue preserves internal provenance when it requeues a batch.
+                return this.isPlanContinuation(item) && !queue.queue.some(pending => pending.internal === item.internal);
             });
             if (queue.isClosed() || rejectedItemsRemoved) {
                 recovery.resolve();
@@ -2792,8 +2795,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     /**
      * Requeue a dequeued-but-never-dispatched batch after an Abort/plain
      * Stop. A Stop intentionally cancels any pending Bridge (handleAbort →
-     * cancelPendingBridge), so `model-error-bridge` items are dropped rather
-     * than resurrected; only the batch's user content goes back.
+     * cancelPendingBridge) and any rejected plan continuation.
      */
     private requeueAbortedBatch(batch: {
         mode: EnhancedMode;
@@ -2806,7 +2808,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         }
         for (let i = batch.items.length - 1; i >= 0; i -= 1) {
             const item = batch.items[i]!;
-            if (item.internal?.kind === 'model-error-bridge') {
+            if (item.internal?.kind === 'model-error-bridge'
+                || (this.isPlanContinuation(item) && this.rejectedBatchItems.includes(item))) {
                 if (item.localId) {
                     this.session.queue.releaseBatch({ items: [item] });
                 }
@@ -2824,6 +2827,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         }
     }
 
+    private isPlanContinuation(item: CollectedQueueItem | undefined): boolean {
+        return item?.internal?.kind === 'control' && item.message === CURSOR_PLAN_CONTINUE;
+    }
+
     private async handleAbort(leavingRemote = false): Promise<void> {
         // Mark + clear bridge gates BEFORE any await. Otherwise a settling
         // bridge prompt can race markModelErrorBridgeSucceeded and falsely
@@ -2833,6 +2840,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.closeBridgeReplayGateIfToolActivityDuringBridge();
         this.userAbortRequested = true;
         this.cancelPendingBridge();
+        const rejectedPlan = this.rejectedBatchItems.find(item => this.isPlanContinuation(item));
+        if (rejectedPlan) {
+            this.session.queue.removeItemsMatching(item => item.internal === rejectedPlan.internal);
+        }
         this.bridgingForEventId = null;
         this.bridgingSource = null;
         if (leavingRemote) {

@@ -26,6 +26,7 @@ import {
 } from '@hapi/protocol'
 import type { CodexCollaborationMode, Machine, MachineMetadata, PermissionMode, RunnerState } from '@hapi/protocol/types'
 import { z } from 'zod'
+import { Flavors } from '@hapi/protocol/modes'
 import { UsageSchema } from '@/claude/types'
 
 export type Usage = z.infer<typeof UsageSchema>
@@ -81,6 +82,7 @@ export const MessageMetaSchema = z.object({
     // Queue remains the default for existing clients. Pi-aware callers may
     // explicitly request native steering while a turn is streaming.
     deliveryMode: z.enum(['queue', 'steer']).optional(),
+    cursorPermissionMode: z.enum(Flavors.cursor.permissionModes).optional(),
     fallbackModel: z.string().nullable().optional(),
     customSystemPrompt: z.string().nullable().optional(),
     appendSystemPrompt: z.string().nullable().optional(),

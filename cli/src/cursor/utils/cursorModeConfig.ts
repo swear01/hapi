@@ -50,7 +50,7 @@ export async function applyCursorAcpMode(
     let receipt: Awaited<ReturnType<AcpSdkBackend['setMode']>>;
     if (option && backend.setConfigOption) {
         try {
-            receipt = await backend.setConfigOption(sessionId, option.id, value);
+            receipt = (await backend.setConfigOption(sessionId, option.id, value)) ?? [];
         } catch (error) {
             if (needsReadback) throw error;
             logger.debug('[cursor-acp] session/set_config_option for mode failed, trying set_mode', error);
@@ -61,7 +61,7 @@ export async function applyCursorAcpMode(
         receipt = await backend.setMode(sessionId, value);
     }
     const reported = receipt?.find((entry) => option ? entry.id === option.id : entry.category === 'mode')?.currentValue;
-    if ((needsReadback || reported != null) && reported !== value) {
+    if ((needsReadback || receipt !== undefined) && reported !== value) {
         throw new Error(`Cursor ACP did not confirm ${value} mode (reported: ${reported ?? 'unknown'})`);
     }
 }

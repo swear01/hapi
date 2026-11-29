@@ -1715,7 +1715,7 @@ describe('AcpSdkBackend', () => {
         expect(calls.filter((call) => call.method === 'session/resume')).toHaveLength(2);
     });
 
-    it('setMode falls back to session/set_config_option when session/set_mode is missing', async () => {
+    it.each([true, false])('returns the setMode fallback config receipt (mode reported: %s)', async (reportsMode) => {
         const backend = new AcpSdkBackend({ command: 'agent' });
         const calls: Array<{ method: string; params: unknown }> = [];
         const receipt = { id: 'mode-opt', category: 'mode', currentValue: 'plan', options: [] };
@@ -1729,7 +1729,7 @@ describe('AcpSdkBackend', () => {
                 if (method === 'session/set_mode') {
                     throw new Error('method not found');
                 }
-                return { configOptions: [receipt] };
+                return reportsMode ? { configOptions: [receipt] } : {};
             },
             registerRequestHandler: () => {},
             close: async () => {}
@@ -1738,7 +1738,7 @@ describe('AcpSdkBackend', () => {
             { id: 'mode-opt', category: 'mode', options: [{ value: 'agent' }, { value: 'plan' }] }
         ]);
 
-        await expect(backend.setMode('session-1', 'plan')).resolves.toEqual([expect.objectContaining(receipt)]);
+        await expect(backend.setMode('session-1', 'plan')).resolves.toEqual(reportsMode ? [expect.objectContaining(receipt)] : []);
 
         expect(calls).toEqual([
             { method: 'session/set_mode', params: { sessionId: 'session-1', modeId: 'plan' } },

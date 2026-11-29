@@ -45,7 +45,7 @@ describe('resolveCursorModeAfterPlanApproval', () => {
 
 describe('applyCursorAcpMode', () => {
     it('prefers set_config_option for mode changes', async () => {
-        const setConfigOption = vi.fn(async () => {});
+        const setConfigOption = vi.fn(async () => [{ id: 'mode-opt', currentValue: 'debug' }]);
         const setMode = vi.fn(async () => {});
         const backend = {
             setConfigOption,
@@ -63,7 +63,7 @@ describe('applyCursorAcpMode', () => {
     });
 
     it('maps default permission mode to agent when ACP exposes agent only', async () => {
-        const setConfigOption = vi.fn(async () => {});
+        const setConfigOption = vi.fn(async () => [{ id: 'mode-opt', currentValue: 'agent' }]);
         const backend = {
             setConfigOption,
             setMode: vi.fn(),
@@ -114,6 +114,33 @@ describe('applyCursorAcpMode', () => {
         } as unknown as AcpSdkBackend;
 
         await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toThrow('did not confirm ask mode (reported: agent)');
+    });
+
+    const incompleteReceipts = [
+        { name: 'missing config options', receipt: undefined },
+        { name: 'an empty config list', receipt: [] },
+        { name: 'unrelated config options', receipt: [{ id: 'model-opt', currentValue: 'composer' }] }
+    ];
+
+    it.each(incompleteReceipts)('rejects a config receipt with $name', async ({ receipt }) => {
+        const backend = {
+            getConfigOptionByCategory: () => ({ id: 'mode-opt', currentValue: 'agent', options: [{ value: 'ask' }] }),
+            setConfigOption: vi.fn().mockResolvedValue(receipt),
+            setMode: vi.fn()
+        } as unknown as AcpSdkBackend;
+
+        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toThrow('did not confirm ask mode (reported: unknown)');
+        expect(backend.setMode).not.toHaveBeenCalled();
+    });
+
+    it('rejects a setMode fallback config receipt without a mode', async () => {
+        const backend = {
+            getConfigOptionByCategory: () => ({ id: 'mode-opt', options: [{ value: 'ask' }] }),
+            setConfigOption: vi.fn().mockRejectedValue(new Error('initial request failed')),
+            setMode: vi.fn().mockResolvedValue([])
+        } as unknown as AcpSdkBackend;
+
+        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toThrow('did not confirm ask mode (reported: unknown)');
     });
 
     it('requires affirmative native readback when entering or leaving Smart Auto', async () => {

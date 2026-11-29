@@ -3944,6 +3944,39 @@ describe('cursorAcpRemoteLauncher', () => {
         await running;
     });
 
+    it('lets Stop abandon a rejected plan continuation and run the next message', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const planPrompt = Promise.withResolvers<void>();
+        harness.deferPrompt = planPrompt.promise;
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1));
+            await session.applyPermissionModeConfig('plan');
+            session.queue.push('write a plan', { permissionMode: 'plan' }, 'plan-user');
+            await vi.waitFor(() => expect(harness.acceptPlan).not.toBeNull());
+            harness.rejectedModes.add('agent');
+            harness.acceptPlan?.();
+            harness.deferPrompt = null;
+            planPrompt.resolve();
+            await vi.waitFor(() => {
+                expect(harness.rejectedModeAttempts).toBe(1);
+                expect(session.queue.size()).toBe(1);
+            });
+
+            const client = session.client as unknown as { rpcHandlerManager: { handlers: Map<string, () => Promise<void>> } };
+            await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
+            expect(session.queue.size()).toBe(0);
+            session.queue.push('new request', { permissionMode: 'plan' }, 'new-user');
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['new-user']));
+            expect(harness.promptNativeModes).toEqual(['plan', 'plan']);
+            expect(harness.rejectedModeAttempts).toBe(1);
+        } finally {
+            planPrompt.resolve();
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('uses an executable mode for an accepted queued plan while Ask remains selected', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         const planPrompt = Promise.withResolvers<void>();
@@ -4482,6 +4515,35 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(harness.promptSends).toBe(0);
         session.queue.close();
         await running;
+    });
+
+    it('checks the replacement ACP session before consuming a Smart Auto command', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const waitForBatch = vi.spyOn(session.queue, 'waitForDeferredBatch');
+        const initialize = Promise.withResolvers<void>();
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(waitForBatch).toHaveBeenCalledTimes(1));
+            await session.applyModelConfig('composer-2.5[fast=false]');
+            harness.advertisesSmartAuto = true;
+            harness.deferNextInitialize = initialize.promise;
+            const autoSwitch = session.applyModelConfig('auto');
+            await vi.waitFor(() => expect(harness.deferNextInitialize).toBeNull());
+
+            session.queue.pushIsolated('/auto-review on', { permissionMode: 'default' }, 'toggle');
+            await new Promise<void>(resolve => setImmediate(resolve));
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalledWith(['toggle']);
+
+            initialize.resolve();
+            await autoSwitch;
+            await vi.waitFor(() => expect(session.getPermissionMode()).toBe('autoReview'));
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['toggle']);
+            expect(harness.promptSends).toBe(0);
+        } finally {
+            initialize.resolve();
+            session.queue.close();
+            await running;
+        }
     });
 
     it('prompts a queued Auto-mode batch on the relaunched backend', async () => {
