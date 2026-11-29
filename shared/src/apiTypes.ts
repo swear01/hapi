@@ -801,6 +801,9 @@ export type MessagesQuery = z.infer<typeof MessagesQuerySchema>
 const FollowUpIntentSchema = z.enum(['default', 'alternate', ...MessageDeliveryModeSchema.options])
 export type FollowUpIntent = z.infer<typeof FollowUpIntentSchema>
 
+export const FollowUpDispositionSchema = z.enum(['requested', 'deferred_decision', 'queued_turn_changed', 'queued_unavailable'])
+export type FollowUpDisposition = z.infer<typeof FollowUpDispositionSchema>
+
 export const SendMessageRequestSchema = z.object({
     text: z.string(),
     localId: z.string().min(1).optional(),

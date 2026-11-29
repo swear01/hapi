@@ -254,10 +254,39 @@ describe('ApiSessionClient input buffered during initialization', () => {
         client.onCancelQueuedMessage(cancel)
         const ack = vi.fn()
         await update({ body: { t: 'cancel-queued-message', localId: 'local-1' } }, ack)
-        expect(cancel).toHaveBeenCalledWith('local-1')
+        expect(cancel).toHaveBeenCalledWith('local-1', 'discard')
         expect(ack).toHaveBeenCalledWith({
             removed: false, inFlight: result === 'in-flight', indeterminate: result === 'indeterminate', consumed: result === 'consumed',
         })
+        client.close()
+    })
+
+    it('reports retry unavailable when the runner cannot safely replace an indeterminate message', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const update = socketHarness.sockets[0]!.listeners.get('update')![0]!
+        const cancel = vi.fn(async () => 'indeterminate' as const)
+        const retry = vi.fn(async () => false)
+        const onMessage = vi.fn()
+        client.onCancelQueuedMessage(cancel)
+        client.onRetryQueuedMessage(retry)
+        client.onUserMessage(onMessage)
+        const ack = vi.fn()
+
+        await update({ body: { t: 'cancel-queued-message', localId: 'local-1', intent: 'retry' } }, ack)
+
+        expect(cancel).toHaveBeenCalledWith('local-1', 'retry')
+        expect(retry).not.toHaveBeenCalled()
+        expect(ack).toHaveBeenCalledWith({ removed: false, inFlight: false, indeterminate: true, consumed: false })
+        cancel.mockClear()
+        ack.mockClear()
+
+        await update({ body: { t: 'retry-queued-message', localId: 'local-1', message: message('original', 'local-1', 1) } }, ack)
+
+        expect(cancel).toHaveBeenCalledWith('local-1', 'retry')
+        expect(retry).toHaveBeenCalledWith('local-1')
+        expect(ack).toHaveBeenCalledWith({ removed: false, accepted: false })
+        expect(onMessage).not.toHaveBeenCalled()
         client.close()
     })
 })

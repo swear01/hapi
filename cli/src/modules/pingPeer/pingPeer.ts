@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto'
 import axios, { type AxiosInstance } from 'axios'
 import {
     extractAssistantPlainText,
+    FollowUpDispositionSchema,
     getPermissionModesForFlavor,
     isObject,
     isSteeringSupportedForSession,
@@ -466,6 +467,17 @@ async function sendMessage(
     if (response.status >= 200 && response.status < 300 && response.data?.ok === true) {
         // HTTP success means hub-accepted, not proof the row is still queued:
         // the recipient runtime's consumption ACK may race this response.
+        if (typeof deliveryMode === 'object') {
+            const disposition = FollowUpDispositionSchema.safeParse(response.data.followUpDisposition).data
+            const steerNote = {
+                queued_turn_changed: 'target turn changed before steering',
+                queued_unavailable: 'steering was unavailable',
+                deferred_decision: 'steering is waiting for a decision',
+                requested: undefined,
+            }[disposition ?? 'requested']
+            if (steerNote) onProgress?.(`${steerNote}. Message accepted as ${localId}`)
+            return steerNote ? { delivery: 'accepted', steerNote } : { delivery: 'accepted' }
+        }
         if (deliveryMode !== 'steer') return { delivery: 'accepted' }
         let hubRejection: string | null = null
         try {

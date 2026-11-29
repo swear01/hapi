@@ -1670,8 +1670,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             session.client.emitSteerIndeterminate([localId]);
             return { steered: false, error: 'Steer cancelled' };
         }
-        if (this.turn !== turn || this.backend !== backend || turn.aborted || this.shouldExit
-            || (followUp && expectedTurnId !== turn.followUpId)) {
+        const turnChanged = () => this.turn !== turn || this.backend !== backend || turn.aborted || this.shouldExit
+            || (followUp && expectedTurnId !== turn.followUpId);
+        if (turnChanged()) {
             await restoreQueued();
             return { steered: false, error: 'Active turn changed' };
         }
@@ -1693,7 +1694,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
             }
         );
-        if (this.turn !== turn || this.backend !== backend || turn.aborted) {
+        if (turnChanged()) {
             await restoreQueued();
             return { steered: false, error: 'Active turn changed' };
         }

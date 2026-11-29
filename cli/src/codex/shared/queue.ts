@@ -653,13 +653,13 @@ export class SharedCodexQueue {
         }
     }
 
-    cancel(id: string): Promise<boolean | 'consumed' | 'indeterminate'> {
+    cancel(id: string, intent: 'discard' | 'retry' = 'discard'): Promise<boolean | 'consumed' | 'indeterminate'> {
         return this.serial(async () => {
             const entry = this.entries[id];
             if (!entry) return 'indeterminate';
             if (entry.state === 'consumed') return 'consumed';
             if (entry.followUpTurnId) {
-                if (!entry.followUpTurnEnded) return 'indeterminate';
+                if (intent === 'retry' || !entry.followUpTurnEnded) return 'indeterminate';
                 // Keep the delivery marker to recognize a late receipt and forbid retry.
                 entry.state = 'canceled';
                 await this.save();

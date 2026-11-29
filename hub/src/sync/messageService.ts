@@ -825,7 +825,7 @@ export class MessageService {
             return { status: 'retry-unavailable', localId: lookup.localId }
         }
 
-        const cancelResult = await this.requestCliCancelAck(sessionId, lookup.localId, messageId, 500)
+        const cancelResult = await this.requestCliCancelAck(sessionId, lookup.localId, messageId, 500, 'retry')
         if (cancelResult === 'consumed') {
             const settled = this.recordConsumedAcknowledgement(sessionId, lookup.localId)
             return settled.status === 'invoked'
@@ -900,7 +900,7 @@ export class MessageService {
 
     /**
      * Ask the CLI (via socket.io ack) whether it removed the in-memory queue item.
-     * Returns 'removed', 'not-found', or 'timeout'.
+     * The retry probe must preserve deliveries that cannot safely be repeated.
      *
      * Re-uses the existing 'update' event channel with a cancel-queued-message body,
      * matching the ack pattern already used by rpcGateway
@@ -910,7 +910,8 @@ export class MessageService {
         sessionId: string,
         localId: string,
         messageId: string,
-        timeoutMs: number
+        timeoutMs: number,
+        intent?: 'retry'
     ): Promise<'removed' | 'in-flight' | 'indeterminate' | 'consumed' | 'not-found' | 'timeout'> {
         return new Promise((resolve) => {
             const room = this.io.of('/cli').to(`session:${sessionId}`)
@@ -926,7 +927,8 @@ export class MessageService {
                         t: 'cancel-queued-message' as const,
                         sid: sessionId,
                         messageId,
-                        localId
+                        localId,
+                        ...(intent ? { intent } : {})
                     }
                 },
                 (err: Error | null, responses: Array<{ removed: boolean; inFlight?: boolean; indeterminate?: boolean; consumed?: boolean }>) => {

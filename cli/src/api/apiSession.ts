@@ -1,4 +1,5 @@
 type QueueCancelResult = boolean | 'in-flight' | 'indeterminate' | 'consumed'
+type QueueCancelIntent = 'discard' | 'retry'
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { io, type Socket } from 'socket.io-client'
@@ -210,7 +211,7 @@ export class ApiSessionClient extends EventEmitter {
     private pendingMessages: { message: UserMessage; localId?: string }[] = []
     private pendingHubPromptEchoes: { text: string; localIds: string[] }[] = []
     private pendingMessageCallback: ((message: UserMessage, localId?: string) => void) | null = null
-    private cancelQueuedMessageCallback: ((localId: string) => QueueCancelResult | Promise<QueueCancelResult>) | null = null
+    private cancelQueuedMessageCallback: ((localId: string, intent: QueueCancelIntent) => QueueCancelResult | Promise<QueueCancelResult>) | null = null
     private retryQueuedMessageCallback: ((localId: string) => boolean | Promise<boolean>) | null = null
     private readonly incomingFilter = new IncomingMessageFilter()
     private reconciledRewindOperationId: string | undefined
@@ -440,7 +441,7 @@ if (isReconnect) {
                     // reservation and bypass the normal message-id dedup.
                     let accepted = true
                     if (data.body.localId) {
-                        const cancellation = this.cancelQueuedMessage(data.body.localId)
+                        const cancellation = this.cancelQueuedMessage(data.body.localId, 'retry')
                         const cancelled = cancellation instanceof Promise ? await cancellation : cancellation
                         accepted = cancelled !== 'in-flight' && cancelled !== 'consumed'
                         if (cancelled === 'indeterminate') {
@@ -460,7 +461,7 @@ if (isReconnect) {
 
                 if (data.body.t === 'cancel-queued-message') {
                     const cancellation = data.body.localId
-                        ? this.cancelQueuedMessage(data.body.localId)
+                        ? this.cancelQueuedMessage(data.body.localId, data.body.intent)
                         : false
                     const result = cancellation instanceof Promise ? await cancellation : cancellation
                     // 'in-flight' = the row is inside an async steer: not
@@ -713,7 +714,7 @@ if (isReconnect) {
         }
     }
 
-    onCancelQueuedMessage(callback: (localId: string) => QueueCancelResult | Promise<QueueCancelResult>): void {
+    onCancelQueuedMessage(callback: (localId: string, intent: QueueCancelIntent) => QueueCancelResult | Promise<QueueCancelResult>): void {
         this.cancelQueuedMessageCallback = callback
     }
 
@@ -721,13 +722,13 @@ if (isReconnect) {
         this.retryQueuedMessageCallback = callback
     }
 
-    private cancelQueuedMessage(localId: string): QueueCancelResult | Promise<QueueCancelResult> {
+    private cancelQueuedMessage(localId: string, intent: QueueCancelIntent = 'discard'): QueueCancelResult | Promise<QueueCancelResult> {
         const remaining = this.pendingMessages.filter((pending) => pending.localId !== localId)
         if (remaining.length !== this.pendingMessages.length) {
             this.pendingMessages = remaining
             return true
         }
-        return this.cancelQueuedMessageCallback?.(localId) ?? false
+        return this.cancelQueuedMessageCallback?.(localId, intent) ?? false
     }
 
     private enqueueUserMessage(message: UserMessage, localId?: string): void {

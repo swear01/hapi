@@ -45,17 +45,19 @@ describe('composer follow-up delivery', () => {
         try {
             await engine.sendMessage(session.id, { text: 'unobserved turn', localId: 'stock', followUpIntent: 'default' })
             expect(steer).not.toHaveBeenCalled()
-            await engine.sendMessage(session.id, { text: 'steer on purpose', localId: 'override', expectedFollowUpTurnId: 'turn-1', followUpIntent: 'steer' })
+            await expect(engine.sendMessage(session.id, {
+                text: 'steer on purpose', localId: 'override', expectedFollowUpTurnId: 'turn-1', followUpIntent: 'steer'
+            })).resolves.toBe('requested')
             expect(steer).toHaveBeenCalledWith(session.id, 'override', 'turn-1')
             steer.mockClear()
             await engine.sendMessage(session.id, { text: 'other mode', localId: 'opposite', followUpIntent: 'alternate', expectedFollowUpTurnId: 'turn-1' })
             await engine.sendMessage(session.id, { text: 'queued on purpose', localId: 'queue', followUpIntent: 'queue', expectedFollowUpTurnId: 'turn-1' })
             await engine.sendMessage(session.id, { text: 'legacy client', localId: 'legacy' })
             await engine.sendMessage(session.id, { text: '/compact', localId: 'command', followUpIntent: 'default', expectedFollowUpTurnId: 'turn-1' })
-            await engine.sendMessage(session.id, {
+            await expect(engine.sendMessage(session.id, {
                 text: 'correction for an ended turn', localId: 'stale-request',
-                followUpIntent: 'default', expectedFollowUpTurnId: 'turn-0'
-            })
+                followUpIntent: 'steer', expectedFollowUpTurnId: 'turn-0'
+            })).resolves.toBe('queued_turn_changed')
             expect(store.messages.lookupQueuedMessage(session.id, 'stale-request').status).toBe('queued')
             expect(steer).not.toHaveBeenCalled()
 
@@ -93,7 +95,9 @@ describe('composer follow-up delivery', () => {
             const steer = spyOn(RpcGateway.prototype, 'steerQueuedMessage').mockResolvedValue({ steered: true })
             const localId = 'original'
             try {
-                await engine.sendMessage(session.id, { text: 'correction', localId, followUpIntent: 'steer', expectedFollowUpTurnId: 'A' })
+                await expect(engine.sendMessage(session.id, {
+                    text: 'correction', localId, followUpIntent: 'steer', expectedFollowUpTurnId: 'A'
+                })).resolves.toBe('deferred_decision')
                 expect(steer).not.toHaveBeenCalled()
                 const row = store.messages.lookupQueuedMessage(session.id, localId)
                 expect(row.status).toBe('queued')

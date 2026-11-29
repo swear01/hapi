@@ -137,6 +137,8 @@ it('holds admission without pickup for resolution after the target ends and acce
     expect(f.queue.state('correction')).toBe('unknown');
     expect(f.uncertain).toHaveBeenCalledWith(['correction']);
     expect(f.consumed).not.toHaveBeenCalled();
+    expect(await f.queue.cancel('correction', 'retry')).toBe('indeterminate');
+    expect(f.queue.state('correction')).toBe('unknown');
     expect(await f.queue.cancel('correction')).toBe(true);
     expect(f.queue.canRetry('correction')).toBe(false);
     await f.queue.enqueue('correction', text('fix'));

@@ -12,7 +12,7 @@ import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
 } from '@hapi/protocol/runnerCapabilities'
-import type { AbortChunkedUploadResponse, CursorChatStoreStatus, CursorMigrateOutcome, CursorMigrateToAcpRequest, FollowUpIntent, InitChunkedUploadRequest, InitChunkedUploadResponse, MessageContextResponse, MessageDeliveryMode, MessagesResponse, QueuedStateResponse, RewindConversationErrorCode, SlashCommandsResponse, UploadChunkResponse } from '@hapi/protocol/apiTypes'
+import type { AbortChunkedUploadResponse, CursorChatStoreStatus, CursorMigrateOutcome, CursorMigrateToAcpRequest, FollowUpDisposition, FollowUpIntent, InitChunkedUploadRequest, InitChunkedUploadResponse, MessageContextResponse, MessageDeliveryMode, MessagesResponse, QueuedStateResponse, RewindConversationErrorCode, SlashCommandsResponse, UploadChunkResponse } from '@hapi/protocol/apiTypes'
 import { FORK_PREVIEW_TAIL_ROWS, type ForkBoundary, type ForkBoundaryErrorCode, type ForkPreviewRequest, type ForkPreviewResponse, type ForkPreviewRow } from '@hapi/protocol/forkBoundary'
 import type { UsageQueryAgent, UsageQueryAgentSettings, UsageQueryResult, UsageQuerySettingsResponse, UsageQueryTemplate } from '@hapi/protocol/usageQuery'
 import type { SteerQueuedMessageResponse } from '@hapi/protocol/schemas'
@@ -2059,7 +2059,7 @@ export class SyncEngine {
             followUpIntent?: FollowUpIntent
             expectedFollowUpTurnId?: string
         }
-    ): Promise<void> {
+    ): Promise<FollowUpDisposition | undefined> {
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
@@ -2089,12 +2089,20 @@ export class SyncEngine {
         }
         this.sessionCache.markMessageQueued(actualSessionId, Date.now(), activeTurnStartedAt)
         this.sessionCache.recordSessionActivity(actualSessionId, Date.now())
+        const guardedSteer = payload.followUpIntent === 'steer' && payload.expectedFollowUpTurnId !== undefined
         if (insertedMessageId && expectedFollowUpTurnId && actualSessionId === sessionId
             && (payload.followUpIntent === 'steer'
                 || await this.matchesFollowUpDefault(payload.followUpIntent === 'alternate' ? 'queue' : 'steer'))) {
             // The durable send is complete even if the runner takes time to confirm steering.
-            this.deliverFollowUpWhenReady(sessionId, insertedMessageId, expectedFollowUpTurnId)
+            const disposition = this.deliverFollowUpWhenReady(sessionId, insertedMessageId, expectedFollowUpTurnId)
+            return guardedSteer ? disposition : undefined
         }
+        if (guardedSteer && insertedMessageId) {
+            return !session?.active || activeTurnId !== payload.expectedFollowUpTurnId
+                ? 'queued_turn_changed'
+                : 'queued_unavailable'
+        }
+        return undefined
     }
 
     private hasBlockingDecision(session: Session): boolean {
@@ -2102,10 +2110,13 @@ export class SyncEngine {
             request.tool !== 'request_user_input' || asRecord(request.arguments)?.isBlocking !== false)
     }
 
-    private deliverFollowUpWhenReady(sessionId: string, messageId: string, turnId: string): void {
+    private deliverFollowUpWhenReady(sessionId: string, messageId: string, turnId: string): FollowUpDisposition | undefined {
         const session = this.getSession(sessionId)
-        if (!this.followUpsAfterDecision || !session?.active || session.agentState?.followUpSteerTurnId !== turnId) return
-        if (session.agentState.controlledByUser && !session.metadata?.capabilities?.concurrentClients) return
+        if (!session?.active || session.agentState?.followUpSteerTurnId !== turnId) return 'queued_turn_changed'
+        if (!this.followUpsAfterDecision
+            || (session.agentState.controlledByUser && !session.metadata?.capabilities?.concurrentClients)) {
+            return 'queued_unavailable'
+        }
         if (this.hasBlockingDecision(session)) {
             const row = this.store.messages.lookupQueuedMessage(sessionId, messageId)
             if (row.status !== 'queued' || !row.localId) return
@@ -2115,10 +2126,11 @@ export class SyncEngine {
                 this.followUpsAfterDecision.set(sessionId, waiting)
             }
             waiting.rows.set(row.localId, row.resolvedId)
-            return
+            return 'deferred_decision'
         }
         void this.steerQueuedMessage(sessionId, messageId, turnId)
             .catch((error) => console.warn('[follow-up] Failed to attempt steer:', error))
+        return 'requested'
     }
 
     private updateFollowUpsAfterDecision(event: SyncEvent): void {

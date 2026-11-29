@@ -11,7 +11,7 @@ import { describe, expect, it } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, type Update } from '@hapi/protocol'
 import { MessageService } from './messageService'
 import type { EventPublisher } from './eventPublisher'
 import { Store } from '../store'
@@ -68,11 +68,11 @@ type AckCallback = (
     }>
 ) => void
 
-function makeIo(onEmit: (ack: AckCallback) => void, socketCount = 1): Server {
+function makeIo(onEmit: (ack: AckCallback, data: Update) => void, socketCount = 1): Server {
     const broadcastRoom = {
         timeout: (_ms: number) => ({
-            emit: (_event: string, _data: unknown, callback: AckCallback) => {
-                onEmit(callback)
+            emit: (_event: string, data: Update, callback: AckCallback) => {
+                onEmit(callback, data)
             }
         }),
         emit: () => {}
@@ -103,7 +103,34 @@ function makePublisher() {
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('MessageService goal status filtering', () => {
+describe('MessageService shared queue resolution', () => {
+    it('keeps a guarded steer indeterminate when probing retry and allows explicit discard', async () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('shared-follow-up', {
+            flavor: 'codex', capabilities: { concurrentClients: true }
+        }, null, 'default')
+        store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'guarded steer' } }, 'follow-up')
+        store.messages.setMessagesDeliveryState(session.id, ['follow-up'], 'indeterminate')
+        const updates: Update['body'][] = []
+        const service = new MessageService(store, makeIo((ack, { body }) => {
+            updates.push(body)
+            if (body.t !== 'cancel-queued-message') throw new Error('Unexpected retry delivery')
+            ack(null, [body.intent === 'retry' ? { removed: false, indeterminate: true } : { removed: true }])
+        }), makePublisher() as unknown as EventPublisher)
+
+        expect(await service.retryIndeterminateMessage(session.id, 'follow-up')).toEqual({
+            status: 'retry-unavailable', localId: 'follow-up'
+        })
+        expect(store.messages.lookupQueuedMessage(session.id, 'follow-up').status).toBe('indeterminate')
+        expect(await service.cancelQueuedMessage(session.id, 'follow-up')).toEqual({ status: 'cancelled', localId: 'follow-up' })
+        expect(store.messages.lookupQueuedMessage(session.id, 'follow-up').status).toBe('absent')
+        expect(updates).toEqual([
+            expect.objectContaining({ t: 'cancel-queued-message', intent: 'retry', localId: 'follow-up' }),
+            expect.not.objectContaining({ intent: 'retry' }),
+        ])
+        store.close()
+    })
+
     it('does not discard or replay an uncertain shared input on a not-found cancellation ACK', async () => {
         const store = makeStore()
         const session = store.sessions.getOrCreateSession('shared-unknown', { capabilities: { concurrentClients: true } }, null, 'default')
@@ -122,6 +149,9 @@ describe('MessageService goal status filtering', () => {
         expect(await service.cancelQueuedMessage(session.id, 'shared-q')).toEqual({ status: 'busy', localId: 'shared-q' })
         expect(store.messages.lookupQueuedMessage(session.id, 'shared-q').status).toBe('indeterminate')
     })
+})
+
+describe('MessageService goal status filtering', () => {
     function redundantGoalStatusContent(message: string): unknown {
         return {
             role: 'agent',

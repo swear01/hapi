@@ -157,7 +157,8 @@ export const UpdateCancelQueuedMessageBodySchema = z.object({
     t: z.literal('cancel-queued-message'),
     sid: z.string(),
     messageId: z.string(),
-    localId: z.string().optional()
+    localId: z.string().optional(),
+    intent: z.literal('retry').optional()
 })
 
 export type UpdateCancelQueuedMessageBody = z.infer<typeof UpdateCancelQueuedMessageBodySchema>

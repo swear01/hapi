@@ -23,6 +23,7 @@ import {
 } from './agyAcpRemoteLauncher';
 import { generationTimeMs } from '@/agent/generationClock';
 import { cleanupUploadDir, registerUploadHandlers } from '@/modules/common/handlers/uploads';
+import * as attachmentFile from '@/modules/common/attachmentFile';
 
 const mcpBridgeHarness = vi.hoisted(() => ({
     calls: [] as Array<{ client: unknown; options: unknown }>,
@@ -123,6 +124,7 @@ class FakeAgyBackend {
     // as an open request (a steer is accepted then).
     preSendDelayMs = 0;
     postResponseDrainMs = 0;
+    postResponseDrainGate: Promise<void> | null = null;
     private draining = false;
     private openSteers = 0;
     isPromptRequestInFlight(): boolean {
@@ -162,9 +164,9 @@ class FakeAgyBackend {
             this.promptInFlight = false;
             timing?.onAnswered?.();
         }
-        if (this.postResponseDrainMs) {
+        if (this.postResponseDrainMs || this.postResponseDrainGate) {
             this.draining = true;
-            await new Promise((resolve) => setTimeout(resolve, this.postResponseDrainMs));
+            await (this.postResponseDrainGate ?? new Promise((resolve) => setTimeout(resolve, this.postResponseDrainMs)));
             this.draining = false;
         }
     }
@@ -858,6 +860,61 @@ describe('AgyAcpRemoteLauncher steer', () => {
         queue.close();
         for (const steer of backend.steerCompletions) steer.resolve('end_turn');
         await run;
+    });
+
+    it('restores a guarded image steer whose native turn ends while preparing the attachment', async () => {
+        const backend = new FakeAgyBackend();
+        backend.supportsImages = true;
+        let releaseDrain!: () => void;
+        backend.postResponseDrainGate = new Promise<void>(resolve => { releaseDrain = resolve; });
+        let finishImageRead!: (bytes: Buffer) => void;
+        const imageRead = new Promise<Buffer>(resolve => { finishImageRead = resolve; });
+        const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        const { queue, client, run, handlers, releaseFirst } = await startHeldTurn(backend);
+        registerUploadHandlers(client.rpcHandlerManager as never);
+        const readImage = vi.spyOn(attachmentFile, 'readBoundedAttachmentFile').mockImplementationOnce(() => imageRead);
+        try {
+            const uploaded = await handlers.get(RPC_METHODS.UploadFile)!({
+                sessionId: client.sessionId,
+                filename: 'steer.png',
+                content: pngBytes.toString('base64'),
+                mimeType: 'image/png'
+            }) as { success: boolean; path: string };
+            expect(uploaded.success).toBe(true);
+            const token = () => client.updateAgentState.mock.calls
+                .map(([update]) => update({})).filter(state => 'followUpSteerTurnId' in state).at(-1)?.followUpSteerTurnId;
+            const expectedFollowUpTurnId = token();
+            expect(expectedFollowUpTurnId).toEqual(expect.any(String));
+            const imageAttachments = [{ path: uploaded.path, mimeType: 'image/png', filename: 'steer.png' }];
+            queue.push('look at this', { ...REVIEW, imageAttachments }, 'image-steer');
+            queue.push('next', REVIEW, 'next');
+            const steer = handlers.get(RPC_METHODS.SteerFollowUpMessage)!({ localId: 'image-steer', expectedFollowUpTurnId });
+            await vi.waitFor(() => expect(readImage).toHaveBeenCalledTimes(1));
+            releaseFirst();
+            await vi.waitFor(() => expect(token()).toBeNull());
+            expect(backend.processingMessage).toBe(true);
+
+            finishImageRead(pngBytes);
+
+            await expect(steer).resolves.toEqual({ steered: false, error: 'Active turn changed' });
+            expect(backend.steerPrompts).toEqual([]);
+            expect(client.setSteerDeliveryState).toHaveBeenLastCalledWith(['image-steer'], 'queued');
+            expect(queue.peekByLocalId('image-steer')).toMatchObject({ message: 'look at this', mode: { imageAttachments } });
+            releaseDrain();
+            await vi.waitFor(() => expect(backend.prompts.map(prompt => prompt[0])).toEqual([
+                { type: 'text', text: 'run the tests' },
+                { type: 'text', text: 'look at this' },
+                { type: 'text', text: 'next' },
+            ]));
+        } finally {
+            finishImageRead(pngBytes);
+            releaseFirst();
+            releaseDrain();
+            queue.close();
+            await run;
+            readImage.mockRestore();
+            await cleanupUploadDir(client.sessionId);
+        }
     });
 
     it('injects a queued message into the running turn and ends the turn with the steer', async () => {
