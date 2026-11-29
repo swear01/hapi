@@ -4,6 +4,7 @@ import { expectAcpKill } from '@/test/expectAcpKill';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import type { EnhancedMode } from './loop';
 import type { AgentMessage } from '@/agent/types';
+import type { AgentState, Metadata } from '@/api/types';
 import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport';
 
 const harness = vi.hoisted(() => ({
@@ -448,7 +449,7 @@ import {
 } from '@/modules/common/cursorModelsSharedCache';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
 
-function makeSession(sessionId: string | null, opts?: { keepQueueOpen?: boolean }): CursorSession {
+function makeSession(sessionId: string | null, opts?: { keepQueueOpen?: boolean; permissionMode?: EnhancedMode['permissionMode'] }): CursorSession {
     const queue = new MessageQueue2<EnhancedMode>(() => 'mode');
     const client = makeClient();
 
@@ -463,7 +464,7 @@ function makeSession(sessionId: string | null, opts?: { keepQueueOpen?: boolean 
         mode: 'remote',
         startedBy: 'runner',
         startingMode: 'remote',
-        permissionMode: 'default'
+        permissionMode: opts?.permissionMode ?? 'default'
     });
 
     session.onSessionFoundWithProtocol = vi.fn();
@@ -487,6 +488,7 @@ function makeClient() {
         },
         getMetadata: vi.fn(() => null),
         updateMetadata: vi.fn(),
+        updateAgentState: vi.fn(),
         flushMetadata: vi.fn(async () => true),
         sendSessionEvent: vi.fn(),
         sendAgentMessage: vi.fn(),
@@ -2271,6 +2273,39 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('retains the original native binding when a replacement rejects the permission mode', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
+            await session.applyModelConfig('composer-2.5[fast=false]');
+            vi.mocked(session.onSessionFoundWithProtocol).mockClear();
+
+            const mockedFactory = vi.mocked(createCursorAcpBackend);
+            const makeBackend = mockedFactory.getMockImplementation()!;
+            mockedFactory.mockImplementationOnce(options => {
+                const replacement = makeBackend(options);
+                vi.mocked(replacement.loadSession).mockResolvedValueOnce('rejected-native-id');
+                vi.mocked(replacement.setConfigOption).mockRejectedValueOnce(new Error('mode rejected'));
+                vi.mocked(replacement.setMode).mockRejectedValueOnce(new Error('fallback rejected'));
+                return replacement;
+            });
+            // The original session was created as new-acp-session. The rollback
+            // loads that same native ID, so it has no metadata update to send.
+            mockedFactory.mockImplementationOnce(options => {
+                const restored = makeBackend(options);
+                vi.mocked(restored.loadSession).mockResolvedValueOnce('new-acp-session');
+                return restored;
+            });
+
+            await expect(session.applyModelConfig('auto')).rejects.toThrow('fallback rejected');
+            expect(session.onSessionFoundWithProtocol).not.toHaveBeenCalled();
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('disconnects an unpublished replacement on kill during model relaunch', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         session.model = 'composer-2.5[fast=false]';
@@ -3815,9 +3850,17 @@ describe('cursorAcpRemoteLauncher', () => {
 
     it('waits for native permission acknowledgement before publishing session readiness', async () => {
         harness.rejectedModes.add('agent');
-        const session = makeSession(null);
-        await expect(cursorAcpRemoteLauncher(session)).rejects.toThrow('mode rejected: agent');
-        expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+        const session = makeSession(null, { keepQueueOpen: true });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.rejectedModeAttempts).toBeGreaterThan(0));
+            expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            await expect(session.applyPermissionModeConfig('plan')).resolves.toBe('plan');
+            expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1);
+        } finally {
+            session.queue.close();
+            await running;
+        }
     });
 
     it('resumes ordinary queued input after all rejected Ask messages are canceled', async () => {
@@ -3946,6 +3989,8 @@ describe('cursorAcpRemoteLauncher', () => {
 
     it('lets Stop abandon a rejected plan continuation and run the next message', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
+        let agentState: AgentState = {};
+        vi.mocked(session.client.updateAgentState).mockImplementation(update => { agentState = update(agentState); });
         const planPrompt = Promise.withResolvers<void>();
         harness.deferPrompt = planPrompt.promise;
         const running = cursorAcpRemoteLauncher(session);
@@ -3961,11 +4006,13 @@ describe('cursorAcpRemoteLauncher', () => {
             await vi.waitFor(() => {
                 expect(harness.rejectedModeAttempts).toBe(1);
                 expect(session.queue.size()).toBe(1);
+                expect(agentState.cursorPlanContinuationParked).toBe(true);
             });
 
             const client = session.client as unknown as { rpcHandlerManager: { handlers: Map<string, () => Promise<void>> } };
             await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
             expect(session.queue.size()).toBe(0);
+            expect(agentState.cursorPlanContinuationParked).toBe(false);
             session.queue.push('new request', { permissionMode: 'plan' }, 'new-user');
             await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['new-user']));
             expect(harness.promptNativeModes).toEqual(['plan', 'plan']);
@@ -4490,6 +4537,32 @@ describe('cursorAcpRemoteLauncher', () => {
         await running;
     });
 
+    it('parks queued prompts when the initial ACP permission mode is unavailable', async () => {
+        const session = makeSession('existing-thread', { keepQueueOpen: true, permissionMode: 'autoReview' });
+        session.queue.push('queued prompt', { permissionMode: 'default' }, 'queued');
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(JSON.stringify(vi.mocked(session.client.sendAgentMessage).mock.calls))
+                .toContain('Select a supported permission mode'));
+            expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            expect(vi.mocked(session.client.keepAlive).mock.calls.every(([, , state]) =>
+                state?.permissionMode === undefined
+            )).toBe(true);
+            expect(session.queue.size()).toBe(1);
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
+            expect(harness.promptSends).toBe(0);
+
+            await expect(session.applyPermissionModeConfig('default')).resolves.toBe('default');
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued']));
+            expect(vi.mocked(session.client.keepAlive).mock.calls.some(([, , state]) =>
+                state?.permissionMode === 'default'
+            )).toBe(true);
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('rejects unavailable Smart Auto without publishing it or dispatching an unconfirmed toggle', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         const running = cursorAcpRemoteLauncher(session);
@@ -4517,6 +4590,32 @@ describe('cursorAcpRemoteLauncher', () => {
         await running;
     });
 
+    it('publishes the confirmed Smart Auto selection before acknowledging the command', async () => {
+        harness.advertisesSmartAuto = true;
+        const session = makeSession(null, { keepQueueOpen: true });
+        let metadata = { path: session.path, host: 'test', preferredPermissionMode: 'autoReview' } as Metadata;
+        vi.mocked(session.client.getMetadata).mockImplementation(() => metadata);
+        vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata); });
+        const durable = Promise.withResolvers<boolean>();
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
+            await session.applyPermissionModeConfig('autoReview');
+            vi.mocked(session.client.flushMetadata).mockReturnValueOnce(durable.promise);
+            session.queue.pushIsolated('/auto-review off', { permissionMode: 'autoReview' }, 'off');
+            await vi.waitFor(() => expect(metadata.preferredPermissionMode).toBe('default'));
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalledWith(['off']);
+            durable.resolve(true);
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['off']));
+            session.queue.push('next prompt', { permissionMode: 'default' }, 'next');
+            await vi.waitFor(() => expect(harness.promptNativeModes).toEqual(['agent']));
+        } finally {
+            durable.resolve(true);
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('checks the replacement ACP session before consuming a Smart Auto command', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         const waitForBatch = vi.spyOn(session.queue, 'waitForDeferredBatch');
@@ -4537,7 +4636,7 @@ describe('cursorAcpRemoteLauncher', () => {
             initialize.resolve();
             await autoSwitch;
             await vi.waitFor(() => expect(session.getPermissionMode()).toBe('autoReview'));
-            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['toggle']);
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['toggle']));
             expect(harness.promptSends).toBe(0);
         } finally {
             initialize.resolve();

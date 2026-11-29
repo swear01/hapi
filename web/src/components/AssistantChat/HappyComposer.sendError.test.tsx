@@ -837,6 +837,39 @@ describe('HappyComposer send intent gestures', () => {
 
 
 describe('HappyComposer Abort request settlement', () => {
+    it.each(['button', 'Escape'] as const)('stops a parked Cursor plan using %s while the runtime is idle', async (trigger) => {
+        let resolve!: () => void
+        const deferred = new Promise<void>(res => { resolve = res })
+        const abort = vi.fn(() => deferred)
+        const api = { abortSession: abort } as unknown as ApiClient
+        const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
+        const cancelRun = vi.fn()
+        runtime.cancelRun = cancelRun
+
+        function ParkedPlanHarness() {
+            const actions = useSessionActions(api, 'cursor-plan', 'cursor')
+            return <ComposerHarness initialText="" abortPending={actions.isAborting} controls={{ current: null }}
+                composerOverrides={{ agentFlavor: 'cursor', active: true, onAbortParkedPlan: actions.abortSession }} />
+        }
+
+        render(<QueryClientProvider client={client}><ParkedPlanHarness /></QueryClientProvider>)
+        const stop = screen.getByRole('button', { name: 'Abort' })
+        const stopPlan = () => {
+            if (trigger === 'button') fireEvent.click(stop)
+            else fireEvent.keyDown(input(), { key: 'Escape' })
+        }
+        expect(runtime.snapshot.thread.isRunning).toBe(false)
+        expect(stop).toBeEnabled()
+        stopPlan()
+        await waitFor(() => expect(stop).toBeDisabled())
+        stopPlan()
+        expect(abort).toHaveBeenCalledExactlyOnceWith('cursor-plan')
+        expect(cancelRun).not.toHaveBeenCalled()
+        await act(async () => { resolve() })
+        await waitFor(() => expect(stop).toBeEnabled())
+        client.clear()
+    })
+
     it.each(['success', 'failure'] as const)('allows a second Stop after %s without an idle render', async (outcome) => {
         let resolve!: () => void
         let reject!: (error: Error) => void

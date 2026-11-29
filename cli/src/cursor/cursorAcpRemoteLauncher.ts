@@ -251,7 +251,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     protected async runMainLoop(): Promise<void> {
         const session = this.session;
         const messageBuffer = this.messageBuffer;
-        session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
+        session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false, cursorPlanContinuationParked: false }));
 
         const titleSync = this.titleSync;
         const { server: happyServer, mcpServers } = await buildHapiMcpBridge(session.client, {
@@ -559,10 +559,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const previousSetModel = session.setModel.bind(session);
 
         const initialPermissionMode = session.getPermissionMode() ?? 'default';
-        await applyCursorAcpMode(backend, acpSessionId, initialPermissionMode);
-        this.backendPermissionMode = initialPermissionMode;
+        try {
+            await applyCursorAcpMode(backend, acpSessionId, initialPermissionMode);
+            this.backendPermissionMode = initialPermissionMode;
+            session.advertiseConfirmedAcpPermissionMode(initialPermissionMode);
+            this.applyDisplayMode(initialPermissionMode);
+        } catch (error) {
+            this.permissionModeRecovery = Promise.withResolvers<void>();
+            const detail = error instanceof Error ? error.message : String(error);
+            this.surfacePromptFailure(`Cursor could not start in ${initialPermissionMode} mode. Select a supported permission mode to continue. ${detail}`);
+        }
         const modelToApply = desiredModel ?? session.model;
-        if (modelToApply) {
+        if (modelToApply && !this.permissionModeRecovery) {
             // If we remapped --model for spawn, restoring the original variant is
             // mandatory — continuing on whatever ACP defaulted to silently changes
             // capabilities/cost (#1430).
@@ -581,8 +589,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         this.installLiveSessionConfigSync(previousSetModel);
 
-        this.applyDisplayMode(session.getPermissionMode() as PermissionMode);
-        session.client.emitSessionReady();
+        if (!this.permissionModeRecovery) session.client.emitSessionReady();
 
         this.setupAbortHandlers(session.client.rpcHandlerManager, {
             onAbort: () => this.handleAbort(),
@@ -985,8 +992,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             if (smartAutoCommand) {
                 const native = liveBackend.getConfigOptionByCategory(liveSessionId, 'mode');
                 const smart = cursorSmartAutoOption(native);
-                session.queue.commitBatch(batch);
-                batchSettled = true;
                 try {
                     const argument = smartAutoCommand.message.slice('/auto-review'.length).trim();
                     if (argument === 'status') {
@@ -997,13 +1002,16 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     } else {
                         if (!['', 'on', 'off'].includes(argument)) throw new Error('Use /auto-review [on|off|status]');
                         if (!smart) throw new Error('This Cursor ACP session does not offer Smart Auto. Use /auto-review in the Cursor terminal.');
-                        const enable = argument === 'on' || (argument === '' && session.getPermissionMode() !== 'autoReview');
-                        if (enable || session.getPermissionMode() === 'autoReview' || native?.currentValue === smart.value) {
-                            await session.applyPermissionModeConfig(enable ? 'autoReview' : 'default');
-                        }
+                        const selected = session.getPermissionMode() ?? 'default';
+                        const enable = argument === 'on' || (argument === '' && selected !== 'autoReview');
+                        const disable = selected === 'autoReview' || native?.currentValue === smart.value;
+                        await session.applyPermissionModeConfig(enable ? 'autoReview' : disable ? 'default' : selected, true);
                     }
                 } catch (error) {
                     this.surfacePromptFailure(error instanceof Error ? error.message : String(error));
+                } finally {
+                    session.queue.commitBatch(batch);
+                    batchSettled = true;
                 }
                 continue;
             }
@@ -1077,6 +1085,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         this.rejectedBatchItems = batch.items;
                         this.permissionModeRecovery ??= Promise.withResolvers<void>();
                         const detail = error instanceof Error ? error.message : String(error);
+                        if (planContinue) this.setPlanContinuationParked(true);
                         const recoveryAction = planContinue ? 'use Stop to abandon the plan' : 'cancel the rejected queued messages to continue';
                         this.surfacePromptFailure(
                             `Cursor could not apply ${mode} mode. Retry the permission mode, or ${recoveryAction}. ${detail}`,
@@ -1088,7 +1097,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     if (this.shouldExit || waitSignal.aborted || this.userAbortRequested) return null;
                     if (planContinue && session.getPermissionMode() === requestedMode && mode !== requestedMode) {
                         session.setPermissionMode(mode);
-                        session.pushKeepAlive();
+                        session.advertiseConfirmedAcpPermissionMode(mode);
                     }
                     this.applyDisplayMode(mode);
                     return mode;
@@ -1553,7 +1562,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 error: 'Session ending'
             }));
             this.promptInFlight = false;
-            this.session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
+            this.session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false, cursorPlanContinuationParked: false }));
             this.softSteerWaiters = [];
             this.unregisterModelApplyHandler?.();
             this.unregisterModelApplyHandler = null;
@@ -2314,7 +2323,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         previousSetModel: CursorSession['setModel']
     ): void {
         const session = this.session;
-        this.unregisterPermissionModeApplyHandler = session.registerPermissionModeApplyHandler(async (mode) => {
+        this.unregisterPermissionModeApplyHandler = session.registerPermissionModeApplyHandler(async (mode, publishToHub) => {
             return await this.sessionConfigLock.inLock(async () => {
                 const backend = this.backend;
                 const acpSessionId = this.acpSessionId;
@@ -2324,16 +2333,28 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 if (this.promptInFlight || this.softSteerOutstanding()) {
                     throw new Error('Wait for the current Cursor turn to finish before changing the permission mode');
                 }
+                const confirmsStartup = this.backendPermissionMode === null;
                 await applyCursorAcpMode(backend, acpSessionId, mode, this.backendPermissionMode ?? undefined);
                 if (this.shouldExit || this.sessionTeardownStarted) {
                     throw new Error('Cursor ACP session ended while applying permission mode');
                 }
                 this.backendPermissionMode = mode;
                 session.setPermissionMode(mode);
+                session.advertiseConfirmedAcpPermissionMode(mode);
                 this.applyDisplayMode(mode);
+                if (publishToHub) {
+                    // The next Hub submission snapshots this durable metadata.
+                    session.client.updateMetadata(metadata => ({ ...metadata, preferredPermissionMode: mode }));
+                    if (!await session.client.flushMetadata()
+                        || session.client.getMetadata()?.preferredPermissionMode !== mode) {
+                        throw new Error('Cursor changed permission mode, but HAPI could not confirm the update. Retry the command.');
+                    }
+                }
+                if (this.rejectedBatchItems.some(item => this.isPlanContinuation(item))) this.setPlanContinuationParked(false);
                 this.rejectedBatchItems = [];
                 this.permissionModeRecovery?.resolve();
                 this.permissionModeRecovery = null;
+                if (confirmsStartup) session.client.emitSessionReady();
                 return mode;
             });
         });
@@ -2648,11 +2669,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             throw new Error(message);
         }
 
-        if (acpSessionId !== resumeSessionId) {
-            session.onSessionFoundWithProtocol(acpSessionId, 'acp');
-            await session.client.flushMetadata();
-        }
-
         if (this.sessionTeardownStarted || this.shouldExit) {
             await this.disconnectBackend(backend).catch(() => {});
             throw new Error('Session ending; discarding replacement ACP backend');
@@ -2663,6 +2679,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             await applyCursorAcpMode(backend, acpSessionId, modeAfterLoad);
             if (this.sessionTeardownStarted || this.shouldExit) {
                 throw new Error('Session ending; discarding replacement ACP backend');
+            }
+            if (acpSessionId !== resumeSessionId) {
+                session.onSessionFoundWithProtocol(acpSessionId, 'acp');
+                await session.client.flushMetadata();
             }
         } catch (error) {
             await this.disconnectBackend(backend).catch(() => {});
@@ -2707,7 +2727,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 const lastConfirmed = this.backendPermissionMode;
                 if (lastConfirmed) {
                     this.session.setPermissionMode(lastConfirmed);
-                    this.session.pushKeepAlive();
+                    this.session.advertiseConfirmedAcpPermissionMode(lastConfirmed);
                 }
                 this.rejectedBatchItems = [];
                 this.permissionModeRecovery ??= Promise.withResolvers<void>();
@@ -2736,6 +2756,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             if (queue.isClosed() || rejectedItemsRemoved) {
                 recovery.resolve();
                 this.permissionModeRecovery = null;
+                if (this.rejectedBatchItems.some(item => this.isPlanContinuation(item))) this.setPlanContinuationParked(false);
                 this.rejectedBatchItems = [];
             }
         };
@@ -2825,6 +2846,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 });
             }
         }
+    }
+
+    private setPlanContinuationParked(parked: boolean): void {
+        this.session.client.updateAgentState?.((state) => ({ ...state, cursorPlanContinuationParked: parked }));
     }
 
     private isPlanContinuation(item: CollectedQueueItem | undefined): boolean {

@@ -11,7 +11,7 @@ type LocalLaunchFailure = {
 };
 
 type CursorModelApplyHandler = (model: string | null | undefined) => Promise<string | null>;
-type CursorPermissionModeApplyHandler = (mode: PermissionMode) => Promise<PermissionMode>;
+type CursorPermissionModeApplyHandler = (mode: PermissionMode, publishToHub: boolean) => Promise<PermissionMode>;
 type CursorPermissionModeChangedHandler = (mode: PermissionMode) => void;
 
 export class CursorSession extends AgentSessionBase<EnhancedMode> {
@@ -26,6 +26,7 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
     readonly startingMode: 'local' | 'remote';
     localLaunchFailure: LocalLaunchFailure | null = null;
     private readonly remoteProtocol: CursorSessionProtocol;
+    private advertisedAcpPermissionMode?: PermissionMode;
     private modelApplyHandler: CursorModelApplyHandler | null = null;
     private permissionModeApplyHandler: CursorPermissionModeApplyHandler | null = null;
     private permissionModeChangedHandler: CursorPermissionModeChangedHandler | null = null;
@@ -83,6 +84,17 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
         return this.permissionMode;
     }
 
+    protected override getKeepAliveRuntime() {
+        const runtime = super.getKeepAliveRuntime();
+        if (this.mode !== 'remote' || this.remoteProtocol === 'stream-json') return runtime;
+        return { ...runtime, permissionMode: this.advertisedAcpPermissionMode };
+    }
+
+    advertiseConfirmedAcpPermissionMode = (mode: PermissionMode): void => {
+        this.advertisedAcpPermissionMode = mode;
+        this.pushKeepAlive();
+    };
+
     setPermissionMode = (mode: PermissionMode): void => {
         this.permissionMode = mode;
         // Keep runCursor's enqueue source of truth in sync (CreatePlan accept, ACP mode sync).
@@ -98,9 +110,9 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
         };
     };
 
-    applyPermissionModeConfig = async (mode: PermissionMode): Promise<PermissionMode> => {
+    applyPermissionModeConfig = async (mode: PermissionMode, publishToHub = false): Promise<PermissionMode> => {
         if (this.permissionModeApplyHandler) {
-            return await this.permissionModeApplyHandler(mode);
+            return await this.permissionModeApplyHandler(mode, publishToHub);
         }
         if (this.remoteProtocol !== 'stream-json') {
             if (this.mode === 'local') {

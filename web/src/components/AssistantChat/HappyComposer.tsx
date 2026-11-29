@@ -316,6 +316,7 @@ export function HappyComposer(props: {
     attachmentsEnabled?: boolean
     disabled?: boolean
     isAborting?: boolean
+    onAbortParkedPlan?: () => Promise<void>
     permissionMode?: PermissionMode
     collaborationMode?: CodexCollaborationMode
     copilotAgentMode?: CopilotAgentMode
@@ -1049,7 +1050,9 @@ export function HappyComposer(props: {
         haptic('light')
     }, [api, suggestions, inputState, autocompletePrefixes, haptic, richMentionsEnabled, handleUserEdit])
 
-    const abortDisabled = controlsDisabled || isAborting || !threadIsRunning
+    const { onAbortParkedPlan } = props
+    const canAbort = threadIsRunning || Boolean(onAbortParkedPlan)
+    const abortDisabled = controlsDisabled || isAborting || !canAbort
     const switchDisabled = controlsDisabled || isSwitching || !controlledByUser
     const showSwitchButton = Boolean(controlledByUser && onSwitchToRemote)
     const showTerminalButton = Boolean(onTerminal || terminalUnsupported)
@@ -1065,8 +1068,12 @@ export function HappyComposer(props: {
     const handleAbort = useCallback(() => {
         if (abortDisabled) return
         haptic('error')
-        api.thread().cancelRun()
-    }, [abortDisabled, api, haptic])
+        if (threadIsRunning) {
+            api.thread().cancelRun()
+        } else {
+            void onAbortParkedPlan?.().catch(error => console.error('Failed to stop Cursor plan:', error))
+        }
+    }, [abortDisabled, api, haptic, onAbortParkedPlan, threadIsRunning])
 
     const handleSwitch = useCallback(async () => {
         if (switchDisabled || !onSwitchToRemote) return
@@ -1471,7 +1478,7 @@ export function HappyComposer(props: {
             const action = getComposerEscapeAction({
                 showSettings,
                 hasSuggestions: suggestions.length > 0,
-                threadIsRunning,
+                threadIsRunning: canAbort,
                 isExpanded,
             })
             if (action) {
@@ -1502,7 +1509,7 @@ export function HappyComposer(props: {
         moveDown,
         clearSuggestions,
         handleSuggestionSelect,
-        threadIsRunning,
+        canAbort,
         handleAbort,
         onPermissionModeChange,
         permissionMode,

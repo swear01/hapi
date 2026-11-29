@@ -2610,6 +2610,8 @@ function SessionChatInner(props: SessionChatProps) {
                         sessionId={props.session.id}
                         canRestoreAttachments={props.session.active}
                         isAborting={isAborting}
+                        onAbortParkedPlan={props.session.active && agentFlavor === 'cursor'
+                            && props.session.agentState?.cursorPlanContinuationParked === true ? handleAbort : undefined}
                         attachmentsEnabled={attachmentAdapter !== undefined}
                         onUploadDraftSnapshot={(text, attachments) => {
                             uploadDraftSnapshotRef.current = { text, attachments }
