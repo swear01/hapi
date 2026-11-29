@@ -305,8 +305,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Desired hub/UI model (may be a bracket wire). Spawn may use a remap for
         // `agent --model`, but applyLiveModel must reapply this original so variants
         // like composer-2.5[fast=true] are not silently coerced to fast=false (#1430).
-        const desiredModel = session.model;
         const branch = session.client.getMetadata?.()?.conversationBranch;
+        const selectedBranchModel = branch?.state !== 'started' ? branch?.selectedCursorModel : undefined;
+        const desiredModel = selectedBranchModel ?? session.model;
         const branchRequestsModel = Boolean(desiredModel && branch && branch.state !== 'started');
         const requestedSpawnModel = desiredModel;
         let spawnModel = resolveCursorSpawnModel(requestedSpawnModel);
@@ -819,7 +820,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // the previous process. Hydrate before the queue loop so the first newer
         // normal turn can durably set supersededByUserTurn.
         this.hydrateLastRecordedModelErrorFromMetadata();
-        session.client.emitSessionReady();
+        if (selectedBranchModel && branch) {
+            session.client.emitSessionReady({ requestFingerprint: branch.requestFingerprint, model: selectedBranchModel });
+        } else {
+            session.client.emitSessionReady();
+        }
 
         const sendReady = () => {
             if (this.turnHasModelError) {

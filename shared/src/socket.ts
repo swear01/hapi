@@ -251,6 +251,12 @@ export interface ServerToClientEvents {
     error: (data: { message: string; code?: SocketErrorReason; scope?: 'session' | 'machine'; id?: string }) => void
 }
 
+export type SessionReadyPayload = {
+    sid: string
+    time: number
+    cursorBranchModel?: { requestFingerprint: string; model: string }
+}
+
 export interface ClientToServerEvents {
     // createdAt: optional client-provided timestamp (epoch ms) for the entry's
     // own origin time (e.g. a Claude transcript entry's timestamp). Currently
@@ -271,7 +277,7 @@ export interface ClientToServerEvents {
         copilotAgentMode?: CopilotAgentMode
     }) => void
   /** CLI agent finished session/load (or equivalent) and can accept prompts. */
-    'session-ready': (data: { sid: string; time: number }) => void
+    'session-ready': (data: SessionReadyPayload) => void
     'session-end': (data: { sid: string; time: number; reason?: SessionEndReason }) => void
     /**
      * Machine-scoped notice that a runner's child process for a HAPI session

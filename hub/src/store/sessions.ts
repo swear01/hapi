@@ -250,9 +250,18 @@ export function mergeSessionMetadata(prior: unknown, next: unknown): unknown {
     // A stale CLI cache may still contain the pre-launch branch state. Once
     // delivery succeeded, sparse/full CLI updates must not regress its outcome.
     if (isPlainObject(prior.conversationBranch) && isPlainObject(next.conversationBranch)
-        && prior.conversationBranch.requestFingerprint === next.conversationBranch.requestFingerprint
-        && prior.conversationBranch.state === 'started') {
-        merged = { ...(merged ?? next), conversationBranch: prior.conversationBranch }
+        && prior.conversationBranch.requestFingerprint === next.conversationBranch.requestFingerprint) {
+        if (prior.conversationBranch.state === 'started') {
+            merged = { ...(merged ?? next), conversationBranch: prior.conversationBranch }
+        } else if (typeof prior.conversationBranch.selectedCursorModel === 'string'
+            && prior.conversationBranch.selectedCursorModel !== next.conversationBranch.selectedCursorModel) {
+            // Older CLIs copy the branch but drop this nested Hub-owned field.
+            merged = {
+                ...(merged ?? next), conversationBranch: {
+                    ...next.conversationBranch, selectedCursorModel: prior.conversationBranch.selectedCursorModel
+                }
+            }
+        }
     }
     merged = preserveCursorProtocolPair(prior, next, merged)
     merged = preserveModelErrorHubFields(prior, next, merged)

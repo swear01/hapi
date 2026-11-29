@@ -12,7 +12,7 @@ import type { RawJSONLines } from '@/claude/types'
 import { configuration } from '@/configuration'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from "@hapi/protocol"
 import type { SessionEndReason } from '@hapi/protocol'
-import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
+import type { ClientToServerEvents, ServerToClientEvents, SessionReadyPayload, TerminalOutputPayload, Update } from '@hapi/protocol'
 import {
     AgentTerminalInputPayloadSchema,
     AgentTerminalRefreshPayloadSchema,
@@ -1383,11 +1383,12 @@ if (isReconnect) {
     }
 
     /** Hub waits for this before mergeSessions on Cursor ACP reopen (tiann/hapi#939). */
-    emitSessionReady(): void {
+    emitSessionReady(cursorBranchModel?: SessionReadyPayload['cursorBranchModel']): void {
         this.emitOrQueue(() => {
             this.socket.emit('session-ready', {
                 sid: this.sessionId,
-                time: Date.now()
+                time: Date.now(),
+                ...(cursorBranchModel && { cursorBranchModel })
             })
         }, 'droppable')
     }

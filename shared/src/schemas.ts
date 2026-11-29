@@ -223,6 +223,7 @@ export const MetadataSchema = z.object({
         boundary: z.enum(['before', 'after']),
         mode: z.literal('visible-text'),
         requestFingerprint: z.string(),
+        selectedCursorModel: z.string().optional(),
         state: z.enum(['launching', 'started', 'uncertain']),
         createdAt: z.number(),
         messageCount: z.number().int().nonnegative(),

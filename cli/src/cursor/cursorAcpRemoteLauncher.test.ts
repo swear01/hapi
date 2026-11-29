@@ -576,6 +576,7 @@ describe('cursorAcpRemoteLauncher', () => {
                 sourceSessionId: 'source',
                 mode: 'visible-text',
                 requestFingerprint: 'request',
+                selectedCursorModel: 'composer-2.5-fast',
                 boundary: 'after',
                 workspace: 'current',
                 state: 'launching',
@@ -614,6 +615,11 @@ describe('cursorAcpRemoteLauncher', () => {
             sessionId: 'new-acp-session', configId: 'model-opt', value: 'composer-2.5'
         });
         expect(session.client.emitSessionReady).toHaveBeenCalledTimes(error ? 0 : 1);
+        if (!error) {
+            expect(session.client.emitSessionReady).toHaveBeenCalledWith({
+                requestFingerprint: 'request', model: 'composer-2.5-fast'
+            });
+        }
     });
 
     it('waits for initial native permission configuration before signaling readiness', async () => {

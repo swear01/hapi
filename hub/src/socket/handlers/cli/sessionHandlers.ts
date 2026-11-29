@@ -1,3 +1,4 @@
+import type { SessionReadyPayload } from '@hapi/protocol'
 import type { ClientToServerEvents } from '@hapi/protocol'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
@@ -47,11 +48,6 @@ type SessionEndPayload = {
     sid: string
     time: number
     reason?: SessionEndReason
-}
-
-type SessionReadyPayload = {
-    sid: string
-    time: number
 }
 
 type ResolveSessionAccess = (sessionId: string, opts?: { fresh?: boolean }) => AccessResult<StoredSession>

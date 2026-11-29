@@ -7,7 +7,7 @@
  * - No E2E encryption; data is stored as JSON in SQLite
  */
 
-import { AGENT_MESSAGE_PAYLOAD_TYPE, type SessionReadStateRequest, isObject, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, type SessionReadStateRequest, isObject, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason, type SessionReadyPayload } from '@hapi/protocol'
 import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
@@ -264,6 +264,7 @@ export class SyncEngine {
     private inactivityTimer: NodeJS.Timeout | null = null
     /** Sessions that emitted `session-ready` (Cursor ACP or validated Pi get_state). */
     private readonly sessionReadyIds = new Set<string>()
+    private readonly cursorBranchModelConfirmedIds = new Set<string>()
     /** Same-ID PTY rows with a resume currently in flight. */
     private readonly ptyResumeInFlightIds = new Set<string>()
     /** PTY rows kept fail-closed after a metadata write/clear failure. */
@@ -899,8 +900,18 @@ export class SyncEngine {
         }
     }
 
-    handleSessionReady(payload: { sid: string; time: number }): void {
+    private cursorBranchAwaitingModel(session: Session | undefined): boolean {
+        const branch = session?.metadata?.conversationBranch
+        return Boolean(branch?.selectedCursorModel && branch.state !== 'started' && session && !this.cursorBranchModelConfirmedIds.has(session.id))
+    }
+
+    handleSessionReady(payload: SessionReadyPayload): void {
         const session = this.sessionCache.getSession(payload.sid)
+        const branch = session?.metadata?.conversationBranch
+        if (branch?.selectedCursorModel && payload.cursorBranchModel?.requestFingerprint === branch.requestFingerprint
+            && payload.cursorBranchModel.model === branch.selectedCursorModel) {
+            this.cursorBranchModelConfirmedIds.add(payload.sid)
+        }
         if (session?.metadata?.flavor === 'opencode' && session.metadata.opencodeForkPending) {
             if (session.metadata.conversationHistoryDiverged
                 || session.metadata.opencodeHistoryCheckpoint?.sessionId !== session.metadata.opencodeSessionId
@@ -1105,6 +1116,7 @@ export class SyncEngine {
             this.triggerDedupIfNeeded(payload.sid)
         }
         this.sessionReadyIds.delete(payload.sid)
+        this.cursorBranchModelConfirmedIds.delete(payload.sid)
         this.piResumeQuarantinedIds.delete(payload.sid)
         this.piUnexpectedTempOriginalIds.delete(payload.sid)
         if (ownsPiAttempt || isPiAttemptChild) {
@@ -1898,6 +1910,7 @@ export class SyncEngine {
             .filter((s): s is NonNullable<typeof s> => s != null)
             .sort((a, b) => (b.activeAt - a.activeAt) || (b.updatedAt - a.updatedAt))
         for (const session of sorted) {
+            this.cursorBranchModelConfirmedIds.delete(session.id)
             this.markSteerDispatchesUncertain(session)
             this.triggerDedupIfNeeded(session.id)
         }
@@ -1910,7 +1923,9 @@ export class SyncEngine {
         // but shares its 5s cadence (avoids a second timer).
         const held = new Set(this.historyActionsInFlight)
         for (const childId of this.cursorBranchStartupIds) held.add(childId)
-        for (const session of this.sessionCache.getSessions()) if (this.openCodeRewindPending(session.id)) held.add(session.id)
+        for (const session of this.sessionCache.getSessions()) {
+            if (this.cursorBranchAwaitingModel(session) || this.openCodeRewindPending(session.id)) held.add(session.id)
+        }
         this.messageService.releaseMatureScheduledMessages(Date.now(), held)
         void this.reconcileOpenCodeClears()
         this.reconcileDerivedToolWork()
@@ -2074,7 +2089,8 @@ export class SyncEngine {
         },
         options: { releaseCursorBranchPrompt?: boolean } = {}
     ): Promise<void> {
-        if (this.cursorBranchStartupIds.has(sessionId) && !options.releaseCursorBranchPrompt) {
+        if ((this.cursorBranchStartupIds.has(sessionId) && !options.releaseCursorBranchPrompt)
+            || this.cursorBranchAwaitingModel(this.sessionCache.getSession(sessionId))) {
             throw new CursorBranchStartingError('Cursor branch is still starting. Retry after its first prompt appears.')
         }
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
@@ -2687,6 +2703,7 @@ export class SyncEngine {
                 sourceSessionId: sessionId, messageLocalId: request.messageLocalId, messageId: request.messageId,
                 boundary: request.boundary, mode: 'visible-text' as const,
                 requestFingerprint: fingerprint, state: 'launching' as const,
+                ...(request.agent === 'cursor' && request.model && { selectedCursorModel: request.model }),
                 createdAt: Date.now(), messageCount: reference.messageCount, workspace: request.workspace
             }
             this.sessionCache.getOrCreateSession(`machine-spawn:${childId}`, {
@@ -2742,7 +2759,7 @@ export class SyncEngine {
                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
                 if (request.agent === 'cursor') {
                     const active = await this.waitForSessionActive(childId, 5_000)
-                    const ready = active ? await this.waitForSessionReady(childId, 20_000) : 'timeout'
+                    const ready = active ? await this.waitForSessionReady(childId, 20_000, Boolean(branch.selectedCursorModel)) : 'timeout'
                     const reportedStartupFailure = !active
                         && this.store.messages.getAllMessages(childId).some(row => readCursorBranchDiagnostic(row)?.kind === 'startup')
                     if ((ready === 'ended' || reportedStartupFailure) && hasUntouchedBranchInput(true)) {
@@ -5610,6 +5627,7 @@ export class SyncEngine {
             }
             this.piResumeInFlightIds.add(access.sessionId)
             this.sessionReadyIds.delete(access.sessionId)
+            this.cursorBranchModelConfirmedIds.delete(access.sessionId)
             try {
                 await this.writePiResumeAttempt(access.sessionId, namespace, {
                     state: 'resuming',
@@ -5698,6 +5716,7 @@ export class SyncEngine {
             // readiness bit from the previous process must not satisfy the
             // replacement process's readiness barrier.
             this.sessionReadyIds.delete(access.sessionId)
+            this.cursorBranchModelConfirmedIds.delete(access.sessionId)
         }
         let piResumeSucceeded = false
         let ptyResumeSucceeded = false
@@ -5718,6 +5737,7 @@ export class SyncEngine {
 
             if (flavor === 'codex' && resumeToken) {
                 this.sessionReadyIds.delete(access.sessionId)
+                this.cursorBranchModelConfirmedIds.delete(access.sessionId)
                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
             }
             const spawnResult = await this.rpcGateway.spawnSession(
@@ -6662,10 +6682,11 @@ export class SyncEngine {
         return false
     }
 
-    async waitForSessionReady(sessionId: string, timeoutMs: number = 60_000): Promise<'ready' | 'ended' | 'timeout'> {
+    async waitForSessionReady(sessionId: string, timeoutMs: number = 60_000, requireCursorBranchModel = false): Promise<'ready' | 'ended' | 'timeout'> {
         const start = Date.now()
         while (Date.now() - start < timeoutMs) {
-            if (this.sessionReadyIds.has(sessionId)) {
+            if (this.sessionReadyIds.has(sessionId)
+                && (!requireCursorBranchModel || this.cursorBranchModelConfirmedIds.has(sessionId))) {
                 return 'ready'
             }
             const session = this.getSession(sessionId)

@@ -1,3 +1,4 @@
+import type { SessionReadyPayload } from '@hapi/protocol'
 import type { BackgroundTask, CodexCollaborationMode, PermissionMode } from '@hapi/protocol/types'
 import type { Store, StoredMachine, StoredSession } from '../../../store'
 import type { RpcRegistry } from '../../rpcRegistry'
@@ -24,11 +25,6 @@ type SessionAlivePayload = {
 }
 
 type SessionEndPayload = {
-    sid: string
-    time: number
-}
-
-type SessionReadyPayload = {
     sid: string
     time: number
 }
