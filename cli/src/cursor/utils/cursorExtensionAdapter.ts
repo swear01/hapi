@@ -63,12 +63,12 @@ export class CursorExtensionAdapter {
         });
 
         this.backend.registerExtensionRequestHandler('cursor/update_todos', async (params) => {
-            this.handleTodoUpdate(params);
+            await this.backend.enqueueExtensionPublication(() => this.handleTodoUpdate(params));
             return {};
         }, { acceptNotification: true });
 
         this.backend.registerExtensionRequestHandler('cursor/task', async (params) => {
-            this.handleTaskNotification(params);
+            await this.handleTaskNotification(params);
             return {};
         }, { acceptNotification: true });
 
@@ -126,16 +126,18 @@ export class CursorExtensionAdapter {
             return;
         }
 
-        this.pending.delete(response.id);
-
         const decision = response.decision ?? (response.approved ? 'approved' : 'denied');
+        const answers = pending.tool === 'CursorAskQuestion' && decision !== 'abort' && decision !== 'denied'
+            ? validateQuestionAnswers(pending.arguments, response.answers)
+            : undefined;
+        this.pending.delete(response.id);
         if (pending.tool === 'CursorAskQuestion') {
-            if (decision === 'abort' || decision === 'denied') {
-                pending.respond(wrapOutcome({ outcome: 'cancelled' }));
+            if (!answers) {
+                pending.respond(wrapOutcome({ outcome: decision === 'abort' ? 'cancelled' : 'skipped' }));
             } else {
                 pending.respond(wrapOutcome({
                     outcome: 'answered',
-                    answers: formatQuestionAnswers(pending.arguments, response.answers)
+                    answers: Object.entries(answers).map(([questionId, selectedOptionIds]) => ({ questionId, selectedOptionIds }))
                 }));
             }
         } else if (decision === 'abort') {
@@ -172,6 +174,8 @@ export class CursorExtensionAdapter {
                         createdAt: requestEntry?.createdAt ?? Date.now(),
                         completedAt: Date.now(),
                         status,
+                        ...(pending.tool === 'CursorAskQuestion' && decision === 'denied' ? { reason: 'Skipped' } : {}),
+                        ...(answers ? { answers } : {}),
                         decision
                     }
                 }
@@ -185,7 +189,10 @@ export class CursorExtensionAdapter {
         const saved = this.session.getAgentStateSnapshot?.();
         const cached = cursorTodosBySession.get(this.session);
         const revision = cached ? cached.revision : saved?.cursorTodoRevision;
-        const items = params.merge === true ? [...(cached?.items ?? saved?.cursorTodoSnapshot ?? [])] : [];
+        const baseline = cached ? cached.items : saved?.cursorTodoSnapshot;
+        // After local ownership, only a full native replacement can establish a baseline.
+        if (params.merge === true && revision && !baseline) return;
+        const items = params.merge === true ? [...(baseline ?? [])] : [];
         for (const entry of params.todos) {
             if (!isObject(entry)) continue;
             const content = asString(entry.content) ?? asString(entry.title);
@@ -206,71 +213,75 @@ export class CursorExtensionAdapter {
         this.onMessage({ type: 'plan', items });
     }
 
-    private handleTaskNotification(params: unknown): void {
+    private async handleTaskNotification(params: unknown): Promise<void> {
         if (!isObject(params)) return;
         const title = asString(params.title) ?? asString(params.description) ?? 'Cursor task';
         const status = normalizeTaskStatus(asString(params.status));
         const toolCallId = this.toolCallLifetimeId(params, status === 'completed' || status === 'failed' ? 'terminal' : 'update')
             ?? `cursor-task-${randomUUID()}`;
-        this.onMessage({
-            type: 'tool_call',
-            id: toolCallId,
-            name: 'CursorTask',
-            input: { ...params, title },
-            status
-        });
-        if (status === 'completed' || status === 'failed') {
+        await this.backend.enqueueExtensionPublication(() => {
             this.onMessage({
-                type: 'tool_result',
+                type: 'tool_call',
                 id: toolCallId,
-                output: params,
+                name: 'CursorTask',
+                input: { ...params, title },
                 status
             });
-        }
+            if (status === 'completed' || status === 'failed') {
+                this.onMessage({
+                    type: 'tool_result',
+                    id: toolCallId,
+                    output: params,
+                    status
+                });
+            }
+        });
     }
 
     private async handleGenerateImage(params: unknown): Promise<void> {
         if (!isObject(params)) return;
         const toolCallId = this.toolCallLifetimeId(params, 'terminal') ?? `cursor-image-${randomUUID()}`;
         const safeParams = summarizeGenerateImageParams(params);
-        this.onMessage({
-            type: 'tool_call',
-            id: toolCallId,
-            name: 'CursorGenerateImage',
-            input: safeParams,
-            status: 'completed'
-        });
-
-        const image = await registerCursorGeneratedImage(params);
-        if (image) {
-            const source: InlineMediaSource = {
-                ingress: 'acp',
-                flavor: 'cursor',
-                toolCallId,
-                toolName: 'cursor/generate_image',
-            };
+        await this.backend.enqueueExtensionPublication(async () => {
             this.onMessage({
-                type: 'generated_image',
-                imageId: image.id,
-                fileName: image.fileName,
-                mimeType: image.mimeType,
-                source,
+                type: 'tool_call',
+                id: toolCallId,
+                name: 'CursorGenerateImage',
+                input: safeParams,
+                status: 'completed'
             });
-        } else {
-            const imageData = asString(params.imageData)
-                ?? asString(params.image_data)
-                ?? asString(params.data);
-            logger.debug('[cursor-acp] cursor/generate_image rejected', {
-                toolCallId,
-                imageDataChars: typeof imageData === 'string' ? imageData.length : 0,
-            });
-        }
 
-        this.onMessage({
-            type: 'tool_result',
-            id: toolCallId,
-            output: safeParams,
-            status: 'completed'
+            const image = await registerCursorGeneratedImage(params);
+            if (image) {
+                const source: InlineMediaSource = {
+                    ingress: 'acp',
+                    flavor: 'cursor',
+                    toolCallId,
+                    toolName: 'cursor/generate_image',
+                };
+                this.onMessage({
+                    type: 'generated_image',
+                    imageId: image.id,
+                    fileName: image.fileName,
+                    mimeType: image.mimeType,
+                    source,
+                });
+            } else {
+                const imageData = asString(params.imageData)
+                    ?? asString(params.image_data)
+                    ?? asString(params.data);
+                logger.debug('[cursor-acp] cursor/generate_image rejected', {
+                    toolCallId,
+                    imageDataChars: typeof imageData === 'string' ? imageData.length : 0,
+                });
+            }
+
+            this.onMessage({
+                type: 'tool_result',
+                id: toolCallId,
+                output: safeParams,
+                status: 'completed'
+            });
         });
     }
 
@@ -387,15 +398,24 @@ function extractToolCallId(params: unknown): string | null {
     return asString(params.toolCallId);
 }
 
-function formatQuestionAnswers(
-    params: unknown,
-    answers: Record<string, string[]> | undefined
-): Array<{ questionId: string; selectedOptionIds: string[] }> {
-    if (!answers) return [];
-    return Object.entries(answers).map(([questionId, selectedOptionIds]) => ({
-        questionId,
-        selectedOptionIds
-    }));
+/** ACP answers carry advertised option IDs. Keep an invalid request pending for a corrected answer or Skip. */
+function validateQuestionAnswers(params: unknown, answers?: Record<string, string[]>): Record<string, string[]> {
+    const questions = isObject(params) && Array.isArray(params.questions) ? params.questions : [];
+    if (!questions.length || !answers) throw new Error('Cursor requires a selection from its question options');
+    const validated: Record<string, string[]> = Object.create(null);
+    for (const q of questions) {
+        if (!isObject(q) || typeof q.id !== 'string' || !Array.isArray(q.options)) {
+            throw new Error('Cursor returned an invalid question');
+        }
+        const selected = answers[q.id];
+        const offered = new Set(q.options.flatMap(o => isObject(o) && typeof o.id === 'string' ? [o.id] : []));
+        if (!Array.isArray(selected) || !selected.length || (!q.allowMultiple && selected.length !== 1)
+            || selected.some(id => !offered.has(id)) || new Set(selected).size !== selected.length) {
+            throw new Error('Select an option offered by Cursor, or skip the question');
+        }
+        validated[q.id] = selected;
+    }
+    return validated;
 }
 
 function normalizeTodoStatus(status: string | null): PlanItem['status'] {

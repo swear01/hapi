@@ -25,6 +25,23 @@ final class ToolContentPresentationTests: XCTestCase {
         XCTAssertNil(toolSourceInput(.object(["unknown": .bool(true)]), keys: ["patch"]))
     }
 
+    func testCodexPatchKeepsHunksWithTheirFileAndPreservesPathFallback() throws {
+        let diff = "@@ -1 +1 @@\n-2\n+3\n"
+        let inputs = [
+            #"{"changes":{"left/example.txt":{"type":"update","unified_diff":"@@ -1 +1 @@\n-2\n+3\n"},"right/example.txt":{"type":"update"}}}"#,
+            #"{"changes":[{"path":"left/example.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-2\n+3\n"},{"path":"right/example.txt","kind":{"type":"add"},"diff":"@@ -1 +1 @@\n-2\n+3\n"}]}"#,
+        ]
+        for input in inputs {
+            let files = codexPatchFiles(try json(input))
+            XCTAssertEqual(files.map(\.path), ["left/example.txt", "right/example.txt"])
+            XCTAssertEqual(files.map(\.diff), [diff, nil])
+            let file = try XCTUnwrap(codexPatchDiff(diff, path: files[0].path))
+            XCTAssertEqual(file.displayPath, "left/example.txt")
+            XCTAssertEqual(file.hunks.first?.lines.map(\.text), ["2", "3"])
+            XCTAssertEqual(file.hunks.first?.lines.map(\.kind), [.deletion, .addition])
+        }
+    }
+
     func testPlanProposalsReadInputAndPreserveTheCompleteDocument() throws {
         let plan = "\n# 计划 👩🏽‍💻\n\n" + String(repeating: "- Inspect **input.plan**  \n", count: 1_000) + "last  \n"
         for name in ["ExitPlanMode", "exit_plan_mode", "CursorCreatePlan"] {
@@ -52,11 +69,12 @@ final class ToolContentPresentationTests: XCTestCase {
     }
 
     func testCursorPhaseHierarchyPreservesCancelledTodosAndSuppressesFlatDuplicates() throws {
-        let input = try json(#"{"todos":[{"content":"duplicate"}],"phases":[{"name":"Design","todos":[{"content":"Retired","status":"cancelled"}]}]}"#)
+        let input = try json(#"{"todos":[{"id":"x","content":"duplicate"},{"id":"y","content":"Run tests"}],"phases":[{"name":"Design","todos":[{"id":"x","content":"Retired","status":"cancelled"}]}]}"#)
         let phases = planProposalSections(tool("CursorCreatePlan", input: input))
-        XCTAssertEqual(phases.count, 1)
+        XCTAssertEqual(phases.count, 2)
         XCTAssertEqual(phases.first?[chatKey: "name"]?.chatString, "Design")
-        XCTAssertEqual(checklistItems(phases.first).first?.glyph, "⊘")
+        XCTAssertEqual(checklistItems(phases.first).map { $0.glyph }, ["⊘"])
+        XCTAssertEqual(checklistItems(phases.last).map { $0.text }, ["Run tests"])
         XCTAssertTrue(planProposalSections(tool("ExitPlanMode", input: input)).isEmpty)
     }
 

@@ -7,11 +7,13 @@ export function CursorCreatePlanView(props: ToolViewProps) {
     const input = props.block.tool.input
     if (!isObject(input)) return null
     const plan = typeof input.plan === 'string' ? input.plan : null
-    const overview = typeof input.overview === 'string' ? input.overview : null
+    const overview = typeof input.overview === 'string' && input.overview.trim() !== plan?.trim()
+        ? input.overview.trim() : null
     const phases = (Array.isArray(input.phases) ? input.phases : []).filter(isObject)
         .map(phase => ({ name: typeof phase.name === 'string' ? phase.name : '', items: extractTodoChecklist(phase, null) }))
         .filter(phase => phase.name || phase.items.length)
-    const todos = phases.length ? [] : extractTodoChecklist(input, null)
+    const phasedIds = new Set(phases.flatMap(phase => phase.items.map(item => item.id).filter(Boolean)))
+    const todos = extractTodoChecklist(input, null).filter(todo => !todo.id || !phasedIds.has(todo.id))
     if (!plan && !overview && !phases.length && !todos.length) return null
 
     return (

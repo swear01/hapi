@@ -35,9 +35,16 @@ internal fun planProposalSections(tool: ChatToolCall): List<JsonObject> {
     val input = tool.input as? JsonObject ?: return emptyList()
     val phases = (input["phases"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
         .filter { !it["name"].textValue().isNullOrBlank() || checklistItems(it).isNotEmpty() }
-    if (phases.isNotEmpty()) return phases
-    val todos = input["todos"] as? JsonArray ?: return emptyList()
-    return if (todos.isEmpty()) emptyList() else listOf(JsonObject(mapOf("todos" to todos)))
+    val phasedIds = phases.flatMap { (it["todos"] as? JsonArray).orEmpty() }
+        .filterIsInstance<JsonObject>()
+        .mapNotNull { todo ->
+            if (todo["content"].textValue() == null && todo["step"].textValue() == null) null
+            else todo["id"].textValue()?.takeIf { it.isNotEmpty() }
+        }.toSet()
+    val todos = (input["todos"] as? JsonArray).orEmpty()
+        .filter { (it as? JsonObject)?.get("id").textValue() !in phasedIds }
+    val ungrouped = JsonObject(mapOf("todos" to JsonArray(todos)))
+    return if (checklistItems(ungrouped).isEmpty()) phases else phases + ungrouped
 }
 
 internal fun planProposalOverview(tool: ChatToolCall): String? {

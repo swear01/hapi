@@ -7,8 +7,13 @@ import type { AgentState } from '@/api/types';
 import type { AgentMessage } from '@/agent/types';
 import { AcpSdkBackend } from '@/agent/backends/acp';
 import { clearGeneratedImages, getGeneratedImage } from '@/modules/common/generatedImages';
-import { cursorTodosBySession } from './cursorTodoSnapshot';
+import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+import type { CursorSession } from '../session';
+import { cursorLocal } from '../cursorLocal';
+import { cursorLocalLauncher } from '../cursorLocalLauncher';
 import { CursorExtensionAdapter } from './cursorExtensionAdapter';
+
+vi.mock('../cursorLocal', () => ({ cursorLocal: vi.fn() }));
 
 type ExtensionHandler = (params: unknown, requestId: string | number | null) => Promise<unknown>;
 
@@ -16,8 +21,10 @@ function createHarness(options?: { onCreatePlanAccepted?: () => void; state?: Ag
     const handlers = new Map<string, ExtensionHandler>();
     let agentState: AgentState = options?.state ?? { requests: {}, completedRequests: {} };
     const messages: AgentMessage[] = [];
+    const rpcHandlers = new Map<string, () => Promise<void> | void>();
 
     const session = {
+        rpcHandlerManager: { registerHandler: (method: string, handler: () => Promise<void> | void) => rpcHandlers.set(method, handler) },
         getAgentStateSnapshot: () => agentState,
         updateAgentState(handler: (state: AgentState) => AgentState) {
             agentState = handler(agentState);
@@ -28,6 +35,7 @@ function createHarness(options?: { onCreatePlanAccepted?: () => void; state?: Ag
         registerExtensionRequestHandler(method: string, handler: ExtensionHandler) {
             handlers.set(method, handler);
         },
+        enqueueExtensionPublication: async (publish: () => void | Promise<void>) => await publish(),
         // Lifetime mapping is covered against the real backend below.
         resolveToolCallLifetimeId: (agentToolCallId: string) => agentToolCallId,
         allocateToolCallRequestId: (lifetimeId: string) => lifetimeId
@@ -46,6 +54,7 @@ function createHarness(options?: { onCreatePlanAccepted?: () => void; state?: Ag
         handlers,
         adapter,
         session,
+        rpcHandlers,
         getAgentState: () => agentState,
         getMessages: () => messages
     };
@@ -77,11 +86,24 @@ describe('CursorExtensionAdapter', () => {
         void pending;
     });
 
+    it('rejects unadvertised answers and keeps the request available', async () => {
+        const { handlers, adapter, getAgentState } = createHarness();
+        const pending = handlers.get('cursor/ask_question')!({
+            toolCallId: 'q', questions: [{ id: 'branch', options: [{ id: 'main' }] }]
+        }, null);
+        await expect(adapter.handlePermissionResponse({ id: 'q', approved: true, answers: { branch: ['free text'] } }))
+            .rejects.toThrow(/option offered/);
+        expect(getAgentState().requests?.q).toBeDefined();
+        await adapter.handlePermissionResponse({ id: 'q', approved: true, answers: { branch: ['main'] } });
+        await pending;
+        expect(getAgentState().completedRequests?.q.answers).toEqual({ branch: ['main'] });
+    });
+
     it('resolves ask_question with answered outcome and formatted answers', async () => {
         const { handlers, adapter } = createHarness();
         const pending = handlers.get('cursor/ask_question')!({
             toolCallId: 'q-1',
-            questions: []
+            questions: [{id: 'q1', options: [{id: 'opt-a'}]}]
         }, null);
 
         const handled = await adapter.handlePermissionResponse({
@@ -99,17 +121,17 @@ describe('CursorExtensionAdapter', () => {
         });
     });
 
-    it('resolves ask_question denial as cancelled', async () => {
+    it.each([['denied', 'skipped'], ['abort', 'cancelled']] as const)('maps ask_question %s to %s', async (decision, outcome) => {
         const { handlers, adapter } = createHarness();
         const pending = handlers.get('cursor/ask_question')!({ toolCallId: 'q-2' }, null);
 
         await adapter.handlePermissionResponse({
             id: 'q-2',
             approved: false,
-            decision: 'denied'
+            decision
         });
 
-        await expect(pending).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+        await expect(pending).resolves.toEqual({ outcome: { outcome } });
     });
 
     it.each([undefined, 'approved'] as const)('resolves create_plan approval (%s) as accepted with nested outcome envelope', async (decision) => {
@@ -177,7 +199,7 @@ describe('CursorExtensionAdapter', () => {
     it('does not invoke create-plan continue handoff for ask_question answers', async () => {
         const onCreatePlanAccepted = vi.fn();
         const { handlers, adapter } = createHarness({ onCreatePlanAccepted });
-        const pending = handlers.get('cursor/ask_question')!({ toolCallId: 'q-ok' }, null);
+        const pending = handlers.get('cursor/ask_question')!({ toolCallId: 'q-ok', questions: [{ id: 'q1', options: [{id:'a'}] }] }, null);
 
         await adapter.handlePermissionResponse({
             id: 'q-ok',
@@ -243,22 +265,39 @@ describe('CursorExtensionAdapter', () => {
         expect(resumed.getAgentState().cursorTodoSnapshot).toEqual([]);
     });
 
-    it('merges on the committed rewind baseline instead of discarded cached and persisted todos', async () => {
-        const { handlers, session, getMessages } = createHarness();
+    it('requires a replacement todo list after the local Cursor launcher hands back control', async () => {
+        const { handlers, session, rpcHandlers, getAgentState, getMessages } = createHarness();
         const update = handlers.get('cursor/update_todos')!;
-        await update({ todos: [{ id: 'discarded', content: 'discarded' }] }, null);
-        cursorTodosBySession.set(session, {
-            revision: 'rewound', items: [{ id: 'keep', content: 'keep', status: 'cancelled', priority: 'medium' }]
-        });
         const write = vi.spyOn(session, 'updateAgentState');
+        await update({ todos: [{ id: 'discarded', content: 'discarded' }] }, null);
+        const oldWrite = write.mock.calls[0][0];
+
+        vi.mocked(cursorLocal).mockImplementationOnce(async () => {
+            void rpcHandlers.get(RPC_METHODS.Switch)!();
+        });
+        const handoff = await cursorLocalLauncher({
+            client: session,
+            sessionId: 'cursor-native',
+            getPermissionMode: () => 'default',
+            queue: { size: () => 0, setOnMessage: () => {} },
+            onSessionFound: () => {},
+            startingMode: 'remote',
+            startedBy: 'terminal'
+        } as unknown as CursorSession);
+        expect(handoff).toBe('switch');
+        const cleared = getAgentState();
+        expect(cleared.cursorTodoRevision).toBeTypeOf('string');
+        expect(cleared.cursorTodoSnapshot).toBeUndefined();
+        expect(oldWrite(cleared)).toBe(cleared);
+
+        await update({ merge: true, todos: [{ id: 'keep', content: 'keep' }] }, null);
+        expect(getMessages()).toHaveLength(1);
+        await update({ merge: false, todos: [{ id: 'keep', content: 'keep' }] }, null);
         await update({ merge: true, todos: [{ id: 'new', content: 'new' }] }, null);
         expect(getMessages().at(-1)).toMatchObject({ type: 'plan', items: [
-            { id: 'keep', status: 'cancelled' }, { id: 'new', status: 'pending' }
+            { id: 'keep' }, { id: 'new' }
         ] });
-        const apply = write.mock.calls[0][0];
-        expect(apply({ cursorTodoRevision: 'rewound' }).cursorTodoSnapshot?.map(item => item.id)).toEqual(['keep', 'new']);
-        const nextRewind = { cursorTodoRevision: 'another', cursorTodoSnapshot: [] };
-        expect(apply(nextRewind)).toBe(nextRewind);
+        expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual(['keep', 'new']);
     });
 
     it('maps cursor/update_todos to plan agent messages', async () => {
@@ -462,6 +501,37 @@ describe('CursorExtensionAdapter with the ACP backend', () => {
     beforeEach(() => {
         vi.restoreAllMocks();
     });
+
+    it('publishes the tool update before a task from the same notification batch', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
+        const internal = backend as unknown as {
+            handleNotification: (method: string, params: unknown) => void;
+            transport: unknown;
+        };
+        internal.transport = {
+            registerRequestHandler: () => {},
+            sendRequest: async () => {
+                internal.handleNotification('session/update', {
+                    sessionId: 'session-1',
+                    update: { sessionUpdate: 'tool_call', toolCallId: 'task-a', title: 'Other tool', kind: 'other', status: 'pending', rawInput: { q: 1 } }
+                });
+                internal.handleNotification('cursor/task', {
+                    sessionId: 'session-1', toolCallId: 'task-a', title: 'Native task', status: 'completed'
+                });
+                return { stopReason: 'end_turn' };
+            },
+            sendNotification: () => {},
+            close: async () => {}
+        };
+        const messages: AgentMessage[] = [];
+        const emit = (message: AgentMessage) => { messages.push(message); };
+        new CursorExtensionAdapter({} as ApiSessionClient, backend, emit);
+        await backend.prompt('session-1', [{ type: 'text', text: 'run this task' }], emit);
+
+        const calls = messages.filter(message => message.type === 'tool_call');
+        expect(calls.map(call => call.name)).toEqual(['Other tool', 'CursorTask']);
+        expect(calls[1].id).toBe(calls[0].id);
+    }, 20_000);
 
     it('keys extension requests and task cards by the lifetime id of the ACP tool call', async () => {
         const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });

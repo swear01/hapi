@@ -3,6 +3,7 @@ import { cursorLocal } from './cursorLocal';
 import { CursorSession } from './session';
 import { BaseLocalLauncher } from '@/modules/common/launcher/BaseLocalLauncher';
 import { convertAgentMessage } from '@/agent/messageConverter';
+import { invalidateCursorTodoSnapshot } from './utils/cursorTodoSnapshot';
 
 function permissionModeToCursorArgs(mode?: string): {
     mode?: 'plan' | 'ask' | 'debug';
@@ -42,6 +43,8 @@ export async function cursorLocalLauncher(session: CursorSession): Promise<'swit
         startedBy: session.startedBy,
         startingMode: session.startingMode,
         launch: async (abortSignal) => {
+            // Cursor's local UI can rewind without sending ACP todo updates.
+            invalidateCursorTodoSnapshot(session.client);
             await cursorLocal({
                 path: session.path,
                 chatId: resumeChatId,

@@ -2,6 +2,7 @@ package app.hapi.companion.feature.chat.blocks
 
 import app.hapi.companion.feature.chat.terminalCommand
 import app.hapi.protocol.chat.ChatToolCall
+import app.hapi.protocol.git.DiffLineKind
 import app.hapi.protocol.wire.HapiJson
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -32,6 +33,22 @@ class ToolContentPresentationTest {
         assertNull(toolSourceInput(json("""{"unknown":true}"""), listOf("patch")))
     }
 
+    @Test fun codexPatchKeepsHunksWithTheirFileAndPreservesPathFallback() {
+        val diff = "@@ -1 +1 @@\n-2\n+3\n"
+        for (input in listOf(
+            """{"changes":{"left/example.txt":{"type":"update","unified_diff":"@@ -1 +1 @@\n-2\n+3\n"},"right/example.txt":{"type":"update"}}}""",
+            """{"changes":[{"path":"left/example.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-2\n+3\n"},{"path":"right/example.txt","kind":{"type":"add"},"diff":"@@ -1 +1 @@\n-2\n+3\n"}]}""",
+        )) {
+            val files = codexPatchFiles(json(input))
+            assertEquals(listOf("left/example.txt", "right/example.txt"), files.map { it.path })
+            assertEquals(listOf(diff, null), files.map { it.diff })
+            val file = requireNotNull(codexPatchDiff(diff, files.first().path))
+            assertEquals("left/example.txt", file.displayPath)
+            assertEquals(listOf("2", "3"), file.hunks.single().lines.map { it.text })
+            assertEquals(listOf(DiffLineKind.REMOVE, DiffLineKind.ADD), file.hunks.single().lines.map { it.kind })
+        }
+    }
+
     @Test fun planProposalsReadInputAndPreserveTheCompleteDocument() {
         val plan = "\n# 计划 👩🏽‍💻\n\n" + "- Inspect **input.plan**  \n".repeat(1_000) + "last  \n"
         for (name in listOf("ExitPlanMode", "exit_plan_mode", "CursorCreatePlan")) {
@@ -60,10 +77,12 @@ class ToolContentPresentationTest {
     }
 
     @Test fun cursorPhaseHierarchyPreservesCancelledTodosWithoutFlatDuplicates() {
-        val input = json("""{"todos":[{"content":"duplicate"}],"phases":[{"name":"Design","todos":[{"content":"Retired","status":"cancelled"}]}]}""")
-        val phase = planProposalSections(tool("CursorCreatePlan", input)).single()
-        assertEquals("Design", (phase["name"] as JsonPrimitive).content)
-        assertEquals(listOf("⊘" to "Retired"), checklistItems(phase))
+        val input = json("""{"todos":[{"id":"x","content":"duplicate"},{"id":"y","content":"Run tests"}],"phases":[{"name":"Design","todos":[{"id":"x","content":"Retired","status":"cancelled"}]}]}""")
+        val sections = planProposalSections(tool("CursorCreatePlan", input))
+        assertEquals(2, sections.size)
+        assertEquals("Design", (sections.first()["name"] as JsonPrimitive).content)
+        assertEquals(listOf("⊘" to "Retired"), checklistItems(sections.first()))
+        assertEquals(listOf("☐" to "Run tests"), checklistItems(sections.last()))
         assertTrue(planProposalSections(tool("ExitPlanMode", input)).isEmpty())
     }
 
