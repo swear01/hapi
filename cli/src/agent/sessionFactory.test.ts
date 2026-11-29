@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from '@/api/types'
+import { resolveBranchSourceDirectory } from '@hapi/protocol/apiTypes'
 
 const {
     getSessionMock,
@@ -99,6 +100,28 @@ function createSession(): Session {
 }
 
 describe('bootstrapExistingSession', () => {
+    it('preserves the verified branch directory when reopening a Cursor worktree', async () => {
+        const session = createSession()
+        session.metadata = {
+            path: '/tmp/project', host: 'host', flavor: 'cursor',
+            cursorSessionId: 'cursor-thread', cursorSessionProtocol: 'acp',
+            cursorWorkspaceKind: 'nativeWorktree',
+            worktree: { basePath: '/tmp/project', worktreePath: '/tmp/native', branch: 'branch', name: 'branch' }
+        }
+        const sessionClient = { updateMetadata: vi.fn() }
+        getSessionMock.mockResolvedValue(session)
+        getOrCreateMachineMock.mockResolvedValue({ id: 'machine-1' })
+        sessionSyncClientMock.mockReturnValue(sessionClient)
+        readSettingsMock.mockResolvedValue({ machineId: 'machine-1' })
+
+        const reopened = await bootstrapExistingSession({
+            sessionId: session.id, flavor: 'cursor', workingDirectory: '/tmp/project'
+        })
+        expect(resolveBranchSourceDirectory(reopened.metadata)).toBe('/tmp/native')
+        const updateHandler = sessionClient.updateMetadata.mock.calls[0][0]
+        expect(resolveBranchSourceDirectory(updateHandler(session.metadata))).toBe('/tmp/native')
+    })
+
     beforeEach(() => {
         getSessionMock.mockReset()
         getOrCreateSessionMock.mockReset()

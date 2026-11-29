@@ -222,6 +222,44 @@ describe('portable branch lifecycle', () => {
         } finally { engine.stop() }
     })
 
+    it.each(['ended', 'inactive', 'extra-user-input'] as const)(
+        'reconciles a stored Cursor startup diagnostic with %s',
+        async (state) => {
+            const { engine, source, rpc, store } = fixture()
+            let spawns = 0
+            let stops = 0
+            rpc.spawnSession = async (...args) => {
+                spawns++
+                const sessionId = args[17]!
+                store.messages.addMessage(sessionId, {
+                    role: 'agent',
+                    content: { type: 'event', data: { type: 'message', message: 'Cursor Agent failed: startup refused' } }
+                })
+                if (state === 'extra-user-input') {
+                    store.messages.addMessage(sessionId, { role: 'user', content: { type: 'text', text: 'keep this' } }, 'other-input')
+                }
+                return { type: 'success', sessionId }
+            }
+            engine.waitForSessionActive = async () => state !== 'inactive'
+            engine.waitForSessionReady = async () => 'ended'
+            rpc.stopRunnerSession = async () => { stops++; return 'already_gone' }
+            const options = { ...request, agent: 'cursor', model: undefined, workspace: 'current' } as const
+            try {
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const result = await engine.branchConversation(source.id, 'default', options)
+                    if (state === 'extra-user-input') {
+                        expect(result).toMatchObject({ type: 'success', warning: expect.stringContaining('uncertain') })
+                        if (result.type === 'success') expect(store.messages.getAllMessages(result.sessionId)).toHaveLength(3)
+                    } else {
+                        expect(result).toEqual({ type: 'error', message: 'Cursor exited before it was ready' })
+                    }
+                }
+                expect(spawns).toBe(state === 'extra-user-input' ? 1 : 2)
+                expect(stops).toBe(state === 'extra-user-input' ? 0 : 2)
+            } finally { engine.stop() }
+        }
+    )
+
     it('keeps ambiguous children and never respawns an idempotent retry', async () => {
         const { store, engine, source, rpc } = fixture()
         let calls = 0

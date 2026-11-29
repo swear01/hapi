@@ -7,7 +7,7 @@
  * - No E2E encryption; data is stored as JSON in SQLite
  */
 
-import { type SessionReadStateRequest, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+import { type SessionReadStateRequest, isObject, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
 import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
@@ -185,6 +185,15 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function normalizeUserMessageText(value: string): string | undefined {
     const text = value.trim().replace(/\s+/g, ' ')
     return text.length > 0 ? text : undefined
+}
+
+function isCursorBranchStartupDiagnostic(row: StoredMessage): boolean {
+    if (row.localId != null) return false
+    const record = unwrapRoleWrappedRecordEnvelope(row.content)
+    if (record?.role !== 'agent' || !isObject(record.content) || record.content.type !== 'event') return false
+    const event = record.content.data
+    return isObject(event) && event.type === 'message'
+        && typeof event.message === 'string' && event.message.startsWith('Cursor Agent failed: ')
 }
 
 function extractUserMessageText(content: unknown): string | undefined {
@@ -2677,11 +2686,13 @@ export class SyncEngine {
                 role: 'user', content: { type: 'text', text: reference.text },
                 meta: { sentFrom: 'webapp', deliveryMode: 'queue' }
             }, localId, scheduledAt)
-            const hasUntouchedBranchInput = (): boolean => {
+            const hasUntouchedBranchInput = (allowStartupDiagnostics = false): boolean => {
                 const rows = this.store.messages.getAllMessages(childId)
-                const [row] = rows
-                return rows.length === 1 && row?.id === branchInput.id && row.contentRevision === branchInput.contentRevision
+                const row = rows.find(message => message.id === branchInput.id)
+                return row !== undefined && row.contentRevision === branchInput.contentRevision
                     && row.invokedAt == null && !row.deliveryPending && row.deliveryState == null
+                    && rows.every(message => message.id === branchInput.id
+                        || (allowStartupDiagnostics && isCursorBranchStartupDiagnostic(message)))
             }
             // Hold scheduled replay during launch. An unacknowledged prompt can
             // still have run if it was already sent to the child.
@@ -2705,11 +2716,13 @@ export class SyncEngine {
                 }
                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
                 if (request.agent === 'cursor') {
-                    if (!await this.waitForSessionActive(childId, 5_000)) throw new Error('Cursor startup not confirmed')
-                    const ready = await this.waitForSessionReady(childId, 20_000)
-                    if (ready === 'ended' && hasUntouchedBranchInput()) {
+                    const active = await this.waitForSessionActive(childId, 5_000)
+                    const ready = active ? await this.waitForSessionReady(childId, 20_000) : 'timeout'
+                    const reportedStartupFailure = !active
+                        && this.store.messages.getAllMessages(childId).some(isCursorBranchStartupDiagnostic)
+                    if ((ready === 'ended' || reportedStartupFailure) && hasUntouchedBranchInput(true)) {
                         const stopped = await this.rpcGateway.stopRunnerSession(machineId, childId, { timeoutMs: 5_000 })
-                        if ((stopped === 'stopped' || stopped === 'already_gone') && hasUntouchedBranchInput()) {
+                        if ((stopped === 'stopped' || stopped === 'already_gone') && hasUntouchedBranchInput(true)) {
                             await this.deleteSession(childId)
                             return { type: 'error', message: 'Cursor exited before it was ready' }
                         }
