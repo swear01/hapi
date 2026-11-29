@@ -1,8 +1,7 @@
 import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, parseCursorSkuParamHints, parseCursorWireParams } from '@hapi/protocol'
-import { resolveDefaultCursorVariantWire } from '@/lib/cursorModelOptions'
-import type { CursorModelSummary } from '@/types/api'
+import { buildCursorModelCatalog, resolveDefaultCursorVariantWire } from '@/lib/cursorModelOptions'
+import type { CursorModelsResponse, CursorModelSummary } from '@/types/api'
 import {
-    buildCursorCatalogFromSources,
     buildCursorPickerState,
     type CursorPickerState
 } from '@/lib/cursorPickerState'
@@ -61,107 +60,51 @@ export function resolveSessionCursorVariantSelectValue(
     return matching.length === 1 ? matching[0].value : null
 }
 
-export function isSessionCursorCatalogLoading(args: {
-    sessionLoading: boolean
-    machineLoading: boolean
-    hasMachineId: boolean
-    sessionError: string | null
-    machineError: string | null
-}): boolean {
-    if (args.sessionLoading) {
-        return true
-    }
-    if (args.hasMachineId && args.machineLoading && !args.machineError) {
-        return true
-    }
-    return false
-}
-
-export function isSessionCursorCatalogAwaitingSkus(args: {
-    sessionLoading: boolean
-    machineLoading: boolean
-    sessionError: string | null
-    machineError: string | null
-    mergedSkus: readonly CursorModelSummary[]
-    picker: CursorPickerState | null
-}): boolean {
-    if (args.sessionLoading || args.machineLoading) {
-        return false
-    }
-    if (args.sessionError || args.machineError) {
-        return false
-    }
-    if (!args.picker || args.picker.mode !== 'dual') {
-        return false
-    }
-    if (args.mergedSkus.length > 0) {
-        return false
-    }
-    return args.picker.showEffortPicker
-}
-
-export const SESSION_CURSOR_CATALOG_SKU_TIMEOUT_MS = 15_000
-
-export function isSessionCursorCatalogPending(args: {
-    sessionLoading: boolean
-    machineLoading: boolean
-    hasMachineId: boolean
-    sessionError: string | null
-    machineError: string | null
-    mergedSkus: readonly CursorModelSummary[]
-    picker: CursorPickerState | null
-}): boolean {
-    return isSessionCursorCatalogLoading(args)
-        || isSessionCursorCatalogAwaitingSkus(args)
-}
-
-export function isSessionCursorCatalogPendingWithTimeout(args: {
-    sessionLoading: boolean
-    machineLoading: boolean
-    hasMachineId: boolean
-    sessionError: string | null
-    machineError: string | null
-    mergedSkus: readonly CursorModelSummary[]
-    picker: CursorPickerState | null
-    awaitingStartedAtMs: number | null
-    nowMs?: number
-    timeoutMs?: number
-}): boolean {
-    if (!isSessionCursorCatalogPending(args)) {
-        return false
-    }
-    if (!isSessionCursorCatalogAwaitingSkus(args)) {
-        return true
-    }
-    if (args.awaitingStartedAtMs === null) {
-        return true
-    }
-    const elapsed = (args.nowMs ?? Date.now()) - args.awaitingStartedAtMs
-    return elapsed < (args.timeoutMs ?? SESSION_CURSOR_CATALOG_SKU_TIMEOUT_MS)
-}
-
 export function buildSessionCursorPickerState(args: {
     sessionModels: readonly CursorModelSummary[]
-    machineModels: readonly CursorModelSummary[]
     cliModelSkus?: readonly CursorModelSummary[]
+    activeFastMode?: CursorModelsResponse['activeFastMode']
     sessionModel: string | null | undefined
     sessionCurrentModelId: string | null
     autoRestartLabel?: string
     accountDefaultLabel?: string
 }): CursorPickerState {
-    const catalog = buildCursorCatalogFromSources({
-        sessionModels: args.sessionModels,
-        machineModels: args.machineModels,
-        cliModelSkus: args.cliModelSkus,
-        currentWireId: args.sessionCurrentModelId ?? args.sessionModel,
-        sessionModelFromHub: args.sessionModel,
-        defaultValue: 'auto'
-    })
-    const picker = buildCursorPickerState({
-        catalog,
-        currentWireId: args.sessionModel ?? args.sessionCurrentModelId,
-        defaultValue: 'auto'
-    })
+    const requested = args.sessionModel ?? args.sessionCurrentModelId
+    let currentWireId = requested
+    const splitFast = args.activeFastMode
+    const completeFamilies = args.sessionModels
+        .filter(row => isCursorAcpWireModelId(row.modelId))
+        .map(row => cursorModelBaseId(row.modelId))
+    const hasCompleteWires = (base: string) => completeFamilies.some(family => cursorModelBaseMatches(family, base))
+    const liveRows = args.sessionModels.filter(row =>
+        isCursorAcpWireModelId(row.modelId) || !hasCompleteWires(row.modelId)
+    )
+
+    if (requested && splitFast && !hasCompleteWires(splitFast.modelId)
+        && cursorModelBaseMatches(cursorCliSkuBaseId(requested), splitFast.modelId)) {
+        const bare = liveRows.findIndex(row => row.modelId === splitFast.modelId)
+        if (bare >= 0) {
+            // These are actions for the Fast option on the current ACP model.
+            // They are never sent to the CLI as spawn model IDs.
+            liveRows.splice(bare, 1, ...['false', 'true'].map(value => ({
+                modelId: `${splitFast.modelId}[fast=${value}]`
+            })))
+            currentWireId = `${splitFast.modelId}[fast=${splitFast.currentValue}]`
+        }
+    }
+    const catalog = buildCursorModelCatalog(liveRows)
+    if (currentWireId && !catalog.wireToBase.has(currentWireId) && currentWireId !== 'auto') {
+        const live = args.sessionCurrentModelId
+        if (live && catalog.wireToBase.has(live)
+            && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))) {
+            currentWireId = live
+        } else if (args.cliModelSkus?.some(row => row.modelId === currentWireId)) {
+            const alias = currentWireId
+            const matches = liveRows.filter(row => resolveSessionCursorVariantSelectValue(row.modelId, [{ value: alias }]))
+            if (matches.length === 1) currentWireId = matches[0].modelId
+        }
+    }
+    const picker = buildCursorPickerState({ catalog, currentWireId })
     // A default catalog hint is common on startup, including when launched with
     // --model auto. An explicit default reported in the session state is distinct:
     // show it as the current model and keep the Auto action available to retry.
@@ -170,6 +113,11 @@ export function buildSessionCursorPickerState(args: {
         picker.wireId = reported
         picker.baseKey = reported
         picker.modelOptions.push({ value: reported, label: args.accountDefaultLabel ?? 'Default' })
+    } else {
+        const selected = resolveSessionCursorBaseSelectValue(picker)
+        if (!picker.modelOptions.some(option => option.value === selected)) {
+            picker.modelOptions.push({ value: selected, label: selected })
+        }
     }
     const autoRestartLabel = args.autoRestartLabel
     if (autoRestartLabel && !args.sessionModels.some(model => model.modelId.trim() === 'auto')) {

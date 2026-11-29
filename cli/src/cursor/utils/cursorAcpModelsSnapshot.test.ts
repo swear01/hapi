@@ -92,5 +92,6 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
         expect(snapshot?.availableModels.map((entry) => entry.modelId)).toEqual(['composer-2.5']);
         expect(snapshot?.currentModelId).toBe('composer-2.5');
         expect(snapshot?.parameterized).toBe(true);
+        expect(snapshot?.activeFastMode).toEqual({ modelId: 'composer-2.5', currentValue: 'false' });
     });
 });

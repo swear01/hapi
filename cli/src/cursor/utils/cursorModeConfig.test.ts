@@ -263,6 +263,36 @@ describe('applyCursorAcpModel', () => {
         expect(setConfigOption).toHaveBeenCalledWith('s1', 'model-opt', 'composer-2.5[fast=false]');
     });
 
+    it.each([true, false])('applies only the advertised speed on the current model (confirmed=%s)', async (confirmed) => {
+        const base = 'composer-2.5';
+        const current = `${base}[context=64k,reasoning=high,fast=false]`;
+        const requested = `${base}[fast=true]`;
+        let fast = 'false';
+        const setConfigOption = vi.fn(async () => {
+            if (confirmed) fast = 'true';
+        });
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: vi.fn(() => ({
+                availableModels: [{ modelId: base }], currentModelId: current
+            })),
+            getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) => {
+                if (category === 'model') return { id: 'model', currentValue: base, options: [{ value: base }] };
+                if (category === 'fast') return {
+                    id: 'fast', currentValue: fast, options: [{ value: 'false' }, { value: 'true' }]
+                };
+                return undefined;
+            })
+        });
+
+        const result = await applyCursorAcpModel(backend, 's1', requested);
+        const actual = `${base}[context=64k,reasoning=high,fast=${fast}]`;
+        expect(result.applied).toBe(confirmed);
+        expect(result.resolvedWireId ?? result.partiallyAppliedWireId).toBe(actual);
+        expect(setConfigOption.mock.calls).toEqual([['s1', 'fast', 'true']]);
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s1', actual);
+    });
+
     it('applies parameterized Cursor Composer fast=false for base CLI sku requests', async () => {
         const setConfigOption = vi.fn(async () => {});
         const backend = mockModelBackend({

@@ -85,6 +85,8 @@ Most of these controls need an active session in remote mode; they are hidden or
 
 Choosing a model applies its catalog default once. Selecting the current model keeps its existing settings. In **Model options**, change the reasoning level, thinking, context window, or speed that the selected model offers. Each choice preserves the other settings and sends an advertised model ID. When a catalog lists coupled variants, choose the complete combination from the list. The new-session form uses the same controls.
 
+When a live Cursor session advertises Fast as a separate option, the Fast control updates that option on the current model. The other controls use complete combinations advertised by the live session.
+
 Some Cursor versions require an idle session to switch back to Auto. If Cursor refuses the change, the chat shows the error and keeps the confirmed selection; retry after the turn finishes.
 
 ### Codex fast mode

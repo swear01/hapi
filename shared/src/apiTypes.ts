@@ -1459,6 +1459,8 @@ export type CursorModelsResponse = OpencodeModelsResponse & {
      * even when the catalog itself carries no bracket wire ids.
      */
     parameterized?: boolean
+    /** Confirmed live Fast option for the selected bare ACP model. */
+    activeFastMode?: { modelId: string; currentValue: 'false' | 'true' }
 }
 
 export type ListCursorModelsResponse = CursorModelsResponse

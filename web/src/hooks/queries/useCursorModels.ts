@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
-import type { CursorModelSummary } from '@/types/api'
+import type { CursorModelsResponse, CursorModelSummary } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
 
 export function useCursorModels(args: {
@@ -11,6 +11,7 @@ export function useCursorModels(args: {
     availableModels: CursorModelSummary[]
     cliModelSkus: CursorModelSummary[]
     currentModelId: string | null
+    activeFastMode?: CursorModelsResponse['activeFastMode']
     isLoading: boolean
     error: string | null
 } {
@@ -39,6 +40,7 @@ export function useCursorModels(args: {
         availableModels: query.data?.availableModels ?? [],
         cliModelSkus: query.data?.cliModelSkus ?? [],
         currentModelId: query.data?.currentModelId ?? null,
+        activeFastMode: query.data?.activeFastMode,
         isLoading: query.isLoading,
         error: query.data?.success === false
             ? (query.data.error ?? 'Failed to load Cursor models')

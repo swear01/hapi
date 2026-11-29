@@ -110,6 +110,12 @@ export function wireIdForCursorSessionState(requested: string, resolved: string)
     }
 
     if (trimmedRequested.includes('[')) {
+        const params = parseCursorWireParams(trimmedRequested);
+        const confirmedParams = parseCursorWireParams(trimmedResolved);
+        if (Object.keys(params).length === 1 && params.fast && confirmedParams.fast === params.fast
+            && Object.keys(confirmedParams).length > 1) {
+            return trimmedResolved;
+        }
         const legacyBase = resolveCursorLegacyModelBase(cursorModelBaseId(trimmedRequested));
         if (legacyBase !== cursorModelBaseId(trimmedRequested)) {
             return trimmedResolved || trimmedRequested;
@@ -245,6 +251,29 @@ async function applyParameterizedCursorModel(
 
     let partiallyAppliedWireId: string | undefined;
     try {
+        const requestedParams = requested.includes('[') ? parseCursorWireParams(requested) : {};
+        if (modelOption.currentValue === baseModel && Object.keys(requestedParams).length === 1
+            && (requestedParams.fast === 'true' || requestedParams.fast === 'false')) {
+            // Updating only the current model's speed must preserve its other ACP options.
+            const fastOption = findConfigOption(backend, sessionId, 'fast');
+            if (!fastOption || !optionHasValue(fastOption, fast)) return { applied: false };
+            const previous = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
+            const previousParams = previous && cursorModelBaseMatches(cursorModelBaseId(previous), baseModel)
+                ? parseCursorWireParams(previous)
+                : {};
+            await backend.setConfigOption(sessionId, fastOption.id, fast);
+            const confirmedFast = findConfigOption(backend, sessionId, 'fast')?.currentValue;
+            const confirmedParams = { ...previousParams };
+            delete confirmedParams.fast;
+            if (confirmedFast === 'true' || confirmedFast === 'false') confirmedParams.fast = confirmedFast;
+            const settings = Object.entries(confirmedParams).map(([key, value]) => `${key}=${value}`);
+            const resolved = settings.length > 0 ? `${baseModel}[${settings.join(',')}]` : baseModel;
+            backend.pinSessionModelWireId(sessionId, resolved);
+            return confirmedFast === fast
+                ? { applied: true, resolvedWireId: resolved, requestedWireId: requested }
+                : { applied: false, partiallyAppliedWireId: resolved };
+        }
+
         await backend.setConfigOption(sessionId, modelOption.id, baseModel);
         partiallyAppliedWireId = baseModel;
 

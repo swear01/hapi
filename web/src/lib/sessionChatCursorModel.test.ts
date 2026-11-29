@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
     buildSessionCursorPickerState,
-    isSessionCursorCatalogAwaitingSkus,
-    isSessionCursorCatalogLoading,
-    isSessionCursorCatalogPending,
-    isSessionCursorCatalogPendingWithTimeout,
     resolveSessionCursorBaseSelectValue,
     resolveSessionCursorModelChange
 } from '@/lib/sessionChatCursorModel'
@@ -18,7 +14,6 @@ describe('resolveSessionCursorModelChange', () => {
     it.each([false, true])('keeps Auto label without a restart warning (native=%s)', (nativeAuto) => {
         const picker = buildSessionCursorPickerState({
             sessionModels: [{ modelId: nativeAuto ? 'auto' : 'default' }, ...sessionModels],
-            machineModels: [{ modelId: 'auto' }],
             sessionModel: 'composer-2.5[fast=true]',
             sessionCurrentModelId: 'composer-2.5[fast=true]'
         })
@@ -29,7 +24,6 @@ describe('resolveSessionCursorModelChange', () => {
     it('still supports an optional Auto restart label for callers that need it', () => {
         const picker = buildSessionCursorPickerState({
             sessionModels: [{ modelId: 'default' }, ...sessionModels],
-            machineModels: [{ modelId: 'auto' }],
             sessionModel: 'composer-2.5[fast=true]',
             sessionCurrentModelId: 'composer-2.5[fast=true]',
             autoRestartLabel: 'Auto (switching back requires restart)'
@@ -40,7 +34,6 @@ describe('resolveSessionCursorModelChange', () => {
 
     const picker = buildSessionCursorPickerState({
         sessionModels,
-        machineModels: [],
         sessionModel: 'composer-2.5[fast=true]',
         sessionCurrentModelId: 'composer-2.5[fast=true]'
     })
@@ -52,7 +45,7 @@ describe('resolveSessionCursorModelChange', () => {
 
     it('uses a single advertised variant for an explicit model choice', () => {
         const fromAuto = buildSessionCursorPickerState({
-            sessionModels, machineModels: [], sessionModel: 'auto', sessionCurrentModelId: null
+            sessionModels, sessionModel: 'auto', sessionCurrentModelId: null
         })
         expect(resolveSessionCursorModelChange(fromAuto, 'model', 'composer-2.5')).toBe('composer-2.5[fast=true]')
         expect(resolveSessionCursorBaseSelectValue(fromAuto)).toBe('auto')
@@ -61,7 +54,7 @@ describe('resolveSessionCursorModelChange', () => {
     it('rejects parameters from a different family even when they are still in the catalog', () => {
         const other = 'other[fast=false]'
         const multi = buildSessionCursorPickerState({
-            sessionModels: [...sessionModels, { modelId: other }], machineModels: [],
+            sessionModels: [...sessionModels, { modelId: other }],
             sessionModel: 'composer-2.5[fast=false]', sessionCurrentModelId: null
         })
         expect(resolveSessionCursorModelChange(multi, 'parameter', other)).toBeNull()
@@ -78,7 +71,7 @@ describe('resolveSessionCursorModelChange', () => {
     it.each(['default', 'default[]'])('offers an Auto retry when the session explicitly reports %s', (model) => {
         for (const models of [sessionModels, [{ modelId: 'single-model' }]]) {
             const reported = buildSessionCursorPickerState({
-                sessionModels: models, machineModels: [], sessionModel: model,
+                sessionModels: models, sessionModel: model,
                 sessionCurrentModelId: 'auto', accountDefaultLabel: 'Account default'
             })
             expect(resolveSessionCursorBaseSelectValue(reported)).toBe(model)
@@ -90,7 +83,7 @@ describe('resolveSessionCursorModelChange', () => {
 
     it.each([null, 'auto'])('keeps startup or pinned Auto when only the catalog reports a default alias (%s)', (model) => {
         const auto = buildSessionCursorPickerState({
-            sessionModels, machineModels: [], sessionModel: model, sessionCurrentModelId: 'default[]'
+            sessionModels, sessionModel: model, sessionCurrentModelId: 'default[]'
         })
         expect(resolveSessionCursorBaseSelectValue(auto)).toBe('auto')
         expect(auto.modelOptions.some(option => option.value === 'default[]')).toBe(false)
@@ -100,7 +93,6 @@ describe('resolveSessionCursorModelChange', () => {
     it('highlights Default when session has no model even if local base is auto', () => {
         const defaultPicker = buildSessionCursorPickerState({
             sessionModels,
-            machineModels: [],
             sessionModel: null,
             sessionCurrentModelId: null
         })
@@ -117,7 +109,6 @@ describe('resolveSessionCursorModelChange', () => {
                 { modelId: 'composer-2.5[fast=true]', name: 'composer-2.5' },
                 { modelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]', name: 'gpt-5.5' }
             ],
-            machineModels: [],
             sessionModel: null,
             sessionCurrentModelId: null
         })
@@ -131,7 +122,6 @@ describe('resolveSessionCursorModelChange', () => {
                 { modelId: 'composer-2.5[fast=true]', name: 'composer-2.5' },
                 { modelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]', name: 'gpt-5.5' }
             ],
-            machineModels: [],
             sessionModel: 'gpt-5.5[context=272k,reasoning=medium,fast=false]',
             sessionCurrentModelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]'
         })
@@ -146,7 +136,6 @@ describe('resolveSessionCursorModelChange', () => {
                 { modelId: 'composer-2.5', name: 'composer-2.5' },
                 { modelId: 'gpt-5.5', name: 'gpt-5.5' }
             ],
-            machineModels: [],
             sessionModel: 'composer-2.5',
             sessionCurrentModelId: 'composer-2.5'
         })
@@ -157,10 +146,9 @@ describe('resolveSessionCursorModelChange', () => {
 })
 
 describe('CLI sku variants in session picker', () => {
-    it('accepts CLI sku ids attached to an ACP base', () => {
+    it('rejects cache-only CLI SKUs for a wire-only base', () => {
         const picker = buildSessionCursorPickerState({
             sessionModels: [{ modelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]' }],
-            machineModels: [],
             cliModelSkus: [
                 { modelId: 'gpt-5.5-high-fast', name: 'GPT-5.5 High Fast' },
                 { modelId: 'gpt-5.5-low', name: 'GPT-5.5 1M Low' }
@@ -168,168 +156,6 @@ describe('CLI sku variants in session picker', () => {
             sessionModel: 'gpt-5.5[context=272k,reasoning=medium,fast=false]',
             sessionCurrentModelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]'
         })
-        expect(resolveSessionCursorModelChange(picker, 'parameter', 'gpt-5.5-high-fast')).toBe('gpt-5.5-high-fast')
-    })
-})
-
-describe('session cursor catalog readiness', () => {
-    const dualPicker = buildSessionCursorPickerState({
-        sessionModels: [
-            { modelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]', name: 'gpt-5.5' },
-            { modelId: 'gpt-5.5[context=272k,reasoning=high,fast=false]', name: 'gpt-5.5' }
-        ],
-        machineModels: [],
-        cliModelSkus: [],
-        sessionModel: 'gpt-5.5[context=272k,reasoning=medium,fast=false]',
-        sessionCurrentModelId: 'gpt-5.5[context=272k,reasoning=medium,fast=false]'
-    })
-
-    it('waits for session and machine loading', () => {
-        expect(isSessionCursorCatalogLoading({
-            sessionLoading: true,
-            machineLoading: false,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null
-        })).toBe(true)
-        expect(isSessionCursorCatalogLoading({
-            sessionLoading: false,
-            machineLoading: true,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null
-        })).toBe(true)
-        expect(isSessionCursorCatalogLoading({
-            sessionLoading: false,
-            machineLoading: false,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null
-        })).toBe(false)
-    })
-
-    it('does not wait for machine loading after machine error or without machine id', () => {
-        expect(isSessionCursorCatalogLoading({
-            sessionLoading: false,
-            machineLoading: true,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: 'boom'
-        })).toBe(false)
-        expect(isSessionCursorCatalogLoading({
-            sessionLoading: false,
-            machineLoading: true,
-            hasMachineId: false,
-            sessionError: null,
-            machineError: null
-        })).toBe(false)
-    })
-
-    it('awaits SKUs for dual picker when merged catalog is still empty', () => {
-        expect(isSessionCursorCatalogAwaitingSkus({
-            sessionLoading: false,
-            machineLoading: false,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [],
-            picker: dualPicker
-        })).toBe(true)
-        expect(isSessionCursorCatalogAwaitingSkus({
-            sessionLoading: false,
-            machineLoading: false,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [{ modelId: 'gpt-5.5-medium', name: 'GPT-5.5 1M' }],
-            picker: dualPicker
-        })).toBe(false)
-    })
-
-    it('combines loading and SKU awaiting into pending state', () => {
-        expect(isSessionCursorCatalogPending({
-            sessionLoading: false,
-            machineLoading: true,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [],
-            picker: dualPicker
-        })).toBe(true)
-        expect(isSessionCursorCatalogPending({
-            sessionLoading: false,
-            machineLoading: false,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [],
-            picker: dualPicker
-        })).toBe(true)
-        expect(isSessionCursorCatalogPending({
-            sessionLoading: false,
-            machineLoading: false,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [{ modelId: 'gpt-5.5-medium', name: 'GPT-5.5 1M' }],
-            picker: dualPicker
-        })).toBe(false)
-    })
-
-    it('does not await SKUs for flat picker sessions', () => {
-        const flatPicker = buildSessionCursorPickerState({
-            sessionModels: [{ modelId: 'composer-2.5[fast=true]', name: 'composer-2.5' }],
-            machineModels: [],
-            cliModelSkus: [],
-            sessionModel: 'composer-2.5[fast=true]',
-            sessionCurrentModelId: 'composer-2.5[fast=true]'
-        })
-
-        expect(isSessionCursorCatalogPending({
-            sessionLoading: false,
-            machineLoading: false,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [],
-            picker: flatPicker
-        })).toBe(false)
-    })
-
-    it('stays pending for loading even when SKU timeout has elapsed', () => {
-        expect(isSessionCursorCatalogPendingWithTimeout({
-            sessionLoading: true,
-            machineLoading: false,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [],
-            picker: dualPicker,
-            awaitingStartedAtMs: 0,
-            nowMs: 20_000,
-            timeoutMs: 15_000
-        })).toBe(true)
-    })
-
-    it('degrades SKU awaiting after timeout while keeping loading pending', () => {
-        const startedAt = 1_000
-        const args = {
-            sessionLoading: false,
-            machineLoading: false,
-            hasMachineId: true,
-            sessionError: null,
-            machineError: null,
-            mergedSkus: [] as const,
-            picker: dualPicker,
-            awaitingStartedAtMs: startedAt,
-            timeoutMs: 15_000
-        }
-
-        expect(isSessionCursorCatalogPendingWithTimeout({
-            ...args,
-            nowMs: startedAt + 5_000
-        })).toBe(true)
-        expect(isSessionCursorCatalogPendingWithTimeout({
-            ...args,
-            nowMs: startedAt + 15_000
-        })).toBe(false)
+        expect(resolveSessionCursorModelChange(picker, 'parameter', 'gpt-5.5-high-fast')).toBeNull()
     })
 })

@@ -1,11 +1,12 @@
 import type { AcpSdkBackend } from '@/agent/backends/acp';
-import type { CursorModelSummary } from '@hapi/protocol/apiTypes';
+import type { CursorModelsResponse, CursorModelSummary } from '@hapi/protocol/apiTypes';
 
 export type CursorModelsSnapshot = {
     availableModels: CursorModelSummary[];
     currentModelId: string | null;
     /** ACP advertised the parameterized picker (bare bases + fast/thought_level options). */
     parameterized?: boolean;
+    activeFastMode?: CursorModelsResponse['activeFastMode'];
 };
 
 type CursorAcpModelSnapshotBackend = Pick<AcpSdkBackend, 'getSessionModelsMetadata' | 'getConfigOptionByCategory'>
@@ -87,10 +88,20 @@ export function buildCursorModelsSnapshotFromAcp(
             return value.length > 0 && !value.includes('[');
         })
     );
+    const fastOption = parameterized ? findConfigOption(backend, sessionId, 'fast') : undefined;
+    const fastValue = fastOption?.currentValue;
+    const selectedBase = modelOption?.currentValue;
+    const activeFastMode: CursorModelsSnapshot['activeFastMode'] = selectedBase && merged.has(selectedBase)
+        && (fastValue === 'false' || fastValue === 'true')
+        && fastOption?.options?.some(option => option.value === 'false')
+        && fastOption.options.some(option => option.value === 'true')
+        ? { modelId: selectedBase, currentValue: fastValue }
+        : undefined;
 
     return {
         availableModels: [...merged.values()],
         currentModelId: metadata?.currentModelId ?? modelOption?.currentValue ?? null,
-        ...(parameterized ? { parameterized: true } : {})
+        ...(parameterized ? { parameterized: true } : {}),
+        ...(activeFastMode && { activeFastMode })
     };
 }

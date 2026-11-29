@@ -114,15 +114,10 @@ import { useConciseChatMode } from '@/hooks/useConciseChatMode'
 import { useSessionActions } from '@/hooks/mutations/useSessionActions'
 import { useCodexModels } from '@/hooks/queries/useCodexModels'
 import { useCursorModels } from '@/hooks/queries/useCursorModels'
-import { useCursorModelsForMachine } from '@/hooks/queries/useCursorModelsForMachine'
 import { useAgyModels } from '@/hooks/queries/useAgyModels'
 import { useClaudeModels } from '@/hooks/queries/useClaudeModels'
-import { mergeCursorCliModelSkus } from '@/lib/cursorPickerState'
 import {
     buildSessionCursorPickerState,
-    isSessionCursorCatalogAwaitingSkus,
-    isSessionCursorCatalogPendingWithTimeout,
-    SESSION_CURSOR_CATALOG_SKU_TIMEOUT_MS,
     resolveSessionCursorBaseSelectValue,
     resolveSessionCursorModelChange,
     resolveSessionCursorVariantSelectValue
@@ -1356,17 +1351,6 @@ function SessionChatInner(props: SessionChatProps) {
             ]
             : undefined
     ), [agentFlavor, dshModelsState.availableModels])
-    const machineCursorModelsState = useCursorModelsForMachine({
-        api: props.api,
-        machineId: sessionMachineId,
-        enabled: agentFlavor === 'cursor' && props.session.active && Boolean(sessionMachineId)
-    })
-    const sessionCliModelSkus = useMemo(() => (
-        mergeCursorCliModelSkus(
-            machineCursorModelsState.cliModelSkus,
-            cursorModelsState.cliModelSkus
-        )
-    ), [cursorModelsState.cliModelSkus, machineCursorModelsState.cliModelSkus])
     const cursorPicker = useMemo(() => {
         if (agentFlavor !== 'cursor') {
             return null
@@ -1374,8 +1358,8 @@ function SessionChatInner(props: SessionChatProps) {
 
         return buildSessionCursorPickerState({
             sessionModels: cursorModelsState.availableModels,
-            machineModels: machineCursorModelsState.availableModels,
-            cliModelSkus: sessionCliModelSkus,
+            cliModelSkus: cursorModelsState.cliModelSkus,
+            activeFastMode: cursorModelsState.activeFastMode,
             sessionModel: props.session.model,
             sessionCurrentModelId: cursorModelsState.currentModelId,
             accountDefaultLabel: t('newSession.model.default')
@@ -1384,8 +1368,8 @@ function SessionChatInner(props: SessionChatProps) {
         agentFlavor,
         cursorModelsState.availableModels,
         cursorModelsState.currentModelId,
-        machineCursorModelsState.availableModels,
-        sessionCliModelSkus,
+        cursorModelsState.cliModelSkus,
+        cursorModelsState.activeFastMode,
         props.session.model,
         t
     ])
@@ -1452,48 +1436,7 @@ function SessionChatInner(props: SessionChatProps) {
         if (agentFlavor !== 'pi' || !props.session.model) return undefined
         return resolvePiContextWindow(piModels, piSelectedModel, props.session.model)
     }, [agentFlavor, piModels, piSelectedModel, props.session.model])
-    const cursorCatalogReadinessArgs = useMemo(() => ({
-        sessionLoading: cursorModelsState.isLoading,
-        machineLoading: machineCursorModelsState.isLoading,
-        hasMachineId: Boolean(sessionMachineId),
-        sessionError: cursorModelsState.error,
-        machineError: machineCursorModelsState.error,
-        mergedSkus: sessionCliModelSkus,
-        picker: cursorPicker
-    }), [
-        cursorModelsState.isLoading,
-        cursorModelsState.error,
-        machineCursorModelsState.isLoading,
-        machineCursorModelsState.error,
-        sessionMachineId,
-        sessionCliModelSkus,
-        cursorPicker
-    ])
-    const cursorCatalogAwaitingSkus = useMemo(
-        () => isSessionCursorCatalogAwaitingSkus(cursorCatalogReadinessArgs),
-        [cursorCatalogReadinessArgs]
-    )
-    const [cursorSkuAwaitingSince, setCursorSkuAwaitingSince] = useState<number | null>(null)
-    const [cursorCatalogNowMs, setCursorCatalogNowMs] = useState(() => Date.now())
-    useEffect(() => {
-        if (cursorCatalogAwaitingSkus) {
-            setCursorSkuAwaitingSince((previous) => previous ?? Date.now())
-            const timer = setTimeout(
-                () => setCursorCatalogNowMs(Date.now()),
-                SESSION_CURSOR_CATALOG_SKU_TIMEOUT_MS
-            )
-            return () => clearTimeout(timer)
-        }
-        setCursorSkuAwaitingSince(null)
-        setCursorCatalogNowMs(Date.now())
-        return undefined
-    }, [cursorCatalogAwaitingSkus])
-    const cursorCatalogPending = isSessionCursorCatalogPendingWithTimeout({
-        ...cursorCatalogReadinessArgs,
-        awaitingStartedAtMs: cursorSkuAwaitingSince,
-        nowMs: cursorCatalogNowMs
-    })
-
+    const cursorCatalogPending = cursorModelsState.isLoading
     const cursorSelectedBaseValue = cursorPicker ? resolveSessionCursorBaseSelectValue(cursorPicker) : undefined
     const cursorModelEffortOptions = cursorPicker?.effortOptions
     const cursorVariantSelectValue = cursorPicker && cursorModelEffortOptions
