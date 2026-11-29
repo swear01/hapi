@@ -1301,15 +1301,18 @@ function SessionChatInner(props: SessionChatProps) {
         sessionId: props.session.id,
         enabled: agentFlavor === 'cursor' && props.session.active
     })
+    const refreshCursorModels = useCallback(() => {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.sessionCursorModels(props.session.id) })
+    }, [props.session.id, queryClient])
     const cursorModelSelection = useRef({ sessionId: props.session.id, model: props.session.model })
     useEffect(() => {
         const previous = cursorModelSelection.current
         const { id: sessionId, model, active } = props.session
         cursorModelSelection.current = { sessionId, model }
         if (agentFlavor === 'cursor' && active && previous.sessionId === sessionId && previous.model !== model) {
-            void queryClient.invalidateQueries({ queryKey: queryKeys.sessionCursorModels(sessionId) })
+            refreshCursorModels()
         }
-    }, [agentFlavor, props.session.active, props.session.id, props.session.model, queryClient])
+    }, [agentFlavor, props.session.active, props.session.id, props.session.model, refreshCursorModels])
     const sessionMachineId = props.session.metadata?.machineId ?? null
     const addToast = useOptionalAddToast()
     const inputTranslation = useSessionInputTranslation(props.api, props.session)
@@ -2611,6 +2614,11 @@ function SessionChatInner(props: SessionChatProps) {
                                 : undefined
                         }
                         modelChangePending={agentFlavor === 'cursor' && isSettingModel}
+                        onModelSettingsOpen={
+                            agentFlavor === 'cursor' && props.session.active && !controlledByUser
+                                ? refreshCursorModels
+                                : undefined
+                        }
                         onModelChange={
                             agentFlavor === 'codex'
                                 ? (props.session.active && !controlledByUser && !codexModelsState.error ? handleModelChange : undefined)

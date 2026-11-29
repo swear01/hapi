@@ -9,6 +9,8 @@ import { ToastProvider } from '@/lib/toast-context'
 import { SessionChat } from './SessionChat'
 
 type ComposerProps = {
+    onModelSettingsOpen?: () => void
+    modelEffortOptions?: ReadonlyArray<{ value: string }>
     onModelChange?: (model: string) => Promise<void>
     onModelEffortChange?: (variant: string) => Promise<void>
     onEffortChange?: unknown
@@ -200,6 +202,24 @@ it('refreshes the live Cursor catalog when another client changes the session mo
     await waitFor(() => expect(getModels).toHaveBeenCalledTimes(1))
     rerender(shell({ ...session, model: 'grok-4.6[effort=high]' }, queryClient))
     await waitFor(() => expect(getModels).toHaveBeenCalledTimes(2))
+})
+
+it('refreshes late Cursor parameter options when model settings open', async () => {
+    const modelId = 'composer-2.5'
+    const initial = { success: true, currentModelId: modelId, availableModels: [{ modelId }] }
+    const getModels = vi.mocked(api.getSessionCursorModels)
+    getModels.mockClear()
+    getModels.mockResolvedValueOnce(initial).mockResolvedValueOnce({
+        ...initial, activeModelParameters: { modelId, fast: 'false' }
+    })
+    render(shell({ ...makeSession('cursor', false), model: modelId }))
+    await waitFor(() => expect(state.captured?.onModelChange).toBeTypeOf('function'))
+    expect(state.captured?.modelEffortOptions).toBeUndefined()
+    act(() => state.captured?.onModelSettingsOpen?.())
+    await waitFor(() => expect(state.captured?.modelEffortOptions?.map(option => option.value)).toEqual([
+        `${modelId}[fast=false]`, `${modelId}[fast=true]`
+    ]))
+    expect(getModels).toHaveBeenCalledTimes(2)
 })
 
 it('guards complete Cursor variant edits without changing the ordinary model switch path', async () => {

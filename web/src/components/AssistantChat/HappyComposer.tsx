@@ -251,6 +251,7 @@ export function HappyComposer(props: {
     onCollaborationModeChange?: (mode: CodexCollaborationMode) => void
     onCopilotAgentModeChange?: (mode: CopilotAgentMode) => void
     onPermissionModeChange?: (mode: PermissionMode) => void
+    onModelSettingsOpen?: () => void
     onModelChange?: (model: { provider: string; modelId: string } | string | null) => void
     /** Cursor: effort/variant wire id (separate from base model change). */
     onModelEffortChange?: (wireId: string | null) => void
@@ -368,6 +369,7 @@ export function HappyComposer(props: {
         onCollaborationModeChange,
         onCopilotAgentModeChange,
         onPermissionModeChange,
+        onModelSettingsOpen,
         onModelChange,
         onModelEffortChange,
         onModelReasoningEffortChange,
@@ -1434,19 +1436,15 @@ export function HappyComposer(props: {
     // instead of closing, so model->effort moves between sections directly.
     const handleSettingsToggle = useCallback((section: 'model' | 'effort' | null = null) => {
         haptic('light')
-        if (showSettings && section !== settingsSection) {
-            // Open with a different anchor: switch sections, keep the sheet up.
-            setSettingsSection(section)
-            return
-        }
-        if (showSettings) {
+        if (showSettings && section === settingsSection) {
             setShowSettings(false)
             setSettingsSection(null)
             return
         }
+        onModelSettingsOpen?.()
         setSettingsSection(section)
         setShowSettings(true)
-    }, [haptic, showSettings, settingsSection])
+    }, [haptic, onModelSettingsOpen, showSettings, settingsSection])
 
     const handleModelChange = useCallback((nextModel: { provider: string; modelId: string } | string | null) => {
         if (!onModelChange || modelEffortControlsDisabled) return

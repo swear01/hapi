@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import agySteeredTurn from './__fixtures__/agy-steered-turn.json';
 import type { AgentMessage, PermissionRequest } from '@/agent/types';
 import { logger } from '@/ui/logger';
-import { applyCursorAcpModel, applyCursorAcpParameterEdit } from '@/cursor/utils/cursorModeConfig';
+import { applyCursorAcpModel, applyCursorAcpParameterEdit, applyCursorAcpVariantEdit } from '@/cursor/utils/cursorModeConfig';
 import { buildCursorModelsSnapshotFromAcp } from '@/cursor/utils/cursorAcpModelsSnapshot';
 import { AcpSdkBackend } from './AcpSdkBackend';
 import { AcpMessageHandler } from './AcpMessageHandler';
@@ -352,6 +352,40 @@ describe('AcpSdkBackend', () => {
         await expect(backend.setConfigOption('s1', 'fast', 'false')).resolves.toMatchObject({ options: [fast, thinking] });
         await expect(backend.setConfigOption('s1', 'fast', 'true', true)).resolves.toBeUndefined();
         expect(backend.getSessionConfigOptions('s1')).toMatchObject([{ ...fast, currentValue: 'true' }, thinking]);
+    });
+
+    it.each(['false', 'true', undefined, null])('uses the in-flight Cursor speed notification when the response is empty (%s)', async (reported) => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor', configOptionUpdates: true });
+        const base = 'composer-2.5';
+        const model = { id: 'model', currentValue: base, options: [{ value: base }] };
+        const speed = { id: 'speed', category: 'fast', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }] };
+        const sendRequest = vi.fn()
+            .mockResolvedValueOnce({ configOptions: [model, speed] })
+            .mockImplementationOnce(async () => {
+                const backendInternal = backend as unknown as { handleSessionUpdate(params: unknown): void };
+                const configOptions = reported === null ? []
+                    : reported === undefined ? [model]
+                    : [model, { ...speed, currentValue: reported }];
+                backendInternal.handleSessionUpdate({
+                    sessionId: 's1',
+                    update: { sessionUpdate: 'config_option_update', configOptions }
+                });
+                return {};
+            });
+        Object.assign(backend, { transport: { sendRequest } });
+        await backend.setConfigOption('s1', model.id, base);
+
+        const result = await applyCursorAcpParameterEdit(backend, 's1', {
+            expectedModelId: base, key: 'fast', value: 'true'
+        });
+
+        const wire = `${base}[fast=${reported ?? speed.currentValue}]`;
+        expect(result).toEqual(reported === 'true'
+            ? { applied: true, resolvedWireId: wire }
+            : { applied: false, partiallyAppliedWireId: wire });
+        expect(backend.getConfigOptionByCategory('s1', 'fast')?.currentValue).toBe(reported ?? undefined);
+        if (reported === null) expect(backend.getSessionConfigOptions('s1')).toEqual([]);
+        expect(backend.getSessionModelsMetadata('s1')?.currentModelId).toBe(wire);
     });
 
     it.each([
@@ -3161,6 +3195,38 @@ describe('AcpSdkBackend OpenCode child session updates', () => {
 });
 
 describe('AcpSdkBackend config_option_update', () => {
+    it('rejects an effort edit guarded by the wire replaced by a Cursor config notification', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor', configOptionUpdates: true });
+        const internal = backend as unknown as { handleNotification: (method: string, params: unknown) => void };
+        const modelId = 'grok-4.7';
+        const standard = `${modelId}[reasoning_effort=medium,fast=false]`;
+        const fast = `${modelId}[reasoning_effort=medium,fast=true]`;
+        const highStandard = `${modelId}[reasoning_effort=high,fast=false]`;
+        const highFast = `${modelId}[reasoning_effort=high,fast=true]`;
+        backend.pinSessionModelWireId('s1', standard);
+        internal.handleNotification('session/update', {
+            sessionId: 's1',
+            update: {
+                sessionUpdate: 'config_option_update',
+                configOptions: [{
+                    id: 'model', category: 'model', currentValue: fast,
+                    options: [standard, fast, highStandard, highFast].map(value => ({ value, name: value }))
+                }]
+            }
+        });
+
+        const setConfigOption = vi.spyOn(backend, 'setConfigOption').mockResolvedValueOnce({ currentModelId: highFast });
+        await expect(applyCursorAcpVariantEdit(backend, 's1', {
+            expectedModelId: modelId, variant: { expectedWireId: standard, targetWireId: highStandard }
+        })).rejects.toThrow('Cursor model or parameters changed');
+        expect(setConfigOption).not.toHaveBeenCalled();
+
+        await expect(applyCursorAcpVariantEdit(backend, 's1', {
+            expectedModelId: modelId, variant: { expectedWireId: fast, targetWireId: highFast }
+        })).resolves.toMatchObject({ applied: true, resolvedWireId: highFast });
+        expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s1', 'model', highFast);
+    });
+
     it('refreshes cached thought_level only when the flavor opts in', () => {
         const update = {
             sessionId: 's1',

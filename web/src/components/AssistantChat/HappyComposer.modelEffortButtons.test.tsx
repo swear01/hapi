@@ -454,6 +454,21 @@ describe('HappyComposer generic model/effort value buttons', () => {
         expect(onModelChange.mock.calls).toEqual(selectedModelBase === 'auto' ? [] : [['auto']])
     })
 
+    it('refreshes Cursor model settings on open and not on close', () => {
+        const onModelSettingsOpen = vi.fn()
+        renderComposer('cursor', {
+            model: 'composer-2.5', selectedModelBase: 'composer-2.5',
+            availableModelOptions: cursorBaseOptions, onModelSettingsOpen,
+        })
+        const gear = screen.getByRole('button', { name: 'Settings' })
+        fireEvent.click(gear)
+        expect(onModelSettingsOpen).toHaveBeenCalledTimes(1)
+        fireEvent.click(gear)
+        expect(onModelSettingsOpen).toHaveBeenCalledTimes(1)
+        fireEvent.click(screen.getByRole('button', { name: 'Composer 2.5' }))
+        expect(onModelSettingsOpen).toHaveBeenCalledTimes(2)
+    })
+
     it('keeps the confirmed Cursor speed when reselecting its model and applies another model only once', () => {
         const changeModel = vi.fn()
         renderComposer('cursor', {

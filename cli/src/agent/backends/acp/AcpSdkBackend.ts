@@ -715,12 +715,12 @@ export class AcpSdkBackend implements AgentBackend {
 
         await this.waitForResponseComplete();
 
+        const previousOptions = this.sessionConfigOptions.get(sessionId);
         const response = await this.transport.sendRequest('session/set_config_option', {
             sessionId,
             configId,
             value
         });
-        const previousOptions = this.sessionConfigOptions.get(sessionId);
         this.captureSessionMetadata(sessionId, response);
         const options = this.sessionConfigOptions.get(sessionId);
         const freshOptions = options !== previousOptions ? options : undefined;
@@ -740,13 +740,15 @@ export class AcpSdkBackend implements AgentBackend {
                 ? { ...option, currentValue: value }
                 : option));
             if (!reply) this.updateCurrentModelOptimistic(sessionId, value);
-        } else if (!reply && assumeValueOnEmpty && previousOptions) {
+        } else if (!reply && !freshOptions && assumeValueOnEmpty && previousOptions) {
             this.sessionConfigOptions.set(sessionId, previousOptions.map(option => option.id === configId
                 ? { ...option, currentValue: value }
                 : option));
         }
 
-        if (!reply) return undefined;
+        // A config_option_update received while the write was in flight is
+        // fresh readback even if the RPC response itself is empty.
+        if (!reply && !freshOptions) return undefined;
         if (this.options.flavor === 'cursor' && assumeValueOnEmpty && currentModelId) {
             const activeOptions = this.sessionConfigOptions.get(sessionId);
             if (activeOptions) this.syncCursorParameterOptions(sessionId, currentModelId, activeOptions, Boolean(freshOptions));
@@ -1688,7 +1690,18 @@ export class AcpSdkBackend implements AgentBackend {
         if (sessionId) {
             this.captureAvailableCommands(sessionId, update);
             if (this.options.configOptionUpdates && isObject(update) && update.sessionUpdate === 'config_option_update') {
+                const previousOptions = this.sessionConfigOptions.get(sessionId);
                 this.captureSessionConfigOptions(sessionId, update);
+                const options = this.sessionConfigOptions.get(sessionId);
+                if (this.options.flavor === 'cursor' && options !== previousOptions) {
+                    const model = options?.find(option => option.id === 'model' || option.category === 'model');
+                    const wire = model?.currentValue;
+                    // Only a complete writable wire supersedes previously
+                    // pinned parameters. Bare model IDs omit those settings.
+                    if (wire?.includes('[') && model?.options.some(option => option.value === wire)) {
+                        this.updateCurrentModelOptimistic(sessionId, wire);
+                    }
+                }
             }
         }
         if (sessionId) this.options.onSessionUpdate?.(sessionId, update);
@@ -2207,7 +2220,9 @@ export class AcpSdkBackend implements AgentBackend {
             });
         }
 
-        if (options.length > 0) {
+        const clearedByCursor = this.options.flavor === 'cursor' && response.sessionUpdate === 'config_option_update'
+            && Array.isArray(response.configOptions) && response.configOptions.length === 0;
+        if (options.length > 0 || clearedByCursor) {
             this.sessionConfigOptions.set(sessionId, options);
         }
     }
