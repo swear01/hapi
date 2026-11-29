@@ -892,6 +892,13 @@ export class SyncEngine {
                 return
             }
         }
+        if (session?.metadata?.flavor === 'cursor' && session.metadata.cursorForkAdoptionPending) {
+            try {
+                this.completeCursorForkAdoption(payload.sid, session.namespace, session.metadata.cursorForkAdoptionPending)
+            } catch {
+                return
+            }
+        }
         this.sessionReadyIds.add(payload.sid)
         if (session?.active && session.metadata?.codexResumePending
             && session.metadata.codexResumePending.nativeSessionId === session.metadata.codexSessionId) {
@@ -2426,6 +2433,27 @@ export class SyncEngine {
         throw new Error('OpenCode fork child validation could not be committed')
     }
 
+    private completeCursorForkAdoption(sessionId: string, namespace: string, nativeId: string): void {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            const session = this.sessionCache.refreshSession(sessionId)
+            const metadata = session?.metadata
+            if (session?.namespace !== namespace || metadata?.flavor !== 'cursor'
+                || metadata.cursorSessionProtocol !== 'acp' || metadata.cursorSessionId !== nativeId) {
+                throw new Error('Cursor fork child binding changed during startup')
+            }
+            if (!metadata.cursorForkAdoptionPending) return
+            if (metadata.cursorForkAdoptionPending !== nativeId) throw new Error('Cursor fork pending binding changed')
+            const result = this.store.sessions.updateSessionMetadata(sessionId,
+                { ...metadata, cursorForkAdoptionPending: undefined }, session.metadataVersion, namespace, { touchUpdatedAt: false })
+            if (result.result === 'success') {
+                this.sessionCache.refreshSession(sessionId)
+                return
+            }
+            if (result.result !== 'version-mismatch') break
+        }
+        throw new Error('Cursor fork adoption could not be committed')
+    }
+
     private markConversationHistoryDiverged(sessionId: string, namespace: string): void {
         for (let attempt = 0; attempt < 3; attempt += 1) {
             const session = this.sessionCache.getSessionByNamespace(sessionId, namespace)
@@ -3212,6 +3240,7 @@ export class SyncEngine {
         } else if (flavor === 'cursor') {
             childMetadata.cursorSessionId = rpcResult.nativeSessionId
             childMetadata.cursorSessionProtocol = 'acp'
+            childMetadata.cursorForkAdoptionPending = rpcResult.nativeSessionId
             if (source.metadata?.cursorHistoryTrustedSessionId === cursorSourceId) {
                 childMetadata.cursorHistoryTrustedSessionId = rpcResult.nativeSessionId
             }
@@ -3328,6 +3357,7 @@ export class SyncEngine {
                 if (!bound) {
                     throw new Error(`${flavor === 'pi' ? 'Pi' : 'Cursor'} fork could not load the exact native session before ready`)
                 }
+                if (flavor === 'cursor') this.completeCursorForkAdoption(childId, namespace, rpcResult.nativeSessionId)
             }
 
             if (flavor === 'opencode') {

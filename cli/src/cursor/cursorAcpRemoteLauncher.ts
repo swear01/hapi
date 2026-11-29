@@ -423,6 +423,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         );
 
         const resumeSessionId = session.sessionId;
+        const pendingForkId = session.client.getMetadata?.()?.cursorForkAdoptionPending;
+        const loadingFork = pendingForkId !== undefined;
+        if (loadingFork && resumeSessionId !== pendingForkId) {
+            throw new Error('Cursor fork startup requires the reserved native session');
+        }
         // Cursor ACP ignores session/new|load mcpServers; native ~/.cursor/mcp.json is wired above.
         const mcpServerList: McpServerStdio[] = [];
         let acpSessionId: string | undefined;
@@ -563,8 +568,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
 
         const savedMetadata = session.client.getMetadata?.();
-        const loadingFork = Boolean(resumeSessionId && savedMetadata?.forkedFrom);
-        if (loadingFork && acpSessionId !== resumeSessionId) {
+        if (loadingFork && acpSessionId !== pendingForkId) {
             throw new Error('Cursor loaded a different native fork');
         }
         if (acpSessionId !== resumeSessionId) {

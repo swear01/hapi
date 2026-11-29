@@ -4046,7 +4046,9 @@ describe('cursorAcpRemoteLauncher', () => {
 
     it.each(['accepts', 'rejects'] as const)('emits fork readiness only after Cursor %s initial Smart Auto', async outcome => {
         const session = makeSession('loaded-acp-session');
-        vi.mocked(session.client.getMetadata).mockReturnValue({ path: session.path, host: 'localhost', forkedFrom: 'source' });
+        vi.mocked(session.client.getMetadata).mockReturnValue({
+            path: session.path, host: 'localhost', forkedFrom: 'source', cursorForkAdoptionPending: 'loaded-acp-session'
+        });
         session.setPermissionMode('autoReview');
         const mode = Promise.withResolvers<void>();
         const create = vi.mocked(createCursorAcpBackend);
@@ -4084,7 +4086,9 @@ describe('cursorAcpRemoteLauncher', () => {
 
     it.each(['rejects both writes', 'omits readback'] as const)('does not emit fork readiness when Cursor %s for Plan', async failure => {
         const session = makeSession('loaded-acp-session');
-        vi.mocked(session.client.getMetadata).mockReturnValue({ path: session.path, host: 'localhost', forkedFrom: 'source' });
+        vi.mocked(session.client.getMetadata).mockReturnValue({
+            path: session.path, host: 'localhost', forkedFrom: 'source', cursorForkAdoptionPending: 'loaded-acp-session'
+        });
         session.setPermissionMode('plan');
         const create = vi.mocked(createCursorAcpBackend);
         const backend = create.getMockImplementation()!({ cwd: session.path });
@@ -4106,6 +4110,25 @@ describe('cursorAcpRemoteLauncher', () => {
         );
         expect(backend.setConfigOption).toHaveBeenCalledWith('loaded-acp-session', 'mode-opt', 'plan');
         expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+    });
+
+    it('resumes an adopted Cursor fork without requiring startup mode readback', async () => {
+        const session = makeSession('loaded-acp-session');
+        vi.mocked(session.client.getMetadata).mockReturnValue({ path: session.path, host: 'localhost', forkedFrom: 'source' });
+        session.setPermissionMode('plan');
+        const create = vi.mocked(createCursorAcpBackend);
+        const backend = create.getMockImplementation()!({ cwd: session.path });
+        create.mockReturnValueOnce(backend);
+        const readOption = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
+        vi.mocked(backend.getConfigOptionByCategory).mockImplementation((id, category) => {
+            const option = readOption(id, category);
+            return category === 'mode' && option ? { ...option, currentValue: undefined } : option;
+        });
+
+        await cursorAcpRemoteLauncher(session);
+        expect(backend.loadSession).toHaveBeenCalledOnce();
+        expect(backend.setConfigOption).toHaveBeenCalledWith('loaded-acp-session', 'mode-opt', 'plan');
+        expect(session.client.emitSessionReady).toHaveBeenCalledOnce();
     });
 
     it('emits session-ready after session/load succeeds', async () => {

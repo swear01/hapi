@@ -88,7 +88,7 @@ Before truncating the chat, the runner checks that Cursor can restore the curren
 
 HAPI records a boundary when a single plain-text user prompt matches one new native Cursor turn and its stored checkpoint. After a restart, fork or rewind, only newly verified messages gain checkpoints. Resumed conversations need a prefix already verified by HAPI. Sending on a Cursor build without history verification ends checkpoint recording for that prefix. Fork from the latest turn requires the latest Hub prompt and the current native store to match a checkpoint verified by this runner. If HAPI cannot verify an invoked prompt in the native store, it stops recording new checkpoints for that conversation. This can happen when a slash command completes without creating a native turn or the runner is interrupted before it can verify one. Earlier checkpoints recorded in the same runner remain available.
 
-A Cursor fork is ready after the child confirms its native permission mode and finishes startup. If the fork cannot be adopted, HAPI removes the native copy once it can confirm the child never started or has stopped.
+A new Cursor fork is ready after the child confirms its native permission mode and finishes startup. Later resumes use the normal Cursor startup checks. If the fork cannot be adopted, HAPI removes the native copy once it can confirm the child never started or has stopped.
 
 Cursor todo updates after fork or rewind continue from the last checklist in the retained transcript, including when the runner reconnects. A later update can reopen a cancelled item from that checklist.
 

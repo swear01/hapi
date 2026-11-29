@@ -86,6 +86,7 @@ describe('Cursor native history', () => {
             const childId = args[12]!
             expect(f.engine.getSession(childId)?.metadata).toMatchObject({
                 cursorSessionId: 'copy', cursorSessionProtocol: 'acp', cursorHistoryTrustedSessionId: 'copy',
+                cursorForkAdoptionPending: 'copy',
                 conversationHistoryPoints: {}, forkedFrom: f.id
             })
             expect(f.store.sessions.getSession(childId)?.agentState).toMatchObject({
@@ -93,13 +94,17 @@ describe('Cursor native history', () => {
             })
             f.engine.handleSessionAlive({ sid: childId, time: Date.now(), mode: 'remote' })
             f.engine.handleSessionReady({ sid: childId, time: Date.now() })
+            expect(f.engine.getSession(childId)?.metadata?.cursorForkAdoptionPending).toBeUndefined()
+            expect(f.engine.getSession(childId)?.metadata?.forkedFrom).toBe(f.id)
             return { type: 'success', sessionId: childId }
         }
         const preview = await f.post('fork-preview', { intent: 'message', messageLocalId: 'second' })
         expect(preview.status).toBe(200)
         const response = await f.post('fork', { messageLocalId: 'second', boundary: previewSchema.parse(await preview.json()).boundary })
         expect(response.status).toBe(200)
-        expect(f.store.messages.getAllMessages(z.object({ sessionId: z.string() }).parse(await response.json()).sessionId).map(m => m.localId)).toEqual(['first', null])
+        const childId = z.object({ sessionId: z.string() }).parse(await response.json()).sessionId
+        expect(f.store.messages.getAllMessages(childId).map(m => m.localId)).toEqual(['first', null])
+        expect(f.engine.getSession(childId)?.metadata?.cursorForkAdoptionPending).toBeUndefined()
         expect(f.rows()).toEqual(['first', null, 'second', null])
         expect(settlements).toEqual(['adopt'])
     })

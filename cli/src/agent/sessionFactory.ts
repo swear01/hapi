@@ -169,6 +169,7 @@ function pickExistingSessionMetadata(metadata: Metadata | null | undefined): Par
     if (metadata.grokSessionId !== undefined) preserved.grokSessionId = metadata.grokSessionId
     if (metadata.agySessionId !== undefined) preserved.agySessionId = metadata.agySessionId
     if (metadata.cursorSessionId !== undefined) preserved.cursorSessionId = metadata.cursorSessionId
+    if (metadata.cursorForkAdoptionPending !== undefined) preserved.cursorForkAdoptionPending = metadata.cursorForkAdoptionPending
     if (metadata.cursorHistoryGapSessionId !== undefined) preserved.cursorHistoryGapSessionId = metadata.cursorHistoryGapSessionId
     if (metadata.cursorHistoryPendingSessionId !== undefined) preserved.cursorHistoryPendingSessionId = metadata.cursorHistoryPendingSessionId
     if (metadata.cursorHistoryTrustedSessionId !== undefined) preserved.cursorHistoryTrustedSessionId = metadata.cursorHistoryTrustedSessionId

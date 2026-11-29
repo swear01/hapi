@@ -245,6 +245,7 @@ export const MetadataSchema = z.object({
     /** Set while an agy session runs on `agy acp`; absent otherwise. */
     agyProtocol: z.literal('acp').optional(),
     cursorSessionId: z.string().optional(),
+    cursorForkAdoptionPending: z.string().optional(),
     cursorHistoryGapSessionId: z.string().optional(),
     cursorHistoryPendingSessionId: z.string().optional(),
     cursorHistoryTrustedSessionId: z.string().optional(),
