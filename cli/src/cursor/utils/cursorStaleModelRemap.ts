@@ -68,10 +68,15 @@ export function knownCursorModelWireCompleteness(
 ): boolean | undefined {
     const base = cursorModelBaseId(model);
     const hasSpeed = params.fast === 'true' || params.fast === 'false';
+    const hasEffort = Boolean(params.effort ?? params.reasoning ?? params.reasoning_effort);
     if (base === 'composer-2.5') return hasSpeed;
     if (cursorModelBaseMatches(base, 'grok-4.6') || cursorModelBaseMatches(base, 'grok-4.5')) {
-        return hasSpeed && Boolean(params.effort ?? params.reasoning ?? params.reasoning_effort);
+        return hasSpeed && hasEffort;
     }
+    // Opus exposes different combinations across configurations. Only
+    // classify it when the readback includes all observed dimensions.
+    if (base === 'claude-opus-4-8' && hasSpeed && hasEffort && params.context
+        && (params.thinking === 'true' || params.thinking === 'false')) return true;
     return undefined;
 }
 
@@ -82,7 +87,6 @@ function cursorParameterDimensions(params: Record<string, string>): Set<string> 
 
 export function resolveCursorResumeSpawnModel(
     model: string | null | undefined,
-    transport: 'terminal' | 'acp',
     partialModelId?: string
 ): string | undefined {
     if (!model?.trim() || isCursorAccountDefaultModel(model)) {
@@ -95,8 +99,7 @@ export function resolveCursorResumeSpawnModel(
     const base = cursorModelBaseId(model);
     const params = parseCursorWireParams(model);
     const snapshot = readSharedCursorModelsCache();
-    // Terminal has no ACP session to replay settings against, so preserve the
-    // original wire unless we know it is incomplete. ACP can replay settings.
+    // Try the saved wire unless its provenance or dimensions show it is incomplete.
     const knownCompleteness = knownCursorModelWireCompleteness(model, params);
     const advertisedWires = snapshot?.availableModels?.filter(entry => isCursorAcpWireModelId(entry.modelId)
         && cursorModelBaseMatches(cursorModelBaseId(entry.modelId), base)) ?? [];
@@ -110,7 +113,7 @@ export function resolveCursorResumeSpawnModel(
         || knownCompleteness === false;
     const advertisedWire = dimensions.size > 0 && snapshot?.parameterized !== true
         && advertisedWires.some(entry => entry.modelId === model);
-    if (advertisedWire || (!knownIncomplete && (transport === 'terminal' || knownCompleteness))) return model;
+    if (advertisedWire || !knownIncomplete) return model;
 
     // Partial ACP readbacks are suitable for display and replay, but may not spawn.
     const catalog = catalogEntriesFromCursorModelsResponse(snapshot)

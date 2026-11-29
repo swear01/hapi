@@ -3410,6 +3410,44 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(session.onSessionFoundWithProtocol).toHaveBeenCalledWith('loaded-acp-session', 'acp');
     });
 
+    it.each(['claude-opus-4-8', 'other-opus-family'])('preserves complete saved %s settings on a cold ACP reopen', async (base) => {
+        const saved = `${base}[thinking=true,context=300k,fast=false,effort=high]`;
+        harness.modelOptionValues = [base];
+        let releaseLoad!: () => void;
+        harness.deferLoadSession = new Promise(resolve => { releaseLoad = resolve; });
+        const session = makeSession('opus-thread');
+        session.setModel(saved);
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.loadSessionCalled).toBe(true));
+            const backend: ReturnType<typeof createCursorAcpBackend> = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(backend.getSessionModelsMetadata).mockReturnValue({
+                availableModels: [{ modelId: base }], currentModelId: saved
+            });
+            releaseLoad();
+            await run;
+
+            expect(harness.backendArgs?.args).toEqual(['--model', saved, 'acp']);
+            expect(session.model).toBe(saved);
+            expect(vi.mocked(backend.setConfigOption).mock.calls.filter(([, key]) => key !== 'mode-opt')).toEqual([]);
+        } finally {
+            releaseLoad();
+            await run;
+        }
+    });
+
+    it('tries a bare base after explicit rejection but cannot claim an omitted saved setting was restored', async () => {
+        const base = 'other-opus-family';
+        const saved = `${base}[context=300k]`;
+        harness.modelOptionValues = [base];
+        harness.failNextInitialize = new Error(`Cannot use this model: ${saved}`);
+        const session = makeSession('opus-thread');
+        session.setModel(saved);
+
+        await expect(cursorAcpRemoteLauncher(session)).rejects.toThrow(/not available via ACP/);
+        expect(vi.mocked(createCursorAcpBackend).mock.calls.map(([opts]) => opts?.model)).toEqual([saved, base]);
+    });
+
     it('loads a session with a bare spawn and restores parameters from a partial wire without a catalog', async () => {
         harness.modelOptionValues = ['grok-4.6'];
         const session = makeSession('grok-thread');
@@ -3433,6 +3471,7 @@ describe('cursorAcpRemoteLauncher', () => {
         harness.deferLoadSession = new Promise(resolve => { releaseLoad = resolve; });
         const session = makeSession('grok-thread', { keepQueueOpen: true });
         session.setModel(persisted);
+        session.partialModelId = persisted;
         const run = cursorAcpRemoteLauncher(session);
         try {
             await vi.waitFor(() => expect(harness.loadSessionCalled).toBe(true));
@@ -3531,7 +3570,7 @@ describe('cursorAcpRemoteLauncher', () => {
                         && call.value === 'gpt-5.3-codex[reasoning=medium,fast=false]'
                 )
             ).toBe(true);
-            expect(session.model).toBe('gpt-5.3-codex[fast=false]');
+            expect(session.model).toBe('gpt-5.3-codex[reasoning=medium,fast=false]');
         });
 
         queue.close();
@@ -5171,9 +5210,10 @@ describe('cursorAcpRemoteLauncher', () => {
     });
 
     it.each([
-        { base: 'grok-4.6', isComplete: false },
-        { base: 'composer-2.5', isComplete: true }
-    ])('keeps confirmed $base speed on rejected Auto and resolves terminal launch appropriately', async ({ base, isComplete }) => {
+        { base: 'grok-4.6', settings: { fast: 'true' }, isComplete: false },
+        { base: 'composer-2.5', settings: { fast: 'true' }, isComplete: true },
+        { base: 'claude-opus-4-8', settings: { thinking: 'true', context: '300k', fast: 'true', effort: 'high' }, isComplete: true }
+    ])('keeps confirmed $base settings on rejected Auto and resolves terminal launch appropriately', async ({ base, settings, isComplete }) => {
         harness.modelOptionValues = ['auto', base];
         harness.supportsLoadSession = false;
         const session = makeSession(null, { keepQueueOpen: true });
@@ -5188,12 +5228,14 @@ describe('cursorAcpRemoteLauncher', () => {
             vi.mocked(backend.setConfigOption).mockResolvedValueOnce({
                 options: [
                     { id: 'model-opt', currentValue: base, options: [] },
-                    { id: 'speed', category: 'fast', currentValue: 'true', options: [] }
+                    ...Object.entries(settings).map(([category, currentValue]) => ({
+                        id: `config-${category}`, category, currentValue, options: []
+                    }))
                 ]
             });
 
             await expect(session.applyModelConfig('auto')).rejects.toThrow(/does not support session\/load/);
-            const actual = `${base}[fast=true]`;
+            const actual = `${base}[${Object.entries(settings).map(([key, value]) => `${key}=${value}`).join(',')}]`;
             expect(session.model).toBe(actual);
             expect(session.partialModelId).toBe(isComplete ? undefined : actual);
             expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('new-acp-session', actual);

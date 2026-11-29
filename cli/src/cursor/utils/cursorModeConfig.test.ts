@@ -379,6 +379,25 @@ describe('applyCursorAcpModel', () => {
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', selected);
     });
 
+    it('uses fresh separate values when a whole-model reply repeats the requested wire', async () => {
+        const requested = 'composer-2.5[fast=false]';
+        const active = 'composer-2.5[fast=true]';
+        const model = { id: 'model', options: [{ value: requested }, { value: active }] };
+        const backend = mockModelBackend({
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: () => model,
+            setConfigOption: async () => ({
+                currentModelId: requested,
+                options: [{ ...model, currentValue: requested }, { id: 'fast', currentValue: 'true' }]
+            })
+        });
+
+        await expect(applyCursorAcpModel(backend, 's', requested)).resolves.toEqual({
+            applied: false, partiallyAppliedWireId: active
+        });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', active);
+    });
+
     it.each([['auto', 'default[]'], ['default[]', 'auto']])(
         'does not confirm live Auto when metadata %s conflicts with config %s',
         async (metadata, configured) => {

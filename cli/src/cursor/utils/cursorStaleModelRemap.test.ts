@@ -27,7 +27,7 @@ describe('cursorStaleModelRemap', () => {
         });
 
         expect(resolveCursorSpawnModel('grok-4.5[fast=false]')).toBe('cursor-grok-4.5-medium');
-        expect(resolveCursorResumeSpawnModel('grok-4.5[fast=false]', 'terminal')).toBe('cursor-grok-4.5-medium');
+        expect(resolveCursorResumeSpawnModel('grok-4.5[fast=false]')).toBe('cursor-grok-4.5-medium');
     });
 
     it('uses advertised dimensions to detect an older partial Opus readback without provenance', () => {
@@ -39,8 +39,8 @@ describe('cursorStaleModelRemap', () => {
             currentModelId: full
         });
 
-        expect(resolveCursorResumeSpawnModel(full, 'terminal')).toBe(full);
-        expect(resolveCursorResumeSpawnModel(partial, 'terminal')).toBe('claude-opus-4-8');
+        expect(resolveCursorResumeSpawnModel(full)).toBe(full);
+        expect(resolveCursorResumeSpawnModel(partial)).toBe('claude-opus-4-8');
     });
 
     it('pins default aliases to CLI auto before spawn remap', () => {

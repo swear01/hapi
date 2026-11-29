@@ -29,12 +29,14 @@ import { CursorExtensionAdapter } from './utils/cursorExtensionAdapter';
 import {
     applyCursorAcpMode,
     applyCursorAcpModel,
+    confirmsCursorWire,
     isCursorAutoReviewMode,
+    reportedCursorModelWire,
     resolveCursorModeAfterPlanApproval,
     setCursorModelOption,
     wireIdForCursorSessionState
 } from './utils/cursorModeConfig';
-import { CURSOR_AUTO_MODEL_ID, cursorModelBaseId, cursorSpawnModelId, isCursorAcpWireModelId, isCursorAutoModelId } from '@hapi/protocol';
+import { CURSOR_AUTO_MODEL_ID, cursorModelBaseId, cursorSpawnModelId, isCursorAcpWireModelId, isCursorAutoModelId, resolveCursorLegacyModelBase } from '@hapi/protocol';
 import { CURSOR_PLAN_CONTINUE } from './utils/cursorPlanContinue';
 import { cursorPassThroughStatusMessage, parseCursorSpecialCommand } from './cursorSpecialCommands';
 import { buildCursorModelsSeedPayload, seedCursorModelsCache } from '@/modules/common/cursorModels';
@@ -306,9 +308,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const requestedSpawnModel = session.sessionId && isCursorAccountDefaultModel(desiredModel)
             ? undefined
             : desiredModel;
-        let spawnModel = session.sessionId && requestedSpawnModel && isCursorAcpWireModelId(requestedSpawnModel)
-            ? resolveCursorResumeSpawnModel(requestedSpawnModel, 'acp')
+        const resumingWire = Boolean(session.sessionId && requestedSpawnModel && isCursorAcpWireModelId(requestedSpawnModel));
+        let spawnModel = resumingWire
+            ? resolveCursorResumeSpawnModel(requestedSpawnModel, session.partialModelId)
             : resolveCursorSpawnModel(requestedSpawnModel);
+        const savedWireCanSpawn = resumingWire && spawnModel === requestedSpawnModel;
+        const remapSpawnModel = (failedModel: string | null | undefined, ...errors: Array<string | null>) => {
+            const remapped = tryRemapCursorSpawnModelFromConnectError(failedModel, requestedSpawnModel, ...errors);
+            if (remapped || !resumingWire || !failedModel || !isCursorAcpWireModelId(failedModel)
+                || !errors.some(extractCannotUseThisModelMessage)) return remapped;
+            const fallback = resolveCursorResumeSpawnModel(failedModel, failedModel);
+            return fallback && fallback !== failedModel ? fallback : resolveCursorLegacyModelBase(cursorModelBaseId(failedModel));
+        };
         let backend: AcpSdkBackend | null = null;
         let recentStderrHint: string | null = null;
 
@@ -347,12 +358,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 break;
             } catch (error) {
                 const errMsg = error instanceof Error ? error.message : String(error);
-                const remapped = tryRemapCursorSpawnModelFromConnectError(
-                    spawnModel,
-                    requestedSpawnModel,
-                    errMsg,
-                    recentStderrHint
-                );
+                const remapped = remapSpawnModel(spawnModel, errMsg, recentStderrHint);
                 await this.disconnectBackend(backend);
                 this.backend = null;
                 if (this.shouldExit) return;
@@ -427,12 +433,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     break;
                 } catch (error) {
                     const errMsg = error instanceof Error ? error.message : String(error);
-                    const remapped = tryRemapCursorSpawnModelFromConnectError(
-                        spawnModel,
-                        requestedSpawnModel,
-                        errMsg,
-                        recentStderrHint
-                    );
+                    const remapped = remapSpawnModel(spawnModel, errMsg, recentStderrHint);
                     if (remapped && loadAttempt === 0) {
                         logger.info(`[cursor-acp] Remapping stale resume model ${spawnModel} → ${remapped}`);
                         spawnModel = remapped;
@@ -578,7 +579,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         await applyCursorAcpMode(backend, acpSessionId, session.getPermissionMode() as PermissionMode);
         const modelToApply = desiredModel ?? session.model;
-        if (modelToApply && !(resumeSessionId && isCursorAccountDefaultModel(modelToApply))) {
+        const restoreStoredModel = loadedSession && desiredModel === modelToApply;
+        const loadedWire = restoreStoredModel && savedWireCanSpawn
+            ? reportedCursorModelWire(backend, acpSessionId)
+            : undefined;
+        if (modelToApply && loadedWire && confirmsCursorWire(loadedWire, modelToApply)) {
+            const activeWire = wireIdForCursorSessionState(modelToApply, loadedWire);
+            this.currentBackendModel = activeWire;
+            this.defaultBackendModel = activeWire;
+            this.publishModelReadback(activeWire, previousSetModel, modelToApply, undefined);
+            this.pushModelStatusLine(activeWire);
+            this.session.pushKeepAlive();
+        } else if (modelToApply && !(resumeSessionId && isCursorAccountDefaultModel(modelToApply))) {
             // If we remapped --model for spawn, restoring the original variant is
             // mandatory — continuing on whatever ACP defaulted to silently changes
             // capabilities/cost (#1430).
@@ -590,7 +602,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             await this.applyLiveModel(modelToApply, previousSetModel, {
                 optimistic: false,
                 throwOnFailure: mustRestoreDesiredModel,
-                restoreStoredModel: loadedSession && desiredModel === modelToApply
+                restoreStoredModel,
+                requireStoredParameters: restoreStoredModel && savedWireCanSpawn && mustRestoreDesiredModel
             });
         } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
             this.pushModelStatusLine(this.currentBackendModel);
@@ -2322,7 +2335,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModel(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean; restoreStoredModel?: boolean }
+        options: {
+            optimistic: boolean; throwOnFailure: boolean; restoreStoredModel?: boolean; requireStoredParameters?: boolean;
+        }
     ): Promise<string | null> {
         return this.modelApplyLock.inLock(() =>
             this.applyLiveModelLocked(model, previousSetModel, options));
@@ -2331,7 +2346,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModelLocked(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean; restoreStoredModel?: boolean }
+        options: {
+            optimistic: boolean; throwOnFailure: boolean; restoreStoredModel?: boolean; requireStoredParameters?: boolean;
+        }
     ): Promise<string | null> {
         const backend = this.backend;
         const acpSessionId = this.acpSessionId;

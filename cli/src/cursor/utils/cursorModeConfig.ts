@@ -165,17 +165,31 @@ export async function setCursorModelOption(
 ): Promise<CursorModelReadback> {
     const receipt = await backend.setConfigOption(sessionId, option.id, value);
     if (receipt) {
-        const readback = modelReadback(receipt, option, options?.requireReadback);
-        if (options?.requireReadback && readback.wireId && receipt.options?.length) {
-            const params = reportedModelParameters(readback.wireId, receipt.options);
-            const wire = modelWireWithParameters(readback.wireId, params);
-            if (!includesWireParameters(readback.wireId, wire)) {
-                return { ...readback, wireId: wire, synthesizedParameters: true };
-            }
-        }
-        return readback;
+        return reconcileReportedCursorModel(modelReadback(receipt, option, options?.requireReadback), receipt.options);
     }
     return { wireId: options?.requireReadback ? undefined : value };
+}
+
+function reconcileReportedCursorModel(
+    readback: CursorModelReadback,
+    options: readonly ConfigOption[] | undefined
+): CursorModelReadback {
+    if (!readback.wireId || !options?.length) return readback;
+
+    const params = reportedModelParameters(readback.wireId, options);
+    const wire = modelWireWithParameters(readback.wireId, params);
+    return includesWireParameters(readback.wireId, wire)
+        ? readback : { ...readback, wireId: wire, synthesizedParameters: true };
+}
+
+export function reportedCursorModelWire(backend: AcpSdkBackend, sessionId: string): string | undefined {
+    const currentModelId = backend.getSessionModelsMetadata(sessionId)?.currentModelId ?? undefined;
+    const options = backend.getSessionConfigOptions?.(sessionId);
+    const model = findConfigOption(backend, sessionId, 'model');
+    const readback = model
+        ? modelReadback({ currentModelId, options: options ?? [model] }, model)
+        : { wireId: currentModelId };
+    return readback.conflicted ? undefined : reconcileReportedCursorModel(readback, options).wireId;
 }
 
 function modelReadback(
@@ -201,7 +215,7 @@ function includesWireParameters(actual: string, expected: string): boolean {
     );
 }
 
-function confirmsCursorWire(actual: string, expected: string): boolean {
+export function confirmsCursorWire(actual: string, expected: string): boolean {
     return actual === expected || (actual.includes('[') && expected.includes('[')
         && cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))
         && includesWireParameters(actual, expected));
@@ -332,7 +346,8 @@ async function applyParameterizedCursorModel(
     backend: AcpSdkBackend,
     sessionId: string,
     requested: string,
-    restoreStoredModel: boolean
+    restoreStoredModel: boolean,
+    requireStoredParameters: boolean
 ): Promise<ParameterizedCursorModelResult> {
     const modelOption = findConfigOption(backend, sessionId, 'model');
     if (!modelOption || !backend.setConfigOption) {
@@ -387,7 +402,7 @@ async function applyParameterizedCursorModel(
                     continue;
                 }
                 // CLI SKUs assume normal speed, including on models without a speed switch.
-                if (restoreStoredModel) continue;
+                if (restoreStoredModel && !requireStoredParameters) continue;
                 if (!explicitWire && key === 'fast' && wanted === 'false') continue;
                 throw new Error(`Cursor model ${baseModel} does not offer ${key}=${wanted}`);
             }
@@ -442,7 +457,8 @@ export async function applyCursorAcpModel(
     backend: AcpSdkBackend,
     sessionId: string,
     modelId: string | null | undefined,
-    { restoreStoredModel = false }: { restoreStoredModel?: boolean } = {}
+    { restoreStoredModel = false, requireStoredParameters = false }:
+        { restoreStoredModel?: boolean; requireStoredParameters?: boolean } = {}
 ): Promise<ApplyCursorAcpModelResult> {
     const trimmed = modelId?.trim();
     if (!trimmed || isCursorAutoModelId(trimmed)) {
@@ -453,7 +469,7 @@ export async function applyCursorAcpModel(
     const available = metadata?.availableModels ?? [];
     const modelOption = backend.getConfigOptionByCategory?.(sessionId, 'model');
 
-    const parameterized = await applyParameterizedCursorModel(backend, sessionId, trimmed, restoreStoredModel);
+    const parameterized = await applyParameterizedCursorModel(backend, sessionId, trimmed, restoreStoredModel, requireStoredParameters);
     if (parameterized === 'failed') {
         return { applied: false };
     }
