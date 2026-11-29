@@ -234,7 +234,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                     { modelId: 'cursor-grok-4.5-medium' },
                     { modelId: 'cursor-grok-4.5-medium-fast' },
                 ],
-                currentModelId: 'composer-2.5[fast=true]'
+                currentModelId: spawn === 'auto' ? 'default[]' : 'composer-2.5[fast=true]'
             })),
             getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) => {
                 if (category === 'fast' && (harness.failFastConfigOption || harness.modelOptionValues.includes('grok-4.6'))) {
@@ -428,8 +428,11 @@ import {
 } from '@/modules/common/cursorModelsSharedCache';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
 
-function makeSession(sessionId: string | null, opts?: { keepQueueOpen?: boolean }): CursorSession {
-    const queue = new MessageQueue2<EnhancedMode>(() => 'mode');
+function makeSession(sessionId: string | null, opts?: {
+    keepQueueOpen?: boolean;
+    modeHasher?: (mode: EnhancedMode) => string;
+}): CursorSession {
+    const queue = new MessageQueue2<EnhancedMode>(opts?.modeHasher ?? (() => 'mode'));
     const client = makeClient();
 
     const session = new CursorSession({
@@ -3436,16 +3439,30 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('tries a bare base after explicit rejection but cannot claim an omitted saved setting was restored', async () => {
+    it.each([false, true])('fails when an accepted or remapped spawn cannot confirm a saved control (rejected: %s)', async (rejected) => {
         const base = 'other-opus-family';
         const saved = `${base}[context=300k]`;
         harness.modelOptionValues = [base];
-        harness.failNextInitialize = new Error(`Cannot use this model: ${saved}`);
+        if (rejected) harness.failNextInitialize = new Error(`Cannot use this model: ${saved}`);
+        let releaseLoad!: () => void;
+        harness.deferLoadSession = new Promise(resolve => { releaseLoad = resolve; });
         const session = makeSession('opus-thread');
         session.setModel(saved);
-
-        await expect(cursorAcpRemoteLauncher(session)).rejects.toThrow(/not available via ACP/);
-        expect(vi.mocked(createCursorAcpBackend).mock.calls.map(([opts]) => opts?.model)).toEqual([saved, base]);
+        const launch = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.loadSessionCalled).toBe(true));
+            const backend: ReturnType<typeof createCursorAcpBackend> = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(backend.getSessionModelsMetadata).mockReturnValue({
+                availableModels: [{ modelId: base }], currentModelId: base
+            });
+            releaseLoad();
+            await expect(launch).rejects.toThrow(/not available via ACP.*Active selection/);
+            expect(vi.mocked(createCursorAcpBackend).mock.calls.map(([opts]) => opts?.model))
+                .toEqual(rejected ? [saved, base] : [saved]);
+        } finally {
+            releaseLoad();
+            await launch.catch(() => undefined);
+        }
     });
 
     it('loads a session with a bare spawn and restores parameters from a partial wire without a catalog', async () => {
@@ -5080,13 +5097,72 @@ describe('cursorAcpRemoteLauncher', () => {
         expect(harness.prompts.at(-1)).toEqual([{ type: 'text', text: 'switch-to-auto-turn' }]);
     });
 
-    it('dispatches an inherited queued model on the final Auto backend after a delayed load', async () => {
+    it.each([
+        { reported: null, configModel: undefined, error: undefined },
+        { reported: 'composer-2.5[fast=true]', configModel: undefined, error: 'Cursor reported composer-2.5[fast=true]' },
+        { reported: 'auto', configModel: 'composer-2.5[fast=true]', error: 'conflicting model values' }
+    ])('checks the replacement selection before declaring Auto successful ($reported, $configModel)', async ({
+        reported, configModel, error
+    }) => {
+        const prior = 'composer-2.5[fast=false]';
+        const factory = vi.mocked(createCursorAcpBackend);
+        const create = factory.getMockImplementation()!;
+        factory.mockImplementation((opts) => {
+            const backend = create(opts);
+            if (opts?.model !== 'auto') return backend;
+            vi.mocked(backend.getSessionModelsMetadata).mockReturnValue({
+                availableModels: [{ modelId: prior }],
+                currentModelId: reported
+            });
+            if (configModel) {
+                const getConfig = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
+                vi.mocked(backend.getConfigOptionByCategory).mockImplementation((id, category) => {
+                    const option = getConfig(id, category);
+                    return category === 'model' && option ? { ...option, currentValue: configModel } : option;
+                });
+            }
+            return backend;
+        });
+
+        const session = makeSession(null, { keepQueueOpen: true });
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            await session.applyModelConfig(prior);
+            if (error) {
+                await expect(session.applyModelConfig('auto')).rejects.toThrow(error);
+                const rejectedBackend = factory.mock.results.at(-2)!.value!;
+                const restoredBackend = factory.mock.results.at(-1)!.value!;
+                expect(rejectedBackend.disconnect).toHaveBeenCalledOnce();
+                expect(session.model).toBe(prior);
+                session.queue.push('queued after rejected Auto', { permissionMode: 'default', modelIsInherited: true });
+                await vi.waitFor(() => expect(restoredBackend.prompt).toHaveBeenCalledOnce());
+                expect(rejectedBackend.prompt).not.toHaveBeenCalled();
+            } else {
+                await expect(session.applyModelConfig('auto')).resolves.toBe('auto');
+                expect(session.model).toBe('auto');
+            }
+        } finally {
+            factory.mockImplementation(create);
+            session.queue.close();
+            await run;
+        }
+    });
+
+    it('dispatches and steers an inherited queued model on the final Auto backend after a delayed load', async () => {
         const prior = 'composer-2.5[fast=false]';
         const contradicted = 'composer-2.5[fast=true]';
         harness.modelOptionValues = ['auto', prior, contradicted];
-        const session = makeSession(null, { keepQueueOpen: true });
+        const session = makeSession(null, {
+            keepQueueOpen: true,
+            modeHasher: mode => JSON.stringify([mode.permissionMode, mode.model])
+        });
+        const handlers = (session.client as unknown as {
+            rpcHandlerManager: { handlers: Map<string, (payload?: unknown) => Promise<unknown>> };
+        }).rpcHandlerManager.handlers;
         const run = cursorAcpRemoteLauncher(session);
         let releaseLoad!: () => void;
+        let releasePrompt: (() => void) | undefined;
         let autoSwitch: ReturnType<CursorSession['applyModelConfig']> | undefined;
         try {
             await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
@@ -5110,6 +5186,7 @@ describe('cursorAcpRemoteLauncher', () => {
                 modelAtDispatch.push(session.model);
                 return sendPrompt(...args);
             });
+            harness.deferPrompt = new Promise(resolve => { releasePrompt = resolve; });
             releaseLoad();
             await expect(autoSwitch).resolves.toBe('auto');
             await vi.waitFor(() => expect(autoBackend.prompt).toHaveBeenCalledOnce());
@@ -5117,9 +5194,17 @@ describe('cursorAcpRemoteLauncher', () => {
             expect(autoBackend.setConfigOption).not.toHaveBeenCalledWith(expect.any(String), 'model-opt', expect.anything());
             expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'auto', 'acp'] });
             expect(session.model).toBe('auto');
+            session.queue.push('steer on Auto', {
+                permissionMode: 'default', model: session.model, modelIsInherited: true
+            }, 'steer-auto');
+            await expect(handlers.get(RPC_METHODS.SteerQueuedMessage)!({ localId: 'steer-auto' }))
+                .resolves.toEqual({ steered: true });
+            expect(autoBackend.beginSoftSteerPrompt).toHaveBeenCalledOnce();
         } finally {
             releaseLoad?.();
             await autoSwitch?.catch(() => {});
+            harness.deferPrompt = null;
+            releasePrompt?.();
             session.queue.close();
             await run;
         }

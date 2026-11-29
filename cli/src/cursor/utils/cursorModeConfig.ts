@@ -182,14 +182,14 @@ function reconcileReportedCursorModel(
         ? readback : { ...readback, wireId: wire, synthesizedParameters: true };
 }
 
-export function reportedCursorModelWire(backend: AcpSdkBackend, sessionId: string): string | undefined {
+export function reportedCursorModelReadback(backend: AcpSdkBackend, sessionId: string): CursorModelReadback {
     const currentModelId = backend.getSessionModelsMetadata(sessionId)?.currentModelId ?? undefined;
     const options = backend.getSessionConfigOptions?.(sessionId);
     const model = findConfigOption(backend, sessionId, 'model');
     const readback = model
         ? modelReadback({ currentModelId, options: options ?? [model] }, model)
         : { wireId: currentModelId };
-    return readback.conflicted ? undefined : reconcileReportedCursorModel(readback, options).wireId;
+    return reconcileReportedCursorModel(readback, options);
 }
 
 function modelReadback(

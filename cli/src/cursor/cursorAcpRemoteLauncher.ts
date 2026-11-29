@@ -31,7 +31,7 @@ import {
     applyCursorAcpModel,
     confirmsCursorWire,
     isCursorAutoReviewMode,
-    reportedCursorModelWire,
+    reportedCursorModelReadback,
     resolveCursorModeAfterPlanApproval,
     setCursorModelOption,
     wireIdForCursorSessionState
@@ -580,10 +580,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         await applyCursorAcpMode(backend, acpSessionId, session.getPermissionMode() as PermissionMode);
         const modelToApply = desiredModel ?? session.model;
         const restoreStoredModel = loadedSession && desiredModel === modelToApply;
-        const loadedWire = restoreStoredModel && savedWireCanSpawn
-            ? reportedCursorModelWire(backend, acpSessionId)
-            : undefined;
-        if (modelToApply && loadedWire && confirmsCursorWire(loadedWire, modelToApply)) {
+        const requireStoredParameters = restoreStoredModel && savedWireCanSpawn;
+        const loadedReadback = requireStoredParameters ? reportedCursorModelReadback(backend, acpSessionId) : undefined;
+        const loadedWire = loadedReadback?.wireId;
+        if (modelToApply && loadedWire && !loadedReadback?.conflicted && confirmsCursorWire(loadedWire, modelToApply)) {
             const activeWire = wireIdForCursorSessionState(modelToApply, loadedWire);
             this.currentBackendModel = activeWire;
             this.defaultBackendModel = activeWire;
@@ -601,9 +601,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             );
             await this.applyLiveModel(modelToApply, previousSetModel, {
                 optimistic: false,
-                throwOnFailure: mustRestoreDesiredModel,
+                throwOnFailure: mustRestoreDesiredModel || requireStoredParameters,
                 restoreStoredModel,
-                requireStoredParameters: restoreStoredModel && savedWireCanSpawn && mustRestoreDesiredModel
+                requireStoredParameters
             });
         } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
             this.pushModelStatusLine(this.currentBackendModel);
@@ -653,7 +653,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     session.queue.restoreReservation(taken);
                     return { steered: false, error: 'Control commands cannot be steered' };
                 }
-                if (this.activePromptModeHash !== taken.item.modeHash) {
+                if (this.activePromptModeHash !== this.promptModeHash(taken.item.mode, taken.item.modeHash)) {
                     session.queue.restoreReservation(taken);
                     return { steered: false, error: 'Queued message mode differs from the active turn' };
                 }
@@ -1056,7 +1056,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.pendingStderrFailure = null;
             this.promptInFlight = true;
             session.client.updateAgentState?.((state) => ({ ...state, steeringActive: true }));
-            this.activePromptModeHash = batch.hash;
+            this.activePromptModeHash = this.promptModeHash(batch.mode, batch.hash);
 
             let requeueBatch = false;
             try {
@@ -2625,7 +2625,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             await this.bindFreshAcpBackend({
                 spawnModel,
                 autoReview,
-                resumeSessionId
+                resumeSessionId,
+                requireAuto: true
             });
             this.spawnedWithAutoReview = autoReview;
             this.spawnModel = spawnModel;
@@ -2657,6 +2658,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         spawnModel: string | null | undefined;
         autoReview: boolean;
         resumeSessionId: string;
+        requireAuto?: boolean;
     }): Promise<void> {
         const session = this.session;
         const backend = createCursorAcpBackend({
@@ -2676,7 +2678,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
     private async initializeReplacementBackend(
         backend: AcpSdkBackend,
-        { resumeSessionId, autoReview, spawnModel }: { resumeSessionId: string; autoReview: boolean; spawnModel: string | null | undefined }
+        { resumeSessionId, autoReview, requireAuto }: { resumeSessionId: string; autoReview: boolean; requireAuto?: boolean }
     ): Promise<void> {
         const session = this.session;
         let recentStderrHint: string | null = null;
@@ -2736,6 +2738,16 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             throw new Error(message);
         }
 
+        if (requireAuto) {
+            const readback = reportedCursorModelReadback(backend, acpSessionId);
+            if (readback.conflicted || (readback.wireId && !isCursorAutoModelId(readback.wireId))) {
+                await this.disconnectBackend(backend).catch(() => {});
+                throw new Error(readback.conflicted
+                    ? 'Cursor reported conflicting model values after Auto relaunch'
+                    : `Cursor reported ${readback.wireId} after Auto relaunch`);
+            }
+        }
+
         if (acpSessionId !== resumeSessionId) {
             session.onSessionFoundWithProtocol(acpSessionId, 'acp');
             await session.client.flushMetadata();
@@ -2773,6 +2785,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         syncCursorModelsFromAcp(backend, acpSessionId);
         this.applyDisplayMode(modeAfterLoad);
         this.maybeQueueAutoReviewSlash(modeAfterLoad);
+    }
+
+    private promptModeHash(mode: EnhancedMode, queuedHash: string): string {
+        return mode.modelIsInherited
+            ? this.session.queue.modeHasher({ ...mode, model: this.currentBackendModel ?? undefined })
+            : queuedHash;
     }
 
     private pushModelStatusLine(model: string | null | undefined): void {
