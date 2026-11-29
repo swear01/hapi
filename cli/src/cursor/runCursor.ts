@@ -167,14 +167,13 @@ export async function runCursor(opts: {
         }
 
         if (nextPermissionMode !== undefined) {
-            currentPermissionMode = nextPermissionMode;
-            applied.permissionMode = currentPermissionMode;
-
             const sessionInstance = sessionWrapperRef.current;
             if (sessionInstance) {
-                sessionInstance.setPermissionMode(currentPermissionMode);
+                sessionInstance.setPermissionMode(nextPermissionMode);
                 sessionInstance.pushKeepAlive();
             }
+            currentPermissionMode = nextPermissionMode;
+            applied.permissionMode = currentPermissionMode;
         }
 
         return {

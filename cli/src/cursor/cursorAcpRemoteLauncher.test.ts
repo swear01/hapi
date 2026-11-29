@@ -337,6 +337,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
 
 vi.mock('./utils/cursorExtensionAdapter', () => ({
     CursorExtensionAdapter: class {
+        bindTodoSession = vi.fn();
         handlePermissionResponse = vi.fn(async () => false);
         cancelAll = vi.fn(async () => {});
     }
@@ -712,6 +713,7 @@ describe('cursorAcpRemoteLauncher', () => {
 
     it('disposes only the matching uncommitted candidate and dispatches waiting input to the original', async () => {
         const fork = vi.spyOn(CursorConversationHistory.prototype, 'fork').mockReturnValue('loaded-acp-session');
+        const cleanup = vi.spyOn(CursorConversationHistory.prototype, 'removeCopy').mockImplementation(() => {});
         const session = makeSession(null, { keepQueueOpen: true });
         const { handlers } = session.client.rpcHandlerManager as unknown as {
             handlers: Map<string, (payload: unknown) => Promise<unknown>>
@@ -728,8 +730,10 @@ describe('cursorAcpRemoteLauncher', () => {
             const candidate = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
             await expect(rewind({ ...abort, cursorAbortOperationId: 'unrelated' })).rejects.toThrow();
             expect(candidate.disconnect).not.toHaveBeenCalled();
+            expect(cleanup).not.toHaveBeenCalled();
             await expect(rewind(abort)).resolves.toMatchObject({ success: true });
             expect(candidate.disconnect).toHaveBeenCalledOnce();
+            expect(cleanup).toHaveBeenCalledExactlyOnceWith('loaded-acp-session');
             expect(source.disconnect).not.toHaveBeenCalled();
             expect(vi.mocked(source.setSessionInfoUpdateListener).mock.calls.at(-1)?.[0]).toEqual(expect.any(Function));
             await expect(rewind(abort)).resolves.toMatchObject({ success: true });
@@ -744,6 +748,7 @@ describe('cursorAcpRemoteLauncher', () => {
             await session.kill();
             await running;
             fork.mockRestore();
+            cleanup.mockRestore();
         }
     });
 

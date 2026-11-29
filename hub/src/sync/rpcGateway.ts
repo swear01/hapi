@@ -799,7 +799,13 @@ export class RpcGateway {
 
     async forkConversation(
         sessionId: string,
-        params: { messageLocalId?: string; latestCompleted?: boolean; lastTurnId?: string; cursorSourceSessionId?: string }
+        params: {
+            messageLocalId?: string
+            latestCompleted?: boolean
+            lastTurnId?: string
+            cursorSourceSessionId?: string
+            cursorExpectedLastLocalId?: string
+        }
     ): Promise<import('@hapi/protocol/apiTypes').ForkConversationRpcResponse> {
         return await this.sessionRpc(
             sessionId,

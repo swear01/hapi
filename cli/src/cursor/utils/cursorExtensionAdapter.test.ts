@@ -11,12 +11,13 @@ import { CursorExtensionAdapter } from './cursorExtensionAdapter';
 
 type ExtensionHandler = (params: unknown, requestId: string | number | null) => Promise<unknown>;
 
-function createHarness(options?: { onCreatePlanAccepted?: () => void }) {
+function createHarness(options?: { onCreatePlanAccepted?: () => void; priorState?: AgentState }) {
     const handlers = new Map<string, ExtensionHandler>();
-    let agentState: AgentState = { requests: {}, completedRequests: {} };
+    let agentState: AgentState = options?.priorState ?? { requests: {}, completedRequests: {} };
     const messages: AgentMessage[] = [];
 
     const session = {
+        getAgentStateSnapshot: () => agentState,
         updateAgentState(handler: (state: AgentState) => AgentState) {
             agentState = handler(agentState);
         }
@@ -254,6 +255,21 @@ describe('CursorExtensionAdapter', () => {
                 ]
             }
         ]);
+    });
+
+    it('merges a partial todo update into the restored snapshot for the native session', async () => {
+        const retained = [
+            { id: 'keep', content: 'Retain this', priority: 'medium', status: 'pending' },
+            { id: 'change', content: 'Change this', priority: 'medium', status: 'in_progress' }
+        ] as const;
+        const { adapter, handlers, getMessages, getAgentState } = createHarness({
+            priorState: { cursorTodoRevision: 'native-id', cursorTodoSnapshot: [...retained] }
+        });
+        adapter.bindTodoSession('native-id');
+        await handlers.get('cursor/update_todos')!({ todos: [{ id: 'change', status: 'completed' }] }, null);
+        const next = [retained[0], { ...retained[1], status: 'completed' }];
+        expect(getMessages()).toEqual([{ type: 'plan', items: next }]);
+        expect(getAgentState()).toMatchObject({ cursorTodoRevision: 'native-id', cursorTodoSnapshot: next });
     });
 
     it('emits CursorTask tool call and result for cursor/task', async () => {

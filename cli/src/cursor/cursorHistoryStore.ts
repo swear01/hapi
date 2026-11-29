@@ -129,7 +129,7 @@ function userAnchor(user: Buffer): string {
     return id.toString('hex')
 }
 
-export function confirmCursorHistoryTurn(home: string, cwd: string, sessionId: string, before: string, promptText: string): string {
+export function confirmCursorHistoryTurn(home: string, cwd: string, sessionId: string, before: string, promptText: string): { anchor: string; current: string } {
     return withSnapshot(home, cwd, sessionId, (db, _meta, current) => {
         const turns = readTurns(db, current)
         const previous = readTurns(db, before)
@@ -145,7 +145,7 @@ export function confirmCursorHistoryTurn(home: string, cwd: string, sessionId: s
         const anchored = readTurns(db, anchor)
         assertTurnPrefix(anchored, turns)
         if (anchored.length !== previous.length) throw new Error('Cursor native anchor differs from the captured turn')
-        return anchor
+        return { anchor, current }
     })
 }
 
@@ -157,8 +157,11 @@ export function readCursorHistoryRoot(home: string, cwd: string, sessionId: stri
 }
 
 /** Fork into a fresh ACP drawer using Cursor's blob and metadata format. */
-export function forkCursorHistoryStore(home: string, cwd: string, sessionId: string, observedRoot?: string): string {
+export function forkCursorHistoryStore(home: string, cwd: string, sessionId: string, observedRoot?: string, expectedCurrent?: string): string {
     return withSnapshot(home, cwd, sessionId, (source, meta, currentRoot) => {
+        if (expectedCurrent !== undefined && expectedCurrent !== currentRoot) {
+            throw new Error('Cursor native history changed after the last verified prompt')
+        }
         const root = observedRoot ?? currentRoot
         const turns = readTurns(source, currentRoot)
         if (observedRoot !== undefined) {
@@ -202,4 +205,9 @@ export function forkCursorHistoryStore(home: string, cwd: string, sessionId: str
             throw error
         }
     })
+}
+
+export function removeCursorHistoryCopy(home: string, id: string): void {
+    if (!UUID.test(id)) throw new Error('Invalid Cursor history copy ID')
+    rmSync(join(acpSessionsDir(home), id), { recursive: true, force: true })
 }

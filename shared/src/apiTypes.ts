@@ -876,6 +876,7 @@ export type RewindConversationResponse = {
 export type ForkConversationRpcResult = {
     completedTurnId?: string
     nativeSessionId: string
+    cursorVerifiedLastLocalId?: string
     opencodeHistoryCheckpoint?: NonNullable<Session['metadata']>['opencodeHistoryCheckpoint']
     /** Shared runtimes bind the child themselves; hub must not spawn another engine. */
     sessionId?: string

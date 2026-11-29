@@ -89,6 +89,18 @@ describe('Cursor native history', () => {
         expect(f.rows()).toEqual(['first', 'second'])
     })
 
+    it('asks the runner to verify the exact last invoked Hub user prompt before a current fork', async () => {
+        f = fixture()
+        f.store.messages.addMessage(f.id, { role: 'agent', content: { type: 'text', text: 'assistant' } }, 'assistant')
+        f.store.messages.markMessagesInvoked(f.id, ['assistant'], Date.now())
+        f.rpc.forkConversation = async (_, params) => {
+            expect(params.cursorExpectedLastLocalId).toBe('second')
+            return { error: 'The latest Hub prompt has no verified Cursor history point' }
+        }
+        const result = await f.engine.forkConversation(f.id, 'default')
+        expect(result).toEqual({ type: 'error', message: 'The latest Hub prompt has no verified Cursor history point' })
+    })
+
     it('commits the shortened transcript and its ACP identity before enabling input', async () => {
         f = fixture()
         const calls: string[] = []

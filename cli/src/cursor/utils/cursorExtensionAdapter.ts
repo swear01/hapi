@@ -12,6 +12,8 @@ import {
     registerGeneratedImage,
 } from '@/modules/common/generatedImages';
 import type { InlineMediaSource } from '@/modules/common/inlineMediaSource';
+import type { CursorTodoSnapshot } from '@hapi/protocol/schemas';
+import { cursorTodosBySession } from './cursorTodoSnapshot';
 
 type PendingExtensionRequest = {
     tool: string;
@@ -34,6 +36,8 @@ export type CursorCreatePlanAcceptedHandler = () => void;
 
 export class CursorExtensionAdapter {
     private readonly pending = new Map<string, PendingExtensionRequest>();
+    private todoSessionId?: string;
+    private todos: CursorTodoSnapshot = [];
 
     constructor(
         private readonly session: ApiSessionClient,
@@ -42,6 +46,14 @@ export class CursorExtensionAdapter {
         private readonly onCreatePlanAccepted?: CursorCreatePlanAcceptedHandler
     ) {
         this.registerHandlers();
+    }
+
+    bindTodoSession(sessionId: string): void {
+        this.todoSessionId = sessionId;
+        const live = cursorTodosBySession.get(this.session);
+        const stored = this.session.getAgentStateSnapshot?.();
+        if (live?.revision === sessionId) this.todos = live.items;
+        else if (stored?.cursorTodoRevision === sessionId) this.todos = stored.cursorTodoSnapshot ?? [];
     }
 
     handlePermissionResponse = async (response: PermissionResponseMessage): Promise<boolean> => {
@@ -183,23 +195,37 @@ export class CursorExtensionAdapter {
     }
 
     private handleTodoUpdate(params: unknown): void {
-        if (!isObject(params)) return;
-        const todos = Array.isArray(params.todos) ? params.todos : [];
-        const items: PlanItem[] = [];
-        for (const entry of todos) {
+        if (!isObject(params) || !Array.isArray(params.todos)) return;
+        const next = params.todos.length ? [...this.todos] : [];
+        for (const entry of params.todos) {
             if (!isObject(entry)) continue;
-            const content = asString(entry.content) ?? asString(entry.title) ?? '';
+            const id = asString(entry.id) || undefined;
+            const suppliedContent = asString(entry.content) ?? asString(entry.title);
+            const index = next.findIndex(todo => id ? todo.id === id : !todo.id && todo.content === suppliedContent);
+            const previous = next[index];
+            const content = suppliedContent ?? previous?.content;
             if (!content) continue;
-            const status = normalizeTodoStatus(asString(entry.status));
-            items.push({
+            const status = normalizeTodoStatus(asString(entry.status) ?? previous?.status ?? null);
+            const updated = {
+                ...(id ? { id } : {}),
                 content,
-                priority: 'medium',
+                priority: previous?.priority ?? 'medium' as const,
                 status
-            });
+            };
+            if (index === -1) next.push(updated);
+            else next[index] = updated;
         }
-        if (items.length > 0) {
-            this.onMessage({ type: 'plan', items });
+        this.todos = next;
+        const revision = this.todoSessionId;
+        if (revision) {
+            cursorTodosBySession.set(this.session, { revision, items: next });
+            this.session.updateAgentState(state => ({ ...state, cursorTodoRevision: revision, cursorTodoSnapshot: next }));
         }
+        const items: PlanItem[] = next.flatMap(todo => {
+            const { status } = todo;
+            return status === 'cancelled' ? [] : [{ ...todo, status }];
+        });
+        this.onMessage({ type: 'plan', items });
     }
 
     private handleTaskNotification(params: unknown): void {
@@ -403,7 +429,8 @@ function validateQuestionAnswers(params: unknown, answers?: Record<string, strin
     return validated;
 }
 
-function normalizeTodoStatus(status: string | null): PlanItem['status'] {
+function normalizeTodoStatus(status: string | null): CursorTodoSnapshot[number]['status'] {
+    if (status === 'cancelled' || status === 'canceled') return 'cancelled';
     if (status === 'in_progress' || status === 'completed' || status === 'pending') {
         return status;
     }

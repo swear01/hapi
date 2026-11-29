@@ -53,13 +53,16 @@ describe('Cursor native conversation store', () => {
                     turns.push(field(8, turn))
                     meta.latestRootBlobId = blob(Buffer.concat(turns)).toString('hex')
                     save()
-                    assert.equal(confirmCursorHistoryTurn(home, cwd, session, previous, text), anchor)
+                    assert.deepEqual(confirmCursorHistoryTurn(home, cwd, session, previous, text), {
+                        anchor, current: readCursorHistoryRoot(home, cwd, session)
+                    })
                     return readCursorHistoryRoot(home, cwd, session)
                 }
                 const before = advance('first committed turn')
                 const after = advance('second committed turn')
                 assert.throws(() => confirmCursorHistoryTurn(home, cwd, session, before, 'different prompt'), /prompt differs/)
                 assert.throws(() => confirmCursorHistoryTurn(home, cwd, session, '', 'second committed turn'), /one new/)
+                assert.throws(() => forkCursorHistoryStore(home, cwd, session, undefined, before), /last verified prompt/)
                 for (const root of [undefined, before, empty]) {
                     const id = forkCursorHistoryStore(home, cwd, session, root)
                     assert.notEqual(id, session)

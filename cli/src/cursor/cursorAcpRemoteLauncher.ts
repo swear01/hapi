@@ -544,6 +544,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             throw new Error('Failed to establish Cursor ACP session');
         }
         this.acpSessionId = acpSessionId;
+        this.extensionAdapter?.bindTodoSession(acpSessionId);
         this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
 
         if (resumeSessionId && acpSessionId !== resumeSessionId && session.client.getMetadata?.()?.forkedFrom) {
@@ -573,11 +574,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.history.refresh(acpSessionId);
         }
         session.client.rpcHandlerManager.registerHandler(RPC_METHODS.ForkConversation, (payload: {
-            messageLocalId?: string; cursorSourceSessionId?: string
+            messageLocalId?: string; cursorSourceSessionId?: string; cursorExpectedLastLocalId?: string
         }) => {
             const sourceId = this.idleHistorySource();
             if (payload?.cursorSourceSessionId !== sourceId) throw new Error('Update the Hub to fork Cursor sessions');
-            return { nativeSessionId: this.history!.fork(sourceId, payload.messageLocalId) };
+            const nativeSessionId = this.history!.fork(sourceId, payload.messageLocalId, payload.cursorExpectedLastLocalId);
+            return {
+                nativeSessionId,
+                ...(payload.messageLocalId === undefined ? { cursorVerifiedLastLocalId: payload.cursorExpectedLastLocalId } : {})
+            };
         });
         session.client.rpcHandlerManager.registerHandler(RPC_METHODS.RewindConversation, (payload: CursorRewindRpcParams) => this.rewindConversation(payload));
 
@@ -1223,6 +1228,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                         && this.session.queue.hasPendingNonBridgeTurn())
                             });
                             if (sent === false) {
+                                if (batch.items.some(item => !item.internal && item.localId)) {
+                                    this.history?.markSkippedInvokedPrompt();
+                                }
                                 this.bridgingForEventId = null;
                                 this.bridgingSource = null;
                                 this.markModelErrorSupersededByUserTurn();
@@ -1529,6 +1537,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     }
                     try {
                         await this.disconnectBackend(prepared.backend);
+                        this.history?.removeCopy(prepared.id);
                     } finally {
                         if (this.backend && !this.sessionTeardownStarted) {
                             registerAcpSessionTitleSync(this.backend, this.session.client, this.titleSync);
@@ -1574,8 +1583,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             const original = this.backend!; // idleHistorySource checked the active connection.
             this.historyGate = Promise.withResolvers<void>();
             let candidate: AcpSdkBackend | undefined;
+            let id: string | undefined;
             try {
-                const id = this.history!.fork(source, messageLocalId);
+                id = this.history!.fork(source, messageLocalId);
                 // Prepare on a separate ACP connection with no listeners. Native
                 // history replay must never enter the source HAPI transcript.
                 candidate = createCursorAcpBackend({
@@ -1603,6 +1613,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             } catch (error) {
                 try {
                     if (candidate) await this.disconnectBackend(candidate);
+                    if (id) this.history?.removeCopy(id);
                 } finally {
                     this.historyGate?.resolve();
                     this.historyGate = null;
@@ -2781,6 +2792,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         this.backend = backend;
         this.acpSessionId = acpSessionId;
+        this.extensionAdapter.bindTodoSession(acpSessionId);
 
         // Fresh ACP process — bookkeeping must reflect THIS spawn's flags, not
         // the prior process (e.g. started with --auto-review, relaunched without).

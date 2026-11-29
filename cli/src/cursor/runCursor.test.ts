@@ -94,6 +94,7 @@ vi.mock('./cursorUserMessageQueue', () => ({
 
 import { runCursor } from './runCursor';
 import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
+import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 
 describe('runCursor', () => {
     beforeEach(() => {
@@ -111,6 +112,7 @@ describe('runCursor', () => {
         lifecycleMock.setArchiveReason.mockClear();
         lifecycleMock.setSessionEndReason.mockClear();
         mockCursorSession.getModel.mockReset();
+        mockCursorSession.setPermissionMode.mockReset();
         mockCursorSession.getModel.mockReturnValue(undefined);
         vi.mocked(enqueueCursorUserMessage).mockReset();
     });
@@ -127,6 +129,19 @@ describe('runCursor', () => {
         expect(lifecycleMock.markCrash).toHaveBeenCalledWith(harness.loopError);
         expect(lifecycleMock.setSessionEndReason).not.toHaveBeenCalledWith('completed');
         expect(lifecycleMock.cleanupAndExit).toHaveBeenCalled();
+    });
+
+    it('does not capture a permission mode refused by the live session', async () => {
+        await runCursor({ startedBy: 'runner', permissionMode: 'default' });
+        mockCursorSession.setPermissionMode.mockImplementationOnce(() => { throw new Error('Cursor rewind is pending'); });
+        const setConfig = harness.session.rpcHandlerManager.registerHandler.mock.calls
+            .find(([method]) => method === RPC_METHODS.SetSessionConfig)![1];
+        await expect(setConfig({ permissionMode: 'plan' })).rejects.toThrow('rewind is pending');
+        const send = harness.session.onUserMessage.mock.calls[0]![0];
+        send({ content: { text: 'after rewind' } }, 'next');
+        expect(enqueueCursorUserMessage).toHaveBeenCalledWith(
+            expect.anything(), 'after rewind', { permissionMode: 'default', model: undefined }, 'next'
+        );
     });
 
     it('queues user turns with the live session model after startup remap', async () => {

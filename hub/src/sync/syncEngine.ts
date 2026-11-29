@@ -3068,12 +3068,21 @@ export class SyncEngine {
         // Cursor copies a native store while the Hub owns the visible transcript.
         // Refuse to pair the snapshot with rows that arrived during that copy.
         const cursorSourceId = source.metadata?.flavor === 'cursor' ? source.metadata.cursorSessionId : undefined
-        const cursorRows = cursorSourceId ? JSON.stringify(this.store.messages.getAllMessages(sessionId)) : undefined
+        const cursorRows = cursorSourceId ? this.store.messages.getAllMessages(sessionId) : undefined
+        const cursorSnapshot = cursorRows ? JSON.stringify(cursorRows) : undefined
+        const cursorExpectedLastLocalId = cursorRows && !messageLocalId
+            ? resolveForkBoundary(cursorRows, { mode: 'current' }).prefix.reverse().find(row =>
+                isObject(row.content) && row.content.role === 'user'
+            )?.localId
+            : undefined
+        if (cursorSourceId && !messageLocalId && !cursorExpectedLastLocalId) {
+            return { type: 'error', message: 'Cursor fork requires a verified latest prompt' }
+        }
         let rpcResult: Awaited<ReturnType<RpcGateway['forkConversation']>>
         try {
             rpcResult = await this.rpcGateway.forkConversation(
                 sessionId,
-                cursorSourceId ? { cursorSourceSessionId: cursorSourceId, messageLocalId } : latestCompleted
+                cursorSourceId ? { cursorSourceSessionId: cursorSourceId, messageLocalId, cursorExpectedLastLocalId: cursorExpectedLastLocalId ?? undefined } : latestCompleted
                     ? { latestCompleted: true, ...(boundary?.nativeTurnId ? { lastTurnId: boundary.nativeTurnId } : {}) }
                     : messageLocalId
                         ? { messageLocalId }
@@ -3104,6 +3113,9 @@ export class SyncEngine {
         if (latestCompleted && (!rpcResult.sessionId || !rpcResult.completedTurnId)) {
             return { type: 'error', message: 'Runner did not verify the completed-turn fork boundary' }
         }
+        if (cursorExpectedLastLocalId && rpcResult.cursorVerifiedLastLocalId !== cursorExpectedLastLocalId) {
+            return { type: 'error', message: 'Runner did not verify the latest Cursor fork boundary' }
+        }
         if (rpcResult.sessionId) {
             const child = await this.validateSharedChild(source, rpcResult.sessionId, rpcResult.nativeSessionId)
             if (!child || child.metadata?.forkedFrom !== sessionId) return { type: 'error', message: 'Invalid shared-runtime fork binding' }
@@ -3122,7 +3134,7 @@ export class SyncEngine {
         const flavor = this.resolveFlavor(source)
         if (flavor === 'cursor' && (!cursorSourceId || source.metadata?.cursorSessionProtocol !== 'acp'
             || source.metadata.cursorSessionId !== cursorSourceId || rpcResult.nativeSessionId === cursorSourceId
-            || JSON.stringify(this.store.messages.getAllMessages(sessionId)) !== cursorRows)) {
+            || JSON.stringify(this.store.messages.getAllMessages(sessionId)) !== cursorSnapshot)) {
             return { type: 'error', message: 'Cursor source changed or did not produce a distinct native fork' }
         }
         if (flavor === 'opencode'

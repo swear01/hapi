@@ -86,7 +86,7 @@ You can't rewind while the agent is working, while messages are queued, in local
 
 Before truncating the chat, the runner checks that Cursor can restore the current permission mode, model and model parameters. If the replacement rejects a setting or reports a different value, the original chat remains available.
 
-HAPI records a boundary when a single plain-text user prompt matches one new native Cursor turn and its stored checkpoint. After a restart, fork or rewind, only newly verified messages gain checkpoints. Fork from the latest turn remains available when the current store can be verified.
+HAPI records a boundary when a single plain-text user prompt matches one new native Cursor turn and its stored checkpoint. After a restart, fork or rewind, only newly verified messages gain checkpoints. Fork from the latest turn requires the latest Hub prompt and the current native store to match a checkpoint verified by this runner.
 
 Cursor todo updates after rewind continue from the last checklist in the retained transcript, including when the runner reconnects.
 
