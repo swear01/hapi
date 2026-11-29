@@ -137,6 +137,57 @@ class CursorModelPickerTest {
         assertEquals(listOf(high, highFast), refreshed.fields.getValue("fast").map { it.value })
     }
 
+    @Test fun liveFamilyChangeRequiresAnExactVariantWhenSeveralAreAdvertised() {
+        val from = "grok[fast=false]"
+        val standard = "gpt[context=272k,fast=false]"
+        val fast = standard.replace("false", "true")
+        val solo = "composer"
+        val response = catalog(from, standard, fast, solo)
+
+        val live = CursorModelPicker(response, from, live = true)
+        assertEquals(listOf(standard, fast), live.variantsForModelChoice(standard).map { it.value })
+        assertTrue(live.variantsForModelChoice(from).isEmpty())
+        assertTrue(live.variantsForModelChoice("auto").isEmpty())
+        assertTrue(live.variantsForModelChoice(solo).isEmpty())
+        assertTrue(CursorModelPicker(response, from).variantsForModelChoice(standard).isEmpty())
+        val parameterized = catalog("grok", "gpt").copy(
+            parameterized = true,
+            cliModelSkus = listOf(CursorModelSummary("gpt-fast", "GPT"), CursorModelSummary("gpt-high", "GPT")),
+        )
+        val choices = CursorModelPicker(parameterized, "grok", live = true).variantsForModelChoice("gpt")
+        assertEquals(listOf("gpt", "gpt-fast", "gpt-high"), choices.map { it.label })
+    }
+
+    @Test fun liveParameterizedPickerOmitsThinkingSkusAndKeepsAdvertisedThinkingWires() {
+        val bare = "gpt"
+        val response = catalog(bare).copy(
+            parameterized = true,
+            cliModelSkus = listOf(CursorModelSummary("gpt-fast"), CursorModelSummary("gpt-thinking-high-fast")),
+        )
+        val live = CursorModelPicker(response, bare, live = true)
+        assertEquals(listOf(bare, "gpt-fast"), live.fields.getValue("fast").map { it.value })
+        assertTrue(CursorModelPicker.contains(response, "gpt-thinking-high-fast"))
+
+        val standard = "gpt[thinking=false]"
+        val thinking = "gpt[thinking=true]"
+        val wires = CursorModelPicker(catalog(standard, thinking), standard, live = true)
+        assertEquals(listOf(standard, thinking), wires.fields.getValue("thinking").map { it.value })
+    }
+
+    @Test fun savedLiveWireUsesTheEquivalentOfferedSku() {
+        val base = "composer-2.5"
+        val fast = "$base-fast"
+        val response = catalog(base).copy(parameterized = true, cliModelSkus = listOf(CursorModelSummary(fast)))
+        val picker = CursorModelPicker(response, "$base[fast=true]", live = true)
+
+        assertEquals(fast, picker.selection)
+        assertEquals(listOf(base, fast), picker.fields.getValue("fast").map { it.value })
+        val withContext = "$base[context=1m,fast=true]"
+        val ambiguous = CursorModelPicker(response, withContext, live = true)
+        assertEquals(withContext, ambiguous.selection)
+        assertEquals(listOf(base, fast), ambiguous.fields.getValue("variant").map { it.value })
+    }
+
     @Test fun machineSkuWithUnspecifiedContextStaysSeparateFromThe272kWire() {
         val wire = "gpt-5.5[context=272k,reasoning=medium,fast=false]"
         val sku = "gpt-5.5-medium"

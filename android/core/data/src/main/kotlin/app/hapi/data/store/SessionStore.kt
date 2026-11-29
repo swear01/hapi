@@ -150,6 +150,15 @@ class SessionStore(
         var permissionMode: OptionalField<String?> = OptionalField.Absent
         var active: Boolean? = null
         var activeAt: Long? = null
+
+        fun observeActivity(newActive: Boolean?, newActiveAt: Long?) {
+            val previousActiveAt = activeAt
+            if (newActiveAt != null && previousActiveAt != null && newActiveAt < previousActiveAt) return
+            if (newActive != null && (newActiveAt != activeAt || newActive != true || active != false)) {
+                active = newActive
+            }
+            if (newActiveAt != null) activeAt = newActiveAt
+        }
     }
 
     private val detailReadbacks = mutableMapOf<String, MutableSet<DetailReadback>>()
@@ -193,12 +202,16 @@ class SessionStore(
                     }
                 _details.update { current ->
                     val cached = current[sessionId]
-                    // A stop can reuse the last keepalive timestamp. When equal,
-                    // honor the lifecycle update observed during this GET.
-                    val observedActiveAt = readback.activeAt ?: cached?.activeAt ?: session.activeAt
+                    // Expiry can reuse the last keepalive timestamp. A stop wins
+                    // at equal timestamps, irrespective of REST or SSE arrival order.
+                    val readbackActiveAt = readback.activeAt ?: cached?.activeAt ?: session.activeAt
+                    val observedActiveAt = maxOf(readbackActiveAt, cached?.activeAt ?: readbackActiveAt)
+                    val cachedActivityWins = cached != null && (cached.activeAt > readbackActiveAt ||
+                        (cached.activeAt == readbackActiveAt && !cached.active))
+                    val observedActive = if (cachedActivityWins) cached?.active else readback.active ?: cached?.active
                     val keepLifecycle = observedActiveAt > session.activeAt ||
-                        (observedActiveAt == session.activeAt && readback.active != null)
-                    val active = if (keepLifecycle) readback.active ?: cached?.active ?: session.active else session.active
+                        (observedActiveAt == session.activeAt && observedActive == false && session.active)
+                    val active = if (keepLifecycle) observedActive ?: session.active else session.active
                     val keepMetadata = cached != null && cached.metadataVersion > session.metadataVersion
                     val keepAgentState = cached != null && cached.agentStateVersion > session.agentStateVersion
                     current + (sessionId to session.copy(
@@ -439,8 +452,7 @@ class SessionStore(
                 val cached = _details.value[sessionId]
                 detailReadbacks[sessionId]?.forEach { readback ->
                     if (cached == null || cached.model != full.model) readback.model = OptionalField.Present(full.model)
-                    if (cached == null || cached.active != full.active) readback.active = full.active
-                    readback.activeAt = full.activeAt
+                    readback.observeActivity(full.active, full.activeAt)
                     if (cached == null || cached.permissionMode != full.permissionMode) {
                         readback.permissionMode = OptionalField.Present(full.permissionMode)
                     }
@@ -459,8 +471,7 @@ class SessionStore(
                 detailReadbacks[sessionId]?.forEach { readback ->
                     if (patch.model is OptionalField.Present) readback.model = patch.model
                     patch.permissionMode?.let { readback.permissionMode = OptionalField.Present(it) }
-                    patch.active?.let { readback.active = it }
-                    patch.activeAt?.let { readback.activeAt = it }
+                    readback.observeActivity(patch.active, patch.activeAt)
                 }
                 patchDetail(sessionId, patch)
             }
@@ -528,8 +539,12 @@ class SessionStore(
         _details.update { map ->
             val current = map[sessionId] ?: return@update map
             present = true
+            val timestamp = patch.activeAt
+            val staleActivity = timestamp != null && (timestamp < current.activeAt ||
+                (timestamp == current.activeAt && patch.active == true && !current.active))
+            val applicable = if (staleActivity) patch.copy(active = null, activeAt = null, thinking = null) else patch
             // Null result = render-irrelevant → keep the previous identity.
-            val next = applySessionDetailPatch(current, patch) ?: return@update map
+            val next = applySessionDetailPatch(current, applicable) ?: return@update map
             map + (sessionId to next)
         }
         return present

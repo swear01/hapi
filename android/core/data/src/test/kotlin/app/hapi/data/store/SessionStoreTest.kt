@@ -212,6 +212,34 @@ class SessionStoreTest {
     }
 
     @Test
+    fun `a stopped readback wins over a late keepalive at the same timestamp`() = runStoreTest { store, server ->
+        val stopped = session("s1", active = false).copy(activeAt = 10)
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(stopped.copy(active = true))))
+        val allowReadback = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!allowReadback.await(5, TimeUnit.SECONDS)) return MockResponse().setResponseCode(500)
+                return MockResponse().setHeader("Content-Type", "application/json")
+                    .setBody("""{"session":${fullSessionJson(stopped)}}""")
+            }
+        }
+        val keepalive = sessionUpdatedEvent("s1", """{"active":true,"activeAt":10}""")
+        val readback = async { store.loadSessionDetail("s1") }
+        try {
+            assertEquals("/api/sessions/s1", withContext(Dispatchers.IO) { server.takeRequest(5, TimeUnit.SECONDS) }?.path)
+            store.applySessionEvent(globalScope, keepalive)
+        } finally {
+            allowReadback.countDown()
+        }
+
+        assertEquals(false, readback.await().active)
+        store.applySessionEvent(globalScope, keepalive)
+        assertEquals(false, store.currentDetail("s1")?.active)
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """{"active":true,"activeAt":11}"""))
+        assertEquals(true, store.currentDetail("s1")?.active)
+    }
+
+    @Test
     fun `newer versioned patch applies without reordering`() = runStoreTest { store, server ->
         server.enqueueJson(
             sessionsResponseJson(

@@ -3,12 +3,16 @@ package app.hapi.companion.feature.cursor
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.hapi.companion.feature.chat.SessionConfigSheet
+import app.hapi.companion.feature.chat.SessionConfigSheetContent
 import app.hapi.companion.feature.chat.SessionConfigUi
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.wire.CursorModelSummary
 import app.hapi.protocol.wire.CursorModelsResponse
 import org.junit.Assert.assertEquals
@@ -59,6 +63,24 @@ class CursorModelControlsTest {
         verifySpeedChange(response, alias, fast)
     }
 
+    @Test fun cursorPermissionRowsDisableWhileSettingsArePending() {
+        val config = mutableStateOf(SessionConfigUi(
+            flavor = "cursor", active = true, controlledByUser = false, permissionMode = "default",
+            permissionModes = listOf(PermissionMode.Plan), model = null, modelOptions = null,
+            modelOptionsLoading = false, effort = null, effortOptions = null, pending = true,
+        ))
+        val changes = mutableListOf<PermissionMode>()
+        compose.setContent {
+            HapiTheme {
+                SessionConfigSheetContent(config.value, { changes.add(it) }, {}, {})
+            }
+        }
+        compose.onNodeWithText(PermissionMode.Plan.label).assertIsNotEnabled()
+        compose.runOnIdle { config.value = config.value.copy(pending = false) }
+        compose.onNodeWithText(PermissionMode.Plan.label).assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf(PermissionMode.Plan), changes) }
+    }
+
     @Test fun accountDefaultAllowsAnExplicitAutoSelection() {
         val config = SessionConfigUi(
             flavor = "cursor", active = true, controlledByUser = false,
@@ -77,6 +99,27 @@ class CursorModelControlsTest {
         compose.onNodeWithText("Default", useUnmergedTree = true).performClick()
         compose.onNodeWithText("Auto", useUnmergedTree = true).performClick()
         compose.runOnIdle { assertEquals(listOf("auto"), changes) }
+    }
+
+    @Test fun liveFamilyChangeWaitsForExplicitVariantBeforeSending() {
+        val from = "grok[fast=false]"
+        val first = "gpt[context=272k,fast=false]"
+        val target = "gpt[context=1m,fast=true]"
+        val catalog = CursorModelsResponse(true, listOf(from, first, target).map { CursorModelSummary(it) })
+        val changes = mutableListOf<String>()
+        compose.setContent {
+            HapiTheme {
+                CursorModelControls(catalog, from, enabled = true, live = true, onSelect = { changes.add(it) })
+            }
+        }
+
+        compose.onNodeWithText("grok", useUnmergedTree = true).performClick()
+        compose.onNodeWithText("gpt", useUnmergedTree = true).performClick()
+        compose.runOnIdle { assertEquals(emptyList<String>(), changes) }
+
+        compose.onNodeWithText("Variant").performClick()
+        compose.onNodeWithText(target, useUnmergedTree = true).performClick()
+        compose.runOnIdle { assertEquals(listOf(target), changes) }
     }
 
     @Test fun parameterizedBareFamilySendsTheAdvertisedFastSku() {

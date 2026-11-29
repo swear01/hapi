@@ -112,6 +112,7 @@ internal fun SessionConfigSheetContent(
                     label = mode.label,
                     selected = mode.wireId == (config.permissionMode ?: "default"),
                     tone = mode.tone,
+                    enabled = config.flavor != "cursor" || !config.pending,
                     onClick = { onSetPermissionMode(mode) },
                 )
             }
@@ -194,15 +195,16 @@ private fun OptionRow(
     selected: Boolean,
     onClick: () -> Unit,
     tone: PermissionModeTone? = null,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .selectable(selected = selected, onClick = onClick)
+            .selectable(selected = selected, enabled = enabled, onClick = onClick)
             .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(selected = selected, onClick = null)
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
