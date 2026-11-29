@@ -358,25 +358,38 @@ export async function applyCursorAcpParameterEdit(
     sessionId: string,
     { expectedModelId, key, value }: CursorSeparateParameterEdit
 ): Promise<ApplyCursorAcpModelResult> {
-    const modelOption = findConfigOption(backend, sessionId, 'model');
-    const base = modelOption?.currentValue;
-    const previous = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
-    if (!modelOption || !base || base !== expectedModelId || base.includes('[') || isCursorAutoModelId(base)
-        || (previous && !cursorModelBaseMatches(cursorCliSkuBaseId(previous), base))) {
-        throw new Error('Cursor model changed before the parameter edit');
-    }
-    const option = key === 'effort'
-        ? findCursorEffortOption(backend, sessionId)
-        : findConfigOption(backend, sessionId, key);
-    if (!option || !optionHasValue(option, value)) return { applied: false };
+    const readTarget = () => {
+        const model = findConfigOption(backend, sessionId, 'model');
+        const base = model?.currentValue;
+        const previous = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
+        if (!model || !base || base !== expectedModelId || base.includes('[') || isCursorAutoModelId(base)
+            || (previous && !cursorModelBaseMatches(cursorCliSkuBaseId(previous), base))) {
+            throw new Error('Cursor model changed before the parameter edit');
+        }
+        const option = key === 'effort'
+            ? findCursorEffortOption(backend, sessionId)
+            : findConfigOption(backend, sessionId, key);
+        return { model, base, previous, option: optionHasValue(option, value) ? option : undefined };
+    };
 
-    const before = overlayCursorParameters(
-        previous ? parseCursorWireParams(previous) : {},
-        readCurrentCursorParameters(backend, sessionId)
-    );
-    const receipt = await backend.setConfigOption(sessionId, option.id, value, true);
+    const { model, base, option } = readTarget();
+    if (!option) return { applied: false };
+
+    let modelConfigId = model.id;
+    let before: Record<string, string> = {};
+    const receipt = await backend.setConfigOption(sessionId, option.id, value, true, () => {
+        const current = readTarget();
+        if (current.option?.id !== option.id) {
+            throw new Error('Cursor parameter options changed before the parameter edit');
+        }
+        modelConfigId = current.model.id;
+        before = overlayCursorParameters(
+            current.previous ? parseCursorWireParams(current.previous) : {},
+            readCurrentCursorParameters(backend, sessionId)
+        );
+    });
     const actualModel = receipt?.currentModelId
-        ?? receipt?.options?.find(candidate => candidate.id === modelOption.id || candidate.category === 'model')?.currentValue;
+        ?? receipt?.options?.find(candidate => candidate.id === modelConfigId || candidate.category === 'model')?.currentValue;
     if (actualModel && !cursorModelBaseMatches(cursorModelBaseId(actualModel), base)) {
         backend.pinSessionModelWireId(sessionId, actualModel);
         return { applied: false, partiallyAppliedWireId: actualModel };

@@ -276,7 +276,10 @@ describe('applyCursorAcpModel', () => {
     ])('applies only the advertised speed on the current model (reply=$reply)', async ({ reply, applied, expected }) => {
         const base = 'composer-2.5';
         const current = `${base}[context=64k,reasoning=high,fast=false]`;
-        const setConfigOption = vi.fn(async () => {
+        const setConfigOption = vi.fn(async (
+            _session: string, _id: string, _value: string, _assumeValueOnEmpty: boolean, validateBeforeSend: () => void
+        ) => {
+            validateBeforeSend();
             if (reply === 'empty') return undefined;
             if (reply === 'model-only') return { currentModelId: base };
             if (reply === 'wire-only') return { currentModelId: `${base}[fast=true]` };
@@ -308,7 +311,7 @@ describe('applyCursorAcpModel', () => {
         const actual = `${base}[${expected}]`;
         expect(result.applied).toBe(applied);
         expect(result.resolvedWireId ?? result.partiallyAppliedWireId).toBe(actual);
-        expect(setConfigOption.mock.calls).toEqual([['s1', 'fast', 'true', true]]);
+        expect(setConfigOption.mock.calls).toEqual([['s1', 'fast', 'true', true, expect.any(Function)]]);
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s1', actual);
     });
 
@@ -320,7 +323,10 @@ describe('applyCursorAcpModel', () => {
             { id: 'fast', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }] },
             { id: 'thought_level', currentValue: 'medium', options: [{ value: 'medium' }, { value: 'high' }] }
         ];
-        const setConfigOption = vi.fn(async (_session: string, id: string, value: string) => {
+        const setConfigOption = vi.fn(async (
+            _session: string, id: string, value: string, _assumeValueOnEmpty: boolean, validateBeforeSend: () => void
+        ) => {
+            validateBeforeSend();
             options.find(option => option.id === id)!.currentValue = value;
             if (contextChanged) options[1].currentValue = '1m';
             return { options };
@@ -333,7 +339,7 @@ describe('applyCursorAcpModel', () => {
 
         const result = await applyCursorAcpParameterEdit(backend, 's1', { expectedModelId: base, key: 'effort', value: 'high' });
         const reported = `${base}[context=${contextChanged ? '1m' : '272k'},fast=false,effort=high]`;
-        expect(setConfigOption.mock.calls).toEqual([['s1', 'thought_level', 'high', true]]);
+        expect(setConfigOption.mock.calls).toEqual([['s1', 'thought_level', 'high', true, expect.any(Function)]]);
         expect(result.applied).toBe(!contextChanged);
         expect(result.resolvedWireId ?? result.partiallyAppliedWireId).toBe(reported);
     });

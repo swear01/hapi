@@ -42,12 +42,13 @@ export function useCursorModels(args: {
     })
 
     const response = query.data?.response
+    const current = query.data?.sessionModel === sessionModel
     return {
         availableModels: response?.availableModels ?? [],
         cliModelSkus: response?.cliModelSkus ?? [],
         selectableModelIds: response?.selectableModelIds,
-        currentModelId: query.data?.sessionModel === sessionModel ? response?.currentModelId ?? null : null,
-        activeModelParameters: response?.activeModelParameters,
+        currentModelId: current ? response?.currentModelId ?? null : null,
+        activeModelParameters: current ? response?.activeModelParameters : undefined,
         isLoading: query.isLoading,
         error: response?.success === false
             ? (response.error ?? 'Failed to load Cursor models')

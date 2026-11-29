@@ -125,13 +125,13 @@ export function buildSessionCursorPickerState(args: {
         if (bare >= 0) {
             const confirmed = parseCursorWireParams(requested)
             const axes = [
-                ['effort', editable.effort, confirmed.effort ?? confirmed.reasoning ?? confirmed.reasoning_effort],
+                ['effort', editable.effort, confirmed.effort ?? confirmed.reasoning ?? confirmed.reasoning_effort ?? confirmed.thought_level],
                 ['fast', editable.fast ? { currentValue: editable.fast, choices: ['false', 'true'] } : undefined, confirmed.fast],
                 ['thinking', editable.thinking, confirmed.thinking],
                 ['context', editable.context, confirmed.context]
             ] as const
-            const current = Object.fromEntries(axes.flatMap(([key, axis, confirmedValue]) => {
-                const value = confirmedValue ?? axis?.currentValue
+            const current = Object.fromEntries(axes.flatMap(([key, axis, savedValue]) => {
+                const value = axis?.currentValue ?? savedValue
                 return value === undefined ? [] : [[key, value] as const]
             }))
             const wire = (params: Record<string, string>) => {

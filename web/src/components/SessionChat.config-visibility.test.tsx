@@ -218,6 +218,35 @@ it('keeps new Hub intent while the earlier Cursor catalog is cached', async () =
     await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(confirmed))
 })
 
+it('drops obsolete separate options until a catalog for the new Hub model arrives', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const getModels = vi.mocked(api.getSessionCursorModels)
+    getModels.mockClear()
+    const modelId = 'grok-4.6'
+    const old = `${modelId}[effort=medium,fast=false,context=1m]`
+    const intent = `${modelId}[effort=high,fast=false,context=1m]`
+    const confirmed = `${modelId}[effort=medium,fast=true,context=1m]`
+    const response = (fast: 'false' | 'true') => ({
+        success: true, currentModelId: modelId, availableModels: [{ modelId }],
+        activeModelParameters: {
+            modelId, fast, effort: { currentValue: 'medium', choices: ['medium', 'high'] }
+        }
+    })
+    let respond!: (data: ReturnType<typeof response>) => void
+    const pending = new Promise<ReturnType<typeof response>>(resolve => { respond = resolve })
+    getModels.mockResolvedValueOnce(response('false')).mockImplementationOnce(() => pending)
+
+    const session = { ...makeSession('cursor', false), model: old }
+    const { rerender } = render(shell(session, queryClient))
+    await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(old))
+    rerender(shell({ ...session, model: intent }, queryClient))
+    await waitFor(() => expect(getModels).toHaveBeenCalledTimes(2))
+    expect(state.captured?.modelEffortOptions).toBeUndefined()
+
+    await act(async () => { respond(response('true')) })
+    await waitFor(() => expect(state.captured?.selectedModelVariant).toBe(confirmed))
+})
+
 it('uses a fresh Cursor-side variant as the guard after reopening settings', async () => {
     const setModel = vi.mocked(api.setModel)
     setModel.mockClear()

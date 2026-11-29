@@ -3268,6 +3268,64 @@ describe('AcpSdkBackend config_option_update', () => {
         expect(sendRequest).not.toHaveBeenCalled();
     });
 
+    it.each(['family', 'option-id', 'unavailable-value', 'sibling-setting'] as const)(
+        'revalidates a waiting separate parameter edit after a %s update', async change => {
+            const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor', configOptionUpdates: true });
+            const internal = backend as unknown as { handleNotification: (method: string, params: unknown) => void };
+            const model = { id: 'model', category: 'model', currentValue: 'grok-4.7', options: [{ value: 'grok-4.7' }, { value: 'gpt-5.5' }] };
+            const speed = { id: 'speed', category: 'fast', currentValue: 'false', options: [{ value: 'true' }, { value: 'false' }] };
+            const context = { id: 'context', currentValue: '64k', options: [{ value: '64k' }, { value: '128k' }] };
+            const update = (configOptions: Array<typeof model | typeof speed | typeof context>) => {
+                internal.handleNotification('session/update', {
+                    sessionId: 's1', update: { sessionUpdate: 'config_option_update', configOptions }
+                });
+            };
+            update([model, speed, context]);
+            const expandedContext = { ...context, currentValue: '128k' };
+            const sendRequest = vi.fn(async () => ({
+                configOptions: [model, { ...speed, currentValue: 'true' }, expandedContext]
+            }));
+
+            let resolvePrompt!: (value: { stopReason: string }) => void;
+            const completed = new Promise<{ stopReason: string }>(resolve => { resolvePrompt = resolve; });
+            const sendRequestWithDispatch = vi.fn(() => ({ dispatched: Promise.resolve(), completed }));
+            Object.assign(backend, {
+                transport: { sendRequest, sendRequestWithDispatch },
+                waitForSessionUpdateQuiet: async () => {}
+            });
+            const prompt = backend.prompt('s1', [{ type: 'text', text: 'in progress' }], () => {});
+            await vi.waitFor(() => expect(sendRequestWithDispatch).toHaveBeenCalledOnce());
+            try {
+                const wait = vi.spyOn(backend, 'waitForResponseComplete');
+                const edit = applyCursorAcpParameterEdit(backend, 's1', {
+                    expectedModelId: model.currentValue, key: 'fast', value: 'true'
+                });
+                const checked = change === 'sibling-setting'
+                    ? expect(edit).resolves.toEqual({ applied: true, resolvedWireId: 'grok-4.7[context=128k,fast=true]' })
+                    : expect(edit).rejects.toThrow(/Cursor (model|parameter options) changed before the parameter edit/);
+                expect(wait).toHaveBeenCalledOnce();
+                expect(sendRequest).not.toHaveBeenCalled();
+
+                if (change === 'family') update([{ ...model, currentValue: 'gpt-5.5' }, speed, context]);
+                if (change === 'option-id') update([model, { ...speed, id: 'new-speed' }, context]);
+                if (change === 'unavailable-value') update([model, { ...speed, options: [{ value: 'false' }] }, context]);
+                if (change === 'sibling-setting') update([model, speed, expandedContext]);
+                resolvePrompt({ stopReason: 'end_turn' });
+                await checked;
+                if (change === 'sibling-setting') {
+                    expect(sendRequest).toHaveBeenCalledExactlyOnceWith('session/set_config_option', {
+                        sessionId: 's1', configId: speed.id, value: 'true'
+                    });
+                } else {
+                    expect(sendRequest).not.toHaveBeenCalled();
+                }
+            } finally {
+                resolvePrompt({ stopReason: 'end_turn' });
+                await prompt;
+            }
+        }
+    );
+
     it('refreshes cached thought_level only when the flavor opts in', () => {
         const update = {
             sessionId: 's1',
