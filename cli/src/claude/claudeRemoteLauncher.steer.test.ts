@@ -8,6 +8,7 @@ import type { EnhancedMode } from './loop'
 // ends it, mirroring how the real stream opens/closes the target.
 const harness = vi.hoisted(() => ({
     steered: [] as string[],
+    initials: [] as string[],
     steerUuids: [] as string[],
     deliveries: [] as Array<(delivered: boolean) => void>,
     endTurn: null as (() => void) | null,
@@ -20,6 +21,7 @@ vi.mock('./claudeRemote', () => ({
     claudeRemote: async (opts: any) => {
         const initial = await opts.nextMessage()
         if (!initial) return
+        harness.initials.push(initial.message)
         harness.signal = opts.signal
         let open = true
         opts.onSteerTargetChange({
@@ -153,6 +155,7 @@ async function startTurn() {
 describe('claudeRemoteLauncher steer', () => {
     afterEach(() => {
         harness.steered = []
+        harness.initials = []
         harness.steerUuids = []
         harness.deliveries = []
         harness.endTurn = null
@@ -237,6 +240,30 @@ describe('claudeRemoteLauncher steer', () => {
             expect(harness.steered).toEqual([])
             expect(client.emitSteerIndeterminate).not.toHaveBeenCalled()
             expect(queue.peekByLocalId('follow-up')?.hubMessageId).toBe('hub-follow-up')
+        } finally {
+            await stop()
+        }
+    })
+
+    it('keeps later input behind a follow-up returned to the queue after its turn ends', async () => {
+        const { client, queue, steerFollowUp, stop } = await startTurn()
+        try {
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
+            queue.push('Queued later', DEFAULT_MODE, 'later')
+            let releaseClaim!: (value: boolean) => void
+            client.requestSteerDeliveryState.mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseClaim = resolve }))
+            client.restoreUnsentSteer.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(true), 20)))
+
+            const steering = steerFollowUp('follow-up')
+            await vi.waitFor(() => expect(client.requestSteerDeliveryState).toHaveBeenCalled())
+            harness.endTurn!()
+            await vi.waitFor(() => expect(client.agentState().steeringActive).toBe(false))
+            releaseClaim(true)
+
+            await expect(steering).resolves.toEqual({ steered: false, error: 'Active turn changed' })
+            await vi.waitFor(() => expect(harness.initials).toHaveLength(2))
+            expect(harness.initials[1]).toMatch(/^Also run lint/)
+            expect(harness.steered).toEqual([])
         } finally {
             await stop()
         }

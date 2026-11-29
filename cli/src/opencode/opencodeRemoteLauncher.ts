@@ -2139,7 +2139,11 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                 return { steered: true };
             };
         session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, (payload) => steerQueuedMessage(payload, false));
-        session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerFollowUpMessage, (payload) => steerQueuedMessage(payload, true));
+        // Keep later messages queued while a claimed follow-up may still be restored.
+        session.client.rpcHandlerManager.registerHandler(
+            RPC_METHODS.SteerFollowUpMessage,
+            (payload: unknown) => session.queue.waitForGuardedSteerClaim(() => steerQueuedMessage(payload, true))
+        );
     }
 
     private handleV2SteerEvent(type: string, properties: Record<string, unknown>): void {
