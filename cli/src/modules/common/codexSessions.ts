@@ -380,12 +380,17 @@ function decodeCodexRolloutOrdinal(
     if (type === 'session_meta') return typeof payload.id === 'string' ? { ordinal, validatedMessage: false } : undefined
     // A malformed payload leaves its ordinal available for a retry.
     if (type === 'response_item') {
+        const metadata = asRecord(record?.metadata)
+        if (record?.metadata != null && !metadata) return undefined
         if (typeof payload.type !== 'string') return undefined
         if (payload.type === 'message') {
             if (typeof payload.role !== 'string' || !Array.isArray(payload.content)
                 || !payload.content.every(isCodexMessageContentItem)) return undefined
             if (payload.phase != null && !CodexMessagePhaseSchema.safeParse(payload.phase).success) return undefined
-            return { ordinal, validatedMessage: Object.keys(payload).every((key) => ['type', 'role', 'content', 'phase'].includes(key)) }
+            // Fields in the harness metadata may carry version-specific nested data.
+            const validatedMessage = (!metadata || Object.keys(metadata).length === 0)
+                && Object.keys(payload).every((key) => ['type', 'role', 'content', 'phase'].includes(key))
+            return { ordinal, validatedMessage }
         }
     }
     if (type === 'event_msg') {

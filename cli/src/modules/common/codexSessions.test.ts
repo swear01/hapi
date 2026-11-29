@@ -253,10 +253,11 @@ describe('listLocalCodexSessionSummaries', () => {
         const replacementId = '44444444-4444-4444-4444-444444444444'
         const rootRolloutId = replaced ? replacementId : rootId
         const rootFileId = replaced ? `${rootId}_${replacementId}` : rootId
-        const user = (ordinal: number, text: string) => JSON.stringify({
+        const user = (ordinal: number, text: string, metadata?: unknown) => JSON.stringify({
             timestamp: rolloutTimestamp,
             ordinal,
             type: 'response_item',
+            metadata,
             payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
         })
         const meta = (ordinal: number, id: string, base?: { thread_id: string; end_ordinal_exclusive: number; end_byte_offset: number }) => JSON.stringify({
@@ -275,6 +276,7 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'invalid images', images: 'not an array' } }),
             JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'task_started' } }),
             JSON.stringify({ ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'missing timestamp' } }),
+            user(1, 'response with malformed metadata', 'not a metadata object'),
             JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'user_message', message: 'root 一',
                 images: ['https://example.invalid/image.png'], image_details: ['low'], image_order: ['inline'], text_elements: [] } }),
             user(1, 'duplicate inside fork'),
@@ -501,9 +503,9 @@ describe('listLocalCodexSessionSummaries', () => {
         const parentId = '55555555-5555-5555-5555-555555555555'
         const parentFile = join(sessionsDir, `rollout-2026-06-27T11-00-00-${parentId}.jsonl`)
         const parentMeta = JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 0, type: 'session_meta', payload: { id: parentId, cwd: '/tmp/project' } })
-        const parentMessage = (ordinal: number, text: string) => JSON.stringify({
+        const parentMessage = (ordinal: number, text: string, metadata?: unknown) => JSON.stringify({
             timestamp: rolloutTimestamp,
-            ordinal, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
+            ordinal, type: 'response_item', metadata, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
         })
         const prefix = [
             parentMeta,
@@ -537,9 +539,12 @@ describe('listLocalCodexSessionSummaries', () => {
             loadError: expect.stringContaining('session metadata does not start at the saved parent cutoff')
         })
 
-        for (const ordinal of [1, 2]) {
+        const uncertainRecords = [1, 2].map((ordinal) =>
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal, type: 'event_msg', payload: { type: 'new_native_event' } }))
+        uncertainRecords.push(parentMessage(1, 'response with an unrecognized metadata field', { future_field: {} }))
+        for (const record of uncertainRecords) {
             const ambiguousPrefix = [
-                parentMeta, JSON.stringify({ timestamp: rolloutTimestamp, ordinal, type: 'event_msg', payload: { type: 'new_native_event' } }),
+                parentMeta, record,
                 parentMessage(1, 'possible retry'), parentMessage(2, 'second inherited message'), ''
             ].join('\n')
             writeFileSync(parentFile, ambiguousPrefix)
