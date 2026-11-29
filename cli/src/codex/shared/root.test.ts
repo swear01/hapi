@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApiClient } from '@/api/api';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { AgentState, Metadata } from '@/api/types';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
+import { clearGeneratedImages, getGeneratedImage } from '@/modules/common/generatedImages';
 import { SharedCodexRoot, latestCompletedForkCutoff, legacyHistoryCapture, type RootHost } from './root';
 import { codexPlanProposalId } from './plan';
 import { AGENT_MESSAGE_PAYLOAD_TYPE, normalizeStoredAgentString, TRUNCATE_STRING_LIMIT } from '@hapi/protocol';
@@ -394,6 +395,41 @@ describe('legacy history baseline (#2086)', () => {
         }
     });
 
+    it.each(['ordinary prompt', 'attachment only', 'queued batch'] as const)(
+        'matches attachment paths from the original Hub metadata in a legacy %s', async kind => {
+            const path = '/missing/legacy/report with spaces.txt';
+            const text = kind === 'attachment only' ? '' : 'Summarize this';
+            const attachments = [{ id: 'attachment', filename: 'report with spaces.txt', mimeType: 'text/plain', size: 10, path }];
+            const batch = kind === 'queued batch';
+            const attachedText = text ? `@${path}\n\n${text}` : `@${path}`;
+            const f = await fixture({ metadata: legacy(), storedMessages: [
+                { ...storedUser(1, text, 'attachment-input'), invokedAt: 10,
+                    content: { role: 'user', content: { type: 'text', text, attachments } } },
+                ...(batch ? [{ ...storedUser(2, 'Check the totals', 'second-input'), invokedAt: 10 }] : []),
+                { ...storedAgent(3, 'report reply'), createdAt: 20, invokedAt: null },
+                { ...storedUser(4, 'plain question', 'plain-input'), invokedAt: 30 },
+                { ...storedAgent(5, 'plain reply'), createdAt: 40, invokedAt: null },
+            ], native: { turns: [
+                { id: 'attachment', status: 'completed', items: [
+                    { id: 'attached-u', type: 'userMessage', content: [{ type: 'text',
+                        text: batch ? `${attachedText}\nCheck the totals` : attachedText }] },
+                    { id: 'attached-a', type: 'agentMessage', text: 'report reply' },
+                ] },
+                { id: 'plain', status: 'completed', items: [
+                    { id: 'plain-u', type: 'userMessage', content: [{ type: 'text', text: 'plain question' }] },
+                    { id: 'plain-a', type: 'agentMessage', text: 'plain reply' },
+                ] },
+            ] } });
+
+            expect(f.sendUser).not.toHaveBeenCalled();
+            expect(f.send).not.toHaveBeenCalled();
+            expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+                'codex:thread:user:attached-u', 'codex:thread:attachment:attached-a:agent_message',
+                'codex:thread:user:plain-u', 'codex:thread:plain:plain-a:agent_message',
+            ]);
+        }
+    );
+
     it('matches older replies past a legacy reasoning tool with no native call ID', async () => {
         const legacyReasoning = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
             id: String(seq), seq, createdAt: 1, invokedAt: 1, localId: null,
@@ -612,6 +648,46 @@ describe('legacy history baseline (#2086)', () => {
         });
         const restarted = await fixture({ metadata: f.metadata(), native: { turns } });
         expect(restarted.send.mock.calls.map(([, id]) => id)).toEqual(expected);
+    });
+
+    it('re-registers the original generated image after restart only for the same thread and source item', async () => {
+        const directory = await mkdtemp(join(tmpdir(), 'hapi-legacy-image-'));
+        const path = join(directory, 'diagram.png');
+        const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        const legacyId = 'd0397431-b4ee-424b-8acf-c6c0dcb2c6e2';
+        const foreignId = '5f5a87e8-25b2-4732-ba4c-aba95f695bd7';
+        const importedId = '2a600dfb-f98e-4815-8562-079fb40a46ac';
+        const storedImage = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
+            ...storedAgent(seq, ''),
+            content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: { type: 'generated-image', ...data } } },
+        });
+        const turns: NativeTurn[] = [{ id: 'turn', status: 'completed', items: [
+            { type: 'imageGeneration', savedPath: path, id: 'native-image' },
+            { type: 'imageGeneration', savedPath: path, id: 'foreign-image' },
+            { type: 'imageGeneration', savedPath: path, id: 'unsafe-image' },
+            { type: 'imageGeneration', savedPath: path, id: 'imported-image' },
+        ] }];
+        cleanups.push(async () => { clearGeneratedImages(); await rm(directory, { recursive: true, force: true }); });
+        await writeFile(path, png);
+
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+            storedImage(1, { imageId: legacyId, sourceImageId: 'native-image' }),
+            storedImage(2, { imageId: foreignId, sourceImageId: 'foreign-image', thread_id: 'other' }),
+            storedImage(3, { imageId: 'unsafe-alias', sourceImageId: 'unsafe-image' }),
+            { ...storedImage(4, { imageId: importedId, sourceImageId: 'imported-image' }), localId: 'codex-desktop:other:4' },
+        ] });
+        const expected = ['foreign-image', 'unsafe-image', 'imported-image'].map(id => `codex:thread:turn:${id}:generated_image`);
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(expected);
+        expect(getGeneratedImage(legacyId)?.content).toEqual(png);
+        expect(getGeneratedImage(foreignId)).toBeNull();
+        expect(getGeneratedImage(importedId)).toBeNull();
+        expect(getGeneratedImage('unsafe-alias')).toBeNull();
+        expect(f.metadata().codexHistoryBaseline?.imageIds).toEqual({ 'codex:thread:turn:native-image:generated_image': legacyId });
+
+        clearGeneratedImages();
+        const restarted = await fixture({ metadata: f.metadata(), native: { turns } });
+        expect(restarted.send.mock.calls.map(([, id]) => id)).toEqual(expected);
+        expect(getGeneratedImage(legacyId)?.content).toEqual(png);
     });
 
     it('matches untitled legacy reasoning only alongside its verified reply', async () => {

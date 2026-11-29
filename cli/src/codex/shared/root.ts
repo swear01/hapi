@@ -324,6 +324,7 @@ export class SharedCodexRoot {
         for (const turn of prior?.turns ?? []) this.historyBaseline.turns.add(turn);
         for (const id of prior?.messageIds ?? []) this.historyBaseline.messageIds.add(id);
         if (prior?.compactionIds) this.historyBaseline.compactionIds = new Map(Object.entries(prior.compactionIds));
+        if (prior?.imageIds) this.historyBaseline.imageIds = new Map(Object.entries(prior.imageIds));
         for (const id of prior?.pending ?? []) this.uncapturedChildren.add(id);
         this.capturingHistory = capturing;
         // Durable cutoff: a delayed capture never absorbs a turn HAPI has not stored.
@@ -382,6 +383,7 @@ export class SharedCodexRoot {
     private persistBaseline(): void {
         const baseline = { turns: [...this.historyBaseline.turns], messageIds: [...this.historyBaseline.messageIds],
             ...(this.historyBaseline.compactionIds?.size ? { compactionIds: Object.fromEntries(this.historyBaseline.compactionIds) } : {}),
+            ...(this.historyBaseline.imageIds?.size ? { imageIds: Object.fromEntries(this.historyBaseline.imageIds) } : {}),
             before: this.historyBaseline.before, pending: [...this.uncapturedChildren], capture: false };
         this.session.updateMetadata(metadata => ({ ...metadata, codexHistoryBaseline: baseline }));
     }

@@ -47,11 +47,22 @@ function metadataHasDisplayTitle(metadata: { name?: string; summary?: { text: st
 }
 
 /** `before` (unix seconds) bounds matching to history predating the bind. */
-export type HistoryBaseline = { turns: Set<string>; messageIds: Set<string>; before: number; compactionIds?: Map<string, string> };
+export type HistoryBaseline = {
+    turns: Set<string>;
+    messageIds: Set<string>;
+    before: number;
+    compactionIds?: Map<string, string>;
+    imageIds?: Map<string, string>;
+};
 export type HistoryReplayScope = 'all' | 'latest' | 'none';
 type SuppressHistoryMessage = (
     id: string, role: 'user' | 'agent', body: Record<string, unknown>, clientId?: string
 ) => boolean | string;
+
+function storedHistoryMatch(baseline: HistoryBaseline | undefined, id: string): boolean | string {
+    if (!baseline?.messageIds.has(id)) return false;
+    return baseline.compactionIds?.get(id) ?? baseline.imageIds?.get(id) ?? true;
+}
 
 /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
 export class SharedCodexProjection {
@@ -261,7 +272,7 @@ export class SharedCodexProjection {
                     thread_id: this.threadId, ...(turnId ? { turn_id: turnId } : {}),
                 };
                 const stored = suppress ? suppress(boundaryId, 'agent', boundary)
-                    : this.historyBaseline?.messageIds.has(boundaryId) && (this.historyBaseline.compactionIds?.get(boundaryId) ?? true);
+                    : storedHistoryMatch(this.historyBaseline, boundaryId);
                 if (captureOnly) continue;
                 if (stored) this.emitted.add(key);
                 if (stored === true) continue;
@@ -288,8 +299,19 @@ export class SharedCodexProjection {
                 const callId = turnId ? `codex-plan-state:${turnId}` : 'codex-plan-state';
                 send({ type: 'tool-call', name: 'update_plan', callId, input: { plan: event.plan, source: 'codex' } }, key);
                 send({ type: 'tool-call-result', callId, output: { plan: event.plan, source: 'codex', status: 'updated' } }, `${key}:result`);
-            } else if (event.type === 'generated_image' && !captureOnly && typeof event.saved_path === 'string') {
-                const image = await registerGeneratedImageFromPath({ path: event.saved_path, id: createHash('sha256').update(`${this.threadId}:${key}`).digest('hex'), fileName: string(event.file_name) });
+            } else if (event.type === 'generated_image' && typeof event.saved_path === 'string') {
+                const messageId = `codex:${this.threadId}:${key}`;
+                const sourceImageId = string(event.image_id);
+                const stored = suppress ? suppress(messageId, 'agent', { type: 'generated-image', sourceImageId })
+                    : storedHistoryMatch(this.historyBaseline, messageId);
+                if (captureOnly || stored === true) continue;
+                const image = await registerGeneratedImageFromPath({
+                    path: event.saved_path,
+                    id: stored || createHash('sha256').update(`${this.threadId}:${key}`).digest('hex'),
+                    fileName: string(event.file_name),
+                    preserveExisting: typeof stored === 'string',
+                });
+                if (stored) continue;
                 if (image) send({ type: 'generated-image', imageId: image.id, fileName: image.fileName, mimeType: image.mimeType }, key);
             } else if (event.type === 'viewed_image' && !captureOnly && typeof event.path === 'string') {
                 const image = await registerGeneratedImageFromPath({ path: event.path, id: createHash('sha256').update(`${this.threadId}:${key}`).digest('hex') });
@@ -420,7 +442,8 @@ export class SharedCodexProjection {
             }
             let itemIndex = 0;
             const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body, clientId) => {
-                if (baseline.messageIds.has(id)) return baseline.compactionIds?.get(id) ?? true;
+                const previous = storedHistoryMatch(baseline, id);
+                if (previous) return previous;
                 if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)) return false;
                 const stored = matchStored(this.threadId, turnId, role, body, {
                     clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
@@ -428,7 +451,11 @@ export class SharedCodexProjection {
                 });
                 if (!stored) return false;
                 baseline.messageIds.add(id);
-                if (typeof stored === 'string') (baseline.compactionIds ??= new Map()).set(id, stored);
+                if (typeof stored === 'string') {
+                    const aliases = body.type === 'generated-image'
+                        ? (baseline.imageIds ??= new Map()) : (baseline.compactionIds ??= new Map());
+                    aliases.set(id, stored);
+                }
                 return stored;
             });
             for (const [nativeItemIndex, item] of turn.items.entries()) {

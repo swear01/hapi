@@ -177,6 +177,20 @@ describe('generatedImages', () => {
         clearGeneratedImages()
     })
 
+    it('preserves an existing registry entry when reattaching a legacy image ID', async () => {
+        const original = registerGeneratedImage({
+            id: 'existing-legacy-image', path: '/tmp/original.png', mimeType: 'image/png', bytes: Buffer.from('original'),
+        })
+        try {
+            await expect(registerGeneratedImageFromPath({
+                id: original.id, path: '/missing/legacy/conflicting.png', preserveExisting: true,
+            })).resolves.toBe(original)
+            expect(getGeneratedImage(original.id)).toBe(original)
+        } finally {
+            clearGeneratedImages()
+        }
+    })
+
     it('registers images from ACP base64 image blocks synchronously after MIME sniffing', () => {
         const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00])
         const image = registerGeneratedImageFromAcpBlock({

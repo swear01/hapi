@@ -1,6 +1,12 @@
 import { AGENT_MESSAGE_PAYLOAD_TYPE, normalizeStoredAgentString, type CliMessagesResponse } from '@hapi/protocol';
+import { AttachmentMetadataSchema } from '@hapi/protocol/schemas';
+import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { MAX_CODEX_GOAL_OBJECTIVE_CHARS, resolveCodexSlashCommand } from '../utils/slashCommands';
 import { record, string } from './gateway';
+
+const storedAttachmentsSchema = AttachmentMetadataSchema.array().optional();
+// The legacy launcher minted registry IDs with randomUUID().
+const legacyImageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export type HistoryAssistantText = { text: string; legacyText?: string };
 
@@ -43,6 +49,7 @@ function messageKey(role: 'user' | 'agent', body: Record<string, unknown>): stri
     if (type === 'message' && typeof body.message === 'string') return `message:${normalizeStoredAgentString(body.message)}`;
     if (type === 'reasoning' && typeof body.message === 'string') return `reasoning:${body.message}`;
     if (type === 'context_compacted') return type;
+    if (type === 'generated-image' && string(body.sourceImageId)) return `generated-image:${body.sourceImageId}`;
     if ((type === 'tool-call' || type === 'tool-call-result') && typeof body.callId === 'string') return `${type}:${body.callId}`;
     return undefined;
 }
@@ -84,6 +91,14 @@ function readStoredEntries(
             if (body.type === 'context_compacted') {
                 const scopedThread = string(body.thread_id ?? body.threadId ?? record(body.scope).threadId ?? record(data.scope).threadId);
                 if (scopedThread && scopedThread !== threadId) continue;
+            }
+            if (body.type === 'generated-image') {
+                // The legacy runner wrote image cards without a local ID.
+                // Desktop-imported rows may come from a different native thread.
+                if (row.localId != null) continue;
+                const scopes = [body.thread_id, body.threadId, record(body.scope).threadId,
+                    data.thread_id, data.threadId, record(data.scope).threadId];
+                if (scopes.some(value => string(value) !== undefined && value !== threadId)) continue;
             }
         }
         const key = messageKey(role, body);
@@ -263,7 +278,20 @@ export function matchStoredHistory(
 ): MatchStoredHistory {
     const sequences = new Map<string, StoredSequence>();
     const exactItems = new Map<string, StoredItem[]>();
+    const images = new Map<string, string | null>();
+    const imageOwners = new Map<string, string | null>();
     for (const [order, { row, threadId, role, turnId, body, key }] of nativeTranscript(rootId, rows, storedTurns).entries()) {
+        if (body.type === 'generated-image') {
+            const imageId = string(body.imageId);
+            if (imageId && legacyImageIdPattern.test(imageId)) {
+                const identity = JSON.stringify([threadId, key]);
+                const image = images.get(identity);
+                const owner = imageOwners.get(imageId);
+                images.set(identity, image === undefined || image === imageId ? imageId : null);
+                imageOwners.set(imageId, owner === undefined || owner === identity ? identity : null);
+            }
+            continue;
+        }
         const item: StoredItem = {
             key, order, turnId, used: false,
             ...(body.type === 'context_compacted' ? { compactionId: string(body.id) } : {}),
@@ -284,7 +312,12 @@ export function matchStoredHistory(
                     const localId = row.localId?.startsWith('codex-desktop:') ? undefined : row.localId ?? undefined;
                     if (localId) sequence.promptPositions.set(localId, sequence.items.length);
                     if (turnId && !sequence.firstPromptByTurn.has(turnId)) sequence.firstPromptByTurn.set(turnId, sequence.items.length);
-                    sequence.items.push({ ...item, text: String(body.text), invokedAt: row.invokedAt!, localId });
+                    const text = String(body.text);
+                    const attachments = storedAttachmentsSchema.safeParse(body.attachments);
+                    sequence.items.push({
+                        ...item, text: formatMessageWithAttachments(text, attachments.success ? attachments.data : undefined),
+                        invokedAt: row.invokedAt!, localId,
+                    });
                 } else {
                     sequence.items.push(item);
                 }
@@ -314,6 +347,13 @@ export function matchStoredHistory(
     return (threadId, turnId, role, body, { followingReply, legacyAssistantText, clientId, nativeClientIds }) => {
         const key = messageKey(role, body);
         if (!key) return false;
+        if (body.type === 'generated-image') {
+            const identity = JSON.stringify([threadId, key]);
+            const imageId = images.get(identity);
+            if (!imageId || imageOwners.get(imageId) !== identity) return false;
+            images.delete(identity);
+            return imageId;
+        }
         const compaction = key === 'context_compacted';
         const legacyKey = role === 'agent' && body.type === 'message' && legacyAssistantText !== undefined
             ? `message:${normalizeStoredAgentString(legacyAssistantText)}` : undefined;

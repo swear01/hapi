@@ -369,14 +369,19 @@ export async function registerGeneratedImageFromPath(args: {
     id?: string
     path: string
     fileName?: string | null
+    preserveExisting?: boolean
 }): Promise<GeneratedImageMetadata | null> {
+    const existing = () => args.preserveExisting && args.id ? getGeneratedImage(args.id) : null
+    const cached = existing()
+    if (cached) return cached
     try {
         const bytes = await readBoundedRegularFile(args.path, MAX_GENERATED_IMAGE_BYTES)
         const mimeType = detectImageMimeType(bytes) ?? detectVideoMimeType(bytes)
         if (!mimeType) {
             throw new Error('Unsupported inline media content')
         }
-        return registerGeneratedImage({
+        // A competing registration may have landed while the file was read.
+        return existing() ?? registerGeneratedImage({
             id: args.id ?? randomUUID(),
             path: args.path,
             fileName: args.fileName,
