@@ -876,12 +876,9 @@ async function mergeSingleDuplicateCodexSessionGroup(options: {
         // so refuse rather than orphan a supervisor still holding the source session id.
         if (engine) {
             engine.transferAttachedJobs(source.sessionId, canonical.sessionId, options.namespace)
-            await engine.deleteSession(source.sessionId)
+            await engine.deleteSession(source.sessionId, canonical.sessionId)
         } else {
-            const deleted = options.store.sessions.deleteSession(source.sessionId, options.namespace)
-            if (!deleted) {
-                throw new Error(`Failed to delete duplicate Hapi session: ${source.sessionId}`)
-            }
+            options.store.deleteMergedSession(source.sessionId, canonical.sessionId, options.namespace)
         }
         removedSessionIds.push(source.sessionId)
     }

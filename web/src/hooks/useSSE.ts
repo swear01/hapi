@@ -675,6 +675,12 @@ export function useSSE(options: {
             })
         }
 
+        const refreshSessionFolders = () => {
+            const filter = { queryKey: queryKeys.sessionFolders }
+            // Invalidation alone can reuse an initial in-flight fetch with no cached data.
+            void queryClient.cancelQueries(filter).then(() => queryClient.invalidateQueries(filter))
+        }
+
         const handleSyncEvent = (event: SyncEvent) => {
             lastActivityAtRef.current = Date.now()
 
@@ -698,13 +704,13 @@ export function useSSE(options: {
                 const resumed = data && typeof data === 'object'
                     && (data as { resume?: unknown }).resume === 'ok'
                 if (scope === 'global' && !resumed) {
-                    void queryClient.invalidateQueries({ queryKey: queryKeys.sessionFolders })
+                    refreshSessionFolders()
                 }
                 onConnectRef.current?.({ resumed: Boolean(resumed) })
             }
 
             if (scope === 'global' && (event.type === 'session-folders-updated' || event.type === 'session-removed')) {
-                void queryClient.invalidateQueries({ queryKey: queryKeys.sessionFolders })
+                refreshSessionFolders()
             }
 
             if (event.type === 'toast') {

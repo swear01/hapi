@@ -439,8 +439,8 @@ export class ApiClient {
         return response
     }
 
-    async getSessionFolders(): Promise<SessionFoldersResponse> {
-        return SessionFoldersResponseSchema.parse(await this.request('/api/session-folders'))
+    async getSessionFolders(signal?: AbortSignal): Promise<SessionFoldersResponse> {
+        return SessionFoldersResponseSchema.parse(await this.request('/api/session-folders', { signal }))
     }
 
     async createSessionFolder(name: string, parentId: string | null): Promise<SessionFolder> {

@@ -1086,6 +1086,44 @@ describe('Codex Desktop import routes', () => {
         }
     })
 
+    it.each([
+        [false, false], [false, true], [true, false], [true, true]
+    ])('preserves folder placement during duplicate merge (engine: %s, canonical filed: %s)', async (useEngine, canonicalFiled) => {
+        const app = new Hono<WebAppEnv>()
+        app.use('*', async (c, next) => {
+            c.set('namespace', 'default')
+            await next()
+        })
+        const store = new Store(':memory:')
+        const metadata = { codexSessionId: 'codex-duplicate' }
+        const canonical = store.sessions.getOrCreateSession('canonical', metadata, {}, 'default')
+        const source = store.sessions.getOrCreateSession('source', metadata, {}, 'default')
+        store.messages.addMessage(canonical.id, { type: 'text', text: 'canonical history' }, 'canonical-1')
+        const original = store.sessionFolders.create('default', { name: 'Original', parentId: null })
+        const destination = store.sessionFolders.create('default', { name: 'Destination', parentId: null })
+        if (original.status !== 'created' || destination.status !== 'created') throw new Error('Failed to create folders')
+        store.sessionFolders.setAssignment('default', source.id, original.folder.id)
+        if (canonicalFiled) store.sessionFolders.setAssignment('default', canonical.id, destination.folder.id)
+        const engine = useEngine ? new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never) : null
+        app.route('/api', createCodexDesktopRoutes({ store, getSyncEngine: () => engine }))
+
+        try {
+            const response = await app.request('/api/codex/merge-duplicate-sessions', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ sessionIds: ['codex-duplicate'] })
+            })
+            expect(response.status).toBe(200)
+            expect(store.sessions.getSession(source.id)).toBeNull()
+            expect(store.sessionFolders.list('default').assignments).toEqual({
+                [canonical.id]: canonicalFiled ? destination.folder.id : original.folder.id,
+            })
+        } finally {
+            engine?.stop()
+            store.close()
+        }
+    })
+
     it('defers no-engine merge when the source still has attached jobs', async () => {
         const app = new Hono<WebAppEnv>()
         app.use('*', async (c, next) => {

@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
 import { act, renderHook } from '@testing-library/react'
 import { createElement, type ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -89,7 +89,7 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         vi.useRealTimers()
     })
 
-    it('refreshes chat folders after a folder update, session removal, or replay gap', () => {
+    it('refreshes chat folders after a folder update, session removal, or replay gap', async () => {
         const { unmount, queryClient } = renderUseSSE({ scope: 'global' })
         const invalidateQueries = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue(undefined)
         const folderQuery = { queryKey: queryKeys.sessionFolders }
@@ -97,11 +97,11 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
             options?.queryKey === queryKeys.sessionFolders
         )
 
-        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'session-folders-updated', namespace: 'default' }) })
+        await act(async () => { FakeEventSource.instances[0]?.simulateMessage({ type: 'session-folders-updated', namespace: 'default' }) })
         expect(invalidateQueries).toHaveBeenCalledWith(folderQuery)
         expect(folderInvalidations()).toHaveLength(1)
 
-        act(() => { FakeEventSource.instances[0]?.simulateMessage({ type: 'session-removed', sessionId: 'session-1' }) })
+        await act(async () => { FakeEventSource.instances[0]?.simulateMessage({ type: 'session-removed', sessionId: 'session-1' }) })
         expect(folderInvalidations()).toHaveLength(2)
 
         act(() => {
@@ -112,7 +112,7 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         })
         expect(folderInvalidations()).toHaveLength(2)
 
-        act(() => {
+        await act(async () => {
             FakeEventSource.instances[0]?.simulateMessage({
                 type: 'connection-changed',
                 data: { status: 'connected', subscriptionId: 'sub-2', resume: 'gap' }
@@ -120,6 +120,29 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
         })
         expect(folderInvalidations()).toHaveLength(3)
         unmount()
+    })
+
+    it('restarts a pending initial folder fetch after an SSE update', async () => {
+        const { unmount, queryClient } = renderUseSSE({ scope: 'global' })
+        const queryKey = [...queryKeys.sessionFolders, 'scope']
+        let finishInitialFetch!: (location: string) => void
+        const initialFetch = new Promise<string>(resolve => { finishInitialFetch = resolve })
+        const queryFn = vi.fn().mockReturnValueOnce(initialFetch).mockResolvedValue('after move')
+        const observer = new QueryObserver(queryClient, { queryKey, queryFn })
+        const unsubscribe = observer.subscribe(() => {})
+        try {
+            expect(queryFn).toHaveBeenCalledTimes(1)
+            expect(queryClient.getQueryData(queryKey)).toBeUndefined()
+            await act(async () => {
+                FakeEventSource.instances[0]?.simulateMessage({ type: 'session-folders-updated', namespace: 'default' })
+            })
+            expect(queryFn).toHaveBeenCalledTimes(2)
+            await act(async () => { finishInitialFetch('before move') })
+            expect(queryClient.getQueryData(queryKey)).toBe('after move')
+        } finally {
+            unsubscribe()
+            unmount()
+        }
     })
 
     it('reconnects on visibility resume when a heartbeat interval was missed', () => {

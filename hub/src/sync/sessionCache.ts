@@ -2018,7 +2018,7 @@ export class SessionCache {
         throw new Error('Session was modified concurrently during reopen rollback')
     }
 
-    async deleteSession(sessionId: string): Promise<void> {
+    async deleteSession(sessionId: string, mergeTargetId?: string): Promise<void> {
         const session = this.sessions.get(sessionId)
         if (!session) {
             throw new Error('Session not found')
@@ -2038,8 +2038,9 @@ export class SessionCache {
             .list(sessionId)
             .flatMap((entry) => entry.attachments)
 
-        const deleted = this.store.sessions.deleteSession(sessionId, session.namespace)
-        if (!deleted) {
+        if (mergeTargetId) {
+            this.store.deleteMergedSession(sessionId, mergeTargetId, session.namespace)
+        } else if (!this.store.sessions.deleteSession(sessionId, session.namespace)) {
             throw new Error('Failed to delete session')
         }
         // Explicit delete ends the conversation; ids merged into it must not
@@ -2388,12 +2389,9 @@ export class SessionCache {
             // Deleting the row cascades to its turns; they're the new row's history now.
             this.store.turns.transferSession(oldSessionId, newSessionId)
             this.store.runInTransaction(() => {
-                this.store.sessionFolders.copyAssignmentForMerge(namespace, oldSessionId, newSessionId)
                 // Write the redirect before deleting the old row so lookups always have one or the other.
                 this.store.sessionRedirects.record(oldSessionId, newSessionId, namespace)
-                if (!this.store.sessions.deleteSession(oldSessionId, namespace)) {
-                    throw new Error('Failed to delete old session during merge')
-                }
+                this.store.deleteMergedSession(oldSessionId, newSessionId, namespace)
             })
             this.publisher.emit({ type: 'session-folders-updated', namespace })
 

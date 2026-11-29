@@ -59,11 +59,12 @@ it('keeps rendered rows and machine filters stable by default, but promotes new 
 })
 
 function renderSessions(
-    rows: Array<{ id: string; path: string; active: boolean; lastUserMessageAt: number; globalPinned?: boolean; thinking?: boolean }>,
+    rows: Array<{ id: string; path: string; active: boolean; lastUserMessageAt: number; globalPinned?: boolean; thinking?: boolean; contentRevision?: number }>,
     api: ApiClient | null = null
 ) {
     const sessions = rows.map((row): Session => ({
         id: row.id, namespace: 'default', seq: 1, createdAt: 1, lastUserMessageAt: row.lastUserMessageAt, updatedAt: row.lastUserMessageAt,
+        contentRevision: row.contentRevision,
         active: row.active, activeAt: 1, thinking: row.thinking ?? false, thinkingAt: 1, globalPinned: row.globalPinned,
         metadata: { path: row.path, host: 'mac', name: `Row ${row.id}`, machineId: 'm1', ...(row.active ? {} : { lifecycleState: 'archived' }) },
         metadataVersion: 1, agentState: null, agentStateVersion: 1,
@@ -140,4 +141,26 @@ it('keeps filed priority rows at the root and scopes open folders to their membe
     fireEvent.click(screen.getByRole('button', { name: 'Parent folder' }))
     fireEvent.click(screen.getByRole('button', { name: 'Other folder' }))
     expect(rowOrder()).toEqual(['filed'])
+})
+
+it('includes filed unread chats at the root and keeps the filter scoped inside a folder', async () => {
+    window.localStorage.setItem('hapi-session-list-unread-only', 'true')
+    const api = {
+        getSessionFolders: async () => ({
+            folders: [
+                { id: 'work', name: 'Work folder', parentId: null },
+                { id: 'other', name: 'Other folder', parentId: null }
+            ],
+            assignments: { unread: 'work', read: 'work' }
+        })
+    } as unknown as ApiClient
+    renderSessions([
+        { id: 'unread', path: '/a', active: true, lastUserMessageAt: 3, contentRevision: 1 },
+        { id: 'read', path: '/a', active: true, lastUserMessageAt: 4 }
+    ], api)
+    const other = await screen.findByRole('button', { name: 'Other folder' })
+    expect(screen.getByRole('button', { name: /^Row unread/ })).toBeVisible()
+    expect(screen.queryByRole('button', { name: /^Row read/ })).toBeNull()
+    fireEvent.click(other)
+    expect(screen.queryByRole('button', { name: /^Row unread/ })).toBeNull()
 })
