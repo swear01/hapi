@@ -355,16 +355,21 @@ function resolveCodexForkRecords(
     }
     ancestorCwds?.push(asString(parentMeta.cwd))
     const inherited: Record<string, unknown>[] = []
+    let nextOrdinal = 0
     for (const record of resolveCodexForkRecords(parentRecords, ancestorCwds, seen)) {
         const ordinal = record.ordinal
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
-        if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < inherited.length) continue
-        // An unknown envelope does not claim its ordinal; a later record may retry it.
-        if (typeof record.type !== 'string' || !CODEX_ROLLOUT_RECORD_TYPES.has(record.type) || !asRecord(record.payload)) continue
-        if (ordinal !== inherited.length || ordinal >= end) break
+        if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < nextOrdinal) continue
+        const payload = asRecord(record.payload)
+        if (typeof record.type !== 'string' || !CODEX_ROLLOUT_RECORD_TYPES.has(record.type) || !payload) continue
+        // An undecodable message does not claim its ordinal; the writer may retry it.
+        if (record.type === 'response_item' && payload.type === 'message'
+            && (typeof payload.role !== 'string' || !Array.isArray(payload.content))) continue
+        if (ordinal >= end) break
         inherited.push(record)
+        nextOrdinal = ordinal + 1
     }
-    if (inherited.length !== end) {
+    if (nextOrdinal !== end) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} is missing records before the fork point`)
     }
     return [...inherited, ...records]

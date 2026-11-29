@@ -258,18 +258,20 @@ describe('listLocalCodexSessionSummaries', () => {
         // The saved offset counts decoded bytes, including multibyte text.
         const rootPrefix = [
             meta(0, rootId), JSON.stringify({ ordinal: 1, type: 'future_item', payload: {} }),
-            user(1, 'root 一'), user(1, 'duplicate inside fork'), user(2, 'root two'), ''
+            JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user' } }),
+            user(1, 'root 一'), user(1, 'duplicate inside fork'),
+            JSON.stringify({ ordinal: 2, type: 'future_item', payload: {} }), user(3, 'root two'), ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootFileId}.jsonl.zst`),
-            zstdCompressSync(rootPrefix + user(2, 'regressed ordinal after fork')))
+            zstdCompressSync(rootPrefix + user(3, 'regressed ordinal after fork')))
         const parentPrefix = [
-            meta(3, parentId, { thread_id: rootRolloutId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(rootPrefix) }),
-            user(4, 'parent one'), ''
+            meta(4, parentId, { thread_id: rootRolloutId, end_ordinal_exclusive: 4, end_byte_offset: Buffer.byteLength(rootPrefix) }),
+            user(5, 'parent one'), ''
         ].join('\n')
-        writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(5, 'parent after fork'))
+        writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(6, 'parent after fork'))
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl`), [
-            meta(5, childId, { thread_id: parentId, end_ordinal_exclusive: 5, end_byte_offset: Buffer.byteLength(parentPrefix) }),
-            user(6, 'child one')
+            meta(6, childId, { thread_id: parentId, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(parentPrefix) }),
+            user(7, 'child one')
         ].join('\n'))
 
         const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set([childId]))
@@ -412,7 +414,7 @@ describe('listLocalCodexSessionSummaries', () => {
         rmSync(root, { recursive: true, force: true })
     })
 
-    it('refuses to load a fork whose ancestor rollout is truncated or has gaps', async () => {
+    it('refuses to load a fork whose ancestor rollout ends before the saved byte or ordinal boundary', async () => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const sessionsDir = join(root, 'sessions', '2026', '06', '27')
@@ -420,14 +422,14 @@ describe('listLocalCodexSessionSummaries', () => {
         const parentId = '55555555-5555-5555-5555-555555555555'
         const parentFile = join(sessionsDir, `rollout-2026-06-27T11-00-00-${parentId}.jsonl`)
         const parentMeta = JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id: parentId, cwd: '/tmp/project' } })
-        const parentGap = [
+        const incompletePrefix = [
             parentMeta,
-            JSON.stringify({ ordinal: 2, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'gap before me' }] } })
+            JSON.stringify({ ordinal: 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inherited' }] } })
         ].join('\n')
         writeFileSync(parentFile, parentMeta)
         writeFileSync(join(sessionsDir, 'fork.jsonl'), [
             JSON.stringify({ ordinal: 3, type: 'session_meta', payload: { id: 'fork-session-id', cwd: '/tmp/project',
-                history_base: { thread_id: parentId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(parentGap) } } }),
+                history_base: { thread_id: parentId, end_ordinal_exclusive: 3, end_byte_offset: Buffer.byteLength(incompletePrefix) } } }),
             JSON.stringify({ ordinal: 4, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'later' }] } })
         ].join('\n'))
 
@@ -435,7 +437,7 @@ describe('listLocalCodexSessionSummaries', () => {
             loadError: expect.stringContaining('ends before the saved byte boundary')
         })
 
-        writeFileSync(parentFile, parentGap)
+        writeFileSync(parentFile, incompletePrefix)
         expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
             loadError: expect.stringContaining('missing records before the fork point')
         })
