@@ -2,7 +2,7 @@ import React from 'react';
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import { getCursorWorktreeBinding, resolveGitWorktreeTopLevel } from '@/utils/isLinkedGitWorktree';
+import { CURSOR_BRANCH_WORKTREE_ENV, getCursorWorktreeBinding, resolveGitWorktreeTopLevel } from '@/utils/isLinkedGitWorktree';
 import { logger } from '@/ui/logger';
 import { AsyncLock } from '@/utils/lock';
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
@@ -35,6 +35,7 @@ import {
     wireIdForCursorSessionState
 } from './utils/cursorModeConfig';
 import { CURSOR_AUTO_MODEL_ID, cursorSpawnModelId, isCursorAutoModelId } from '@hapi/protocol';
+import { CursorBranchWorktreeBindingSchema, type CursorBranchWorktreeBinding } from '@hapi/protocol/apiTypes';
 import { CURSOR_PLAN_CONTINUE } from './utils/cursorPlanContinue';
 import { cursorPassThroughStatusMessage, parseCursorSpecialCommand } from './cursorSpecialCommands';
 import { buildCursorModelsSeedPayload, seedCursorModelsCache } from '@/modules/common/cursorModels';
@@ -252,6 +253,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     protected async runMainLoop(): Promise<void> {
         const session = this.session;
         const messageBuffer = this.messageBuffer;
+        const suppliedWorktree = session.startedBy === 'runner' ? process.env[CURSOR_BRANCH_WORKTREE_ENV] : undefined;
+        const branchWorktree = suppliedWorktree
+            ? CursorBranchWorktreeBindingSchema.parse(JSON.parse(suppliedWorktree))
+            : undefined;
+        if (branchWorktree) this.verifyBranchWorktree(branchWorktree);
         session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
 
         const titleSync = this.titleSync;
@@ -536,7 +542,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             throw new Error('Failed to establish Cursor ACP session');
         }
         this.acpSessionId = acpSessionId;
-        this.recordCursorWorkspaceMetadata(acpSessionId === resumeSessionId);
+        this.recordCursorWorkspaceMetadata(acpSessionId === resumeSessionId, branchWorktree);
         this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
 
         if (acpSessionId !== resumeSessionId) {
@@ -2684,11 +2690,44 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.messageBuffer.addMessage(cursorPassThroughStatusMessage('auto-review'), 'status');
     }
 
-    private recordCursorWorkspaceMetadata(resuming: boolean): void {
+    private verifyBranchWorktree(binding: CursorBranchWorktreeBinding): string {
+        const directory = this.session.path;
+        const worktreePath = resolveGitWorktreeTopLevel(directory);
+        if (!worktreePath || getCursorWorktreeBinding(directory, binding.basePath) !== binding.identity) {
+            throw new Error('Cursor source worktree changed');
+        }
+        return worktreePath;
+    }
+
+    private recordCursorWorkspaceMetadata(resuming: boolean, branchWorktree?: CursorBranchWorktreeBinding): void {
+        if (branchWorktree) {
+            const worktreePath = this.verifyBranchWorktree(branchWorktree);
+            const name = basename(worktreePath);
+            this.session.client.updateMetadata(metadata => {
+                const existing = metadata.worktree?.worktreePath === worktreePath ? metadata.worktree : undefined;
+                return {
+                    ...metadata,
+                    cursorWorkspaceKind: 'nativeWorktree',
+                    worktree: {
+                        branch: existing?.branch ?? name,
+                        name: existing?.name ?? name,
+                        basePath: branchWorktree.basePath,
+                        worktreePath,
+                        cursorBinding: branchWorktree.identity,
+                        createdAt: existing?.createdAt
+                    }
+                };
+            });
+            return;
+        }
         const worktree = this.session.cursorWorktree;
         if (worktree === undefined || worktree === false) {
             if (!resuming) {
-                this.session.client.updateMetadata(metadata => ({ ...metadata, cursorWorkspaceKind: 'checkout' }));
+                this.session.client.updateMetadata(metadata => {
+                    if (metadata.conversationBranch && metadata.cursorWorkspaceKind === 'nativeWorktree'
+                        && metadata.worktree?.cursorBinding) return metadata;
+                    return { ...metadata, cursorWorkspaceKind: 'checkout' };
+                });
             }
             return;
         }

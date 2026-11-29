@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 
+export const CURSOR_BRANCH_WORKTREE_ENV = 'HAPI_CURSOR_BRANCH_WORKTREE';
+
 /**
  * True when `directory` is a linked Git worktree (`.git` is a file pointing at
  * the common object store), not the repository's primary working tree.

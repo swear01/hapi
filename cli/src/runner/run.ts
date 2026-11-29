@@ -49,7 +49,7 @@ import { readRuntimes, runtimeMayBeAlive, runtimeAuthHash } from '@/codex/shared
 import { readWindowsProcessTable } from '@/utils/windowsProcessStop';
 import { coalesceStopRequests } from './stopSessionRequests';
 import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewarm';
-import { getCursorWorktreeBinding, isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
+import { CURSOR_BRANCH_WORKTREE_ENV, getCursorWorktreeBinding, isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
 
@@ -889,7 +889,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
             // high-water mark. Placed before process.env so users can override it.
             BUN_JSC_forceRAMSize: String(256 * 1024 * 1024),
             ...process.env,
-            ...extraEnv
+            ...extraEnv,
+            [CURSOR_BRANCH_WORKTREE_ENV]: agent === 'cursor' && cursorBranchWorktree
+              ? JSON.stringify(cursorBranchWorktree) : ''
           }
         });
         happyProcess.once('exit', () => {

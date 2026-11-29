@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expectAcpKill } from '@/test/expectAcpKill';
+import { CURSOR_BRANCH_WORKTREE_ENV, getCursorWorktreeBinding } from '@/utils/isLinkedGitWorktree';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import type { EnhancedMode } from './loop';
 import type { AgentMessage } from '@/agent/types';
@@ -520,6 +521,42 @@ describe('cursorAcpRemoteLauncher', () => {
         } finally {
             ready.resolve();
             await running?.catch(() => {});
+            vi.unstubAllEnvs();
+            rmSync(home, { recursive: true, force: true });
+        }
+    });
+
+    it('preserves the verified binding when a branch runs in an existing worktree without a worktree flag', async () => {
+        const home = mkdtempSync(join(tmpdir(), 'hapi-cursor-branch-worktree-'));
+        try {
+            const repo = join(home, 'repo');
+            const directory = join(home, 'branch-worktree');
+            const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+            mkdirSync(repo);
+            git('init');
+            git('-c', 'user.name=HAPI Test', '-c', 'user.email=hapi-test@example.invalid', 'commit', '--allow-empty', '-m', 'Initial');
+            git('worktree', 'add', '-b', 'test-branch', directory);
+
+            const identity = getCursorWorktreeBinding(directory, repo);
+            expect(identity).toMatch(/^[0-9a-f]{64}$/);
+            expect(identity).not.toBe('0'.repeat(64));
+            vi.stubEnv(CURSOR_BRANCH_WORKTREE_ENV, JSON.stringify({ basePath: repo, identity: '0'.repeat(64) }));
+            const invalid = makeSession(null, { path: directory });
+            await expect(cursorAcpRemoteLauncher(invalid)).rejects.toThrow('Cursor source worktree changed');
+            expect(invalid.client.emitSessionReady).not.toHaveBeenCalled();
+            expect(harness.initializeAttempts).toBe(0);
+
+            vi.stubEnv(CURSOR_BRANCH_WORKTREE_ENV, JSON.stringify({ basePath: repo, identity }));
+            const session = makeSession(null, { path: directory });
+            let metadata = { path: directory, host: 'test' };
+            vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata); });
+            await cursorAcpRemoteLauncher(session);
+            expect(metadata).toMatchObject({
+                cursorWorkspaceKind: 'nativeWorktree',
+                worktree: { basePath: repo, worktreePath: realpathSync(directory), cursorBinding: identity }
+            });
+            expect(session.client.emitSessionReady).toHaveBeenCalledOnce();
+        } finally {
             vi.unstubAllEnvs();
             rmSync(home, { recursive: true, force: true });
         }
