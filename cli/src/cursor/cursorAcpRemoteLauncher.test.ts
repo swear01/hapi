@@ -44,6 +44,7 @@ const harness = vi.hoisted(() => ({
     acceptPlan: null as (() => void) | null,
     promptPermissions: [] as (string | undefined)[],
     promptNativeModes: [] as string[],
+    promptNativeModels: [] as string[],
     deferSetConfigOption: null as Promise<void> | null,
     releaseSetConfigOption: null as (() => void) | null,
     /** When true, mode-opt also waits on deferSetConfigOption (Bridge abort race). */
@@ -145,6 +146,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
             args.unshift('--auto-review');
         }
         harness.backendArgs = { command: 'agent', args };
+        let nativeModel = 'composer-2.5[fast=true]';
         let nativeMode = 'agent';
         return {
             initialize: vi.fn(async () => {
@@ -212,7 +214,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 }
                 nativeMode = mode;
             }),
-            setModel: vi.fn(async () => {}),
+            setModel: vi.fn(async (_sessionId: string, model: string) => { nativeModel = model; }),
             setConfigOption: vi.fn(async (sessionId: string, configId: string, value: string) => {
                 const deferModel = configId === 'model-opt' && harness.deferSetConfigOption;
                 const deferMode = configId === 'mode-opt'
@@ -236,6 +238,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                     if (harness.rejectedModes.has(value)) throw new Error(`mode rejected: ${value}`);
                     nativeMode = value;
                 }
+                if (configId === 'model-opt') nativeModel = value;
                 harness.setConfigOptionCalls.push({ sessionId, configId, value });
                 return configId === 'mode-opt' ? [{ id: configId, currentValue: nativeMode }] : undefined;
             }),
@@ -294,6 +297,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 harness.promptSends++;
                 harness.promptPermissions.push(harness.permissionPolicy?.());
                 harness.promptNativeModes.push(nativeMode);
+                harness.promptNativeModels.push(nativeModel);
                 harness.prompts.push(content);
                 harness.lastPromptOnUpdate = onMessage ?? null;
                 // Real AcpSdkBackend bumps generation after the pre-swap drain and
@@ -657,6 +661,7 @@ describe('cursorAcpRemoteLauncher', () => {
         harness.acceptPlan = null;
         harness.promptPermissions = [];
         harness.promptNativeModes = [];
+        harness.promptNativeModels = [];
         harness.deferSetConfigOption = null;
         harness.releaseSetConfigOption = null;
         harness.deferModeConfigOption = false;
@@ -4575,12 +4580,14 @@ describe('cursorAcpRemoteLauncher', () => {
         harness.failSetConfigOption = true;
         harness.rejectedModes.add('plan');
         const session = makeSession(null, { keepQueueOpen: true, permissionMode: 'plan' });
+        session.queue.modeHasher = mode => JSON.stringify(mode);
         session.model = 'composer-2.5[fast=true]';
         session.queue.push('queued prompt', { permissionMode: 'plan', model: session.model }, 'queued');
+        session.queue.push('queued default prompt', { permissionMode: 'default', model: session.model }, 'queued-default');
         const running = cursorAcpRemoteLauncher(session);
         try {
             await vi.waitFor(() => expect(harness.rejectedModeAttempts).toBeGreaterThan(0));
-            const replacement = 'composer-2.5[fast=false]';
+            const replacement = 'gpt-5.3-codex[reasoning=medium,fast=false]';
             if (modelFirst) {
                 harness.failSetConfigOption = false;
                 await expect(session.applyModelConfig(replacement)).resolves.toBe(replacement);
@@ -4594,15 +4601,21 @@ describe('cursorAcpRemoteLauncher', () => {
             expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
             expect(harness.promptSends).toBe(0);
 
+            // The original model's bare base is selectable even though ACP rejects fast.
+            // A stale queued model could change the native model before the prompt.
+            harness.modelOptionValues = ['composer-2.5', replacement];
+            harness.failFastConfigOption = true;
+            harness.failSetConfigOption = false;
             if (modelFirst) {
-                harness.failSetConfigOption = true;
                 harness.rejectedModes.delete('plan');
                 await expect(session.applyPermissionModeConfig('plan')).resolves.toBe('plan');
             } else {
-                harness.failSetConfigOption = false;
                 await expect(session.applyModelConfig(replacement)).resolves.toBe(replacement);
             }
-            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued']));
+            await vi.waitFor(() => expect(harness.promptNativeModels).toEqual([replacement, replacement]));
+            expect(harness.promptNativeModes).toEqual(['plan', 'agent']);
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued']);
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued-default']);
             expect(session.client.emitSessionReady).toHaveBeenCalledTimes(1);
         } finally {
             session.queue.close();
@@ -4676,6 +4689,44 @@ describe('cursorAcpRemoteLauncher', () => {
             await vi.waitFor(() => expect(harness.promptNativeModes).toEqual(['agent']));
         } finally {
             durable.resolve(true);
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it('cancels a timed-out Smart Auto publication before confirming a later mode', async () => {
+        harness.advertisesSmartAuto = true;
+        const session = makeSession(null, { keepQueueOpen: true });
+        let metadata = { path: session.path, host: 'test', preferredPermissionMode: 'autoReview' } as Metadata;
+        let pendingPublication: (() => void) | undefined;
+        let publicationSignal: AbortSignal | undefined;
+        vi.mocked(session.client.getMetadata).mockImplementation(() => metadata);
+        vi.mocked(session.client.updateMetadata).mockImplementation((update, options) => {
+            if (update(metadata).preferredPermissionMode === 'default') {
+                publicationSignal = options?.signal;
+                pendingPublication = () => {
+                    if (!publicationSignal?.aborted) metadata = update(metadata);
+                };
+                return;
+            }
+            metadata = update(metadata);
+        });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
+            await session.applyPermissionModeConfig('autoReview');
+            vi.mocked(session.client.flushMetadata).mockResolvedValueOnce(false);
+            session.queue.pushIsolated('/auto-review off', { permissionMode: 'autoReview' }, 'off');
+            await vi.waitFor(() => expect(JSON.stringify(vi.mocked(session.client.sendAgentMessage).mock.calls))
+                .toContain('HAPI could not confirm the update'));
+            expect(publicationSignal?.aborted).toBe(true);
+
+            await expect(session.applyPermissionModeConfig('ask', true)).resolves.toBe('ask');
+            pendingPublication?.();
+            expect(metadata.preferredPermissionMode).toBe('ask');
+            session.queue.push('next prompt', { permissionMode: metadata.preferredPermissionMode as 'ask' }, 'next');
+            await vi.waitFor(() => expect(harness.promptNativeModes).toEqual(['ask']));
+        } finally {
             session.queue.close();
             await running;
         }

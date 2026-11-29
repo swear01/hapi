@@ -99,6 +99,14 @@ export type CursorAcpRemoteLauncherOptions = {
     exhaustedRetrySteerWaitTimeoutMs?: number;
 };
 
+type CursorStartupRecovery = {
+    permissionConfirmed: boolean;
+    modelConfirmed: boolean;
+    launchModel: string | null | undefined;
+    replacementModel: string | null;
+    verifyModel: () => Promise<boolean>;
+};
+
 class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private readonly session: CursorSession;
     private readonly titleSync: ReturnType<typeof createAcpSessionTitleSync>;
@@ -560,9 +568,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         const initialPermissionMode = session.getPermissionMode() ?? 'default';
         const modelToApply = desiredModel ?? session.model;
-        const startup = {
+        const startup: CursorStartupRecovery = {
             permissionConfirmed: false,
             modelConfirmed: false,
+            launchModel: modelToApply,
+            replacementModel: null,
             verifyModel: async () => {
                 try {
                     if (modelToApply) {
@@ -2334,12 +2344,20 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
     private installLiveSessionConfigSync(
         previousSetModel: CursorSession['setModel'],
-        startup?: { permissionConfirmed: boolean; modelConfirmed: boolean; verifyModel: () => Promise<boolean> }
+        startup?: CursorStartupRecovery
     ): void {
         const session = this.session;
         const releaseRecovery = () => {
             if (startup) {
                 if (!startup.permissionConfirmed || !startup.modelConfirmed) return;
+                const { launchModel, replacementModel } = startup;
+                if (launchModel && replacementModel && launchModel !== replacementModel) {
+                    for (const item of session.queue.queue) {
+                        if (item.internal || item.mode.model !== launchModel) continue;
+                        item.mode = { ...item.mode, model: replacementModel };
+                        item.modeHash = session.queue.modeHasher(item.mode);
+                    }
+                }
                 startup = undefined;
                 session.client.emitSessionReady();
             }
@@ -2367,13 +2385,19 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 session.advertiseConfirmedAcpPermissionMode(mode);
                 this.applyDisplayMode(mode);
                 if (publishToHub) {
-                    // The next Hub submission snapshots this durable metadata.
+                    // Stop this versioned write from retrying after the mode lock
+                    // releases. A later selection may already be durable then.
+                    const publication = new AbortController();
                     session.client.updateMetadata(metadata => ({
                         ...metadata, preferredPermissionMode: mode, cursorPendingPermissionMode: undefined
-                    }));
-                    if (!await session.client.flushMetadata()
-                        || session.client.getMetadata()?.preferredPermissionMode !== mode) {
-                        throw new Error('Cursor changed permission mode, but HAPI could not confirm the update. Retry the command.');
+                    }), { signal: publication.signal });
+                    try {
+                        if (!await session.client.flushMetadata()
+                            || session.client.getMetadata()?.preferredPermissionMode !== mode) {
+                            throw new Error('Cursor changed permission mode, but HAPI could not confirm the update. Retry the command.');
+                        }
+                    } finally {
+                        publication.abort();
                     }
                 }
                 if (startup) {
@@ -2394,6 +2418,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 });
                 if (startup) {
                     startup.modelConfirmed = true;
+                    startup.replacementModel = applied;
                     releaseRecovery();
                 }
                 return applied;
