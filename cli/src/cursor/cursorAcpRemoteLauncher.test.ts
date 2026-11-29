@@ -432,7 +432,7 @@ import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs
 
 function makeSession(
     sessionId: string | null,
-    opts?: { keepQueueOpen?: boolean; path?: string; cursorWorktree?: string }
+    opts?: { keepQueueOpen?: boolean; path?: string; cursorWorktree?: string; model?: string }
 ): CursorSession {
     const queue = new MessageQueue2<EnhancedMode>(() => 'mode');
     const client = makeClient();
@@ -442,6 +442,7 @@ function makeSession(
         client,
         path: opts?.path ?? '/tmp/project',
         cursorWorktree: opts?.cursorWorktree,
+        model: opts?.model,
         logPath: '/tmp/log',
         sessionId,
         messageQueue: queue,
@@ -560,6 +561,32 @@ describe('cursorAcpRemoteLauncher', () => {
             vi.unstubAllEnvs();
             rmSync(home, { recursive: true, force: true });
         }
+    });
+
+    it('withholds portable-branch readiness when Cursor rejects the selected SKU variant', async () => {
+        const session = makeSession(null, { model: 'composer-2.5-fast' });
+        vi.mocked(session.client.getMetadata).mockReturnValue({
+            path: '/tmp/project',
+            host: 'test',
+            conversationBranch: {
+                sourceSessionId: 'source',
+                mode: 'visible-text',
+                requestFingerprint: 'request',
+                boundary: 'after',
+                workspace: 'current',
+                state: 'launching',
+                createdAt: 0,
+                messageCount: 1
+            }
+        });
+        harness.modelOptionValues = ['composer-2.5'];
+        harness.failFastConfigOption = true;
+        await expect(cursorAcpRemoteLauncher(session)).rejects.toThrow('Cursor model is not available via ACP: composer-2.5-fast');
+        expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'composer-2.5-fast', 'acp'] });
+        expect(harness.setConfigOptionCalls).toContainEqual({
+            sessionId: 'new-acp-session', configId: 'model-opt', value: 'composer-2.5'
+        });
+        expect(session.client.emitSessionReady).not.toHaveBeenCalled();
     });
 
     it('waits for initial native permission configuration before signaling readiness', async () => {

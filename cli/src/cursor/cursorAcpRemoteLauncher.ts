@@ -305,6 +305,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // `agent --model`, but applyLiveModel must reapply this original so variants
         // like composer-2.5[fast=true] are not silently coerced to fast=false (#1430).
         const desiredModel = session.model;
+        const branch = session.client.getMetadata?.()?.conversationBranch;
+        const branchRequestsModel = Boolean(desiredModel && branch && branch.state !== 'started');
         const requestedSpawnModel = desiredModel;
         let spawnModel = resolveCursorSpawnModel(requestedSpawnModel);
         let backend: AcpSdkBackend | null = null;
@@ -572,10 +574,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         await applyCursorAcpMode(backend, acpSessionId, session.getPermissionMode() as PermissionMode);
         const modelToApply = desiredModel ?? session.model;
         if (modelToApply) {
-            // If we remapped --model for spawn, restoring the original variant is
-            // mandatory — continuing on whatever ACP defaulted to silently changes
-            // capabilities/cost (#1430).
-            const mustRestoreDesiredModel = Boolean(
+            // A branch's reserved prompt must wait for the selected model.
+            // Also require the original variant whenever spawn remapped it (#1430).
+            const mustRestoreDesiredModel = branchRequestsModel || Boolean(
                 desiredModel
                 && spawnModel
                 && spawnModel !== desiredModel
