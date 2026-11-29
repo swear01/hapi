@@ -189,6 +189,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
      */
     private activePromptGenerationAtStart: number | null = null;
     private lastUserMessage: string | null = null;
+    private lastUserMessageItems: readonly CollectedQueueItem[] = [];
     private lastUserMessageWasSlashCommand = false;
     /** Set only while the bridge prompt itself is the active turn. */
     private bridgingForEventId: string | null = null;
@@ -721,7 +722,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     return { steered: false, error: 'Active turn changed' };
                 }
                 if (isCursorSlashCommand(taken.item.message, session.availableSlashCommands)) {
-                    await restoreQueuedReservation();
+                    const restore = restoreQueuedReservation();
+                    this.trackSoftSteerWaiter(restore.then(() => {}, () => {}));
+                    await restore;
                     return { steered: false, error: 'Control commands cannot be steered' };
                 }
                 let steer: { dispatched: Promise<void>; completed: Promise<string | null> };
@@ -753,11 +756,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 const steerDone = Promise.all([steer.dispatched, steer.completed]).then(() => {}, (error) => {
                     logger.debug('[cursor-acp] soft-steer completion failed after dispatch', error);
                 });
-                this.softSteerWaiters.push(steerDone);
-                const removeWaiter = () => {
-                    this.softSteerWaiters = this.softSteerWaiters.filter((p) => p !== steerDone);
-                };
-                void steerDone.then(removeWaiter);
+                this.trackSoftSteerWaiter(steerDone);
                 try {
                     await steer.dispatched;
                 } catch (error) {
@@ -1127,6 +1126,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         session.queue.commitBatch(batch);
                         batchSettled = true;
                         this.lastUserMessage = batch.message;
+                        this.lastUserMessageItems = batch.items;
                         this.lastUserMessageWasSlashCommand = isCursorSlashCommand(
                             batch.message, session.availableSlashCommands, batch.isolate
                         );
@@ -1144,6 +1144,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         text: batch.message
                     }];
 
+                    const finishRetryFailure = (message: string, failure: CursorAgentStreamFailure | null) => {
+                        this.surfacePromptFailure(message, { deferFooter: true });
+                        this.pendingStderrFailure = null;
+                        this.pendingTextFailure = null;
+                        const { bridgeQueued } = failure ? this.recordModelError(failure) : { bridgeQueued: false };
+                        if (!bridgeQueued) this.stampBlockedFooter(message);
+                    };
+                    let replayFailure: { message: string; failure: CursorAgentStreamFailure | null } | null = null;
+
                     // One auto-Continue after post-tool interrupt (#1724) — not a full
                     // prompt replay (duplicate tool risk). Matches operator "Continue".
                     let postToolAutoContinueUsed = false;
@@ -1159,6 +1168,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         this.pendingTextFailure = null;
                         let caughtRetryableError: unknown = null;
                         let turnCompleted = false;
+                        let replayBlocked = false;
                         try {
                             // Capture before prompt(): pre-swap drain still uses this
                             // generation; after handler swap generation bumps and we
@@ -1201,11 +1211,22 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                             return false;
                                         }
                                         commitPrompt();
+                                    } else if (replayFailure && !postToolAutoContinueUsed) {
+                                        if (this.lastUserMessageWasSlashCommand) {
+                                            replayBlocked = true;
+                                            return false;
+                                        }
+                                        this.surfaceRetry(retryAttempt);
                                     }
                                     return true;
                                 }
                             });
-                            if (sent === false) break;
+                            if (sent === false) {
+                                if (replayBlocked && replayFailure && !this.shouldExit && !this.userAbortRequested) {
+                                    finishRetryFailure(replayFailure.message, replayFailure.failure);
+                                }
+                                break;
+                            }
                             if (this.userAbortRequested) break;
                             if (turnCompleted && this.pendingRetryableFromStderr && !this.pendingInlineRetryableError) {
                                 this.pendingRetryableError = null;
@@ -1371,24 +1392,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         }
                         // A slash command can take effect before Cursor reports a tool call.
                         // Post-tool recovery above can still send a distinct Continue.
+                        const commandFailureMessage = this.pendingRetryableError ?? 'Cursor command failed';
                         if (retryAttempt < CURSOR_AUTO_RETRY_LIMIT && !this.lastUserMessageWasSlashCommand) {
-                            this.surfaceRetry(retryAttempt + 1);
+                            replayFailure = { message: commandFailureMessage, failure: primaryExhaustedFailure };
                             continue;
                         }
-                        {
-                            const message = this.lastUserMessageWasSlashCommand
-                                ? (this.pendingRetryableError ?? 'Cursor command failed')
-                                : `Cursor Agent failed after ${CURSOR_AUTO_RETRY_LIMIT} retries.`;
-                            this.surfacePromptFailure(message, { deferFooter: true });
-                            const exhaustedFailure = primaryExhaustedFailure;
-                            this.pendingStderrFailure = null;
-                            this.pendingTextFailure = null;
-                            const { bridgeQueued } = exhaustedFailure
-                                ? this.recordModelError(exhaustedFailure)
-                                : { bridgeQueued: false };
-                            if (!bridgeQueued) this.stampBlockedFooter(message);
-                            break;
-                        }
+                        finishRetryFailure(
+                            this.lastUserMessageWasSlashCommand
+                                ? commandFailureMessage
+                                : `Cursor Agent failed after ${CURSOR_AUTO_RETRY_LIMIT} retries.`,
+                            primaryExhaustedFailure
+                        );
+                        break;
                     }
                 }
             } finally {
@@ -1567,6 +1582,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             if (!reported && commands.size === 0) return;
             const previous = session.availableSlashCommands;
             session.availableSlashCommands = commands;
+            // A later catalog removal cannot make already dispatched input safe to replay.
+            this.lastUserMessageWasSlashCommand ||= this.lastUserMessageItems.some(item =>
+                isCursorSlashCommand(item.message, commands)
+            );
             if (previous?.size === commands.size && [...commands].every((name) => previous.has(name))) return;
             session.client.updateMetadata((metadata) => ({ ...metadata, slashCommands: [...commands] }));
         };
@@ -2870,6 +2889,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // un-aborted signal and start() never reaches cleanup().
         this.session.queue.reset({ preserveDispatchingReservations: true });
         this.abortController.abort();
+    }
+
+    private trackSoftSteerWaiter(waiter: Promise<void>): void {
+        this.softSteerWaiters.push(waiter);
+        void waiter.then(() => {
+            this.softSteerWaiters = this.softSteerWaiters.filter(p => p !== waiter);
+        });
     }
 
     /**
