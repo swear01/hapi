@@ -124,6 +124,19 @@ class CursorModelPickerTest {
         assertTrue(CursorModelPicker(response.copy(currentModelId = "other[]"), selected, live = true).fields.isEmpty())
     }
 
+    @Test fun ignoresStaleCurrentWireWhenTheConfirmedSkuChanges() {
+        val medium = "gpt-5.5[context=272k,reasoning=medium,fast=false]"
+        val high = medium.replace("medium", "high")
+        val highFast = high.replace("false", "true")
+        val response = catalog(medium, high, highFast).copy(currentModelId = medium)
+
+        val stale = CursorModelPicker(response, "gpt-5.5-high", live = true)
+        assertEquals("gpt-5.5-high", stale.selection)
+        assertTrue(stale.fields.isEmpty())
+        val refreshed = CursorModelPicker(response.copy(currentModelId = high), "gpt-5.5-high", live = true)
+        assertEquals(listOf(high, highFast), refreshed.fields.getValue("fast").map { it.value })
+    }
+
     @Test fun machineSkuWithUnspecifiedContextStaysSeparateFromThe272kWire() {
         val wire = "gpt-5.5[context=272k,reasoning=medium,fast=false]"
         val sku = "gpt-5.5-medium"

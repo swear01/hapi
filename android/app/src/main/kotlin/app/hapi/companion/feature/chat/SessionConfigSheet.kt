@@ -52,7 +52,10 @@ fun SessionConfigSheet(
     onLoadModelOptions: () -> Unit,
 ) {
     val cursorReady = config.flavor == "cursor" && (config.cursorCatalog != null || config.modelOptions != null)
-    LaunchedEffect(config.flavor, config.active, config.controlledByUser, cursorReady) { onLoadModelOptions() }
+    val cursorModel = config.model.takeIf { config.flavor == "cursor" }
+    LaunchedEffect(config.flavor, config.active, config.controlledByUser, cursorReady, cursorModel) {
+        onLoadModelOptions()
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         SessionConfigSheetContent(

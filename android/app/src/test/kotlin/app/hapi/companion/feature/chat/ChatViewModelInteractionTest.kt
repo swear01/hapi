@@ -189,6 +189,7 @@ private class RecordingChatApi : ChatSessionApi {
 
     val configCalls = MutableStateFlow<List<String>>(emptyList())
     var configFailure: Exception? = null
+    var configGate: CompletableDeferred<Unit>? = null
 
     var codexModelsResult: CodexModelsResponse = CodexModelsResponse(success = false, error = "not scripted")
 
@@ -278,6 +279,7 @@ private class RecordingChatApi : ChatSessionApi {
 
     override suspend fun setPermissionMode(sessionId: String, mode: String) {
         configCalls.value = configCalls.value + "mode:$mode"
+        configGate?.await()
         configFailure?.let { throw it }
     }
 
@@ -1552,8 +1554,8 @@ class ChatViewModelInteractionTest {
     // -------------------------------------------------------------- config --
 
     @Test
-    fun `permission mode switch retains the previous selection on rejection and failed readback`() = runTest {
-        val harness = InteractionHarness(this, detail(permissionMode = "default"))
+    fun `Cursor permission mode switch retains the previous selection on rejection and failed readback`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "cursor", permissionMode = "default"))
         harness.api.configFailure = ApiError(409, code = "apply_failed")
         harness.viewModel.start()
         harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
@@ -1564,7 +1566,7 @@ class ChatViewModelInteractionTest {
         }
 
         harness.sessionStore.detailToLoad = null
-        harness.viewModel.setPermissionMode(PermissionMode.AcceptEdits)
+        harness.viewModel.setPermissionMode(PermissionMode.Plan)
         assertEquals("default", harness.sessionStore.currentDetail(IX_SESSION)?.permissionMode)
 
         collector.join()
@@ -1572,7 +1574,24 @@ class ChatViewModelInteractionTest {
         // No unconfirmed value survives even when reloading the session also fails.
         assertEquals("default", harness.sessionStore.currentDetail(IX_SESSION)?.permissionMode)
         assertTrue(harness.sessionStore.calls.value.count { it == "loadDetail:$IX_SESSION" } >= 2)
-        assertEquals(listOf("mode:acceptEdits"), harness.api.configCalls.value)
+        assertEquals(listOf("mode:plan"), harness.api.configCalls.value)
+    }
+
+    @Test
+    fun `Claude permission POST completion keeps the newer SSE permission`() = runTest {
+        val harness = InteractionHarness(this, detail(permissionMode = "default"))
+        val gate = CompletableDeferred<Unit>()
+        harness.api.configGate = gate
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        harness.viewModel.setPermissionMode(PermissionMode.AcceptEdits)
+        harness.api.configCalls.first { "mode:acceptEdits" in it }
+        assertEquals("acceptEdits", harness.sessionStore.currentDetail(IX_SESSION)?.permissionMode)
+        harness.sessionStore.setDetail(detail(permissionMode = "yolo"))
+        gate.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals("yolo", harness.sessionStore.currentDetail(IX_SESSION)?.permissionMode)
     }
 
     @Test

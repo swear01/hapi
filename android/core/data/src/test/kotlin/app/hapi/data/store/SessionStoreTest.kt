@@ -164,6 +164,11 @@ class SessionStoreTest {
             agentState = app.hapi.protocol.wire.AgentState(controlledByUser = false),
             model = "composer-2.5",
             permissionMode = "ask",
+            active = true,
+            activeAt = 10,
+            thinking = true,
+            activeTurnStartedAt = 9,
+            backgroundTaskCount = 1,
         )
         store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(before)))
         val allowReadback = CountDownLatch(1)
@@ -183,7 +188,8 @@ class SessionStoreTest {
             store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(newer)))
             store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """
                 {"agentState":{"version":2,"value":{"controlledByUser":true}},
-                 "metadata":{"version":2,"value":{"path":"/repo","host":"runner","flavor":"cursor","cursorSessionProtocol":"acp"}}}
+                 "metadata":{"version":2,"value":{"path":"/repo","host":"runner","flavor":"cursor","cursorSessionProtocol":"acp"}},
+                 "active":false,"activeAt":10,"thinking":false,"activeTurnStartedAt":null,"backgroundTaskCount":0}
             """.trimIndent()))
         } finally {
             allowReadback.countDown()
@@ -193,6 +199,12 @@ class SessionStoreTest {
         assertEquals("composer-2.5-fast", store.currentDetail("s1")?.model)
         assertEquals("yolo", detail.permissionMode)
         assertEquals("yolo", store.currentDetail("s1")?.permissionMode)
+        assertEquals(false, detail.active)
+        assertEquals(10L, detail.activeAt)
+        assertEquals(false, detail.thinking)
+        assertNull(detail.activeTurnStartedAt)
+        assertEquals(0, detail.backgroundTaskCount)
+        assertEquals(false, store.currentDetail("s1")?.active)
         assertEquals(true, detail.agentState?.controlledByUser)
         assertEquals(2L, detail.agentStateVersion)
         assertEquals("acp", detail.metadata?.cursorSessionProtocol)

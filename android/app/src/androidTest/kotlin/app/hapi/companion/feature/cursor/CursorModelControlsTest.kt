@@ -41,9 +41,10 @@ class CursorModelControlsTest {
                 modelOptions = null, cursorCatalog = CursorModelsResponse(true, listOf(CursorModelSummary(wire))),
             )
         }
-        compose.runOnIdle { assertEquals(1, loads); visible.value = false }
+        compose.runOnIdle { assertEquals(1, loads); config.value = config.value.copy(model = "grok-fast") }
+        compose.runOnIdle { assertEquals(2, loads); visible.value = false }
         compose.runOnIdle { visible.value = true }
-        compose.runOnIdle { assertEquals(2, loads) }
+        compose.runOnIdle { assertEquals(3, loads) }
     }
 
     @Test fun changingSpeedPreservesReasoningAndSendsOneAdvertisedId() {

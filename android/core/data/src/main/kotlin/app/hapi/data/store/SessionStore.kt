@@ -148,6 +148,8 @@ class SessionStore(
     private class DetailReadback {
         var model: OptionalField<String?> = OptionalField.Absent
         var permissionMode: OptionalField<String?> = OptionalField.Absent
+        var active: Boolean? = null
+        var activeAt: Long? = null
     }
 
     private val detailReadbacks = mutableMapOf<String, MutableSet<DetailReadback>>()
@@ -191,11 +193,26 @@ class SessionStore(
                     }
                 _details.update { current ->
                     val cached = current[sessionId]
+                    // A stop can reuse the last keepalive timestamp. When equal,
+                    // honor the lifecycle update observed during this GET.
+                    val observedActiveAt = readback.activeAt ?: cached?.activeAt ?: session.activeAt
+                    val keepLifecycle = observedActiveAt > session.activeAt ||
+                        (observedActiveAt == session.activeAt && readback.active != null)
+                    val active = if (keepLifecycle) readback.active ?: cached?.active ?: session.active else session.active
                     val keepMetadata = cached != null && cached.metadataVersion > session.metadataVersion
                     val keepAgentState = cached != null && cached.agentStateVersion > session.agentStateVersion
                     current + (sessionId to session.copy(
                         model = settingsValue(readback.model, session.model),
                         permissionMode = settingsValue(readback.permissionMode, session.permissionMode),
+                        active = active,
+                        activeAt = maxOf(observedActiveAt, session.activeAt),
+                        thinking = if (keepLifecycle) active && (cached?.thinking ?: session.thinking) else session.thinking,
+                        activeTurnStartedAt = when {
+                            keepLifecycle && !active -> null
+                            keepLifecycle && cached != null -> cached.activeTurnStartedAt
+                            else -> session.activeTurnStartedAt
+                        },
+                        backgroundTaskCount = if (keepLifecycle && !active) 0 else session.backgroundTaskCount,
                         metadata = if (keepMetadata) cached?.metadata else session.metadata,
                         metadataVersion = maxOf(cached?.metadataVersion ?: session.metadataVersion, session.metadataVersion),
                         agentState = if (keepAgentState) cached?.agentState else session.agentState,
@@ -422,6 +439,8 @@ class SessionStore(
                 val cached = _details.value[sessionId]
                 detailReadbacks[sessionId]?.forEach { readback ->
                     if (cached == null || cached.model != full.model) readback.model = OptionalField.Present(full.model)
+                    if (cached == null || cached.active != full.active) readback.active = full.active
+                    readback.activeAt = full.activeAt
                     if (cached == null || cached.permissionMode != full.permissionMode) {
                         readback.permissionMode = OptionalField.Present(full.permissionMode)
                     }
@@ -440,6 +459,8 @@ class SessionStore(
                 detailReadbacks[sessionId]?.forEach { readback ->
                     if (patch.model is OptionalField.Present) readback.model = patch.model
                     patch.permissionMode?.let { readback.permissionMode = OptionalField.Present(it) }
+                    patch.active?.let { readback.active = it }
+                    patch.activeAt?.let { readback.activeAt = it }
                 }
                 patchDetail(sessionId, patch)
             }

@@ -553,6 +553,8 @@ class ChatViewModel(
     }
 
     private val sessionModels = MutableStateFlow<SessionModels>(SessionModels.Idle)
+    private var modelOptionsJob: Job? = null
+    private var cursorCatalogRequestModel: String? = null
 
     private sealed interface SlashFetch {
         data object Idle : SlashFetch
@@ -2014,7 +2016,7 @@ class ChatViewModel(
     fun setPermissionMode(mode: PermissionMode) {
         if (currentFlavor() == "copilot" && terminalControlled(currentDetail())) return
         runConfigChange(
-            confirmed = { it.copy(permissionMode = mode.wireId) },
+            optimistic = { it.copy(permissionMode = mode.wireId) },
             call = { api.setPermissionMode(sessionId, mode.wireId) },
         )
     }
@@ -2027,7 +2029,7 @@ class ChatViewModel(
     fun setModel(model: String?) {
         if (currentFlavor() == "cursor" && !canChangeCursorModel(currentDetail())) return
         runConfigChange(
-            confirmed = { it.copy(model = model) },
+            optimistic = { it.copy(model = model) },
             call = { api.setModel(sessionId, model) },
         )
     }
@@ -2039,7 +2041,7 @@ class ChatViewModel(
     fun setEffort(effort: String?) {
         val usesReasoningEffort = currentFlavor() == "codex" || currentFlavor() == "opencode"
         runConfigChange(
-            confirmed = {
+            optimistic = {
                 if (usesReasoningEffort) it.copy(modelReasoningEffort = effort) else it.copy(effort = effort)
             },
             call = {
@@ -2056,10 +2058,16 @@ class ChatViewModel(
     fun loadModelOptions() {
         val flavor = currentFlavor()
         if (flavor !in setOf("cursor", "codex")) return
-        if (flavor == "cursor" && !canChangeCursorModel(currentDetail())) return
-        if (sessionModels.value is SessionModels.Loading || (flavor == "codex" && sessionModels.value is SessionModels.Loaded)) return
+        val detail = currentDetail()
+        if (flavor == "cursor" && !canChangeCursorModel(detail)) return
+        if (flavor == "codex" && sessionModels.value is SessionModels.Loaded) return
+        if (sessionModels.value is SessionModels.Loading &&
+            (flavor == "codex" || cursorCatalogRequestModel == detail?.model)
+        ) return
+        cursorCatalogRequestModel = detail?.model
+        modelOptionsJob?.cancel()
         sessionModels.value = SessionModels.Loading
-        scope.launch {
+        modelOptionsJob = scope.launch {
             sessionModels.value = try {
                 if (flavor == "cursor") {
                     val response = api.getSessionCursorModels(sessionId)
@@ -2086,9 +2094,10 @@ class ChatViewModel(
         }
     }
 
-    private fun runConfigChange(confirmed: (Session) -> Session, call: suspend () -> Unit) {
+    private fun runConfigChange(optimistic: (Session) -> Session, call: suspend () -> Unit) {
         if (!configOpPending.compareAndSet(expect = false, update = true)) return
         val isCursor = currentFlavor() == "cursor"
+        if (!isCursor) sessionStore.updateDetailLocal(sessionId, optimistic)
         scope.launch {
             try {
                 call()
@@ -2102,8 +2111,6 @@ class ChatViewModel(
                     } catch (_: Exception) {
                         _events.tryEmit(ChatEvent.Notice(ChatNotice.ConfigReadbackUnavailable))
                     }
-                } else {
-                    sessionStore.updateDetailLocal(sessionId, confirmed)
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation

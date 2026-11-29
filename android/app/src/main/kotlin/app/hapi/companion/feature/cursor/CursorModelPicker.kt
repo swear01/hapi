@@ -31,7 +31,9 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
         val family = wiresByBase[selectedBase].orEmpty()
         val selectedIsSku = '[' !in selected && family.none { it.id == selected } &&
             (parsedSelection.base != selected || skusByBase[selectedBase].orEmpty().any { it.id == selected })
-        val confirmedWire = family.firstOrNull { it.id == catalog.currentModelId && '[' in it.id }
+        val confirmedWire = family.firstOrNull {
+            it.id == catalog.currentModelId && '[' in it.id && matchesSkuHints(parsedSelection, it)
+        }
         selection = if (live && selectedIsSku && confirmedWire != null) {
             confirmedWire.id
         } else {
@@ -114,6 +116,18 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
         private val defaults = setOf("", "auto", "default")
         private val axes = setOf("reasoning", "reasoning_effort", "effort", "thinking", "context", "fast")
         private val suffix = Regex("-(extra-high|xhigh|high|medium|low|none|thinking|fast)$")
+
+        private fun matchesSkuHints(sku: Variant, wire: Variant): Boolean {
+            val reasoning = wire.params["reasoning"] ?: wire.params["reasoning_effort"] ?: wire.params["effort"]
+            fun normalize(value: String?): String? = if (value == "xhigh") "extra-high" else value
+            return sku.params.all { (key, value) ->
+                when (key) {
+                    "reasoning" -> normalize(reasoning) == normalize(value)
+                    "fast" -> (wire.params[key] ?: "false") == value
+                    else -> wire.params[key] == value
+                }
+            }
+        }
 
         private fun parse(id: String, label: String = id): Variant {
             if ('[' in id && id.endsWith(']')) {
