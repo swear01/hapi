@@ -3,7 +3,7 @@ import { BranchConversationDialog } from '@/components/BranchConversationDialog'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { useQueryClient } from '@tanstack/react-query'
+import { useMutationState, useQueryClient } from '@tanstack/react-query'
 import { PRESERVE_SESSION_SIDEBAR_SCROLL } from '@/lib/sessionNavigation'
 import { AssistantRuntimeProvider, useAui, useAuiState } from '@assistant-ui/react'
 import { DragDropZone } from '@/components/AssistantChat/DragDropZone'
@@ -111,7 +111,7 @@ import { buildSessionStatusData } from '@/chat/sessionStatus'
 import { usePlatform } from '@/hooks/usePlatform'
 import { getToolCardDisplayPresentation, useToolCardDisplayMode } from '@/hooks/useToolCardDisplayMode'
 import { useConciseChatMode } from '@/hooks/useConciseChatMode'
-import { useSessionActions } from '@/hooks/mutations/useSessionActions'
+import { sessionPermissionMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
 import { useCodexModels } from '@/hooks/queries/useCodexModels'
 import { useCursorModels } from '@/hooks/queries/useCursorModels'
 import { useCursorModelsForMachine } from '@/hooks/queries/useCursorModelsForMachine'
@@ -1936,19 +1936,17 @@ function SessionChatInner(props: SessionChatProps) {
         [reconciled.blocks]
     )
 
-    const cursorPermissionChangeRef = useRef<{ sessionId: string; mode: PermissionMode } | null>(null)
-    const [cursorPermissionChange, setCursorPermissionChange] = useState(cursorPermissionChangeRef.current)
-    const pendingPermissionMode = cursorPermissionChange?.sessionId === props.session.id
-        ? cursorPermissionChange.mode
-        : undefined
+    const pendingPermissionChanges = useMutationState({
+        filters: { mutationKey: sessionPermissionMutationKey(props.session.id), exact: true, status: 'pending' },
+        select: mutation => mutation.state.variables as PermissionMode
+    })
+    const pendingPermissionMode = agentFlavor === 'cursor' ? pendingPermissionChanges.at(-1) : undefined
+    const isCursorPermissionChangePending = useCallback(() => agentFlavor === 'cursor' && queryClient.isMutating({
+        mutationKey: sessionPermissionMutationKey(props.session.id), exact: true
+    }) > 0, [agentFlavor, props.session.id, queryClient])
 
     const handlePermissionModeChange = useCallback(async (mode: PermissionMode) => {
-        if (cursorPermissionChangeRef.current?.sessionId === props.session.id) return
-        const pending = agentFlavor === 'cursor' ? { sessionId: props.session.id, mode } : null
-        if (pending) {
-            cursorPermissionChangeRef.current = pending
-            setCursorPermissionChange(pending)
-        }
+        if (isCursorPermissionChangePending()) return
         try {
             await setPermissionMode(mode)
             haptic.notification('success')
@@ -1961,13 +1959,8 @@ function SessionChatInner(props: SessionChatProps) {
                 sessionId: props.session.id,
                 url: `/sessions/${props.session.id}`
             })
-        } finally {
-            if (pending && cursorPermissionChangeRef.current === pending) {
-                cursorPermissionChangeRef.current = null
-                setCursorPermissionChange(null)
-            }
         }
-    }, [agentFlavor, setPermissionMode, props.onRefresh, haptic, addToast, t, props.session.id])
+    }, [isCursorPermissionChangePending, setPermissionMode, props.onRefresh, haptic, addToast, t, props.session.id])
 
     const handleCollaborationModeChange = useCallback(async (mode: CodexCollaborationMode) => {
         try {
@@ -2229,7 +2222,7 @@ function SessionChatInner(props: SessionChatProps) {
         scheduledAt?: number | null,
         intent: ComposerSendIntent = 'default',
     ) => {
-        if (cursorPermissionChangeRef.current?.sessionId === props.session.id) return
+        if (isCursorPermissionChangePending()) return
         // Route through the scratchlist-aware wrapper. When scratchlistMode
         // is on AND the payload is pure text, this turns into
         // addScratchlistEntry; otherwise it goes to props.onSend (the chat
@@ -2264,7 +2257,7 @@ function SessionChatInner(props: SessionChatProps) {
             updatePendingSchedule(null)
             setForceScrollToken((token) => token + 1)
         }
-    }, [agentFlavor, onSendForComposer, props.session.id, props.session.thinking, scratchlistMode, updatePendingSchedule])
+    }, [agentFlavor, isCursorPermissionChangePending, onSendForComposer, props.session.thinking, scratchlistMode, updatePendingSchedule])
 
     const attachmentAdapter = useMemo(() => {
         if (props.session.active && scratchlistMode) {

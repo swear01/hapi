@@ -8,6 +8,7 @@ import { queryKeys } from '@/lib/query-keys'
 import { clearMessageWindow } from '@/lib/message-window-store'
 import { isKnownFlavor } from '@hapi/protocol'
 
+export const sessionPermissionMutationKey = (sessionId: string | null) => ['session-permission-mode', sessionId] as const
 export const sessionModelMutationKey = (sessionId: string) => ['session-model', sessionId] as const
 export const sessionArchiveMutationKey = (sessionId: string | null) => ['session-archive', sessionId] as const
 export const sessionPinMutationKey = (sessionId: string | null) => ['session-pin', sessionId] as const
@@ -138,6 +139,7 @@ export function useSessionActions(
     })
 
     const permissionMutation = useMutation({
+        mutationKey: sessionPermissionMutationKey(sessionId),
         mutationFn: async (mode: PermissionMode) => {
             if (!api || !sessionId) {
                 throw new Error('Session unavailable')

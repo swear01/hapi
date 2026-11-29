@@ -123,26 +123,33 @@ afterEach(() => {
     state.captured = null
 })
 
-it('keeps the confirmed Cursor mode while Ask waits for acknowledgment', async () => {
+it('keeps a Cursor permission change pending when leaving and returning to the chat', async () => {
     const agentAcknowledgment = Promise.withResolvers<void>()
     vi.mocked(api.setPermissionMode).mockReturnValueOnce(agentAcknowledgment.promise)
     const session = { ...makeSession('cursor', false), permissionMode: 'yolo' } as const
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     queryClient.setQueryData(queryKeys.session(session.id), { session })
-    render(shell(session, queryClient))
+    const view = render(shell(session, queryClient))
 
     let change: Promise<void> | undefined
     act(() => { change = state.captured?.onPermissionModeChange?.('ask') })
     expect(state.captured?.permissionMode).toBe('yolo')
-    expect(state.captured?.pendingPermissionMode).toBe('ask')
+    await waitFor(() => expect(state.captured?.pendingPermissionMode).toBe('ask'))
     expect(queryClient.getQueryData<SessionResponse>(queryKeys.session(session.id))?.session.permissionMode).toBe('yolo')
     await waitFor(() => expect(api.setPermissionMode).toHaveBeenCalledWith(session.id, 'ask'))
+
+    const otherSession = { ...makeSession('cursor', false), id: 'other-cursor-chat' }
+    view.rerender(shell(otherSession, queryClient))
+    expect(state.captured?.pendingPermissionMode).toBeUndefined()
+    view.rerender(shell(session, queryClient))
+    expect(state.captured?.permissionMode).toBe('yolo')
+    expect(state.captured?.pendingPermissionMode).toBe('ask')
 
     await act(async () => {
         agentAcknowledgment.resolve()
         await change
     })
-    expect(state.captured?.pendingPermissionMode).toBeUndefined()
+    await waitFor(() => expect(state.captured?.pendingPermissionMode).toBeUndefined())
     expect(queryClient.getQueryData<SessionResponse>(queryKeys.session(session.id))?.session.permissionMode).toBe('ask')
 })
 
