@@ -253,12 +253,15 @@ export function mergeSessionMetadata(prior: unknown, next: unknown): unknown {
         && prior.conversationBranch.requestFingerprint === next.conversationBranch.requestFingerprint) {
         if (prior.conversationBranch.state === 'started') {
             merged = { ...(merged ?? next), conversationBranch: prior.conversationBranch }
-        } else if (typeof prior.conversationBranch.selectedCursorModel === 'string'
-            && prior.conversationBranch.selectedCursorModel !== next.conversationBranch.selectedCursorModel) {
-            // Older CLIs copy the branch but drop this nested Hub-owned field.
+        } else if (typeof prior.conversationBranch.selectedCursorModel === 'string') {
+            // Older CLIs copy the branch but drop nested Hub-owned fields.
             merged = {
                 ...(merged ?? next), conversationBranch: {
-                    ...next.conversationBranch, selectedCursorModel: prior.conversationBranch.selectedCursorModel
+                    ...next.conversationBranch,
+                    selectedCursorModel: prior.conversationBranch.selectedCursorModel,
+                    cursorPromptLocalId: prior.conversationBranch.cursorPromptLocalId ?? next.conversationBranch.cursorPromptLocalId,
+                    cursorPromptReleased: prior.conversationBranch.cursorPromptReleased === true
+                        || next.conversationBranch.cursorPromptReleased === true
                 }
             }
         }

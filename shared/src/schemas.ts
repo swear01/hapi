@@ -224,6 +224,8 @@ export const MetadataSchema = z.object({
         mode: z.literal('visible-text'),
         requestFingerprint: z.string(),
         selectedCursorModel: z.string().optional(),
+        cursorPromptLocalId: z.string().optional(),
+        cursorPromptReleased: z.boolean().optional(),
         state: z.enum(['launching', 'started', 'uncertain']),
         createdAt: z.number(),
         messageCount: z.number().int().nonnegative(),

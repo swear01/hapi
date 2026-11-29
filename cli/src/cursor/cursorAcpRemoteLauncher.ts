@@ -821,7 +821,20 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // normal turn can durably set supersededByUserTurn.
         this.hydrateLastRecordedModelErrorFromMetadata();
         if (selectedBranchModel && branch) {
-            session.client.emitSessionReady({ requestFingerprint: branch.requestFingerprint, model: selectedBranchModel });
+            const proof = { requestFingerprint: branch.requestFingerprint, model: selectedBranchModel };
+            session.client.emitSessionReady(proof);
+            session.client.onReconnect?.(() => {
+                const current = session.client.getMetadata?.()?.conversationBranch;
+                const liveBackend = this.backend;
+                const liveSessionId = this.acpSessionId;
+                if (!this.shouldExit && !this.acpRelaunchPromise && liveBackend && liveSessionId
+                    && current?.state !== 'started' && current?.requestFingerprint === proof.requestFingerprint
+                    && (isCursorAutoModelId(selectedBranchModel)
+                        ? this.currentBackendModel === CURSOR_AUTO_MODEL_ID
+                        : cursorAcpModelMatchesRequest(liveBackend, liveSessionId, selectedBranchModel))) {
+                    session.client.emitSessionReady(proof);
+                }
+            });
         } else {
             session.client.emitSessionReady();
         }
@@ -1506,6 +1519,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const notifyOverlay = this.notifyRuleOverlay;
         this.notifyRuleOverlay = null;
         this.sessionTeardownStarted = true;
+        this.session.client.onReconnect?.(null);
 
         try {
             this.clearAbortHandlers(this.session.client.rpcHandlerManager);

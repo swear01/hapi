@@ -600,7 +600,8 @@ export class MessageService {
 
     async cancelQueuedMessage(
         sessionId: string,
-        messageId: string
+        messageId: string,
+        heldReservationLocalId?: string
     ): Promise<CancelQueuedMessageResult> {
         // Phase 1: look up the row WITHOUT deleting it.
         // This lets us ask the CLI first and only DELETE if the CLI confirms removal.
@@ -621,6 +622,12 @@ export class MessageService {
         // Phase 2: row is still queued. Ask the CLI whether it already shifted the item
         // (race window between collectBatch() shift and messages-consumed ack).
         const { localId, resolvedId, scheduledAt } = lookup
+        if (heldReservationLocalId && localId === heldReservationLocalId) {
+            this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+            this.forgetScheduledMatureNotified([localId])
+            this.publisher.emit({ type: 'message-cancelled', sessionId, messageId: resolvedId, localId })
+            return { status: 'cancelled', localId }
+        }
         const shared = (this.store.sessions.getSession(sessionId)?.metadata as Metadata | null)?.capabilities?.concurrentClients === true
         const connected = (this.io.of('/cli').adapter.rooms.get(`session:${sessionId}`)?.size ?? 0) > 0
         if (shared && localId && !connected && (scheduledAt === null || scheduledAt <= Date.now())) {
@@ -1251,6 +1258,39 @@ export class MessageService {
      * has already shift()-ed the row when cancel arrives, a non-positive cancel
      * ACK leaves the row indeterminate; only an explicit consumed ACK stamps it
      * invoked. See messageService.test.ts "cancel × mature race". */
+    releaseScheduledReservation(sessionId: string, localId: string, now: number): boolean {
+        const lookup = this.store.messages.lookupQueuedMessage(sessionId, localId)
+        if (lookup.status !== 'queued' || lookup.scheduledAt === null || lookup.scheduledAt > now) return false
+        const message = this.store.messages.getMessageById(sessionId, lookup.resolvedId)
+        if (!message) return false
+        this.emitScheduledMessage(message)
+        if (!this.scheduledMatureNotifiedLocalIds.has(localId)) {
+            this.scheduledMatureNotifiedLocalIds.add(localId)
+            this.publisher.emit({ type: 'scheduled-matured', sessionId })
+        }
+        return true
+    }
+
+    private emitScheduledMessage(msg: StoredMessageForDelivery): void {
+        const update = {
+            id: msg.id,
+            seq: msg.seq,
+            createdAt: msg.createdAt,
+            body: {
+                t: 'new-message' as const,
+                sid: msg.sessionId,
+                message: {
+                    id: msg.id,
+                    seq: msg.seq,
+                    createdAt: msg.createdAt,
+                    localId: msg.localId,
+                    content: contentForDeferredDelivery(msg.content)
+                }
+            }
+        }
+        this.io.of('/cli').to(`session:${msg.sessionId}`).emit('update', update)
+    }
+
     releaseMatureScheduledMessages(now: number, skipSessionIds?: ReadonlySet<string>): void {
         const mature = this.store.messages.getMatureScheduledMessages(now)
         const maturedSessionIds = new Set<string>()
@@ -1269,23 +1309,7 @@ export class MessageService {
                 this.scheduledMatureNotifiedLocalIds.add(localId)
                 maturedSessionIds.add(msg.sessionId)
             }
-            const update = {
-                id: msg.id,
-                seq: msg.seq,
-                createdAt: msg.createdAt,
-                body: {
-                    t: 'new-message' as const,
-                    sid: msg.sessionId,
-                    message: {
-                        id: msg.id,
-                        seq: msg.seq,
-                        createdAt: msg.createdAt,
-                        localId: msg.localId,
-                        content: contentForDeferredDelivery(msg.content)
-                    }
-                }
-            }
-            this.io.of('/cli').to(`session:${msg.sessionId}`).emit('update', update)
+            this.emitScheduledMessage(msg)
             // NOTE: do NOT call markMessagesInvoked here (pitfall #2).
             // CLI ack (messages-consumed) will handle invoked_at stamping.
         }

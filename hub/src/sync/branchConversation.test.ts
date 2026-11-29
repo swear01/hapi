@@ -46,6 +46,9 @@ function fixture(flavor: 'claude' | 'cursor' = 'claude') {
 function confirmCursorBranchModel(engine: SyncEngine, childId: string, model: string) {
     const branch = engine.getSession(childId)?.metadata?.conversationBranch
     if (!branch) throw new Error('Expected a reserved Cursor branch')
+    if (!engine.getSession(childId)?.active) {
+        engine.handleSessionAlive({ sid: childId, time: Date.now(), thinking: false, mode: 'remote' })
+    }
     engine.handleSessionReady({ sid: childId, time: Date.now(), cursorBranchModel: { requestFingerprint: branch.requestFingerprint, model } })
 }
 
@@ -147,9 +150,39 @@ describe('portable branch lifecycle', () => {
             expect(scheduledUpdates).not.toContain(`session:${childId}`)
 
             confirmCursorBranchModel(restarted, childId, model)
-            sweep(restarted)
             expect(scheduledUpdates).toContain(`session:${childId}`)
+            expect(restarted.getSession(childId)?.metadata?.conversationBranch?.cursorPromptReleased).toBe(true)
+            await expect(restarted.sendMessage(childId, { text: 'Follow-up' })).rejects.toThrow('Cursor branch is still starting')
+            store.messages.markMessagesInvoked(childId, [`branch-${request.requestId}`], Date.now())
+            sweep(restarted)
+            expect(restarted.getSession(childId)?.metadata?.conversationBranch?.state).toBe('started')
         } finally { restarted.stop() }
+    })
+
+    it('rejects retry and discards a never-released branch reservation without asking the child', async () => {
+        const { engine, source, rpc, store, scheduledUpdates } = fixture()
+        const model = 'cursor-model[fast=true]'
+        let childId = ''
+        rpc.spawnSession = async (...args) => {
+            childId = args[17]!
+            engine.handleSessionAlive({ sid: childId, time: Date.now(), thinking: false, mode: 'remote' })
+            engine.handleSessionReady({ sid: childId, time: Date.now() })
+            return { type: 'success', sessionId: childId }
+        }
+        engine.waitForSessionReady = async () => 'timeout'
+        try {
+            const options = { ...request, agent: 'cursor', model, workspace: 'current' } as const
+            expect(await engine.branchConversation(source.id, 'default', options)).toMatchObject({ type: 'success', warning: expect.any(String) })
+            const reservation = store.messages.getAllMessages(childId)[0]
+            const localId = reservation.localId!
+            store.messages.setMessagesDeliveryState(childId, [localId], 'indeterminate')
+            expect(await engine.retryIndeterminateMessage(childId, reservation.id)).toEqual({ status: 'retry-unavailable', localId })
+            expect(await engine.cancelQueuedMessage(childId, reservation.id)).toEqual({ status: 'cancelled', localId })
+            expect(engine.getSession(childId)?.metadata?.conversationBranch?.state).toBe('started')
+            confirmCursorBranchModel(engine, childId, model)
+            expect(scheduledUpdates).not.toContain(`session:${childId}`)
+            expect(store.messages.getAllMessages(childId)).toEqual([])
+        } finally { engine.stop() }
     })
 
     it('branches from a stored terminal message and retains its boundary provenance', async () => {
@@ -255,7 +288,7 @@ describe('portable branch lifecycle', () => {
             expect(prompt).not.toContain('PRIVATE_REASONING')
             expect(prompt).not.toContain('private-cursor-id')
             expect(engine.getSession(result.sessionId)?.metadata).toMatchObject({
-                flavor: 'cursor', conversationBranch: { sourceSessionId: source.id, state: 'started' }
+                flavor: 'cursor', conversationBranch: { sourceSessionId: source.id, cursorPromptReleased: true }
             })
             expect(await engine.branchConversation(source.id, 'default', options)).toEqual(result)
             expect(spawned).toBe(1)

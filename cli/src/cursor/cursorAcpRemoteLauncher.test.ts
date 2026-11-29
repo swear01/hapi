@@ -473,6 +473,7 @@ function makeClient() {
             unregisterHandler: vi.fn()
         },
         getMetadata: vi.fn(() => null),
+        onReconnect: vi.fn(),
         updateMetadata: vi.fn(),
         flushMetadata: vi.fn(async () => true),
         sendSessionEvent: vi.fn(),
@@ -568,7 +569,7 @@ describe('cursorAcpRemoteLauncher', () => {
         { fast: 'unavailable', error: 'Cursor did not confirm the selected model variant: composer-2.5-fast' },
         { fast: 'confirmed', error: undefined }
     ])('requires confirmed portable-branch SKU parameters when fast is $fast', async ({ fast, error }) => {
-        const session = makeSession(null, { model: 'composer-2.5-fast' });
+        const session = makeSession(null, { model: 'composer-2.5-fast', keepQueueOpen: !error });
         vi.mocked(session.client.getMetadata).mockReturnValue({
             path: '/tmp/project',
             host: 'test',
@@ -608,13 +609,16 @@ describe('cursorAcpRemoteLauncher', () => {
         if (error) {
             await expect(running).rejects.toThrow(error);
         } else {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalledOnce());
+            vi.mocked(session.client.onReconnect).mock.calls[0][0]?.(true);
+            session.queue.close();
             await running;
         }
         expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'composer-2.5-fast', 'acp'] });
         expect(harness.setConfigOptionCalls).toContainEqual({
             sessionId: 'new-acp-session', configId: 'model-opt', value: 'composer-2.5'
         });
-        expect(session.client.emitSessionReady).toHaveBeenCalledTimes(error ? 0 : 1);
+        expect(session.client.emitSessionReady).toHaveBeenCalledTimes(error ? 0 : 2);
         if (!error) {
             expect(session.client.emitSessionReady).toHaveBeenCalledWith({
                 requestFingerprint: 'request', model: 'composer-2.5-fast'
