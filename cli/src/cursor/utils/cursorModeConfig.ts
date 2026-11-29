@@ -319,7 +319,8 @@ export async function applyCursorAcpVariantEdit(
         const reported = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
         const currentWire = reported?.includes('[') ? reported : model?.currentValue ?? reported;
         if (!currentWire || !sameCursorVariant(currentWire, expectedWireId)
-            || (reported && !cursorModelBaseMatches(cursorCliSkuBaseId(reported), expectedModelId))) {
+            || (reported && !cursorModelBaseMatches(cursorCliSkuBaseId(reported), expectedModelId))
+            || (model?.currentValue && !cursorModelBaseMatches(cursorCliSkuBaseId(model.currentValue), expectedModelId))) {
             throw new Error('Cursor model or parameters changed before the variant edit');
         }
         return model && optionHasValue(model, targetWireId)

@@ -3227,7 +3227,7 @@ describe('AcpSdkBackend config_option_update', () => {
         expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s1', 'model', highFast, false, expect.any(Function));
     });
 
-    it.each([true, false])('revalidates a waiting edit before dispatch when the active variant changes: %s', async (variantChanged) => {
+    it.each(['variant', 'target', 'family'] as const)('revalidates a waiting variant edit after a %s update', async (change) => {
         const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor', configOptionUpdates: true });
         const internal = backend as unknown as { handleNotification: (method: string, params: unknown) => void };
         const modelId = 'grok-4.7';
@@ -3262,7 +3262,17 @@ describe('AcpSdkBackend config_option_update', () => {
         expect(wait).toHaveBeenCalledOnce();
         expect(sendRequest).not.toHaveBeenCalled();
 
-        update(variantChanged ? fast : standard, variantChanged ? [standard, target, fast] : [standard, fast]);
+        if (change === 'variant') update(fast, [standard, target, fast]);
+        if (change === 'target') update(standard, [standard, fast]);
+        if (change === 'family') {
+            // A bare report for the current family leaves the selected wire intact.
+            const bareAlias = `cursor-${modelId}`;
+            update(bareAlias, [bareAlias, standard, target, fast]);
+            expect(backend.getSessionModelsMetadata('s1')?.currentModelId).toBe(standard);
+            // Keep the stale target writable while reporting a different family.
+            update('gpt-5.5', ['gpt-5.5', standard, target, fast]);
+            expect(backend.getSessionModelsMetadata('s1')?.currentModelId).toBe('gpt-5.5');
+        }
         resolvePrompt({ stopReason: 'end_turn' });
         await Promise.all([prompt, rejected]);
         expect(sendRequest).not.toHaveBeenCalled();

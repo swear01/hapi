@@ -385,6 +385,24 @@ describe('applyCursorAcpModel', () => {
         }
     });
 
+    it('rejects an advertised target when the cached model option reports a different family', async () => {
+        const base = 'grok-4.7';
+        const expectedWireId = `${base}[effort=medium,fast=false]`;
+        const targetWireId = `${base}[effort=high,fast=false]`;
+        const setConfigOption = vi.fn();
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => ({ currentModelId: expectedWireId, availableModels: [] }),
+            getConfigOptionByCategory: () => ({
+                id: 'model', currentValue: 'gpt-5.5', options: [{ value: 'gpt-5.5' }, { value: targetWireId }]
+            })
+        });
+        await expect(applyCursorAcpVariantEdit(backend, 's', {
+            expectedModelId: base, variant: { expectedWireId, targetWireId }
+        })).rejects.toThrow('Cursor model or parameters changed before the variant edit');
+        expect(setConfigOption).not.toHaveBeenCalled();
+    });
+
     it('saves an advertised variant and restores older equivalent effort aliases', async () => {
         const expectedWireId = 'grok-4.7[reasoning_effort=medium,fast=false]';
         const targetWireId = 'grok-4.7[reasoning_effort=extra-high,fast=false]';

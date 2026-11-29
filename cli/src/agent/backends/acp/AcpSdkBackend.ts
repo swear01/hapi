@@ -1,6 +1,6 @@
 import type { AgentFlavor } from '@hapi/protocol';
 import type { AgentBackend, AgentMessage, AgentSessionConfig, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
-import { asString, cursorModelBaseId, cursorModelBaseMatches, isObject, parseCursorWireParams } from '@hapi/protocol';
+import { asString, cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isObject, parseCursorWireParams } from '@hapi/protocol';
 import { AcpStdioTransport, isAcpIndeterminateError, type AcpStderrError } from './AcpStdioTransport';
 import { AcpMessageHandler, type AcpTextChunkMode } from './AcpMessageHandler';
 import { ACP_SESSION_UPDATE_TYPES, OPENCODE_CHILD_SESSION_UPDATES, OPENCODE_CHILD_UPDATE_METHOD } from './constants';
@@ -1698,9 +1698,12 @@ export class AcpSdkBackend implements AgentBackend {
                 if (this.options.flavor === 'cursor' && options !== previousOptions) {
                     const model = options?.find(option => option.id === 'model' || option.category === 'model');
                     const wire = model?.currentValue;
-                    // Only a complete writable wire supersedes previously
-                    // pinned parameters. Bare model IDs omit those settings.
-                    if (wire?.includes('[') && model?.options.some(option => option.value === wire)) {
+                    const pinned = this.sessionModelsMetadata.get(sessionId)?.currentModelId;
+                    // A writable bare selection can confirm a family change.
+                    // Within the same family, it omits the pinned parameters.
+                    if (wire && model?.options.some(option => option.value === wire)
+                        && (wire.includes('[') || !pinned
+                            || !cursorModelBaseMatches(cursorCliSkuBaseId(wire), cursorCliSkuBaseId(pinned)))) {
                         this.updateCurrentModelOptimistic(sessionId, wire);
                     }
                 }
