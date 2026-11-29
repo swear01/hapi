@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, mkdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -724,7 +724,7 @@ describe('ApiMachineClient Codex transcript handlers', () => {
         writeCodexTranscript(codexHome, 'fork.jsonl', {
             id: 'fork-session-id',
             cwd: workspaceRoot,
-            history_base: { thread_id: 'missing-parent-rollout', end_ordinal_exclusive: 2 }
+            history_base: { thread_id: 'missing-parent-rollout', end_ordinal_exclusive: 2, end_byte_offset: 1 }
         }, 'later prompt')
 
         writeCodexTranscript(codexHome, 'valid.jsonl', {
@@ -761,14 +761,14 @@ describe('ApiMachineClient Codex transcript handlers', () => {
 
     it.each([true, false])('applies workspace roots to inherited Codex transcripts (parent allowed: %s)', async (parentAllowed) => {
         const parentId = 'aabbccdd-1111-2222-3333-444455556666'
-        writeCodexTranscript(codexHome, `rollout-2026-06-29T12-00-00-${parentId}.jsonl`, {
+        const parent = writeCodexTranscript(codexHome, `rollout-2026-06-29T12-00-00-${parentId}.jsonl`, {
             id: parentId,
             cwd: parentAllowed ? workspaceRoot : outsideRoot
         }, 'parent prompt', 0)
         writeCodexTranscript(codexHome, 'fork.jsonl', {
             id: 'fork-session-id',
             cwd: workspaceRoot,
-            history_base: { thread_id: parentId, end_ordinal_exclusive: 2 }
+            history_base: { thread_id: parentId, end_ordinal_exclusive: 2, end_byte_offset: statSync(parent).size }
         }, 'fork prompt', 2)
         const machine = makeMachine('codex-machine-fork-workspace')
         const client = new ApiMachineClient('cli-token', machine, [workspaceRoot])

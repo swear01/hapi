@@ -19,6 +19,11 @@ const CODEX_ROLLOUT_FILENAME = new RegExp(
     `^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${CODEX_UUID_PATTERN})(?:_(${CODEX_UUID_PATTERN}))?\\.jsonl(?:\\.zst)?$`,
     'i'
 )
+const CODEX_ROLLOUT_RECORD_TYPES = new Set([
+    'session_meta', 'response_item', 'inter_agent_communication', 'inter_agent_communication_metadata',
+    'compacted', 'turn_context', 'token_usage_record', 'world_state', 'retained_context',
+    'security_risk_score', 'event_msg', 'realtime_item'
+])
 
 type CodexSessionIndexTitle = {
     threadName: string
@@ -296,13 +301,30 @@ function findCodexRolloutFile(rolloutId: string): { file: string; threadId: stri
     return null
 }
 
-function readCodexRolloutLines(filePath: string, endByteOffset: number | undefined): string[] {
+function readCodexRolloutLines(filePath: string, endByteOffset: number): string[] {
     const raw = readFileSync(filePath)
     const decoded = filePath.toLowerCase().endsWith('.zst') ? zstdDecompressSync(raw) : raw
-    if (endByteOffset !== undefined && endByteOffset > decoded.length) {
+    if (endByteOffset > decoded.length) {
         throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
     }
     return decoded.subarray(0, endByteOffset).toString('utf-8').split(/\r?\n/).filter(Boolean)
+}
+
+function readCodexAncestor(rolloutId: string, endByteOffset: number): { threadId: string; records: Record<string, unknown>[] } {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const parent = findCodexRolloutFile(rolloutId)
+        if (!parent) break
+        const plain = parent.file.replace(/\.zst$/i, '')
+        // Codex can switch between these representations during an import.
+        for (const path of [plain, plain === parent.file ? `${plain}.zst` : parent.file]) {
+            try {
+                return { threadId: parent.threadId, records: parseCodexRecords(readCodexRolloutLines(path, endByteOffset)) }
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+            }
+        }
+    }
+    throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} not found`)
 }
 
 // Paginated Codex forks persist only their own records; inherited history stays in the
@@ -319,18 +341,16 @@ function resolveCodexForkRecords(
     const end = base?.end_ordinal_exclusive
     const endByteOffset = base?.end_byte_offset
     if (!rolloutId || typeof end !== 'number' || !Number.isSafeInteger(end) || end <= 0
-        || (endByteOffset !== undefined && (typeof endByteOffset !== 'number' || !Number.isSafeInteger(endByteOffset) || endByteOffset <= 0))) {
+        || typeof endByteOffset !== 'number' || !Number.isSafeInteger(endByteOffset) || endByteOffset <= 0) {
         throw new Error('Codex fork history is incomplete: invalid history_base')
     }
     if (seen.has(rolloutId)) {
         throw new Error(`Codex fork history is incomplete: cycle at rollout ${rolloutId}`)
     }
     seen.add(rolloutId)
-    const parent = findCodexRolloutFile(rolloutId)
-    if (!parent) throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} not found`)
-    const parentRecords = parseCodexRecords(readCodexRolloutLines(parent.file, endByteOffset))
+    const { threadId, records: parentRecords } = readCodexAncestor(rolloutId, endByteOffset)
     const parentMeta = parentRecords[0]?.type === 'session_meta' ? asRecord(parentRecords[0].payload) : null
-    if (parentMeta?.id !== parent.threadId) {
+    if (parentMeta?.id !== threadId) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
     }
     ancestorCwds?.push(asString(parentMeta.cwd))
@@ -339,6 +359,8 @@ function resolveCodexForkRecords(
         const ordinal = record.ordinal
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
         if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < inherited.length) continue
+        // An unknown envelope does not claim its ordinal; a later record may retry it.
+        if (typeof record.type !== 'string' || !CODEX_ROLLOUT_RECORD_TYPES.has(record.type) || !asRecord(record.payload)) continue
         if (ordinal !== inherited.length || ordinal >= end) break
         inherited.push(record)
     }
