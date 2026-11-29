@@ -21,7 +21,7 @@ import { parseReasoningEffortValue } from '../utils/reasoningEffort';
 import { SharedCodexPermissions } from './permissions';
 import { SharedCodexAsyncQuestions } from './asyncQuestions';
 import { SharedCodexQueue } from './queue';
-import { SharedCodexProjection, inputText, userMessageDisplayText, type HistoryBaseline } from './projection';
+import { SharedCodexProjection, inputText, userMessageDisplayText, type HistoryBaseline, type HistoryReplayScope } from './projection';
 import { matchStoredHistory, type MatchStoredHistory } from './historyBaseline';
 import { getCodexSystemPrompt } from '../utils/systemPrompt';
 import { record, string } from './gateway';
@@ -255,10 +255,17 @@ export class SharedCodexRoot {
         this.controls.add(operation);
         try { await operation; } finally { this.controls.delete(operation); }
     }
-    private async projectHistory(projection: SharedCodexProjection, thread: unknown, matchStored?: MatchStoredHistory): Promise<void> {
+    private async projectHistory(
+        projection: SharedCodexProjection, thread: unknown, matchStored?: MatchStoredHistory, replay: HistoryReplayScope = 'all'
+    ): Promise<void> {
         await this.host.validateHistory?.(projection.threadId, thread);
-        this.asyncQuestions.history(projection.threadId, thread);
-        await projection.history(thread, this.historyBaseline, matchStored);
+        if (replay === 'latest') {
+            const snapshot = record(thread);
+            this.asyncQuestions.history(projection.threadId, { ...snapshot, turns: Array.isArray(snapshot.turns) ? snapshot.turns.slice(-1) : [] });
+        } else if (replay === 'all') {
+            this.asyncQuestions.history(projection.threadId, thread);
+        }
+        await projection.history(thread, this.historyBaseline, matchStored, replay);
     }
     private async receiveRequest(request: { id: string | number; method: string; params: unknown }): Promise<void> {
         await this.bound;
@@ -342,13 +349,15 @@ export class SharedCodexRoot {
         this.acceptSettings(response); this.acceptSettings(this.host.settingsFor(threadId) ?? {});
         let matchStored: MatchStoredHistory | undefined;
         if (capturing) {
+            const revision = this.turnRevision;
             const thread = await this.readThread(threadId, true);
             matchStored = await this.readStoredHistory();
-            await this.projectHistory(this.projection, thread, matchStored);
-        } else if (!this.host.attached) {
-            await this.projectHistory(this.projection, response.thread);
+            await this.refreshNow({ thread, revision, matchStored });
+        } else {
+            if (!this.host.attached) await this.projectHistory(this.projection, response.thread);
+            await this.refresh();
         }
-        await this.refresh(); await this.refreshChildren(true, matchStored);
+        await this.refreshChildren(true, matchStored);
         this.capturingHistory = false;
         if (capturing) this.persistBaseline();
         this.bindingReady = true;
@@ -501,7 +510,7 @@ export class SharedCodexRoot {
         void this.host.end(this, false, 'unavailable').catch(error => logger.debug('[Codex attached] validation failed', error));
     }
     private lazyHistory(): boolean {
-        if (this.host.attached || this.capturingHistory) return false;
+        if (this.host.attached) return false;
         return !!this.threadId && (process.env.HAPI_CODEX_LAZY_HISTORY_IDS ?? '')
             .split(',').map(id => id.trim()).includes(this.threadId);
     }
@@ -531,10 +540,13 @@ export class SharedCodexRoot {
         return this.refreshing ??= this.refreshNow().catch(error => { this.failAttached(); throw error; })
             .finally(() => { this.refreshing = undefined; });
     }
-    private async refreshNow(): Promise<void> {
-        if (!this.threadId || this.closed || !this.client.isInitialized()) return;
-        const revision = this.turnRevision;
-        const thread = await this.readThread();
+    private async refreshNow(startup?: { thread: Record<string, unknown>; revision: number; matchStored: MatchStoredHistory }): Promise<void> {
+        if (!this.threadId || this.closed || !this.client.isInitialized()) {
+            if (startup) throw new Error('Codex disconnected during legacy history reconciliation');
+            return;
+        }
+        const revision = startup?.revision ?? this.turnRevision;
+        const thread = startup?.thread ?? await this.readThread();
         const turns = Array.isArray(thread.turns) ? thread.turns.map(record) : [];
         if (revision === this.turnRevision) {
             this.currentTurn = string(turns.find(turn => turn.status === 'inProgress')?.id);
@@ -554,7 +566,9 @@ export class SharedCodexRoot {
                     conversationHistory: { ...metadata.capabilities?.conversationHistory, forkLatestCompleted: canForkLatest } }
             }));
         }
-        await this.projectHistory(this.projection, thread); await this.queue.reconcile(); this.alive();
+        const replay = startup && thread.historyMode === 'paginated' && this.lazyHistory() ? 'latest' : 'all';
+        await this.projectHistory(this.projection, thread, startup?.matchStored, replay);
+        await this.queue.reconcile(); this.alive();
     }
     private async refreshChildren(subscribe: boolean, matchStored?: MatchStoredHistory): Promise<void> {
         // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
@@ -592,7 +606,7 @@ export class SharedCodexRoot {
                     projection.reset();
                     const thread = await this.readThread(id);
                     if (capture) matchStored ??= await this.readStoredHistory();
-                    await this.projectHistory(projection, thread, capture ? matchStored : undefined);
+                    await this.projectHistory(projection, thread, capture ? matchStored : undefined, replayHistory ? 'all' : 'none');
                     this.uncapturedChildren.delete(id);
                 }
             } catch (error) {

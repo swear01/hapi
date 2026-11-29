@@ -20,7 +20,7 @@ type NativeRequest = { id: string | number; method: string; params: unknown };
 vi.mock('../codexAppServerClient', () => ({
     CodexAppServerClient: class {
         initialized = false;
-        thread = { id: 'thread', turns: [] as NativeTurn[] };
+        thread = { id: 'thread', turns: [] as NativeTurn[], historyMode: undefined as 'paginated' | undefined };
         children: Record<string, NativeTurn[]> = {};
         failReads = false;
         failChildren = false;
@@ -47,6 +47,11 @@ vi.mock('../codexAppServerClient', () => ({
                 return { thread: { id: childId, parentThreadId: 'thread', turns: structuredClone(child) } };
             }
             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
+            if (method === 'thread/turns/list') {
+                const turns = [...this.thread.turns];
+                const ordered = params.sortDirection === 'desc' ? turns.reverse() : turns;
+                return { data: typeof params.limit === 'number' ? ordered.slice(0, params.limit) : ordered };
+            }
             if (method === 'thread/list') return { data: Object.keys(this.children).map(id => ({ id, parentThreadId: 'thread' })) };
             if (method === 'thread/loaded/list') return { data: [] };
             if (method === 'thread/queue/list') return { data: this.queue };
@@ -81,7 +86,9 @@ afterEach(async () => {
     finally { vi.useRealTimers(); }
 });
 
-type NativeSetup = { turns?: NativeTurn[]; children?: Record<string, NativeTurn[]>; failReads?: boolean; failChildren?: boolean };
+type NativeSetup = {
+    turns?: NativeTurn[]; children?: Record<string, NativeTurn[]>; historyMode?: 'paginated'; failReads?: boolean; failChildren?: boolean
+};
 type StoredMessages = Awaited<ReturnType<ApiClient['getSessionMessages']>>;
 /** What bootstrapping a pre-shared launcher row produces. */
 const legacy = (): Partial<Metadata> => ({ codexSessionId: 'thread', ...legacyHistoryCapture({ path: '/repo', host: 'test', codexSessionId: 'thread' }) });
@@ -138,7 +145,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
     await root.prepare();
     const native = root.client as unknown as {
         initialized: boolean;
-        thread: { id: string; turns: NativeTurn[] };
+        thread: { id: string; turns: NativeTurn[]; historyMode?: 'paginated' };
         children: Record<string, NativeTurn[]>;
         failReads: boolean;
         failChildren: boolean;
@@ -149,6 +156,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         responses: Array<{ id: string | number; result: unknown }>;
     };
     native.thread.turns = opts?.native?.turns ?? [];
+    native.thread.historyMode = opts?.native?.historyMode;
     native.children = opts?.native?.children ?? {};
     native.failReads = opts?.native?.failReads ?? false;
     native.failChildren = opts?.native?.failChildren ?? false;
@@ -256,6 +264,52 @@ describe('legacy history baseline (#2086)', () => {
             'codex:thread:user:stopped-user', 'codex:thread:stopped:stored:agent_message',
             'codex:thread:user:later-user', 'codex:thread:later:later-agent:agent_message'
         ]);
+    });
+
+    it('matches older replies past a legacy reasoning tool with no native call ID', async () => {
+        const legacyReasoning = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
+            id: String(seq), seq, createdAt: 1, invokedAt: 1, localId: null,
+            content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data } }
+        });
+        const storedMessages = [
+            legacyReasoning(1, { type: 'tool-call', name: 'CodexReasoning', callId: 'legacy-call', input: { title: 'Looking ahead' } }),
+            legacyReasoning(2, { type: 'tool-call-result', callId: 'legacy-call', output: 'First step' }),
+            storedAgent(3, 'stored reply')
+        ];
+        const f = await fixture({ metadata: legacy(), storedMessages, native: { turns: [
+            { id: 'stored', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'stored reply' }] },
+            { id: 'offline', status: 'completed', items: [{ id: 'b', type: 'agentMessage', text: 'new reply' }] }
+        ] } });
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:b:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual(['codex:thread:stored:a:agent_message']);
+    });
+
+    it('replays only the newest paginated turn during legacy migration and reads the full snapshot once', async () => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        const request = vi.spyOn(CodexAppServerClient.prototype, 'request');
+        try {
+            const f = await fixture({ metadata: legacy(), storedMessages: [storedAgent(1, 'stored reply')], native: {
+                historyMode: 'paginated',
+                turns: [
+                    { id: 'stored', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'stored reply' }] },
+                    { id: 'older', status: 'completed', items: [
+                        { id: 'b', type: 'agentMessage', text: 'unmatched earlier reply' },
+                        { id: 'u', type: 'userMessage', clientId: 'older-input', content: [{ type: 'text', text: 'older input' }] }
+                    ] },
+                    { id: 'latest', status: 'completed', items: [{ id: 'c', type: 'agentMessage', text: 'newest reply' }] }
+                ]
+            } });
+            expect(request.mock.calls.filter(([method]) => method === 'thread/turns/list')).toEqual([
+                ['thread/turns/list', expect.objectContaining({ sortDirection: 'asc' })]
+            ]);
+            expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:latest:c:agent_message']);
+            expect(f.sendUser).not.toHaveBeenCalled();
+            expect(f.consumed).not.toHaveBeenCalledWith(['older-input'], expect.anything());
+            expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual(['codex:thread:stored:a:agent_message']);
+        } finally {
+            request.mockRestore();
+            vi.unstubAllEnvs();
+        }
     });
 
     it('imports native history into a newly bound session', async () => {

@@ -47,9 +47,13 @@ export function matchStoredHistory(rootId: string, rows: CliMessagesResponse['me
         const key = messageKey(role, body);
         if (!key) continue;
         const item = { key, turnId, used: false };
-        let sequence = sequences.get(threadId);
-        if (!sequence) sequences.set(threadId, sequence = { items: [], index: 0 });
-        sequence.items.push(item);
+        // Legacy tool and reasoning presentations can differ from native
+        // replay. They have no place in the ordered user/assistant text.
+        if (role === 'user' || body.type === 'message') {
+            let sequence = sequences.get(threadId);
+            if (!sequence) sequences.set(threadId, sequence = { items: [], index: 0 });
+            sequence.items.push(item);
+        }
         if (turnId || typeof body.callId === 'string') {
             const identity = JSON.stringify([threadId, turnId, key]);
             const exact = exactItems.get(identity) ?? [];

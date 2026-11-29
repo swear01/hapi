@@ -47,6 +47,7 @@ function metadataHasDisplayTitle(metadata: { name?: string; summary?: { text: st
 
 /** `before` (unix seconds) bounds matching to history predating the bind. */
 export type HistoryBaseline = { turns: Set<string>; messageIds: Set<string>; before: number };
+export type HistoryReplayScope = 'all' | 'latest' | 'none';
 type SuppressHistoryMessage = (id: string, role: 'user' | 'agent', body: Record<string, unknown>) => boolean;
 
 /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
@@ -140,26 +141,31 @@ export class SharedCodexProjection {
 
     private async project(
         method: string, params: unknown, modelAtReceipt?: string, fromHistory = false, receivedAt = Date.now(),
-        suppress?: SuppressHistoryMessage
+        suppress?: SuppressHistoryMessage, captureOnly = false
     ): Promise<void> {
         if (method.startsWith('codex/event/')) return;
         const p = record(params);
         const item = record(p.item);
         const turnId = string(p.turnId) ?? string(record(p.turn).id);
-        const send = (body: Record<string, unknown>, key: string) => this.send({
-            ...body, ...(turnId ? { turn_id: turnId } : {})
-        }, key, suppress);
+        const send = (body: Record<string, unknown>, key: string) => {
+            const payload = { ...body, ...(turnId ? { turn_id: turnId } : {}) };
+            if (captureOnly) {
+                suppress?.(`codex:${this.threadId}:${key}`, 'agent', payload);
+            } else {
+                this.send(payload, key, suppress);
+            }
+        };
         const asyncQuestions = asyncQuestionsForItem(this.threadId, item);
         if (asyncQuestions.length) {
             if (method === 'item/completed') {
                 for (const question of asyncQuestions) {
                     send({ type: 'tool-call', name: 'request_user_input', callId: question.id, input: question.input }, question.id);
                 }
-                this.observeItem?.(this.threadId, item);
+                if (!captureOnly) this.observeItem?.(this.threadId, item);
             }
             return;
         }
-        if (method === 'item/completed') this.observeItem?.(this.threadId, item);
+        if (!captureOnly && method === 'item/completed') this.observeItem?.(this.threadId, item);
         // Settings may already describe the next turn by the time queued
         // notifications are projected. Never attribute usage to that model.
         if (turnId && method === 'turn/started' && modelAtReceipt && !this.turnModels.has(turnId)) {
@@ -171,7 +177,10 @@ export class SharedCodexProjection {
         const itemId = string(item.id) ?? string(p.itemId);
         if (!this.parentThreadId && (method === 'item/started' || method === 'item/completed') && item.type === 'userMessage') {
             const id = string(item.clientId ?? item.clientUserMessageId) ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
-            if (id) {
+            if (id && captureOnly) {
+                const displayText = userMessageDisplayText(item);
+                if (displayText) suppress?.(id, 'user', { type: 'text', text: displayText });
+            } else if (id) {
                 const aliases = await this.committed(id, item.content);
                 for (const member of aliases ?? [{ id, input: item.content }]) {
                     const firstInTurn = turnId ? [...this.turns].find(([, value]) => value === turnId)?.[0] : undefined;
@@ -240,7 +249,7 @@ export class SharedCodexProjection {
                     this.emitted.add(key);
                     this.session.sendSessionEvent({ type: 'message', message: '📦 Compaction started' });
                 }
-            } else if (event.type === 'context_compacted') {
+            } else if (event.type === 'context_compacted' && !captureOnly) {
                 if (!fromHistory && this.readSummaryThread) {
                     try { this.summaryThread = await this.readSummaryThread(); } catch { this.summaryThread = undefined; }
                 }
@@ -264,10 +273,10 @@ export class SharedCodexProjection {
                 const callId = turnId ? `codex-plan-state:${turnId}` : 'codex-plan-state';
                 send({ type: 'tool-call', name: 'update_plan', callId, input: { plan: event.plan, source: 'codex' } }, key);
                 send({ type: 'tool-call-result', callId, output: { plan: event.plan, source: 'codex', status: 'updated' } }, `${key}:result`);
-            } else if (event.type === 'generated_image' && typeof event.saved_path === 'string') {
+            } else if (event.type === 'generated_image' && !captureOnly && typeof event.saved_path === 'string') {
                 const image = await registerGeneratedImageFromPath({ path: event.saved_path, id: createHash('sha256').update(`${this.threadId}:${key}`).digest('hex'), fileName: string(event.file_name) });
                 if (image) send({ type: 'generated-image', imageId: image.id, fileName: image.fileName, mimeType: image.mimeType }, key);
-            } else if (event.type === 'viewed_image' && typeof event.path === 'string') {
+            } else if (event.type === 'viewed_image' && !captureOnly && typeof event.path === 'string') {
                 const image = await registerGeneratedImageFromPath({ path: event.path, id: createHash('sha256').update(`${this.threadId}:${key}`).digest('hex') });
                 if (image) send({
                     type: 'generated-image', imageId: image.id, fileName: image.fileName, mimeType: image.mimeType,
@@ -342,18 +351,21 @@ export class SharedCodexProjection {
         this.generation.noteTokenUsage(0);
     }
 
-    async history(thread: unknown, baseline?: HistoryBaseline, matchStored?: MatchStoredHistory): Promise<void> {
+    async history(
+        thread: unknown, baseline?: HistoryBaseline, matchStored?: MatchStoredHistory, replay: HistoryReplayScope = 'all'
+    ): Promise<void> {
         if (record(thread).id === this.threadId) this.summaryThread = thread;
         const turns = record(thread).turns;
         if (!Array.isArray(turns)) return;
         const titleRevision = this.titleRevision;
         let latestTitle: string | undefined;
-        for (const value of turns) {
+        for (const [index, value] of turns.entries()) {
             const turn = record(value);
             if (!Array.isArray(turn.items)) continue;
             const turnId = string(turn.id);
             const startedAt = typeof turn.startedAt === 'number' ? turn.startedAt : undefined;
             const skip = Boolean(turnId && baseline?.turns.has(turnId));
+            const captureOnly = replay === 'none' || (replay === 'latest' && index < turns.length - 1);
             const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body) => {
                 if (baseline.messageIds.has(id)) return true;
                 if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)
@@ -365,19 +377,19 @@ export class SharedCodexProjection {
                 const params = { threadId: this.threadId, turnId: turn.id, item };
                 const titleKey = `${string(turn.id) ?? 'thread'}:${record(item).id}`;
                 const pendingTitle = requestedTitle(record(item));
-                if (!this.parentThreadId && string(record(item).id) && pendingTitle && !this.completedTitles.has(titleKey)) {
+                if (!captureOnly && !this.parentThreadId && string(record(item).id) && pendingTitle && !this.completedTitles.has(titleKey)) {
                     this.pendingTitles.set(titleKey, pendingTitle);
                 }
                 // Stored before stable ids: emit nothing, but keep title repair
                 // and prove acceptance so a redelivered input never runs twice.
                 const clientId = string(record(item).clientId ?? record(item).clientUserMessageId);
-                if (!skip) await this.project('item/started', params, undefined, true, undefined, suppress);
-                else if (!this.parentThreadId && record(item).type === 'userMessage' && clientId) await this.committed(clientId);
+                if (!skip) await this.project('item/started', params, undefined, true, undefined, suppress, captureOnly);
+                else if (!captureOnly && !this.parentThreadId && record(item).type === 'userMessage' && clientId) await this.committed(clientId);
                 // Active snapshots can contain partial assistant text. Do not
                 // settle it under the final stable id and suppress completion.
                 if (turn.status !== 'inProgress' || record(item).status === 'completed' || record(item).type === 'userMessage'
                     || asyncQuestionsForItem(this.threadId, item).length > 0) {
-                    if (!this.parentThreadId) {
+                    if (!captureOnly && !this.parentThreadId) {
                         const title = successfulTitle(record(item));
                         if (title && string(record(item).id)) {
                             latestTitle = title;
@@ -385,7 +397,7 @@ export class SharedCodexProjection {
                         }
                         this.pendingTitles.delete(titleKey);
                     }
-                    if (!skip) await this.project('item/completed', params, undefined, true, undefined, suppress);
+                    if (!skip) await this.project('item/completed', params, undefined, true, undefined, suppress, captureOnly);
                 }
             }
         }
