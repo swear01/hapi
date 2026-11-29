@@ -363,11 +363,13 @@ export const MetadataSchema = z.object({
     // Codex localId → turnId mapping (durable across runner relaunches).
     conversationHistoryTurns: z.record(z.string(), z.string().min(1)).optional(),
     // Codex history already stored before stable replay ids. Message ids record
-    // individually matched rows. `before` (unix seconds) bounds matching;
+    // individually matched rows. Compaction ids link later summaries to old
+    // boundaries. `before` (unix seconds) bounds matching;
     // `pending` children have not matched; `capture` marks an unfinished bind.
     codexHistoryBaseline: z.object({
         turns: z.array(z.string()),
         messageIds: z.array(z.string()).optional(),
+        compactionIds: z.record(z.string(), z.string().min(1)).optional(),
         before: z.number(),
         pending: z.array(z.string()),
         capture: z.boolean().optional()

@@ -47,9 +47,11 @@ function metadataHasDisplayTitle(metadata: { name?: string; summary?: { text: st
 }
 
 /** `before` (unix seconds) bounds matching to history predating the bind. */
-export type HistoryBaseline = { turns: Set<string>; messageIds: Set<string>; before: number };
+export type HistoryBaseline = { turns: Set<string>; messageIds: Set<string>; before: number; compactionIds?: Map<string, string> };
 export type HistoryReplayScope = 'all' | 'latest' | 'none';
-type SuppressHistoryMessage = (id: string, role: 'user' | 'agent', body: Record<string, unknown>, clientId?: string) => boolean;
+type SuppressHistoryMessage = (
+    id: string, role: 'user' | 'agent', body: Record<string, unknown>, clientId?: string
+) => boolean | string;
 
 /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
 export class SharedCodexProjection {
@@ -65,6 +67,7 @@ export class SharedCodexProjection {
     private titleRevision = 0;
     private readonly compactionSummaries: CodexCompactionSummaryLookup;
     private summaryThread: unknown;
+    private historyBaseline?: HistoryBaseline;
     constructor(private readonly session: ApiSessionClient, readonly threadId: string,
         private readonly committed: (id: string, content?: unknown) => Promise<void | Array<{ id: string; input: unknown }>>,
         private readonly parentThreadId?: string, private readonly readSummaryThread?: () => Promise<unknown>,
@@ -251,17 +254,27 @@ export class SharedCodexProjection {
                     this.emitted.add(key);
                     this.session.sendSessionEvent({ type: 'message', message: '📦 Compaction started' });
                 }
-            } else if (event.type === 'context_compacted' && !captureOnly) {
+            } else if (event.type === 'context_compacted') {
+                const boundaryId = `codex:${this.threadId}:${key}`;
+                const boundary = {
+                    ...event, flavor: 'codex', scope: { role: 'parent', threadId: this.threadId }, scope_role: 'parent',
+                    thread_id: this.threadId, ...(turnId ? { turn_id: turnId } : {}),
+                };
+                const stored = suppress ? suppress(boundaryId, 'agent', boundary)
+                    : this.historyBaseline?.messageIds.has(boundaryId) && (this.historyBaseline.compactionIds?.get(boundaryId) ?? true);
+                if (captureOnly) continue;
+                if (stored) this.emitted.add(key);
+                if (stored === true) continue;
                 if (!fromHistory && this.readSummaryThread) {
                     try { this.summaryThread = await this.readSummaryThread(); } catch { this.summaryThread = undefined; }
                 }
                 const compact = turnId && itemId ? await this.compactionSummaries.find(this.summaryThread, turnId, itemId, fromHistory ? { attempts: 1 } : undefined) : null;
                 if (compact) {
-                    // A distinct durable ID can enrich a previously stored boundary.
-                    // Clients fold it back into that exact compaction's original position.
-                    send({ type: 'compact-summary', ...compact, summary: compact.summary ?? '', compactionId: `codex:${this.threadId}:${key}` }, `${key}:summary`);
-                } else {
-                    send({ ...event, flavor: 'codex', scope: { role: 'parent', threadId: this.threadId }, scope_role: 'parent', thread_id: this.threadId }, key);
+                    // The summary has a stable delivery ID and names the
+                    // existing boundary so the clients fold them together.
+                    send({ type: 'compact-summary', ...compact, summary: compact.summary ?? '', compactionId: stored || boundaryId }, `${key}:summary`);
+                } else if (!stored) {
+                    this.send(boundary, key);
                 }
             } else if (event.type === 'token_count' || event.type.startsWith('thread_goal_')) {
                 const model = event.type === 'token_count' && turnId ? this.turnModels.get(turnId) : undefined;
@@ -356,6 +369,7 @@ export class SharedCodexProjection {
     async history(
         thread: unknown, baseline?: HistoryBaseline, matchStored?: MatchStoredHistory, replay: HistoryReplayScope = 'all'
     ): Promise<void> {
+        this.historyBaseline = baseline ?? this.historyBaseline;
         if (record(thread).id === this.threadId) this.summaryThread = thread;
         const turns = record(thread).turns;
         if (!Array.isArray(turns)) return;
@@ -396,11 +410,15 @@ export class SharedCodexProjection {
             }
             let itemIndex = 0;
             const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body, clientId) => {
-                if (baseline.messageIds.has(id)) return true;
-                if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)
-                    || !matchStored(this.threadId, turnId, role, body, { clientId, nativeClientIds, followingReply: followingReplies[itemIndex] })) return false;
+                if (baseline.messageIds.has(id)) return baseline.compactionIds?.get(id) ?? true;
+                if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)) return false;
+                const stored = matchStored(this.threadId, turnId, role, body, {
+                    clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
+                });
+                if (!stored) return false;
                 baseline.messageIds.add(id);
-                return true;
+                if (typeof stored === 'string') (baseline.compactionIds ??= new Map()).set(id, stored);
+                return stored;
             });
             for (const [nativeItemIndex, item] of turn.items.entries()) {
                 itemIndex = nativeItemIndex;

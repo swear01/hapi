@@ -7,6 +7,8 @@ import { SharedCodexProjection, inputText } from './projection';
 import { codexPlanProposalId } from './plan';
 import { extractNotifySummary } from '@hapi/protocol/messages';
 import { asyncQuestionsForItem } from './asyncQuestions';
+import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol';
+import { matchStoredHistory } from './historyBaseline';
 
 describe('shared history projection', () => {
     it('projects accepted batch members under their original IDs and one native turn', async () => {
@@ -622,6 +624,36 @@ describe('shared history projection', () => {
             expect(send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'message', message: 'Visible final' });
         } finally { await rm(directory, { recursive: true, force: true }); }
     });
+    it('enriches the same legacy compaction after its native summary becomes available', async () => {
+        const directory = await mkdtemp(join(tmpdir(), 'codex-project-legacy-context-'));
+        try {
+            const path = join(directory, 'rollout.jsonl');
+            const send = vi.fn();
+            const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: vi.fn() } as unknown as ApiSessionClient;
+            const thread = { id: 'thread', path, turns: [{ id: 'turn', status: 'completed',
+                items: [{ type: 'contextCompaction', id: 'compact' }] }] };
+            const baseline = { turns: new Set<string>(), messageIds: new Set<string>(), before: 10 };
+            const matcher = matchStoredHistory('thread', [{
+                id: 'db-row', seq: 1, createdAt: 1, localId: null,
+                content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE,
+                    data: { type: 'context_compacted', id: 'legacy-visible-id', turn_id: 'turn', thread_id: 'thread' } } },
+            }]);
+            await new SharedCodexProjection(session, 'thread', async () => {}).history(thread, baseline, matcher);
+            expect(send).not.toHaveBeenCalled();
+
+            await writeFile(path, [
+                { type: 'session_meta', payload: { id: 'thread' } },
+                { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn' } },
+                { type: 'compacted', payload: { message: 'Verified legacy summary', resume_metadata: { last_started_turn_id: 'turn' } } },
+                { type: 'event_msg', payload: { type: 'item_completed', thread_id: 'thread', turn_id: 'turn', item: { type: 'ContextCompaction', id: 'compact' } } },
+            ].map(row => JSON.stringify(row) + '\n').join(''));
+            await new SharedCodexProjection(session, 'thread', async () => {}).history(thread, baseline);
+            expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+                type: 'compact-summary', summary: 'Verified legacy summary', compactionId: 'legacy-visible-id',
+            }), 'codex:thread:turn:compact:context_compacted:summary');
+        } finally { await rm(directory, { recursive: true, force: true }); }
+    });
+
     it('projects a source-proven after estimate without inventing a summary or before delta', async () => {
         const directory = await mkdtemp(join(tmpdir(), 'codex-project-context-'));
         try {

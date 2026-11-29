@@ -1,13 +1,13 @@
-import { AGENT_MESSAGE_PAYLOAD_TYPE, type CliMessagesResponse } from '@hapi/protocol';
-import { resolveCodexSlashCommand } from '../utils/slashCommands';
+import { AGENT_MESSAGE_PAYLOAD_TYPE, normalizeStoredAgentString, type CliMessagesResponse } from '@hapi/protocol';
+import { MAX_CODEX_GOAL_OBJECTIVE_CHARS, resolveCodexSlashCommand } from '../utils/slashCommands';
 import { record, string } from './gateway';
 
 export type MatchStoredHistory = (
     threadId: string, turnId: string | undefined, role: 'user' | 'agent', body: Record<string, unknown>,
     context: { followingReply?: string; clientId?: string; nativeClientIds: ReadonlySet<string> }
-) => boolean;
+) => boolean | string;
 
-type StoredItem = { key: string; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[] };
+type StoredItem = { key: string; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[]; compactionId?: string };
 type StoredPrompt = StoredItem & { text: string; invokedAt: number; localId?: string };
 type StoredReasoning = { key: string; items: StoredItem[] };
 type StoredSequence = {
@@ -33,7 +33,9 @@ function messageKey(role: 'user' | 'agent', body: Record<string, unknown>): stri
     if (role === 'user' && body.type === 'text' && typeof body.text === 'string') return `user:${body.text}`;
     if (role !== 'agent') return undefined;
     const type = body.type;
-    if ((type === 'message' || type === 'reasoning') && typeof body.message === 'string') return `${type}:${body.message}`;
+    if (type === 'message' && typeof body.message === 'string') return `message:${normalizeStoredAgentString(body.message)}`;
+    if (type === 'reasoning' && typeof body.message === 'string') return `reasoning:${body.message}`;
+    if (type === 'context_compacted') return type;
     if ((type === 'tool-call' || type === 'tool-call-result') && typeof body.callId === 'string') return `${type}:${body.callId}`;
     return undefined;
 }
@@ -72,6 +74,10 @@ function readStoredEntries(
                 body = record(data.message);
             }
             turnId = string(body.turn_id ?? data.turn_id);
+            if (body.type === 'context_compacted') {
+                const scopedThread = string(body.thread_id ?? body.threadId ?? record(body.scope).threadId ?? record(data.scope).threadId);
+                if (scopedThread && scopedThread !== threadId) continue;
+            }
         }
         const key = messageKey(role, body);
         if (!key) continue;
@@ -129,7 +135,17 @@ function matchesLocalCommandStatus(text: string, status: string): boolean {
     if (command === '/clear') return status === 'Context was reset';
     if (command.startsWith('/compact ')) return status === '/compact does not accept arguments';
     if (command.startsWith('/clear ')) return status === '/clear does not accept arguments';
-    return false;
+    const goal = /^\/goal(?:\s+([\s\S]*))?$/i.exec(command);
+    if (!goal) return false;
+    const argument = goal[1]?.trim() ?? '';
+    if ([...argument].length > MAX_CODEX_GOAL_OBJECTIVE_CHARS) {
+        return status === `Goal objective must be at most ${MAX_CODEX_GOAL_OBJECTIVE_CHARS} characters.`;
+    }
+    if (status === 'Codex goals are not supported by this Codex runtime. Upgrade Codex or enable features.goals.'
+        || status.startsWith('Goal failed: ')) return true;
+    if (!argument && status === 'Usage: /goal <objective>') return true;
+    if (argument.toLowerCase() === 'clear') return status === 'Goal cleared' || status === 'No goal to clear';
+    return /^Goal (active|paused|limited by budget|complete)( · \d+(?:\/\d+)? tokens)?$/.test(status);
 }
 
 function nativeTranscript(
@@ -227,9 +243,13 @@ export function matchStoredHistory(
     const sequences = new Map<string, StoredSequence>();
     const exactItems = new Map<string, StoredItem[]>();
     for (const { row, threadId, role, turnId, body, key } of nativeTranscript(rootId, rows, storedTurns)) {
-        const item: StoredItem = { key, turnId, used: false };
+        const item: StoredItem = {
+            key, turnId, used: false,
+            ...(body.type === 'context_compacted' ? { compactionId: string(body.id) } : {}),
+        };
         const callId = string(body.callId);
-        if (role === 'user' || body.type === 'message' || (!turnId && (body.type === 'reasoning' || callId))) {
+        if (role === 'user' || body.type === 'message' || body.type === 'context_compacted'
+            || (!turnId && (body.type === 'reasoning' || callId))) {
             let sequence = sequences.get(threadId);
             if (!sequence) sequences.set(threadId, sequence = {
                 items: [], index: 0, promptPositions: new Map(), firstPromptByTurn: new Map(),
@@ -247,6 +267,8 @@ export function matchStoredHistory(
                 } else {
                     sequence.items.push(item);
                 }
+            } else if (body.type === 'context_compacted') {
+                sequence.items.push(item);
             } else if (body.type === 'reasoning' && typeof body.callId !== 'string' && typeof body.message === 'string') {
                 sequence.reasoning.push({ key: legacyReasoningKey(body.message), items: [item] });
             } else if (callId && body.type === 'tool-call' && body.name === 'CodexReasoning') {
@@ -271,11 +293,12 @@ export function matchStoredHistory(
     return (threadId, turnId, role, body, { followingReply, clientId, nativeClientIds }) => {
         const key = messageKey(role, body);
         if (!key) return false;
+        const compaction = key === 'context_compacted';
         const exactKey = JSON.stringify([threadId, turnId, key]);
         const matched = exactItems.get(exactKey)?.find(item => !item.used)
             ?? (typeof body.callId === 'string'
                 ? exactItems.get(JSON.stringify([threadId, undefined, key]))?.find(item => !item.used) : undefined);
-        if (matched) {
+        if (matched && !compaction) {
             matched.used = true;
             return true;
         }
@@ -284,8 +307,24 @@ export function matchStoredHistory(
         let turn = sequence.turn;
         if (!turn || turn.id !== turnId) sequence.turn = turn = { id: turnId, index: sequence.index };
         while (sequence.items[turn.index]?.used) turn.index++;
+        if (compaction) {
+            const next = sequence.items[turn.index];
+            const ordered = next?.key === key && (next.turnId === undefined
+                ? turn.promptMatched === true : next.turnId === turnId);
+            const boundary = ordered ? next : matched;
+            if (!boundary) return false;
+            boundary.used = true;
+            if (ordered) {
+                turn.index++;
+                sequence.index = Math.max(sequence.index, turn.index);
+            }
+            return boundary.compactionId ?? true;
+        }
+        // Missing or unscoped legacy markers must not stop text alignment.
+        let index = turn.index;
+        while (sequence.items[index]?.used || sequence.items[index]?.key === 'context_compacted') index++;
         if (role === 'user' && typeof body.text === 'string') {
-            const end = consumeStoredPrompt(sequence, turn.index, turnId, body.text, clientId, nativeClientIds);
+            const end = consumeStoredPrompt(sequence, index, turnId, body.text, clientId, nativeClientIds);
             turn.promptMatched = end !== undefined;
             if (end === undefined) return false;
             // A known prompt can also recover its assistant segment when the
@@ -295,8 +334,9 @@ export function matchStoredHistory(
             return true;
         }
         if (turn.promptMatched === false) return false;
-        const next = sequence.items[turn.index];
-        if (body.type === 'reasoning' && typeof body.message === 'string' && followingReply && next?.key === `message:${followingReply}`
+        const next = sequence.items[index];
+        if (body.type === 'reasoning' && typeof body.message === 'string' && followingReply
+            && next?.key === `message:${normalizeStoredAgentString(followingReply)}`
             && (next.turnId === undefined || next.turnId === turnId) && next.precedingReasoning) {
             const reasoningKey = legacyReasoningKey(body.message);
             const matched = next.precedingReasoning.find(candidate =>
@@ -307,7 +347,7 @@ export function matchStoredHistory(
         }
         if (next?.key !== key || next.turnId !== undefined) return false;
         next.used = true;
-        turn.index++;
+        turn.index = index + 1;
         sequence.index = Math.max(sequence.index, turn.index);
         return true;
     };

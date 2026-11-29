@@ -1,30 +1,18 @@
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { normalizeStoredAgentString } from '@hapi/protocol'
+
+export { TRUNCATE_STRING_LIMIT } from '@hapi/protocol'
 
 /** JSON payloads at or above this many chars are stored zstd-compressed (BLOB).
  *  Below it the plaintext JSON is kept: zstd gains little on tiny strings and
  *  plaintext rows stay grep-able when inspecting the DB by hand. */
 export const COMPRESS_MIN_CHARS = 256
 
-/** Per-string cap inside agent message content. Tool results above this are
- *  head+tail truncated at ingest — a single file read or build log can otherwise
- *  persist megabytes that no client ever renders in full. */
-export const TRUNCATE_STRING_LIMIT = 64 * 1024
-const TRUNCATE_HEAD = 48 * 1024
-const TRUNCATE_TAIL = 12 * 1024
-
-function truncateString(value: string): string {
-    const removed = value.length - TRUNCATE_HEAD - TRUNCATE_TAIL
-    // head + tail + marker stays well under TRUNCATE_STRING_LIMIT so the
-    // function is idempotent — codexDesktop compares stored rows against
-    // freshly-normalized transcripts and must get identical strings on both sides.
-    return `${value.slice(0, TRUNCATE_HEAD)}\n…[hapi: truncated ${removed} chars]…\n${value.slice(value.length - TRUNCATE_TAIL)}`
-}
-
 /** Returns the same reference when nothing was truncated so callers can use
  *  identity to detect change. */
 function truncateDeep(value: unknown): unknown {
     if (typeof value === 'string') {
-        return value.length > TRUNCATE_STRING_LIMIT ? truncateString(value) : value
+        return normalizeStoredAgentString(value)
     }
     if (Array.isArray(value)) {
         let copy: unknown[] | null = null

@@ -8,7 +8,7 @@ import type { AgentState, Metadata } from '@/api/types';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
 import { SharedCodexRoot, latestCompletedForkCutoff, legacyHistoryCapture, type RootHost } from './root';
 import { codexPlanProposalId } from './plan';
-import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol';
+import { AGENT_MESSAGE_PAYLOAD_TYPE, normalizeStoredAgentString, TRUNCATE_STRING_LIMIT } from '@hapi/protocol';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { asyncQuestionsForItem } from './asyncQuestions';
 import { CodexAppServerClient } from '../codexAppServerClient';
@@ -443,6 +443,85 @@ describe('legacy history baseline (#2086)', () => {
             'codex:thread:user:u1', 'codex:thread:before:a1:agent_message',
             'codex:thread:user:u2', 'codex:thread:after:a2:agent_message',
         ]);
+    });
+
+    it.each([
+        ['/goal', 'Usage: /goal <objective>'],
+        ['/goal pause', 'Goal paused · 22/30 tokens'],
+    ])('matches stored turns around an acknowledged legacy %s', async (command, message) => {
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            { ...storedUser(1, 'before'), invokedAt: 10 },
+            { ...storedUser(2, command, 'goal-command'), createdAt: 15, invokedAt: 30 },
+            { ...storedAgent(3, 'first reply'), createdAt: 20, invokedAt: null },
+            { ...storedAgent(4, ''), createdAt: 40, invokedAt: null,
+                content: { role: 'agent', content: { type: 'event', data: { type: 'message', message } } } },
+            { ...storedUser(5, 'after'), createdAt: 45, invokedAt: 50 },
+            { ...storedAgent(6, 'second reply'), createdAt: 60, invokedAt: null },
+        ], native: { turns: ['before', 'after'].map((id, index) => ({ id, status: 'completed', items: [
+            { id: `u${index}`, type: 'userMessage', content: [{ type: 'text', text: id }] },
+            { id: `a${index}`, type: 'agentMessage', text: index ? 'second reply' : 'first reply' },
+        ] })) } });
+
+        expect(f.sendUser).not.toHaveBeenCalled();
+        expect(f.send).not.toHaveBeenCalled();
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toHaveLength(4);
+    });
+
+    it('matches Hub-truncated assistant text and the following reply in the same legacy turn', async () => {
+        const full = `Start ${'作者'.repeat(TRUNCATE_STRING_LIMIT)} end`;
+        const reasoning = 'Look closely';
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            storedUser(1, 'question'),
+            { ...storedAgent(2, ''), content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE,
+                data: { type: 'reasoning', message: reasoning } } } },
+            storedAgent(3, normalizeStoredAgentString(full)), storedAgent(4, 'second reply'),
+        ], native: { turns: [
+            { id: 'stored', status: 'completed', items: [
+                { id: 'u', type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+                { id: 'r', type: 'reasoning', text: reasoning },
+                { id: 'long', type: 'agentMessage', text: full },
+                { id: 'short', type: 'agentMessage', text: 'second reply' },
+            ] },
+            { id: 'offline', status: 'completed', items: [{ id: 'new', type: 'agentMessage', text: 'new reply' }] },
+        ] } });
+
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:new:agent_message']);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:u', 'codex:thread:stored:r:agent_reasoning',
+            'codex:thread:stored:long:agent_message', 'codex:thread:stored:short:agent_message',
+        ]);
+    });
+
+    it('keeps matched legacy compactions in occurrence order and leaves an unmatched boundary replayable', async () => {
+        const storedCompact = (seq: number, id: string, thread_id: string, turn_id?: string): StoredMessages[number] => ({
+            ...storedAgent(seq, ''),
+            content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE,
+                data: { type: 'context_compacted', id, thread_id, turn_id } } },
+        });
+        const turns: NativeTurn[] = [
+            { id: 'offline', status: 'completed', items: [
+                { id: 'new', type: 'contextCompaction' },
+            ] },
+            { id: 'stored', status: 'completed', items: [
+                { id: 'u', type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+                { id: 'first', type: 'contextCompaction' },
+                { id: 'second', type: 'contextCompaction' },
+                { id: 'a', type: 'agentMessage', text: 'answer' },
+            ] },
+        ];
+        const f = await fixture({ metadata: legacy(), native: { turns }, storedMessages: [
+            storedCompact(1, 'other-thread-boundary', 'other', 'offline'),
+            storedUser(2, 'question'), storedCompact(3, 'legacy-first', 'thread'),
+            storedCompact(4, 'legacy-second', 'thread', 'stored'), storedAgent(5, 'answer'),
+        ] });
+        const expected = ['codex:thread:offline:new:context_compacted'];
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual(expected);
+        expect(f.metadata().codexHistoryBaseline?.compactionIds).toEqual({
+            'codex:thread:stored:first:context_compacted': 'legacy-first',
+            'codex:thread:stored:second:context_compacted': 'legacy-second',
+        });
+        const restarted = await fixture({ metadata: f.metadata(), native: { turns } });
+        expect(restarted.send.mock.calls.map(([, id]) => id)).toEqual(expected);
     });
 
     it('matches untitled legacy reasoning only alongside its verified reply', async () => {
