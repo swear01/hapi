@@ -47,6 +47,10 @@ const SettingsSchema = z.object({
     personality: z.enum(['friendly', 'pragmatic', 'none']).optional()
 });
 
+function isTerminalHistoryTurn(turn: Record<string, unknown> | undefined): boolean {
+    return ['completed', 'interrupted', 'failed'].includes(string(turn?.status) ?? '');
+}
+
 /**
  * Mark bound history for one-time reconciliation during bootstrap. A previous
  * shared runner could have advertised concurrent clients before replaying it.
@@ -69,7 +73,9 @@ export class SharedCodexRoot {
     private readonly children = new Map<string, SharedCodexProjection>();
     private readonly historyBaseline: HistoryBaseline = { turns: new Set(), messageIds: new Set(), before: 0 };
     private capturingHistory = false;
-    private deferredReplay?: { turnId?: string; storedBefore: number; observedTurn?: Record<string, unknown> };
+    private deferredReplay?: {
+        turnId?: string; storedBefore: number; backwardsCursor?: string; observedTurn?: Record<string, unknown>; needsLookup?: boolean;
+    };
     private deferredHistoryEnabled = false;
     private deferredHistory?: Promise<void>;
     private deferredHistoryRetry?: ReturnType<typeof setTimeout>;
@@ -431,8 +437,6 @@ export class SharedCodexRoot {
             let observed = boundary?.observedTurn;
             const thread = await this.readThread(this.threadId, true);
             if (this.stopping || !this.client.isInitialized()) return;
-            const terminal = (turn: Record<string, unknown> | undefined) =>
-                ['completed', 'interrupted', 'failed'].includes(string(turn?.status) ?? '');
             // Unscoped rows need an oldest-first comparison. Keep the
             // startup turn for replay even if a new turn started after Ready.
             let replay: HistoryReplayScope = 'all';
@@ -442,7 +446,7 @@ export class SharedCodexRoot {
                 if (index >= 0) {
                     const fresh = boundary?.observedTurn;
                     replayedTurn = record(thread.turns[index]);
-                    if (fresh && !terminal(replayedTurn) && (terminal(fresh) || fresh !== observed)) {
+                    if (fresh && !isTerminalHistoryTurn(replayedTurn) && (isTerminalHistoryTurn(fresh) || fresh !== observed)) {
                         replayedTurn = fresh;
                         thread.turns[index] = fresh;
                     }
@@ -457,16 +461,30 @@ export class SharedCodexRoot {
                 }
             }
             await this.projectHistory(this.projection, thread, matchStored, replay);
-            // A same-turn reconnect may finish while the scan is replaying.
-            while (!this.stopping && this.client.isInitialized() && boundary?.observedTurn && boundary.observedTurn !== observed) {
+            // Reconnect may have completed the startup turn while this scan
+            // was replaying, even when its newest snapshot is already later.
+            while (!this.stopping && this.client.isInitialized() && boundary && !isTerminalHistoryTurn(replayedTurn)) {
+                if (boundary.needsLookup && boundary.turnId && !isTerminalHistoryTurn(boundary.observedTurn)) {
+                    const refreshed = await this.readDeferredStartupTurn(boundary.turnId, boundary.backwardsCursor);
+                    if (this.stopping || !this.client.isInitialized()) return;
+                    if (!isTerminalHistoryTurn(boundary.observedTurn) && refreshed) {
+                        if (!isTerminalHistoryTurn(refreshed)) throw new Error('Codex startup turn has not settled after reconnect');
+                        boundary.observedTurn = refreshed;
+                    }
+                    boundary.needsLookup = false;
+                }
+                if (!boundary.observedTurn || boundary.observedTurn === observed) break;
                 observed = boundary.observedTurn;
-                if (terminal(replayedTurn) || (!replayedTurn && !terminal(observed))) continue;
+                if (!replayedTurn && !isTerminalHistoryTurn(observed)) continue;
                 // Without the startup turn in the full scan, replay only
                 // the observed turn and leave unscoped history unclaimed.
                 await this.projectHistory(this.projection, { ...thread, turns: [observed] }, replayedTurn ? matchStored : undefined);
                 replayedTurn = observed;
             }
             if (this.stopping || !this.client.isInitialized()) return;
+            if (this.reconnecting && boundary?.turnId && !isTerminalHistoryTurn(replayedTurn)) {
+                throw new Error('Codex is still reconnecting during startup history reconciliation');
+            }
             this.deferredReplay = undefined;
             for (const id of this.children.keys()) this.uncapturedChildren.add(id);
             this.capturingHistory = false;
@@ -606,6 +624,39 @@ export class SharedCodexRoot {
         return !!this.threadId && (process.env.HAPI_CODEX_LAZY_HISTORY_IDS ?? '')
             .split(',').map(id => id.trim()).includes(this.threadId);
     }
+    private async readDeferredStartupTurn(turnId: string, backwardsCursor?: string): Promise<Record<string, unknown> | undefined> {
+        let cursor = backwardsCursor;
+        let anchored = cursor !== undefined;
+        const seen = new Set<string>();
+        while (!this.stopping && this.client.isInitialized()) {
+            let page: Record<string, unknown>;
+            try {
+                page = record(await this.client.request('thread/turns/list', {
+                    threadId: this.threadId, cursor, sortDirection: anchored ? 'asc' : 'desc', itemsView: 'full', limit: anchored ? 1 : 8,
+                }));
+            } catch (error) {
+                if (!anchored || !(error instanceof Error) || !error.message.startsWith('invalid cursor:')) throw error;
+                // A changed rollout lineage can invalidate the old anchor.
+                anchored = false;
+                cursor = undefined;
+                continue;
+            }
+            if (!Array.isArray(page.data)) throw new Error('Invalid Codex history');
+            const turn = page.data.map(record).find(item => item.id === turnId);
+            if (turn) return turn;
+            if (anchored) {
+                // Older or changed histories may not honor the saved anchor.
+                anchored = false;
+                cursor = undefined;
+                continue;
+            }
+            cursor = string(page.nextCursor);
+            if (!cursor) return undefined;
+            if (seen.has(cursor)) throw new Error('Codex history cursor did not advance');
+            seen.add(cursor);
+        }
+        return undefined;
+    }
     async readThread(threadId = this.threadId, fullHistory = false): Promise<Record<string, unknown>> {
         let thread = record(record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread);
         if (thread.historyMode === 'paginated') {
@@ -616,6 +667,7 @@ export class SharedCodexRoot {
                 }));
                 if (!Array.isArray(page.data)) throw new Error('Invalid Codex history');
                 thread.turns = [...page.data].reverse();
+                if (this.capturingHistory && !this.deferredReplay) thread.turnsBackwardsCursor = string(page.backwardsCursor);
                 return thread;
             }
             const turns: unknown[] = []; let cursor: string | undefined;
@@ -662,10 +714,15 @@ export class SharedCodexRoot {
         if (!startup && this.capturingHistory && this.lazyHistory()) {
             const newest = turns.at(-1);
             const newestId = string(newest?.id);
-            const boundary = this.deferredReplay ??= { turnId: newestId, storedBefore };
+            const boundary = this.deferredReplay ??= { turnId: newestId, storedBefore, backwardsCursor: string(thread.turnsBackwardsCursor) };
             if (newest && newestId && newestId !== boundary.turnId) {
                 // A reconnect can discover a newer turn whose live events
                 // never arrived. Replay it without changing the legacy cut.
+                if (boundary.turnId && !isTerminalHistoryTurn(boundary.observedTurn)) {
+                    const startupTurn = turns.find(turn => turn.id === boundary.turnId);
+                    if (startupTurn) boundary.observedTurn = startupTurn;
+                    else if (thread.historyMode === 'paginated') boundary.needsLookup = true;
+                }
                 await this.projectHistory(this.projection, { ...thread, turns: [newest] });
             } else {
                 if (newest && newestId) boundary.observedTurn = newest;

@@ -1232,6 +1232,78 @@ describe('legacy history baseline (#2086)', () => {
         }
     });
 
+    it.each(['valid anchor', 'no anchor', 'invalid anchor'] as const)(
+        'recovers the unfinished startup turn behind a newer reconnect snapshot (%s)', async mode => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        let releaseScan!: () => void;
+        const scan = vi.fn(() => new Promise<void>(resolve => { releaseScan = resolve; }));
+        const startup: NativeTurn = { id: 'startup', status: 'inProgress', items: [
+            { id: 'a', type: 'agentMessage', status: 'completed', text: 'stored commentary' },
+        ] };
+        const newer: NativeTurn = { id: 'newer', status: 'completed',
+            items: [{ id: 'c', type: 'agentMessage', text: 'newer reply' }] };
+        const read = CodexAppServerClient.prototype.request;
+        const backfill = vi.fn();
+        const request = vi.spyOn(CodexAppServerClient.prototype, 'request').mockImplementation(async function (this: CodexAppServerClient, method, params) {
+            if (method !== 'thread/turns/list') return await read.call(this, method, params) as never;
+            const { cursor, limit, sortDirection } = params as { cursor?: string; limit?: number; sortDirection?: string };
+            if (sortDirection === 'asc' && cursor === 'startup-anchor') {
+                backfill({ cursor, limit, sortDirection });
+                if (mode === 'invalid anchor') throw new Error('invalid cursor: position outside thread lineage');
+                return { data: [structuredClone(startup)] } as never;
+            }
+            if (sortDirection === 'asc') {
+                return structuredClone(await read.call(this, method, params)) as never;
+            }
+            if (limit === 1) {
+                const page = structuredClone(await read.call(this, method, params)) as { data: NativeTurn[] };
+                return { ...page, ...(mode !== 'no anchor' && page.data[0]?.id === 'startup' ? { backwardsCursor: 'startup-anchor' } : {}) } as never;
+            }
+            backfill({ cursor, limit, sortDirection });
+            return (cursor === 'older' ? { data: [structuredClone(startup)] }
+                : { data: [newer], nextCursor: 'older' }) as never;
+        });
+        try {
+            const f = await fixture({ metadata: legacy(), storedMessages: [storedAgent(1, 'stored commentary')],
+                native: { historyMode: 'paginated', turns: [startup] } });
+            const root = f.root as unknown as { projectHistory: (...args: unknown[]) => Promise<void> };
+            const projectHistory = root.projectHistory.bind(root);
+            vi.spyOn(root, 'projectHistory').mockImplementation(async (...args) => {
+                await projectHistory(...args);
+                if (args[3] === 'latest') await scan();
+            });
+            await f.root.activate();
+            f.root.startDeferredHistory();
+            await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce());
+
+            f.native.initialized = false;
+            startup.status = 'completed';
+            startup.items.push({ id: 'b', type: 'agentMessage', text: 'startup finished while disconnected' });
+            f.native.thread.turns.push(newer);
+            f.native.abandoned();
+            await vi.waitFor(() => expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:newer:c:agent_message']));
+            expect(backfill).not.toHaveBeenCalled();
+
+            releaseScan();
+            await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({
+                capture: false, messageIds: ['codex:thread:startup:a:agent_message'],
+            }));
+            expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+                'codex:thread:newer:c:agent_message', 'codex:thread:startup:b:agent_message',
+            ]);
+            expect(backfill.mock.calls).toEqual([
+                ...(mode === 'no anchor' ? [] : [[{ cursor: 'startup-anchor', limit: 1, sortDirection: 'asc' }]]),
+                ...(mode === 'valid anchor' ? [] : [
+                    [{ cursor: undefined, limit: 8, sortDirection: 'desc' }], [{ cursor: 'older', limit: 8, sortDirection: 'desc' }],
+                ]),
+            ]);
+        } finally {
+            releaseScan?.();
+            request.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
     it.each(['overlapping', 'stale', 'missing', 'terminal'] as const)(
         'preserves terminal startup history during a reconnect with a %s deferred snapshot', async mode => {
         vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
