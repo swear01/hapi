@@ -8,6 +8,7 @@ import {
     chmodSync,
     constants,
     createReadStream,
+    createWriteStream,
     copyFileSync,
     existsSync,
     linkSync,
@@ -24,6 +25,7 @@ import {
     type BigIntStats
 } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
+import { pipeline } from 'node:stream/promises'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
 import { isObject } from '@hapi/protocol'
@@ -357,9 +359,15 @@ function hasStoreSymlink(home: string, source: string, destination: string): boo
     })
 }
 
-async function hashStore(path: string): Promise<string> {
+async function copyResumeStore(source: string, destination: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    await pipeline(createReadStream(source), createWriteStream(destination, { flags: 'wx', mode: 0o600 }), { signal })
+}
+
+async function hashStore(path: string, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted()
     const hash = createHash('sha256')
-    for await (const chunk of createReadStream(path)) hash.update(chunk)
+    for await (const chunk of createReadStream(path, { signal })) hash.update(chunk)
     return hash.digest('hex')
 }
 
@@ -370,8 +378,9 @@ async function verifyCursorStore(args: {
     sourceHome: string
     knownMessageCount?: number
     deadlineAt?: number
+    signal?: AbortSignal
     deps: CursorImportSessionsDeps
-}): Promise<{ kind: 'ok'; verifiedStoreHash?: string } | { kind: 'init_failed'; message: string } | { kind: 'load_failed'; message: string } | { kind: 'timeout'; message: string } | { kind: 'spawn_failed'; message: string }> {
+}): Promise<{ kind: 'ok'; verifiedStoreHash?: string; verifiedTitle?: string | null } | { kind: 'init_failed'; message: string } | { kind: 'load_failed'; message: string } | { kind: 'timeout'; message: string } | { kind: 'spawn_failed'; message: string }> {
     const tmpDir = args.deps.tmpDir ?? (() => tmpdir())
     const now = args.deps.now ?? (() => performance.now())
     const verifyTimeoutMs = args.deps.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS
@@ -382,21 +391,24 @@ async function verifyCursorStore(args: {
     try {
         mkdirSync(fakeAcpSessionDir, { recursive: true })
         const probeStore = join(fakeAcpSessionDir, 'store.db')
-        copyFileSync(args.storeDbPath, probeStore)
+        if (now() >= cutoff) return timeout
         let verifiedStoreHash: string | undefined
+        let verifiedTitle: string | null | undefined
         if (args.knownMessageCount !== undefined) {
-            // Apply the same shrunken-store sanity floor as the hub migrator.
-            const db = new Database(probeStore, { readonly: true })
+            await copyResumeStore(args.storeDbPath, probeStore, args.signal)
+            if (now() >= cutoff) return timeout
             try {
-                const { n } = db.query('SELECT COUNT(*) AS n FROM blobs').get() as { n: number }
+                const { count, title } = await runSqliteTask('inspect', probeStore, args.signal)
                 const minimum = args.knownMessageCount > 100 ? Math.floor(args.knownMessageCount / 4) : 1
-                if (n < minimum) return { kind: 'load_failed', message: 'Insufficient blobs for known session history' }
+                if (count < minimum) return { kind: 'load_failed', message: 'Insufficient blobs for known session history' }
+                verifiedTitle = title
             } catch {
+                if (args.signal?.aborted || now() >= cutoff) return timeout
                 return { kind: 'load_failed', message: 'Could not verify Cursor store history' }
-            } finally {
-                db.close()
             }
-            verifiedStoreHash = await hashStore(probeStore)
+            verifiedStoreHash = await hashStore(probeStore, args.signal)
+        } else {
+            copyFileSync(args.storeDbPath, probeStore)
         }
         writeFileSync(
             join(fakeAcpSessionDir, 'meta.json'),
@@ -483,7 +495,7 @@ async function verifyCursorStore(args: {
             })) {
                 return { kind: 'load_failed', message: 'No conversation text replayed for the requested Cursor session' }
             }
-            return { kind: 'ok', verifiedStoreHash }
+            return { kind: 'ok', verifiedStoreHash, verifiedTitle }
         } finally {
             await probe.stop()
         }
@@ -569,6 +581,63 @@ function prepareLegacyStoreForImport(storeDbPath: string): { ok: true; fingerpri
     return { ok: true, fingerprint: fingerprintSqliteStoreFamily(storeDbPath) }
 }
 
+type SqliteTaskResult =
+    | { kind: 'sanity'; result: ReturnType<typeof sanityCheckStore> }
+    | { kind: 'checkpoint'; result: ReturnType<typeof prepareLegacyStoreForImport> }
+    | { kind: 'inspect'; count: number; title: string | null }
+
+export type CursorImportSqliteTask = { kind: SqliteTaskResult['kind']; path: string }
+
+export function evaluateCursorImportSqliteTask(task: CursorImportSqliteTask): SqliteTaskResult {
+    switch (task.kind) {
+        case 'sanity': return { kind: task.kind, result: sanityCheckStore(task.path) }
+        case 'checkpoint': return { kind: task.kind, result: prepareLegacyStoreForImport(task.path) }
+        case 'inspect': {
+            const database = new Database(task.path, { readonly: true })
+            try {
+                const { n } = database.query('SELECT COUNT(*) AS n FROM blobs').get() as { n: number }
+                return { kind: task.kind, count: n, title: readMetaTitleSafe(task.path) }
+            } finally {
+                database.close()
+            }
+        }
+    }
+}
+
+async function runSqliteTask<Kind extends CursorImportSqliteTask['kind']>(
+    kind: Kind,
+    path: string,
+    signal?: AbortSignal
+): Promise<Extract<SqliteTaskResult, { kind: Kind }>> {
+    signal?.throwIfAborted()
+    return await new Promise((resolve, reject) => {
+        // Compiled HAPI embeds the worker as a named JavaScript entrypoint.
+        const workerFile = import.meta.url.endsWith('.ts') ? './cursorImportSqliteWorker.ts' : './cursorImportSqliteWorker.js'
+        const worker = new Worker(new URL(workerFile, import.meta.url))
+        const cleanup = () => {
+            signal?.removeEventListener('abort', abort)
+            worker.terminate()
+        }
+        const abort = () => {
+            cleanup()
+            reject(signal?.reason)
+        }
+        worker.onmessage = (event: MessageEvent<SqliteTaskResult | { error: string }>) => {
+            cleanup()
+            const result = event.data
+            if ('error' in result) reject(new Error(result.error))
+            else if (result.kind !== kind) reject(new Error('Unexpected Cursor SQLite worker result'))
+            else resolve(result as Extract<SqliteTaskResult, { kind: Kind }>)
+        }
+        worker.onerror = (event) => {
+            cleanup()
+            reject(new Error(event.message))
+        }
+        signal?.addEventListener('abort', abort, { once: true })
+        worker.postMessage({ kind, path } satisfies CursorImportSqliteTask)
+    })
+}
+
 type OwnedPath = { path: string; identity: BigIntStats }
 type LegacyResumeCopy = { home: string; directory: OwnedPath; files: OwnedPath[]; intent?: OwnedPath }
 
@@ -597,6 +666,13 @@ function readLegacyResumeRecord(path: string, hapiSessionId: string, attemptId: 
     return { file: { path, identity }, record, attemptId: record.attemptId }
 }
 
+function reclaimLegacyResumeStage(destination: string, record: Record<string, unknown>): void {
+    if (typeof record.stage !== 'string' || !/^\.hapi-import~[A-Za-z0-9_-]+$/.test(record.stage)) return
+    const stage = join(dirname(destination), record.stage)
+    const identity = lstatSync(stage, { bigint: true, throwIfNoEntry: false })
+    if (identity?.isDirectory() && pathIdentity(identity) === record.stageDirectory) rmtreeSafe(stage)
+}
+
 function reconcileLegacyResumeCopy(home: string, destination: string, hapiSessionId: string, attemptId: string): boolean {
     const marker = join(destination, LEGACY_RESUME_MARKER)
     const intentPath = legacyResumeIntentPath(destination)
@@ -608,7 +684,8 @@ function reconcileLegacyResumeCopy(home: string, destination: string, hapiSessio
         if (!identity) {
             // Publication can stop after writing the intent and before mkdir.
             if (!intent || !matchesOwnedFile(intent.file, true)) return false
-            unlinkSync(intent.file.path)
+            reclaimLegacyResumeStage(destination, intent.record)
+            if (matchesOwnedFile(intent.file, false)) unlinkSync(intent.file.path)
             return true
         }
         if (!identity.isDirectory()) return false
@@ -617,7 +694,10 @@ function reconcileLegacyResumeCopy(home: string, destination: string, hapiSessio
         if (!owner) {
             // Before the internal marker is linked, the implementation cannot
             // have published any data. rmdir refuses a nonempty directory.
-            return !!intent && removeLegacyResumeCopy({ home, directory, files: [], intent: intent.file }, true)
+            if (!intent || !removeLegacyResumeCopy({ home, directory, files: [] }, true)) return false
+            reclaimLegacyResumeStage(destination, intent.record)
+            if (matchesOwnedFile(intent.file, false)) unlinkSync(intent.file.path)
+            return true
         }
         if (pathIdentity(identity) !== owner.record.directory
             || (intent && intent.attemptId !== owner.attemptId)) return false
@@ -630,7 +710,9 @@ function reconcileLegacyResumeCopy(home: string, destination: string, hapiSessio
             files.push({ path, identity: stat })
         }
         files.push(owner.file)
-        if (!removeLegacyResumeCopy({ home, directory, files, intent: intent?.file }, true)) return false
+        if (!removeLegacyResumeCopy({ home, directory, files }, true)) return false
+        reclaimLegacyResumeStage(destination, owner.record)
+        if (intent && matchesOwnedFile(intent.file, false)) unlinkSync(intent.file.path)
         legacyResumeCopies.delete(owner.attemptId)
         return true
     } catch {
@@ -711,6 +793,9 @@ export async function prepareCursorImportOnDisk(options: {
     const timeout = () => failure('verify_timeout', 'Cursor legacy preparation deadline expired')
 
     if (expired()) return timeout()
+    const signal = options.deadlineAt === undefined
+        ? undefined
+        : AbortSignal.timeout(Math.max(1, Math.ceil(options.deadlineAt - now())))
     if (!CURSOR_SESSION_ID_RE.test(options.uuid) || options.uuid === '.' || options.uuid === '..') {
         return failure('missing_on_disk_store', `cursor uuid '${options.uuid}' fails basename validation`)
     }
@@ -767,7 +852,13 @@ export async function prepareCursorImportOnDisk(options: {
         return failure('missing_on_disk_store', 'Legacy resume requires local store paths without symlinks')
     }
 
-    const sanity = sanityCheckStore(sourceStorePath)
+    let sanity
+    try {
+        sanity = strict ? (await runSqliteTask('sanity', sourceStorePath, signal)).result : sanityCheckStore(sourceStorePath)
+    } catch (error) {
+        if (signal?.aborted || expired()) return timeout()
+        return failure('internal_error', error instanceof Error ? error.message : String(error))
+    }
     if (!sanity.ok) {
         return failure('corrupted_store', `cursor session ${options.uuid}: ${sanity.message}`)
     }
@@ -791,7 +882,15 @@ export async function prepareCursorImportOnDisk(options: {
 
     let legacyBaseline: ReturnType<typeof fingerprintSqliteStoreFamily> | null = null
     if (sourceFormat === 'legacy') {
-        const prepared = prepareLegacyStoreForImport(sourceStorePath)
+        let prepared
+        try {
+            prepared = strict
+                ? (await runSqliteTask('checkpoint', sourceStorePath, signal)).result
+                : prepareLegacyStoreForImport(sourceStorePath)
+        } catch (error) {
+            if (signal?.aborted || expired()) return timeout()
+            return failure('internal_error', error instanceof Error ? error.message : String(error))
+        }
         if (!prepared.ok) {
             return failure('internal_error', prepared.message)
         }
@@ -801,15 +900,22 @@ export async function prepareCursorImportOnDisk(options: {
     const verifyCwd = resolvedWorkspacePath && resolvedWorkspacePath.length > 0
         ? resolvedWorkspacePath
         : options.home
-    const verifyOut = await verifyCursorStore({
-        uuid: options.uuid,
-        storeDbPath: sourceStorePath,
-        cwd: verifyCwd,
-        sourceHome: options.home,
-        knownMessageCount: options.knownMessageCount,
-        deadlineAt: options.deadlineAt,
-        deps
-    })
+    let verifyOut
+    try {
+        verifyOut = await verifyCursorStore({
+            uuid: options.uuid,
+            storeDbPath: sourceStorePath,
+            cwd: verifyCwd,
+            sourceHome: options.home,
+            knownMessageCount: options.knownMessageCount,
+            deadlineAt: options.deadlineAt,
+            signal,
+            deps
+        })
+    } catch (error) {
+        if (signal?.aborted || expired()) return timeout()
+        return failure('internal_error', error instanceof Error ? error.message : String(error))
+    }
     if (expired()) return timeout()
     if (verifyOut.kind === 'spawn_failed') {
         if (/ENOENT|not found|could not be spawned/i.test(verifyOut.message)) {
@@ -842,6 +948,21 @@ export async function prepareCursorImportOnDisk(options: {
             // Strict resume prepares and checks both files before reserving a
             // destination. Only the two finished files are linked into it.
             if (strict) stage = mkdtempSync(join(acpRoot, '.hapi-import~'))
+            const owner = stage && options.hapiSessionId && options.attemptId
+                ? {
+                    hapiSessionId: options.hapiSessionId, attemptId: options.attemptId,
+                    stage: basename(stage), stageDirectory: pathIdentity(lstatSync(stage, { bigint: true }))
+                }
+                : undefined
+            if (stage && owner) {
+                // Persist the staging identity before writing any database bytes.
+                const stagedIntent = join(stage, 'intent.json')
+                writeFileSync(stagedIntent, JSON.stringify(owner), { mode: 0o600, flag: 'wx' })
+                const path = legacyResumeIntentPath(acpSessionDir)
+                const identity = lstatSync(stagedIntent, { bigint: true })
+                linkSync(stagedIntent, path)
+                intent = { path, identity }
+            }
             const reserveDestination = () => {
                 mkdirSync(acpSessionDir, { mode: 0o700 })
                 createdDestination = true
@@ -849,8 +970,10 @@ export async function prepareCursorImportOnDisk(options: {
             if (!stage) reserveDestination()
             const outputDir = stage ?? acpSessionDir
             const outputStore = join(outputDir, 'store.db')
-            copyFileSync(sourceStorePath, outputStore, constants.COPYFILE_EXCL)
-            const copyMatchesProbe = !verifyOut.verifiedStoreHash || await hashStore(outputStore) === verifyOut.verifiedStoreHash
+            if (expired()) return timeout()
+            if (stage) await copyResumeStore(sourceStorePath, outputStore, signal)
+            else copyFileSync(sourceStorePath, outputStore, constants.COPYFILE_EXCL)
+            const copyMatchesProbe = !verifyOut.verifiedStoreHash || await hashStore(outputStore, signal) === verifyOut.verifiedStoreHash
             const after = fingerprintSqliteStoreFamily(sourceStorePath)
             if (
                 !copyMatchesProbe || !legacyBaseline
@@ -861,7 +984,7 @@ export async function prepareCursorImportOnDisk(options: {
                 throw new Error('legacy store changed during import; retry after Cursor exits')
             }
             try { chmodSync(outputStore, 0o600) } catch {}
-            const titleFromMeta = readMetaTitleSafe(outputStore)
+            const titleFromMeta = strict ? verifyOut.verifiedTitle ?? null : readMetaTitleSafe(outputStore)
             if (strict) strictTitle = titleFromMeta
             const sidecar: Record<string, unknown> = {
                 schemaVersion: 1,
@@ -875,19 +998,7 @@ export async function prepareCursorImportOnDisk(options: {
                 const sources = [[outputMeta, acpMetaPath], [outputStore, acpStorePath]].map(([source, path]) => ({
                     source, path, identity: lstatSync(source, { bigint: true })
                 }))
-                const owner = options.hapiSessionId && options.attemptId
-                    ? { hapiSessionId: options.hapiSessionId, attemptId: options.attemptId }
-                    : undefined
-                if (owner) {
-                    // Persist intent before mkdir. A process can only leave an
-                    // empty directory until the ownership marker is in place.
-                    const stagedIntent = join(stage, 'intent.json')
-                    writeFileSync(stagedIntent, JSON.stringify(owner), { mode: 0o600, flag: 'wx' })
-                    const path = legacyResumeIntentPath(acpSessionDir)
-                    const identity = lstatSync(stagedIntent, { bigint: true })
-                    linkSync(stagedIntent, path)
-                    intent = { path, identity }
-                }
+                if (intent && !matchesOwnedFile(intent, false)) throw new Error('Cursor preparation was superseded')
                 reserveDestination()
                 const directory = { path: acpSessionDir, identity: lstatSync(acpSessionDir, { bigint: true }) }
                 ownedCopy = { home: options.home, directory, files: [], intent }
@@ -914,15 +1025,16 @@ export async function prepareCursorImportOnDisk(options: {
                 }
             }
         } catch (err) {
-            if (!ownedCopy && intent && !createdDestination && matchesOwnedFile(intent, false)) unlinkSync(intent.path)
             if (!createdDestination && (err as NodeJS.ErrnoException).code === 'EEXIST') {
                 return failure('target_already_exists', 'ACP destination already exists; refusing to overwrite')
             }
             if (ownedCopy) removeLegacyResumeCopy(ownedCopy, false)
             else if (!strict && createdDestination) rmtreeSafe(acpSessionDir)
+            if (signal?.aborted || expired()) return timeout()
             return failure('internal_error', `failed to place ACP session dir: ${err instanceof Error ? err.message : String(err)}`)
         } finally {
             if (stage) rmtreeSafe(stage)
+            if (intent && !createdDestination && matchesOwnedFile(intent, false)) unlinkSync(intent.path)
         }
         if (ownedCopy && options.attemptId) {
             try {

@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 const scenario = `
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
@@ -21,6 +21,7 @@ try {
     const drawer = createHash('md5').update(requestedPath).digest('hex')
     const legacy = join(home, '.cursor', 'chats', drawer, uuid)
     const destination = join(home, '.cursor', 'acp-sessions', uuid)
+    const intentPath = join(home, '.cursor', 'acp-sessions', '.hapi-legacy-' + uuid + '.json')
     const source = join(legacy, 'store.db')
     if (!suppliedHome) {
         mkdirSync(legacy, { recursive: true })
@@ -71,7 +72,10 @@ try {
         hapiSessionId,
         deadlineAt,
         deps: {
-            now: () => now,
+            now: () => {
+                if (mode === 'crash-before-copy' && existsSync(intentPath)) process.exit(75)
+                return now
+            },
             tmpDir: () => home,
             link: (from, to) => {
                 if (mode === 'second-link' && ++links === 2) throw new Error('second link failed')
@@ -91,9 +95,12 @@ try {
         }
     })
     let interrupted = false
-    if (mode === 'restart') {
-        const child = spawnSync(process.execPath, ['-e', process.argv[3], 'crash-before-store', home])
-        interrupted = child.status === 75 && existsSync(join(destination, 'meta.json'))
+    if (mode.startsWith('restart-')) {
+        const beforeCopy = mode === 'restart-before-copy'
+        const child = spawnSync(process.execPath, ['-e', process.argv[3],
+            beforeCopy ? 'crash-before-copy' : 'crash-before-store', home])
+        interrupted = child.status === 75 && existsSync(intentPath)
+            && (beforeCopy ? !existsSync(destination) : existsSync(join(destination, 'meta.json')))
             && !existsSync(join(destination, 'store.db'))
     }
     const result = await run(attemptId)
@@ -109,11 +116,14 @@ try {
         if (mode === 'changed-after-lost-ack') writeFileSync(join(destination, 'store.db'), 'new contents')
         retry = await run(randomUUID(), mode === 'wrong-session' ? 'other-thread' : 'hub-thread')
     }
+    const stages = mode.startsWith('restart-')
+        ? readdirSync(join(home, '.cursor', 'acp-sessions')).filter(name => name.startsWith('.hapi-import~'))
+        : []
     const placed = existsSync(join(destination, 'store.db')) ? readFileSync(join(destination, 'store.db')) : null
     console.log(JSON.stringify({
         result, originalPreserved: original.equals(readFileSync(source)),
         copyMatches: placed?.equals(original) ?? false, existingPreserved: placed?.toString() === 'unrelated',
-        destinationExists: existsSync(destination), interrupted, rolledBack, retry
+        destinationExists: existsSync(destination), interrupted, stages, rolledBack, retry
     }))
 } finally {
     if (!suppliedHome) rmSync(home, { recursive: true, force: true })
@@ -123,15 +133,15 @@ try {
 describe('legacy resume on the owning Cursor runner', () => {
     function run(mode: string) {
         const args = ['-e', scenario, mode]
-        if (mode === 'restart') args.push('', scenario)
+        if (mode.startsWith('restart-')) args.push('', scenario)
         const child = spawnSync('bun', args, { cwd: __dirname, encoding: 'utf8' })
         expect(child.status, child.stderr).toBe(0)
         return JSON.parse(child.stdout.trim())
     }
 
-    it('recovers a partial publication made by a process that exited before linking the store', () => {
-        expect(run('restart')).toMatchObject({
-            interrupted: true, result: { success: true }, originalPreserved: true, copyMatches: true
+    it.each(['restart-before-copy', 'restart-before-store'])('reclaims the previous stage on %s', (mode) => {
+        expect(run(mode)).toMatchObject({
+            interrupted: true, result: { success: true }, originalPreserved: true, copyMatches: true, stages: []
         })
     })
 

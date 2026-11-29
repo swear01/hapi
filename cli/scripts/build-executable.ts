@@ -223,10 +223,12 @@ async function buildTarget(projectRoot: string, target: string, outdir: string, 
         '--minify',
         '--bytecode',
         '--format=esm',
+        '--entry-naming=[name].js',
         `--feature=${featureFlag}`,
         `--target=${target}`,
         `--outfile=${outfile}`,
-        join(projectRoot, 'src', 'bootstrap.ts')
+        join(projectRoot, 'src', 'bootstrap.ts'),
+        join(projectRoot, 'src', 'modules', 'common', 'cursorImportSqliteWorker.ts')
     ];
 
     console.log(`[build:exe] ${cmd.join(' ')}`);
