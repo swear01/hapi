@@ -12,6 +12,7 @@ import app.hapi.protocol.wire.SessionPatches
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SummaryPatching
 import app.hapi.protocol.wire.SyncEvent
+import app.hapi.protocol.wire.VersionedValue
 import app.hapi.protocol.wire.sortSessionSummaries
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -86,6 +87,9 @@ interface SessionDetailStore : SessionListStore {
 
     /** `GET /api/sessions/:id` into the detail cache (chat open / resync). */
     suspend fun loadSessionDetail(sessionId: String): Session
+
+    /** Read back versioned metadata without replacing live turn or connection state. */
+    suspend fun refreshSessionMetadata(sessionId: String)
 
     /** Drops a detail nobody observes anymore (chat closed). */
     fun releaseDetail(sessionId: String)
@@ -170,6 +174,13 @@ class SessionStore(
         val session = api.getSession(sessionId).session
         cacheDetail(session)
         return _details.value[sessionId] ?: session
+    }
+
+    override suspend fun refreshSessionMetadata(sessionId: String) {
+        val session = api.getSession(sessionId).session
+        val patch = SessionPatch(metadata = VersionedValue(session.metadataVersion, session.metadata))
+        patchDetail(sessionId, patch)
+        patchSummary(sessionId, patch)
     }
 
     override fun releaseDetail(sessionId: String) {

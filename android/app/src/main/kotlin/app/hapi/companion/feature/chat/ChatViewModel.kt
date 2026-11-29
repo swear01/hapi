@@ -1503,10 +1503,11 @@ class ChatViewModel(
 
     /** `POST /abort` — confirm-free stop of the active turn. */
     fun abortSession() {
+        val confirmAbort = modelErrorRecovery.captureAbort()
         scope.launch {
             try {
                 api.abortSession(sessionId)
-                withContext(uiScope.coroutineContext.minusKey(Job)) { modelErrorRecovery.onAbort() }
+                withContext(uiScope.coroutineContext.minusKey(Job)) { confirmAbort() }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
@@ -1847,13 +1848,14 @@ class ChatViewModel(
     fun resolvePermission(requestId: String, action: PermissionAction) {
         if (permissionOverrides.value.containsKey(requestId)) return
         permissionOverrides.update { it + (requestId to PermissionRowOverride.Resolving) }
+        val confirmAbort = if (action == PermissionAction.Abort) modelErrorRecovery.captureAbort() else null
         scope.launch {
             try {
                 when (action) {
                     PermissionAction.Deny -> api.denyPermission(sessionId, requestId)
                     PermissionAction.Abort -> {
                         api.denyPermission(sessionId, requestId, decision = "abort")
-                        withContext(uiScope.coroutineContext.minusKey(Job)) { modelErrorRecovery.onAbort() }
+                        withContext(uiScope.coroutineContext.minusKey(Job)) { confirmAbort?.invoke() }
                     }
                     else -> api.approvePermission(sessionId, requestId, approveBody(requestId, action))
                 }

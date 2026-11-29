@@ -123,6 +123,12 @@ private class InteractionSessionStore : SessionDetailStore {
         return session
     }
 
+    override suspend fun refreshSessionMetadata(sessionId: String) {
+        record("refreshMetadata:$sessionId")
+        val session = detailToLoad ?: throw RuntimeException("no scripted detail")
+        updateDetailLocal(sessionId) { it.copy(metadata = session.metadata) }
+    }
+
     override fun releaseDetail(sessionId: String) {
         details.value = details.value - sessionId
     }

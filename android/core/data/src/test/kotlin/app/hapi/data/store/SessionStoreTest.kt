@@ -2,15 +2,20 @@ package app.hapi.data.store
 
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.wire.ModelError
+import app.hapi.protocol.wire.SessionMetadata
 import app.hapi.protocol.wire.SessionSummaryMetadata
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
@@ -87,6 +92,37 @@ class SessionStoreTest {
         store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", clear))
         assertNull(store.currentDetail("s1")?.metadata?.lastModelError)
         assertNull(store.sessions.value.single().metadata?.lastModelError)
+    }
+
+    @Test
+    fun `delayed model error readback preserves a live thinking patch`() = runStoreTest { store, server ->
+        val idle = session("s1")
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(idle)))
+        val respond = CountDownLatch(1)
+        val error = ModelError("e2", "timeout", true, "busy", 3, false)
+        val metadata = SessionMetadata(path = "/repo", host = "h", flavor = "cursor", lastModelError = error)
+        val response = fullSessionJson(idle.copy(metadata = metadata, metadataVersion = 2))
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                check(respond.await(5, TimeUnit.SECONDS))
+                return MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"session":$response}""")
+            }
+        }
+
+        val readback = async(start = CoroutineStart.UNDISPATCHED) { store.refreshSessionMetadata("s1") }
+        try {
+            assertEquals("/api/sessions/s1", server.takeRequest(5, TimeUnit.SECONDS)?.path)
+            store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """{"thinking":true,"activeTurnStartedAt":100}"""))
+        } finally {
+            respond.countDown()
+        }
+        readback.await()
+        val detail = requireNotNull(store.currentDetail("s1"))
+        assertTrue(detail.thinking)
+        assertEquals(100L, detail.activeTurnStartedAt)
+        assertEquals("e2", detail.metadata?.lastModelError?.eventId)
     }
 
     @Test

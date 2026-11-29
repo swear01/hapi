@@ -110,6 +110,13 @@ private class FakeSessionStore : SessionDetailStore {
 
     override fun currentDetail(sessionId: String): Session? = details.value[sessionId]
 
+    override suspend fun refreshSessionMetadata(sessionId: String) {
+        record("refreshMetadata:$sessionId")
+        if (failDetailLoad) throw RuntimeException("offline")
+        val session = detailToLoad ?: throw RuntimeException("no scripted detail")
+        updateDetailLocal(sessionId) { it.copy(metadata = session.metadata) }
+    }
+
     override fun releaseDetail(sessionId: String) {
         details.value = details.value - sessionId
     }
@@ -904,7 +911,7 @@ class ModelErrorRecoveryTest {
         f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
         runCurrent()
         assertTrue(f.recovery.state.value.bridging)
-        f.recovery.onAbort()
+        f.recovery.captureAbort().invoke()
         runCurrent()
         assertTrue(!f.recovery.state.value.bridging)
         assertTrue(f.recovery.state.value.canBridge)
@@ -981,6 +988,41 @@ class ModelErrorRecoveryTest {
         f.recovery.bridge(event.eventId)
         runCurrent()
         assertEquals(listOf(SESSION_ID to event.eventId, SESSION_ID to event.eventId), f.api.bridges)
+    }
+
+    @Test
+    fun `accepted retry stays queued while Cursor relaunches before starting`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
+        runCurrent()
+        advanceTimeBy(12_000)
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        assertTrue(f.recovery.state.value.bridging)
+        assertEquals(null, f.recovery.state.value.fallbackResource)
+        assertEquals(listOf(SESSION_ID to event.eventId), f.api.bridges)
+    }
+
+    @Test
+    fun `delayed Stop from a replaced error cannot clear its new bridge`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
+        runCurrent()
+        val confirmAbort = f.recovery.captureAbort()
+
+        val replacement = event.copy(eventId = "new-error")
+        f.store.setDetail(session(replacement))
+        f.store.detailToLoad = session(replacement)
+        runCurrent()
+        f.recovery.bridge(replacement.eventId)
+        runCurrent()
+        confirmAbort()
+
+        assertEquals(replacement.eventId, f.recovery.state.value.error?.eventId)
+        assertTrue(f.recovery.state.value.bridging)
+        assertEquals(listOf(SESSION_ID to event.eventId, SESSION_ID to replacement.eventId), f.api.bridges)
     }
 
     @Test

@@ -498,9 +498,10 @@ The share picker reuses the list model with the base order.
 
 An unresolved model error appears in the session list. Open the chat to see the
 error and its details. For an active, idle Cursor session, **Bridge & retry** asks the
-agent to bridge an eligible error. The banner shows recovery or failure when the
-hub reports the outcome. **Dismiss** acknowledges the displayed event, including
-in an inactive session.
+agent to bridge an eligible error. The banner tracks the retry while it queues and
+runs. If the retry returns to idle and the hub has no outcome, the banner says the
+outcome is unconfirmed. **Dismiss** acknowledges the displayed event, including in
+an inactive session.
 
 Each row's agent icon carries the web presence badge (one mark per state):
 solid green pulsing while working, solid blue pulsing when only background

@@ -43,9 +43,11 @@ internal class ModelErrorRecovery(
     private val mutableState = MutableStateFlow(ModelErrorRecoveryState())
     val state = mutableState.asStateFlow()
 
-    private data class Request(val eventId: String, val bridge: Boolean)
+    private class Request(val eventId: String, val bridge: Boolean) {
+        var started = false
+    }
     private var request: Request? = null
-    private var pendingBridge: String? = null
+    private var pendingBridge: Request? = null
     private var idleReconciliation: Job? = null
     private data class Failure(val request: Request, val reason: String?, @StringRes val fallback: Int)
     private var failure: Failure? = null
@@ -59,12 +61,13 @@ internal class ModelErrorRecovery(
         val eventId = error?.eventId
         val retryUnsettled = error?.recoveryStatus == ModelErrorStatus.Unrecovered &&
             error.supersededByUserTurn != true && session?.active == true
-        if (pendingBridge != eventId || !retryUnsettled) {
+        if (pendingBridge?.eventId != eventId || !retryUnsettled) {
             pendingBridge = null
         }
         request?.let {
             if (it.eventId != eventId || (it.bridge && session?.active != true)) request = null
         }
+        if (session?.thinking == true) activeBridge()?.started = true
         val failedRequest = failure?.request
         if (failedRequest?.eventId != eventId ||
             (failedRequest?.bridge == true && error?.recoveryStatus == ModelErrorStatus.Recovered)
@@ -74,16 +77,17 @@ internal class ModelErrorRecovery(
             canBridge = error?.isBridgeable == true &&
                 session?.active == true && !session.thinking && session.metadata?.flavor == "cursor",
             busy = request != null,
-            bridging = retryUnsettled && (pendingBridge == eventId ||
-                (request?.eventId == eventId && request?.bridge == true)),
+            bridging = retryUnsettled && activeBridge() != null,
             failureReason = failure?.reason,
             fallbackResource = failure?.fallback,
         )
-        reconcileIdleRetry(pendingBridge?.takeIf { session?.thinking == false })
+        reconcileIdleRetry(pendingBridge?.takeIf { it.started && session?.thinking == false })
     }
 
-    private fun reconcileIdleRetry(eventId: String?) {
-        if (eventId == null) {
+    private fun activeBridge(): Request? = pendingBridge ?: request?.takeIf { it.bridge }
+
+    private fun reconcileIdleRetry(attempt: Request?) {
+        if (attempt == null) {
             idleReconciliation?.cancel()
             idleReconciliation = null
             return
@@ -92,7 +96,7 @@ internal class ModelErrorRecovery(
         idleReconciliation = scope.launch {
             delay(5_000) // Recovery metadata can arrive after the turn goes idle.
             try {
-                withTimeoutOrNull(3_000) { withContext(io) { store.loadSessionDetail(sessionId) } }
+                withTimeoutOrNull(3_000) { withContext(io) { store.refreshSessionMetadata(sessionId) } }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -101,11 +105,11 @@ internal class ModelErrorRecovery(
             idleReconciliation = null
             val detail = store.currentDetail(sessionId)
             val error = detail?.metadata?.lastModelError
-            if (pendingBridge == eventId && detail?.active == true && !detail.thinking &&
-                error?.eventId == eventId && error.recoveryStatus == ModelErrorStatus.Unrecovered &&
+            if (pendingBridge === attempt && detail?.active == true && !detail.thinking &&
+                error?.eventId == attempt.eventId && error.recoveryStatus == ModelErrorStatus.Unrecovered &&
                 error.supersededByUserTurn != true) {
                 pendingBridge = null
-                fail(Request(eventId, bridge = true), null, R.string.model_error_bridge_unconfirmed)
+                fail(attempt, null, R.string.model_error_bridge_unconfirmed)
             }
             render(detail)
         }
@@ -114,10 +118,15 @@ internal class ModelErrorRecovery(
     @MainThread fun bridge(eventId: String) = submit(eventId, bridge = true)
     @MainThread fun dismiss(eventId: String) = submit(eventId, bridge = false)
 
-    @MainThread fun onAbort() {
-        pendingBridge = null
-        if (request?.bridge == true) request = null
-        render()
+    @MainThread fun captureAbort(): () -> Unit {
+        val attempt = activeBridge()
+        return {
+            if (attempt != null && activeBridge() === attempt) {
+                if (pendingBridge === attempt) pendingBridge = null
+                if (request === attempt) request = null
+                render()
+            }
+        }
     }
 
     private fun submit(eventId: String, bridge: Boolean) {
@@ -140,13 +149,16 @@ internal class ModelErrorRecovery(
     }
 
     private suspend fun perform(operation: Request) {
-        val (eventId, bridge) = operation
+        val eventId = operation.eventId
+        val bridge = operation.bridge
         try {
             if (bridge) {
                 val result = withContext(io) { api.bridgeModelError(sessionId, eventId) }
                 if (request === operation) {
-                    if (result.ok) pendingBridge = eventId
-                    else fail(operation, result.reason ?: "not_bridgeable")
+                    if (result.ok) {
+                        pendingBridge = operation
+                        render()
+                    } else fail(operation, result.reason ?: "not_bridgeable")
                 }
             } else {
                 withContext(io) { api.acknowledgeModelError(sessionId, eventId) }
@@ -160,8 +172,8 @@ internal class ModelErrorRecovery(
         // also mean a newer error replaced it. Refresh without sending the action again.
         try {
             store.scheduleRefresh()
-            val detail = withContext(io) { store.loadSessionDetail(sessionId) }
-            val observed = detail.metadata?.lastModelError
+            withTimeoutOrNull(3_000) { withContext(io) { store.refreshSessionMetadata(sessionId) } }
+            val observed = store.currentDetail(sessionId)?.metadata?.lastModelError
             if (!bridge && request === operation && failure == null &&
                 observed?.eventId == eventId && observed.recoveryStatus != null
             ) fail(operation, null, R.string.model_error_ack_unconfirmed)
