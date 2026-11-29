@@ -1023,30 +1023,82 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
-    it('replays only the newest paginated turn during legacy migration and reads the full snapshot once', async () => {
+    it('starts a paginated legacy session before scanning the stored transcript or child history', async () => {
         vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
         const request = vi.spyOn(CodexAppServerClient.prototype, 'request');
+        const duringStoredRead = vi.fn(async () => {});
+        const storedMessages = [storedAgent(1, 'stored reply'), storedAgent(2, 'stored child reply', { childId: 'child' })];
         try {
-            const f = await fixture({ metadata: legacy(), storedMessages: [storedAgent(1, 'stored reply')], native: {
+            const f = await fixture({ metadata: legacy(), duringStoredRead, storedMessages, native: {
                 historyMode: 'paginated',
+                children: { child: [{ id: 'child-turn', status: 'completed',
+                    items: [{ id: 'd', type: 'agentMessage', text: 'stored child reply' }] }] },
                 turns: [
                     { id: 'stored', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'stored reply' }] },
                     { id: 'older', status: 'completed', items: [
                         { id: 'b', type: 'agentMessage', text: 'unmatched earlier reply' },
                         { id: 'u', type: 'userMessage', clientId: 'older-input', content: [{ type: 'text', text: 'older input' }] }
                     ] },
-                    { id: 'latest', status: 'completed', items: [{ id: 'c', type: 'agentMessage', text: 'newest reply' }] }
+                    { id: 'latest', status: 'completed', items: [
+                        { id: 'startup-input', type: 'userMessage', content: [{ type: 'text', text: 'same prompt' }] },
+                        { id: 'c', type: 'agentMessage', text: 'newest reply' },
+                    ] }
                 ]
             } });
             expect(request.mock.calls.filter(([method]) => method === 'thread/turns/list')).toEqual([
-                ['thread/turns/list', expect.objectContaining({ sortDirection: 'asc' })]
+                ['thread/turns/list', expect.objectContaining({ sortDirection: 'desc', limit: 1 })]
             ]);
+            expect(duringStoredRead).not.toHaveBeenCalled();
+            expect(request).not.toHaveBeenCalledWith('thread/read', { threadId: 'child', includeTurns: true });
+            expect(f.metadata().codexHistoryBaseline?.capture).toBe(true);
+            await f.root.activate();
+            expect(f.sessionReady).toHaveBeenCalledOnce();
+            expect(f.send).not.toHaveBeenCalled();
+
+            f.native.thread.turns.push({ id: 'live', status: 'completed',
+                items: [{ id: 'live-reply', type: 'agentMessage', text: 'new reply' }] });
+            const liveAt = Date.now() + 1;
+            storedMessages.push({ ...storedUser(3, 'same prompt', 'live-input'), createdAt: liveAt, invokedAt: liveAt });
+            f.root.startDeferredHistory();
+            await vi.waitFor(() => expect(f.metadata().codexHistoryBaseline).toMatchObject({ pending: [], capture: false }));
+            expect(duringStoredRead).toHaveBeenCalledOnce();
+            expect(request).toHaveBeenCalledWith('thread/read', { threadId: 'child', includeTurns: true });
             expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:latest:c:agent_message']);
-            expect(f.sendUser).not.toHaveBeenCalled();
+            expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set(['codex:thread:user:startup-input']));
             expect(f.consumed).not.toHaveBeenCalledWith(['older-input'], expect.anything());
-            expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual(['codex:thread:stored:a:agent_message']);
+            expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+                'codex:thread:stored:a:agent_message', 'codex:child:child-turn:d:agent_message',
+            ]);
         } finally {
             request.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('keeps deferred legacy capture pending after a transcript read failure', async () => {
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            const native = { historyMode: 'paginated' as const, turns: [
+                { id: 'latest', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'stored reply' }] },
+            ] };
+            const storedMessages = [storedAgent(1, 'stored reply')];
+            const duringStoredRead = vi.fn(async () => { throw new Error('transient Hub read failure'); });
+            const first = await fixture({ metadata: legacy(), native, storedMessages, duringStoredRead });
+            await first.root.activate();
+            first.root.startDeferredHistory();
+            await vi.waitFor(() => expect(duringStoredRead).toHaveBeenCalledOnce());
+            expect(first.metadata().codexHistoryBaseline?.capture).toBe(true);
+            expect(first.sessionReady).toHaveBeenCalledOnce();
+            expect(first.send).not.toHaveBeenCalled();
+
+            const resumed = await fixture({ metadata: first.metadata(), native, storedMessages });
+            await resumed.root.activate();
+            resumed.root.startDeferredHistory();
+            await vi.waitFor(() => expect(resumed.metadata().codexHistoryBaseline).toMatchObject({
+                capture: false, messageIds: ['codex:thread:latest:a:agent_message'],
+            }));
+            expect(resumed.send).not.toHaveBeenCalled();
+        } finally {
             vi.unstubAllEnvs();
         }
     });

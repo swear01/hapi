@@ -69,6 +69,9 @@ export class SharedCodexRoot {
     private readonly children = new Map<string, SharedCodexProjection>();
     private readonly historyBaseline: HistoryBaseline = { turns: new Set(), messageIds: new Set(), before: 0 };
     private capturingHistory = false;
+    private deferredReplay?: { thread: Record<string, unknown>; storedBefore: number };
+    private deferredHistoryEnabled = false;
+    private deferredHistory?: Promise<void>;
     private bindingReady = false;
     private pendingHubReplay = false;
     /** Legacy children whose history could not be read yet; captured on a later read. */
@@ -208,6 +211,7 @@ export class SharedCodexRoot {
         return this.refresh().then(() => this.refreshChildren(false)).then(() => this.queue.replay())
             .then(() => {
                 if (wasActivated && this.heartbeat && !this.closed && !this.stopping && this.client.isInitialized()) this.session.emitSessionReady();
+                this.resumeDeferredHistory();
             })
             .catch(error => { logger.debug('[Codex shared] hub resync', error); this.failAttached(); });
     }
@@ -351,31 +355,36 @@ export class SharedCodexRoot {
         }
         this.acceptSettings(response); this.acceptSettings(this.host.settingsFor(threadId) ?? {});
         let matchStored: MatchStoredHistory | undefined;
-        if (capturing) {
+        const deferCapture = capturing && this.lazyHistory();
+        if (capturing && !deferCapture) {
             const revision = this.turnRevision;
             const thread = await this.readThread(threadId, true);
             matchStored = await this.readStoredHistory();
             await this.refreshNow({ thread, revision, matchStored });
         } else {
-            if (!this.host.attached) await this.projectHistory(this.projection, response.thread);
+            if (!this.host.attached && !deferCapture) await this.projectHistory(this.projection, response.thread);
             await this.refresh();
         }
         await this.refreshChildren(true, matchStored);
-        this.capturingHistory = false;
-        if (capturing) this.persistBaseline();
+        if (capturing && !deferCapture) {
+            this.capturingHistory = false;
+            this.persistBaseline();
+        }
         this.bindingReady = true;
         if (this.pendingHubReplay) {
             this.pendingHubReplay = false;
             await this.replayAfterHubReconnect();
         }
     }
-    private async readStoredHistory(): Promise<MatchStoredHistory> {
+    private async readStoredHistory(storedBefore?: number): Promise<MatchStoredHistory> {
         const messages: CliMessagesResponse['messages'] = [];
         const limit = 200;
         let cursor = 0;
         while (true) {
+            if (this.stopping) throw new Error('Codex stopped during history reconciliation');
             const page = await this.bootstrap.api.getSessionMessages(this.session.sessionId, cursor, limit);
-            messages.push(...page);
+            messages.push(...(storedBefore === undefined ? page
+                : page.filter(row => row.createdAt < storedBefore && (row.invokedAt == null || row.invokedAt < storedBefore))));
             if (page.length < limit) break;
             cursor = page[page.length - 1]!.seq;
         }
@@ -386,8 +395,46 @@ export class SharedCodexRoot {
             ...(this.historyBaseline.compactionIds?.size ? { compactionIds: Object.fromEntries(this.historyBaseline.compactionIds) } : {}),
             ...(this.historyBaseline.imageIds?.size ? { imageIds: Object.fromEntries(this.historyBaseline.imageIds) } : {}),
             ...(this.historyBaseline.promptIds?.size ? { promptIds: Object.fromEntries(this.historyBaseline.promptIds) } : {}),
-            before: this.historyBaseline.before, pending: [...this.uncapturedChildren], capture: false };
+            before: this.historyBaseline.before, pending: [...this.uncapturedChildren], capture: this.capturingHistory };
         this.session.updateMetadata(metadata => ({ ...metadata, codexHistoryBaseline: baseline }));
+    }
+    /** Lazy history capture starts only after the runner has accepted readiness. */
+    startDeferredHistory(): void {
+        this.deferredHistoryEnabled = true;
+        this.resumeDeferredHistory();
+    }
+    private resumeDeferredHistory(): void {
+        if (!this.deferredHistoryEnabled || !this.lazyHistory() || this.deferredHistory || this.stopping
+            || !this.client.isInitialized() || (!this.capturingHistory && !this.uncapturedChildren.size)) return;
+        this.deferredHistory = this.reconcileDeferredHistory()
+            .catch(error => logger.debug('[Codex shared] history reconciliation deferred', error))
+            .finally(() => { this.deferredHistory = undefined; });
+    }
+    private async reconcileDeferredHistory(): Promise<void> {
+        let matchStored: MatchStoredHistory | undefined;
+        if (this.capturingHistory) {
+            const thread = await this.readThread(this.threadId, true);
+            matchStored = await this.readStoredHistory(this.deferredReplay?.storedBefore);
+            if (this.stopping || !this.client.isInitialized()) return;
+            // Unscoped rows need an oldest-first comparison. Keep the
+            // startup turn for replay even if a new turn started after Ready.
+            let replay: HistoryReplayScope = 'all';
+            if (thread.historyMode === 'paginated' && Array.isArray(thread.turns)) {
+                const startupTurns = this.deferredReplay?.thread.turns;
+                const latest = Array.isArray(startupTurns) ? startupTurns.at(-1) : undefined;
+                const id = string(record(latest).id);
+                const index = id === undefined ? -1 : thread.turns.findIndex(turn => record(turn).id === id);
+                if (index >= 0) thread.turns = thread.turns.slice(0, index + 1);
+                replay = index >= 0 ? 'latest' : 'none';
+            }
+            await this.projectHistory(this.projection, thread, matchStored, replay);
+            if (this.stopping || !this.client.isInitialized()) return;
+            this.deferredReplay = undefined;
+            for (const id of this.children.keys()) this.uncapturedChildren.add(id);
+            this.capturingHistory = false;
+            this.persistBaseline();
+        }
+        await this.refreshChildren(false, matchStored, true);
     }
     async activate(options: SharedLaunchOptions = {}): Promise<void> {
         // Restored input cannot run before the cold-resume settings are applied.
@@ -553,6 +600,7 @@ export class SharedCodexRoot {
             return;
         }
         const revision = startup?.revision ?? this.turnRevision;
+        const storedBefore = Date.now();
         const thread = startup?.thread ?? await this.readThread();
         const turns = Array.isArray(thread.turns) ? thread.turns.map(record) : [];
         if (revision === this.turnRevision) {
@@ -573,11 +621,15 @@ export class SharedCodexRoot {
                     conversationHistory: { ...metadata.capabilities?.conversationHistory, forkLatestCompleted: canForkLatest } }
             }));
         }
-        const replay = startup && thread.historyMode === 'paginated' && this.lazyHistory() ? 'latest' : 'all';
-        await this.projectHistory(this.projection, thread, startup?.matchStored, replay);
+        if (!startup && this.capturingHistory && this.lazyHistory()) {
+            this.deferredReplay ??= { thread, storedBefore };
+            this.asyncQuestions.history(this.threadId, thread);
+        } else {
+            await this.projectHistory(this.projection, thread, startup?.matchStored);
+        }
         await this.queue.reconcile(); this.alive();
     }
-    private async refreshChildren(subscribe: boolean, matchStored?: MatchStoredHistory): Promise<void> {
+    private async refreshChildren(subscribe: boolean, matchStored?: MatchStoredHistory, captureLegacy = !this.lazyHistory()): Promise<void> {
         // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
         const replayHistory = !this.lazyHistory();
         let cursor: string | undefined;
@@ -602,7 +654,7 @@ export class SharedCodexRoot {
         } while (cursor);
         const pending = this.uncapturedChildren.size;
         for (const [id, projection] of this.children) {
-            const capture = this.capturingHistory || this.uncapturedChildren.has(id);
+            const capture = captureLegacy && (this.capturingHistory || this.uncapturedChildren.has(id));
             // Replaying a completed/unloaded child must not start its engine.
             try {
                 if (subscribe && loaded.has(id)) {
@@ -610,10 +662,11 @@ export class SharedCodexRoot {
                     await this.client.request('thread/resume', { threadId: id, excludeTurns: true });
                 }
                 if (replayHistory || capture) {
-                    projection.reset();
+                    if (replayHistory) projection.reset();
+                    const target = replayHistory ? projection : new SharedCodexProjection(this.session, id, async () => {}, this.threadId);
                     const thread = await this.readThread(id);
                     if (capture) matchStored ??= await this.readStoredHistory();
-                    await this.projectHistory(projection, thread, capture ? matchStored : undefined, replayHistory ? 'all' : 'none');
+                    await this.projectHistory(target, thread, capture ? matchStored : undefined, replayHistory ? 'all' : 'none');
                     this.uncapturedChildren.delete(id);
                 }
             } catch (error) {
@@ -662,7 +715,7 @@ export class SharedCodexRoot {
                     logger.debug('[Codex shared] reconnect', error); await new Promise(resolve => setTimeout(resolve, 1_000));
                 }
             }
-        } finally { this.reconnecting = false; this.publishSteering(); this.publishPlan(); }
+        } finally { this.reconnecting = false; this.publishSteering(); this.publishPlan(); this.resumeDeferredHistory(); }
     }
     async applySettings(raw: unknown): Promise<{ applied: RuntimeSettings }> {
         const config = SettingsSchema.parse(raw);

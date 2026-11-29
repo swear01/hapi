@@ -293,7 +293,7 @@ sessions, the runner for remote spawns.
 | `CLAUDE_REMOTE_RESPAWN_BACKOFF_MS` | Claude Code | `1000` | Delay before respawning a failed remote-mode Claude process. |
 | `HAPI_CODEX_APP_SERVER_BIN` | Codex | `codex` | Command used to start `codex app-server` for remote sessions. |
 | `HAPI_CODEX_MODEL_CATALOG_JSON` | Codex | – | Absolute path (or `~/…`) to a static Codex model catalog, passed as `-c model_catalog_json=…`. |
-| `HAPI_CODEX_LAZY_HISTORY_IDS` | Codex | – | Comma-separated native thread IDs that replay only their newest turn. Set on the runner for exceptionally large threads. A one-time migration may read older turns to match stored messages. |
+| `HAPI_CODEX_LAZY_HISTORY_IDS` | Codex | – | Comma-separated native thread IDs that replay only their newest turn. Set on the runner for exceptionally large threads. A one-time migration may read older turns after startup to match stored messages. |
 | `COPILOT_CLI_PATH` | GitHub Copilot | `copilot` | Path to the Copilot CLI. |
 | `CURSOR_LEGACY_TRANSIENT_BACKOFF_MS` | Cursor (legacy) | `2000` | Delay before retrying after a transient Cursor Agent error. |
 | `HAPI_DSH_ACP_COMMAND` | DeepSeek Harness | `dsh` (with `--profile acp`) | ACP server executable. |

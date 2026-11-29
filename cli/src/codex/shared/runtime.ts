@@ -245,6 +245,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         // untracked runner-started webhook that cannot prove its process
         // generation. The marker therefore comes from the local bootstrap.
         await notifyRunnerSessionStarted(root.session.sessionId, { ...(root.session.getMetadata() ?? root.bootstrap.metadata), hostStartMarker: root.bootstrap.metadata.hostStartMarker });
+        root.startDeferredHistory();
     };
     const create = (method: 'thread/start' | 'thread/fork', params: Record<string, unknown>, parent?: SharedCodexRoot, initialOptions?: SharedLaunchOptions): Promise<SharedCodexRoot> => operation(async () => {
         const root = await prepare(string(params.cwd) ?? launch.cwd, undefined, parent);
