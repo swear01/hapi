@@ -359,6 +359,10 @@ final class NewSessionModel {
         form.agent == .cursor ? CursorModelCatalog(response: loadedAgentModels) : nil
     }
 
+    var cursorModelUnavailable: Bool {
+        loadedAgentModels?.success == true && cursorCatalog?.contains(form.model) == false
+    }
+
     /// Nil hides the generic model picker.
     var modelOptions: [NewSessionOption]? {
         guard form.agent != .cursor else { return nil }

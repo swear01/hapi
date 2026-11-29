@@ -1629,10 +1629,16 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         response: { id: string; approved: boolean; decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort' }
     ): Promise<boolean> {
         if (response.decision === 'abort') {
-            // Permission abort does not call handleAbort — still close the Bridge
-            // replay gate if tools already ran on this bridge turn.
-            this.closeBridgeReplayGateIfToolActivityDuringBridge();
-            this.userAbortRequested = true;
+            const hasPendingRequest = extensionAdapter.hasPendingRequest(response.id)
+                || this.permissionAdapter?.hasPendingRequest(response.id);
+            // An old card must not cancel a newer Bridge attempt.
+            if (this.bridgingForEventId === null || hasPendingRequest) {
+                this.closeBridgeReplayGateIfToolActivityDuringBridge();
+                this.userAbortRequested = true;
+                if (this.bridgeAttempt?.eventId === this.bridgingForEventId) {
+                    this.recordBridgeAttemptCancellation();
+                }
+            }
         }
         return extensionAdapter.handlePermissionResponse(response);
     }
@@ -2746,6 +2752,17 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         }
     }
 
+    private recordBridgeAttemptCancellation(): void {
+        const attempt = this.bridgeAttempt;
+        this.bridgeAttempt = null;
+        if (!attempt) return;
+        this.session.client.updateMetadata((metadata) => {
+            const error = metadata.lastModelError;
+            if (error?.eventId !== attempt.eventId) return metadata;
+            return { ...metadata, lastModelError: { ...error, cancelledBridgeAttemptId: attempt.id } };
+        });
+    }
+
     private async handleAbort(leavingRemote = false): Promise<void> {
         // Mark + clear bridge gates BEFORE any await. Otherwise a settling
         // bridge prompt can race markModelErrorBridgeSucceeded and falsely
@@ -2755,18 +2772,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.closeBridgeReplayGateIfToolActivityDuringBridge();
         this.userAbortRequested = true;
         const attempt = this.bridgeAttempt;
-        this.bridgeAttempt = null;
         if (attempt && (
             attempt.eventId === this.pendingBridgeEventId
             || attempt.eventId === this.bridgingForEventId
             || this.session.queue.queue.some((item) =>
                 item.internal?.kind === 'model-error-bridge' && item.internal.eventId === attempt.eventId)
         )) {
-            this.session.client.updateMetadata((metadata) => {
-                const error = metadata.lastModelError;
-                if (error?.eventId !== attempt.eventId) return metadata;
-                return { ...metadata, lastModelError: { ...error, cancelledBridgeAttemptId: attempt.id } };
-            });
+            this.recordBridgeAttemptCancellation();
+        } else {
+            this.bridgeAttempt = null;
         }
         this.cancelPendingBridge();
         this.bridgingForEventId = null;

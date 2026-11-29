@@ -14934,6 +14934,29 @@
         }
       }
     },
+    "Saved model unavailable. Select another model or Auto." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存したモデルは利用できません。別のモデルか自動を選択してください。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранённая модель недоступна. Выберите другую модель или «Авто»."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存的模型不可用。请选择其他模型或自动。"
+          }
+        }
+      }
+    },
     "SQLite files" : {
       "extractionState" : "manual",
       "localizations" : {

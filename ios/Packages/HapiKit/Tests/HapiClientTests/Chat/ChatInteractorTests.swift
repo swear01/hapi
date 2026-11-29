@@ -1107,6 +1107,25 @@ struct ChatInteractorTests {
         ])
     }
 
+    @Test func cursorParameterizedRequestRefreshesTheConfirmedModel() async throws {
+        let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "cursor"), activate: false)
+        let path = "/api/sessions/sess-1/cursor-models"
+        await harness.performer.serve("GET", path,
+            json: #"{"success":true,"parameterized":true,"currentModelId":"gpt","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"}]}"#)
+        let interactor = harness.interactor
+        interactor.loadModelOptions()
+        #expect(await eventually { interactor.config.modelOptions?.contains { $0.value == "gpt-fast" } == true })
+
+        await harness.performer.serve("GET", path,
+            json: #"{"success":true,"parameterized":true,"currentModelId":"gpt[fast=true]","availableModels":[{"modelId":"gpt"}],"cliModelSkus":[{"modelId":"gpt-fast"}]}"#)
+        interactor.setModel("gpt-fast")
+        #expect(await eventually {
+            guard case .loaded(let response) = interactor.agentModels else { return false }
+            return response.currentModelId == "gpt[fast=true]"
+        })
+        #expect(await harness.performer.bodies("POST", pathSuffix: "/model") == [#"{"model":"gpt-fast"}"#])
+    }
+
     @Test func modelAndEffortSwitchesRoutePerFlavor() async throws {
         let harness = try await ChatInteractionHarness(
             detail: chatDetail(flavor: "claude", model: "sonnet", effort: nil)

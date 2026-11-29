@@ -76,7 +76,8 @@ final class SessionConfigModel {
 
     func selectModel(_ value: String?) {
         guard !isApplying, config.modelOptions?.contains(where: { $0.value == value }) == true else { return }
-        if value != currentModel { interactor.setModel(value) }
+        let displayedModel = cursorCatalog?.displayWire(for: currentModel) ?? currentModel
+        if value != displayedModel { interactor.setModel(value) }
     }
 
     func selectCollaborationMode(_ mode: CodexCollaborationMode) {

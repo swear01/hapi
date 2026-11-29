@@ -136,10 +136,11 @@ selection the catalog no longer offers falls back to Default, and Create waits
 while a non-default selection is still being validated.
 
 Cursor uses the same model controls in Create and chat. Live chat uses the complete
-IDs advertised by ACP. The Create form lists ACP and CLI combinations as complete
-variants when the catalog includes both formats for a model.
-Create preserves a draft's selected model during catalog errors. Retry loads the
-catalog to validate it, or the operator can select Auto.
+IDs advertised by ACP and offers CLI variants for matching families when ACP
+advertises a parameterized catalog. Create lists ACP and CLI combinations as
+complete variants when both formats are available.
+Create preserves a draft's selected model during catalog errors. Retry reloads the
+catalog. If the saved model is unavailable, choose an available model or Auto.
 The permission menu offers Default, Plan Mode, Ask Mode, Debug Mode, Auto and Yolo.
 `AgentModelCatalogTests` covers the option builders and reconciliation.
 

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { expectAcpKill } from '@/test/expectAcpKill';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import type { EnhancedMode } from './loop';
-import type { AgentMessage } from '@/agent/types';
+import type { AgentMessage, PermissionRequest } from '@/agent/types';
 import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport';
 
 const harness = vi.hoisted(() => ({
@@ -67,6 +67,8 @@ const harness = vi.hoisted(() => ({
     emitTextOnPrompt: null as string | null,
     /** Last prompt onMessage — soft-steer late failures reuse the shared handler. */
     activeOnMessage: null as ((message: AgentMessage) => void) | null,
+    onPermissionRequest: null as ((request: PermissionRequest) => void) | null,
+    useRealPermissionAdapter: false,
     promptReject: null as Error | null,
     deferPrompt: null as Promise<void> | null,
     releasePrompt: null as (() => void) | null,
@@ -324,7 +326,9 @@ vi.mock('./utils/cursorAcpBackend', () => ({
             setSessionInfoUpdateListener: vi.fn(),
             refreshSessionInfo: vi.fn(async () => {}),
             discardPendingMessageBuffers: vi.fn(async () => {}),
-            onPermissionRequest: vi.fn(),
+            onPermissionRequest: vi.fn((handler: (request: PermissionRequest) => void) => {
+                harness.onPermissionRequest = handler;
+            }),
             registerExtensionRequestHandler: vi.fn(),
             disconnect: vi.fn(async () => {
                 if (harness.disconnectError) {
@@ -337,37 +341,27 @@ vi.mock('./utils/cursorAcpBackend', () => ({
 
 vi.mock('./utils/cursorExtensionAdapter', () => ({
     CursorExtensionAdapter: class {
+        hasPendingRequest = vi.fn(() => false);
         handlePermissionResponse = vi.fn(async () => false);
         cancelAll = vi.fn(async () => {});
     }
 }));
 
-vi.mock('@/agent/permissionAdapter', () => ({
-    PermissionAdapter: class {
-        constructor(
-            client: { rpcHandlerManager?: { registerHandler?: (method: string, handler: (payload: unknown) => Promise<unknown>) => void } },
-            _backend: unknown,
-            _getMode: unknown,
-            onResponse?: (response: {
-                id: string
-                approved: boolean
-                decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort'
-            }) => Promise<boolean>
-        ) {
+vi.mock('@/agent/permissionAdapter', async (importOriginal) => {
+    const { PermissionAdapter } = await importOriginal<typeof import('@/agent/permissionAdapter')>();
+    return {
+        PermissionAdapter: vi.fn(function (...args: ConstructorParameters<typeof PermissionAdapter>) {
+            if (harness.useRealPermissionAdapter) return new PermissionAdapter(...args);
+            const [client, , , onResponse] = args;
             if (onResponse && client?.rpcHandlerManager?.registerHandler) {
-                client.rpcHandlerManager.registerHandler(
-                    'permission',
-                    async (payload: unknown) => onResponse(payload as {
-                        id: string
-                        approved: boolean
-                        decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort'
-                    })
-                );
+                client.rpcHandlerManager.registerHandler('permission', async (response: Parameters<typeof onResponse>[0]) => {
+                    await onResponse(response);
+                });
             }
-        }
-        cancelAll = vi.fn(async () => {});
-    }
-}));
+            return { hasPendingRequest: () => false, cancelAll: vi.fn(async () => {}) };
+        })
+    };
+});
 
 vi.mock('@/codex/utils/buildHapiMcpBridge', () => ({
     buildHapiMcpBridge: async (_client: unknown, options?: { onChangeTitle?: (title: string) => void }) => {
@@ -463,6 +457,7 @@ function makeClient() {
         },
         getMetadata: vi.fn(() => null),
         updateMetadata: vi.fn(),
+        updateAgentState: vi.fn(),
         flushMetadata: vi.fn(async () => true),
         sendSessionEvent: vi.fn(),
         sendAgentMessage: vi.fn(),
@@ -637,6 +632,8 @@ describe('cursorAcpRemoteLauncher', () => {
         harness.emitStderrOnLoadSession = null;
         harness.emitTextOnPrompt = null;
         harness.activeOnMessage = null;
+        harness.onPermissionRequest = null;
+        harness.useRealPermissionAdapter = false;
         harness.promptReject = null;
         harness.deferPrompt = null;
         harness.releasePrompt = null;
@@ -5677,7 +5674,8 @@ describe('cursorAcpRemoteLauncher', () => {
         await launchPromise;
     });
 
-    it('does not emit recovered after a permission-card abort during Bridge', async () => {
+    it('records the attempt cancelled by a pending permission-card abort during Bridge', async () => {
+        harness.useRealPermissionAdapter = true;
         // Cold-review Major 2026-09-12: permission decision:abort sets
         // userAbortRequested but never calls handleAbort — finally must still
         // clear bridgingForEventId so a later normal turn cannot false-RECOVER.
@@ -5737,7 +5735,9 @@ describe('cursorAcpRemoteLauncher', () => {
 
         const bridgeHandler = client.rpcHandlerManager.handlers.get(RPC_METHODS.BridgeModelError) as
             ((payload: unknown) => Promise<{ ok: boolean; reason?: string }>) | undefined;
+        const attemptId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
         expect(await bridgeHandler!({
+            attemptId,
             eventId: recorded!.eventId,
             kind: recorded!.kind,
             transient: true,
@@ -5755,7 +5755,27 @@ describe('cursorAcpRemoteLauncher', () => {
         const permissionHandler = client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission) as
             ((payload: unknown) => Promise<unknown>) | undefined;
         expect(permissionHandler).toBeTypeOf('function');
+        await permissionHandler!({ id: 'old-perm', approved: false, decision: 'abort' });
+        const readPersistedError = () => client.updateMetadata.mock.calls.reduce(
+            (metadata, [update]) => update(metadata),
+            {} as { lastModelError?: { cancelledBridgeAttemptId?: string } }
+        ).lastModelError;
+        expect(readPersistedError()?.cancelledBridgeAttemptId).toBeUndefined();
+
+        expect(harness.onPermissionRequest).not.toBeNull();
+        harness.onPermissionRequest!({
+            id: 'perm-1',
+            sessionId: 'acp-session',
+            toolCallId: 'tool-1',
+            title: 'Run shell command',
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }]
+        });
         await permissionHandler!({ id: 'perm-1', approved: false, decision: 'abort' });
+        expect(readPersistedError()).toMatchObject({
+            eventId: recorded!.eventId,
+            bridgeable: false,
+            cancelledBridgeAttemptId: attemptId
+        });
 
         harness.deferPrompt = null;
         releaseBridge();

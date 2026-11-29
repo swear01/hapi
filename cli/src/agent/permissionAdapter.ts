@@ -56,6 +56,10 @@ export class PermissionAdapter {
         );
     }
 
+    hasPendingRequest(id: string): boolean {
+        return this.pendingRequests.has(id);
+    }
+
     private handlePermissionRequest(request: PermissionRequest): void {
         const toolName = deriveToolName({
             title: request.title,

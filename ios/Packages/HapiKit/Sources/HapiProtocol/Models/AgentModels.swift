@@ -55,6 +55,8 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
     public var availableModels: [AgentModelSummary]?
     /// Cursor CLI SKUs advertised alongside ACP model rows.
     public var cliModelSkus: [AgentModelSummary]?
+    /// Cursor ACP sessions with configurable parameters on advertised bare models.
+    public var parameterized: Bool?
     /// The agent's own default (opencode/grok/copilot/kimi/dsh probes) or
     /// the running model (session routes).
     public var currentModelId: String?
@@ -66,6 +68,7 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
         success: Bool,
         availableModels: [AgentModelSummary]? = nil,
         cliModelSkus: [AgentModelSummary]? = nil,
+        parameterized: Bool? = nil,
         currentModelId: String? = nil,
         autoPermissionModeSupported: Bool? = nil,
         error: String? = nil
@@ -73,6 +76,7 @@ public struct AgentModelsResponse: Codable, Equatable, Sendable {
         self.success = success
         self.availableModels = availableModels
         self.cliModelSkus = cliModelSkus
+        self.parameterized = parameterized
         self.currentModelId = currentModelId
         self.autoPermissionModeSupported = autoPermissionModeSupported
         self.error = error

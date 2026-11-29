@@ -158,7 +158,7 @@ Source: `hub/src/web/routes/sessions.ts`; flavor gates in `shared/src/modes.ts` 
 | `POST /api/sessions/:id/collaboration-mode` | `{mode: 'default' \| 'plan'}` | codex (remote-only) |
 | `POST /api/sessions/:id/copilot-agent-mode` | `{mode}` | copilot (remote-only) |
 | `POST /api/sessions/:id/model-error/acknowledge` | `{eventId}` | Any flavor; dismisses a model-error notice (`409` on a concurrent change) |
-| `POST /api/sessions/:id/model-error/bridge` | `{eventId, attemptId?}` | Cursor, active session. Retries a transient model error inline (`409 {ok: false, reason}` when unavailable). An optional UUID identifies this attempt. If a session abort cancels it, `metadata.lastModelError.cancelledBridgeAttemptId` carries the UUID. |
+| `POST /api/sessions/:id/model-error/bridge` | `{eventId, attemptId?}` | Cursor, active session. Retries a transient model error inline (`409 {ok: false, reason}` when unavailable). An optional UUID identifies this attempt. If Stop or an abort from a pending permission card cancels it, `metadata.lastModelError.cancelledBridgeAttemptId` carries the UUID. |
 | `POST /api/sessions/:id/model-error/auto-bridge-setting` | `{enabled: boolean}` | cursor, active session; owner-only (`403` for other namespaces) |
 
 `metadata.capabilities.concurrentClients === true`: ignore the legacy

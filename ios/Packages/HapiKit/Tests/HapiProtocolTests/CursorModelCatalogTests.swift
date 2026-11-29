@@ -1,3 +1,4 @@
+import Foundation
 import HapiProtocol
 import Testing
 
@@ -112,6 +113,38 @@ struct CursorModelCatalogTests {
         #expect(catalog.displayWire(for: "a-medium-fast") == "a-medium-fast")
         #expect(!catalog.contains("a-medium-fast"))
         #expect(!catalog.contains("a-medium"))
+    }
+
+    @Test func liveParameterizedCatalogOffersMatchingSKUsAndShowsConfirmedParameters() throws {
+        var response = try JSONDecoder().decode(AgentModelsResponse.self, from: Data(#"""
+        {
+          "success": true, "parameterized": true, "currentModelId": "composer-2.5",
+          "availableModels": [{"modelId": "composer-2.5"}, {"modelId": "other[fast=true]"}],
+          "cliModelSkus": [{"modelId": "composer-2.5-fast"}, {"modelId": "other-fast"}, {"modelId": "missing-fast"}]
+        }
+        """#.utf8))
+        let bare = CursorModelCatalog(response: response, live: true)
+        #expect(bare.contains("composer-2.5-fast"))
+        #expect(!bare.contains("other-fast"))
+        #expect(!bare.contains("missing-fast"))
+        #expect(bare.fields(for: "composer-2.5").first?.choices.compactMap(\.wire) == ["composer-2.5", "composer-2.5-fast"])
+        #expect(bare.displayWire(for: "composer-2.5-fast") == "composer-2.5")
+
+        response.currentModelId = "composer-2.5[fast=true]"
+        let fast = CursorModelCatalog(response: response, live: true)
+        #expect(fast.displayWire(for: "composer-2.5-fast") == "composer-2.5-fast")
+
+        let selected = "composer-2.5-high-fast"
+        response.cliModelSkus?.append(.init(modelId: selected))
+        response.currentModelId = "composer-2.5[fast=true,thought_level=high]"
+        #expect(CursorModelCatalog(response: response, live: true).displayWire(for: selected) == selected)
+
+        let contextWire = "composer-2.5[fast=true,reasoning=high,context=272k]"
+        response.currentModelId = contextWire
+        response.availableModels?.append(.init(modelId: contextWire))
+        let context = CursorModelCatalog(response: response, live: true)
+        #expect(context.displayWire(for: selected) == contextWire)
+        #expect(context.fields(for: contextWire).first?.choices.contains { $0.wire == selected } == true)
     }
 
     @Test func liveBareModelsWithoutPerModelOptionsDoNotOfferSKUs() {

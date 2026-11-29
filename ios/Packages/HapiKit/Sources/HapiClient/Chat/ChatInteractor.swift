@@ -984,6 +984,10 @@ public final class ChatInteractor {
             call: { try await api.setModel(sessionId: sessionId, model: wireSelection) },
             onSuccess: { [weak self] in
                 if agent == .grok || agent == .opencode { self?.loadEffortOptions(force: true) }
+                if agent == .cursor, let self, case .loaded(let response) = self.agentModels,
+                   response.parameterized == true {
+                    self.loadAgentModels(.cursor, force: true)
+                }
             }
         )
     }
@@ -1050,13 +1054,15 @@ public final class ChatInteractor {
         }
     }
 
-    private func loadAgentModels(_ agent: AgentFlavor) {
+    private func loadAgentModels(_ agent: AgentFlavor, force: Bool = false) {
         guard AgentModelCatalog.scope(for: agent) != nil, catalogQueriesAllowed(agent) else { return }
         loadEffortOptions(force: false)
         switch agentModels {
-        case .loading, .loaded:
+        case .loading:
             return
-        case .idle, .failed:
+        case .loaded where !force:
+            return
+        case .idle, .failed, .loaded:
             break
         }
         let machineId = sessionStore.detail(for: sessionId)?.metadata?.machineId

@@ -330,6 +330,11 @@ struct NewSessionView: View {
         Section("Options") {
             if let catalog = model.cursorCatalog {
                 CursorModelControls(catalog: catalog, selection: model.form.model, onSelect: model.setModel)
+                if model.cursorModelUnavailable {
+                    Text("Saved model unavailable. Select another model or Auto.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             } else if let options = model.modelOptions {
                 optionPicker(
                     "Model",

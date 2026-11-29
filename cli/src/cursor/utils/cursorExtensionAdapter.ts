@@ -44,8 +44,12 @@ export class CursorExtensionAdapter {
         this.registerHandlers();
     }
 
+    hasPendingRequest(id: string): boolean {
+        return this.pending.has(id);
+    }
+
     handlePermissionResponse = async (response: PermissionResponseMessage): Promise<boolean> => {
-        if (!this.pending.has(response.id)) {
+        if (!this.hasPendingRequest(response.id)) {
             return false;
         }
         await this.handleResponse(response);

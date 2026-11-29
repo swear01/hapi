@@ -43,28 +43,32 @@ public struct CursorModelCatalog: Equatable, Sendable {
                     add(row, family: id)
                 }
             }
-            let acpFamilies = Set(groups.keys)
+            let acpGroups = groups
             for row in response.cliModelSkus ?? [] {
                 let id = row.modelId
                 guard Self.selectionValue(id) != "auto", Self.selectionValue(id) != "default", !id.contains("["), !id.contains("]"),
-                      id == id.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
+                      id == id.trimmingCharacters(in: .whitespacesAndNewlines), !seen.contains(id) else { continue }
                 let base = AgentModelCatalog.cursorCliSkuBaseId(id)
                 let alias = base.hasPrefix("cursor-") ? String(base.dropFirst(7)) : "cursor-" + base
-                let family = acpFamilies.contains(base) || !acpFamilies.contains(alias) ? base : alias
+                let family = acpGroups[base] != nil || acpGroups[alias] == nil ? base : alias
                 if live {
-                    let wires = groups[family] ?? []
-                    // A SKU carries no capability or context guarantee for a live model.
-                    let matches = wires.filter { wire in
-                        wire.modelId.contains("[")
-                            && Self.matchingSKU(for: wire.modelId, cli: [row]) == id
+                    let wires = acpGroups[family] ?? []
+                    let current = response.currentModelId
+                    let confirmedWire = wires.first { $0.modelId == current }?.modelId
+                    let confirmedSKU = current.map {
+                        $0.hasPrefix(family + "[") && $0.last == "]"
+                            && Self.matchingSKU(for: $0, cli: [row]) == id
+                    } == true
+                    if response.parameterized == true, wires.contains(where: { $0.modelId == family }) {
+                        // The session can retain its requested SKU even when ACP skipped an option.
+                        let hasContext = current.map { Self.parameters($0)["context"] != nil } == true
+                        aliases[id] = confirmedWire ?? (confirmedSKU && !hasContext ? id : family)
+                    } else {
+                        if confirmedSKU, let confirmedWire { aliases[id] = confirmedWire }
+                        continue
                     }
-                    if matches.count == 1, let wire = matches.first?.modelId,
-                       response.currentModelId == wire {
-                        aliases[id] = wire
-                    }
-                    continue
                 }
-                if !seen.contains(id) { skuIDs.insert(id) }
+                skuIDs.insert(id)
                 add(row, family: family)
             }
         }
@@ -193,12 +197,14 @@ public struct CursorModelCatalog: Equatable, Sendable {
 
     private static func matchingSKU(for wire: String, cli: [AgentModelSummary]) -> String? {
         let params = parameters(wire)
-        let known = Set(axes.map { $0.0 })
+        let known = Set(axes.map { $0.0 }).union(["thought_level"])
         guard params.keys.allSatisfy(known.contains) else { return nil }
-        let efforts = ["effort", "reasoning", "reasoning_effort"].compactMap { params[$0] }
+        let efforts = ["effort", "reasoning", "reasoning_effort", "thought_level"].compactMap { key in
+            params[key].map { $0 == "xhigh" ? "extra-high" : $0 }
+        }
         guard Set(efforts).count <= 1,
               !efforts.isEmpty || params["fast"] != nil || params["thinking"] != nil else { return nil }
-        let effort = efforts.first == "xhigh" ? "extra-high" : efforts.first
+        let effort = efforts.first
         let matches = cli.filter { row in
             let hints = parameters(row.modelId)
             return hints["reasoning"] == effort

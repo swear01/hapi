@@ -144,6 +144,22 @@ final class NewSessionDirectoryTests: XCTestCase {
         XCTAssertEqual(harness.model.form.model, model)
     }
 
+    func testCursorDraftExplainsWhyAnUnavailableSavedModelBlocksCreate() async throws {
+        let harness = try NewSessionDirectoryHarness()
+        defer { harness.model.stopDirectoryWork() }
+        let model = "removed-model"
+        harness.prefs.writeDraft(NewSessionForm(machineId: "m1", directory: "/repo", agent: .cursor, model: model))
+        await harness.model.start()
+        try await newSessionEventually { harness.model.cursorModelUnavailable }
+        XCTAssertNil(harness.model.modelsError)
+        XCTAssertEqual(harness.model.form.model, model)
+        XCTAssertFalse(harness.model.canCreate)
+
+        harness.model.setModel("auto")
+        XCTAssertFalse(harness.model.cursorModelUnavailable)
+        try await newSessionEventually { harness.model.canCreate }
+    }
+
     func testMachineGoingOfflineDuringCreatePreflightDoesNotSpawnElsewhere() async throws {
         let harness = try NewSessionDirectoryHarness()
         defer { harness.model.stopDirectoryWork() }
