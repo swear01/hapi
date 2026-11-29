@@ -626,6 +626,33 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('repeats ordinary readiness for a pending default-model branch on reconnect', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        vi.mocked(session.client.getMetadata).mockReturnValue({
+            path: '/tmp/project',
+            host: 'test',
+            conversationBranch: {
+                sourceSessionId: 'source',
+                mode: 'visible-text',
+                requestFingerprint: 'request',
+                boundary: 'after',
+                workspace: 'current',
+                state: 'launching',
+                createdAt: 0,
+                messageCount: 1
+            }
+        });
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalledOnce());
+            vi.mocked(session.client.onReconnect).mock.calls[0][0]?.(true);
+            expect(vi.mocked(session.client.emitSessionReady).mock.calls).toEqual([[], []]);
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('waits for initial native permission configuration before signaling readiness', async () => {
         const session = makeSession(null);
         const create = vi.mocked(createCursorAcpBackend);

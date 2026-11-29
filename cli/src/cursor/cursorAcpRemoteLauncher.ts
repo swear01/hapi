@@ -820,23 +820,26 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // the previous process. Hydrate before the queue loop so the first newer
         // normal turn can durably set supersededByUserTurn.
         this.hydrateLastRecordedModelErrorFromMetadata();
-        if (selectedBranchModel && branch) {
-            const proof = { requestFingerprint: branch.requestFingerprint, model: selectedBranchModel };
-            session.client.emitSessionReady(proof);
+        const proof = selectedBranchModel && branch
+            ? { requestFingerprint: branch.requestFingerprint, model: selectedBranchModel }
+            : undefined;
+        if (proof) session.client.emitSessionReady(proof);
+        else session.client.emitSessionReady();
+        if (branch && branch.state !== 'started') {
             session.client.onReconnect?.(() => {
                 const current = session.client.getMetadata?.()?.conversationBranch;
                 const liveBackend = this.backend;
                 const liveSessionId = this.acpSessionId;
-                if (!this.shouldExit && !this.acpRelaunchPromise && liveBackend && liveSessionId
-                    && current?.state !== 'started' && current?.requestFingerprint === proof.requestFingerprint
-                    && (isCursorAutoModelId(selectedBranchModel)
-                        ? this.currentBackendModel === CURSOR_AUTO_MODEL_ID
-                        : cursorAcpModelMatchesRequest(liveBackend, liveSessionId, selectedBranchModel))) {
+                if (this.shouldExit || this.acpRelaunchPromise || !liveBackend || !liveSessionId
+                    || current?.state === 'started' || current?.requestFingerprint !== branch.requestFingerprint) return;
+                if (!proof) {
+                    session.client.emitSessionReady();
+                } else if (isCursorAutoModelId(proof.model)
+                    ? this.currentBackendModel === CURSOR_AUTO_MODEL_ID
+                    : cursorAcpModelMatchesRequest(liveBackend, liveSessionId, proof.model)) {
                     session.client.emitSessionReady(proof);
                 }
             });
-        } else {
-            session.client.emitSessionReady();
         }
 
         const sendReady = () => {

@@ -930,7 +930,8 @@ export function getDeliverableMessagesAfter(
     sessionId: string,
     afterSeq: number,
     now: number,
-    limit: number = 200
+    limit: number = 200,
+    excludedLocalId?: string
 ): StoredMessage[] {
     const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, limit)) : 200
     const safeAfterSeq = Number.isFinite(afterSeq) ? afterSeq : 0
@@ -941,9 +942,10 @@ export function getDeliverableMessagesAfter(
           AND seq > ?
           AND (scheduled_at IS NULL OR scheduled_at <= ?)
           AND delivery_state = 'queued'
+          AND (? IS NULL OR local_id IS NOT ?)
         ORDER BY seq ASC
         LIMIT ?
-    `).all(sessionId, safeAfterSeq, now, safeLimit) as DbMessageRow[]
+    `).all(sessionId, safeAfterSeq, now, excludedLocalId ?? null, excludedLocalId ?? null, safeLimit) as DbMessageRow[]
 
     return rows.map(toStoredMessage)
 }

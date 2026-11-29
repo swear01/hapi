@@ -164,8 +164,8 @@ export class MessageStore {
         return getFirstMessages(this.db, sessionId, limit)
     }
 
-    getDeliverableMessagesAfter(sessionId: string, afterSeq: number, now: number, limit: number = 200): StoredMessage[] {
-        return getDeliverableMessagesAfter(this.db, sessionId, afterSeq, now, limit)
+    getDeliverableMessagesAfter(sessionId: string, afterSeq: number, now: number, limit: number = 200, excludedLocalId?: string): StoredMessage[] {
+        return getDeliverableMessagesAfter(this.db, sessionId, afterSeq, now, limit, excludedLocalId)
     }
 
     getMessagesByPosition(sessionId: string, limit: number, before?: { at: number; seq: number }): StoredMessage[] {

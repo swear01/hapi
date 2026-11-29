@@ -738,7 +738,10 @@ export class SyncEngine {
 
     getDeliverableMessagesAfter(sessionId: string, options: { afterSeq: number; limit: number; now: number }): DecryptedMessage[] {
         if (this.openCodeRewindPending(sessionId)) return []
-        return this.messageService.getDeliverableMessagesAfter(sessionId, options)
+        const session = this.sessionCache.getSession(sessionId)
+        const excludedLocalId = session && this.cursorBranchPromptPending(session)
+            ? this.cursorBranchPromptLocalId(session) : undefined
+        return this.messageService.getDeliverableMessagesAfter(sessionId, { ...options, excludedLocalId })
     }
 
     handleRealtimeEvent(event: SyncEvent): void {
@@ -902,7 +905,7 @@ export class SyncEngine {
 
     private cursorBranchPromptPending(session: Session | undefined): boolean {
         const branch = session?.metadata?.conversationBranch
-        return Boolean(branch?.selectedCursorModel && branch.state !== 'started')
+        return session?.metadata?.flavor === 'cursor' && branch !== undefined && branch.state !== 'started'
     }
 
     private cursorBranchPromptLocalId(session: Session): string | undefined {
@@ -915,7 +918,7 @@ export class SyncEngine {
         const session = this.sessionCache.refreshSession(sessionId)
         const metadata = session?.metadata
         const branch = metadata?.conversationBranch
-        if (!session || !metadata || !branch?.selectedCursorModel) return false
+        if (!session || !metadata || metadata.flavor !== 'cursor' || !branch) return false
         if (branch.state === 'started' || (outcome === 'released' && branch.cursorPromptReleased)) return true
         const result = this.store.sessions.updateSessionMetadata(sessionId, {
             ...metadata,
@@ -931,17 +934,23 @@ export class SyncEngine {
     // Until then, only this reservation may be sent, and each process must prove its model.
     private reconcileCursorBranchPrompt(session: Session, allowRelease: boolean): boolean {
         const localId = this.cursorBranchPromptLocalId(session)
-        if (!localId) return false
+        if (!localId) return this.recordCursorBranchPromptState(session.id, 'settled')
         const row = this.store.messages.lookupQueuedMessage(session.id, localId)
         if (row.status === 'invoked' || row.status === 'absent') {
             return this.recordCursorBranchPromptState(session.id, 'settled')
         }
-        if (!allowRelease || !session.active || !this.cursorBranchModelConfirmedIds.has(session.id)) return false
+        if (!allowRelease || !session.active || !this.cursorBranchModelReady(session)) return false
         if (row.status !== 'queued') return session.metadata?.conversationBranch?.cursorPromptReleased === true
         // Commit the handoff intent before emitting. A crash here leaves the same row
         // eligible for replay after a fresh proof; it never admits a follow-up early.
         return this.recordCursorBranchPromptState(session.id, 'released')
             && this.messageService.releaseScheduledReservation(session.id, localId, Date.now())
+    }
+
+    private cursorBranchModelReady(session: Session): boolean {
+        return session.metadata?.conversationBranch?.selectedCursorModel
+            ? this.cursorBranchModelConfirmedIds.has(session.id)
+            : this.sessionReadyIds.has(session.id)
     }
 
     handleSessionReady(payload: SessionReadyPayload): void {
@@ -950,9 +959,6 @@ export class SyncEngine {
         if (branch?.selectedCursorModel && payload.cursorBranchModel?.requestFingerprint === branch.requestFingerprint
             && payload.cursorBranchModel.model === branch.selectedCursorModel) {
             this.cursorBranchModelConfirmedIds.add(payload.sid)
-            if (session && this.cursorBranchPromptPending(session) && !this.cursorBranchStartupIds.has(session.id)) {
-                this.reconcileCursorBranchPrompt(session, true)
-            }
         }
         if (session?.metadata?.flavor === 'opencode' && session.metadata.opencodeForkPending) {
             if (session.metadata.conversationHistoryDiverged
@@ -966,6 +972,9 @@ export class SyncEngine {
             }
         }
         this.sessionReadyIds.add(payload.sid)
+        if (session && this.cursorBranchPromptPending(session) && !this.cursorBranchStartupIds.has(session.id)) {
+            this.reconcileCursorBranchPrompt(session, true)
+        }
         if (session?.active && session.metadata?.codexResumePending
             && session.metadata.codexResumePending.nativeSessionId === session.metadata.codexSessionId) {
             this.writeCodexResumePending(session.id, session.namespace, undefined)
@@ -1953,6 +1962,7 @@ export class SyncEngine {
             .sort((a, b) => (b.activeAt - a.activeAt) || (b.updatedAt - a.updatedAt))
         for (const session of sorted) {
             this.cursorBranchModelConfirmedIds.delete(session.id)
+            if (this.cursorBranchPromptPending(session)) this.sessionReadyIds.delete(session.id)
             this.markSteerDispatchesUncertain(session)
             this.triggerDedupIfNeeded(session.id)
         }
@@ -2131,11 +2141,10 @@ export class SyncEngine {
             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
-        },
-        options: { releaseCursorBranchPrompt?: boolean } = {}
+        }
     ): Promise<void> {
         const session = this.sessionCache.getSession(sessionId)
-        if ((this.cursorBranchStartupIds.has(sessionId) && !options.releaseCursorBranchPrompt)
+        if (this.cursorBranchStartupIds.has(sessionId)
             || (session && this.cursorBranchPromptPending(session) && !this.reconcileCursorBranchPrompt(session, false))) {
             throw new CursorBranchStartingError('Cursor branch is still starting. Retry after its first prompt appears.')
         }
@@ -2184,7 +2193,7 @@ export class SyncEngine {
             if (row.status === 'absent' || row.status === 'invoked' || !row.localId) return { status: 'not-found' }
             const branch = session.metadata?.conversationBranch
             if (row.localId !== this.cursorBranchPromptLocalId(session)
-                || !branch?.cursorPromptReleased || !this.cursorBranchModelConfirmedIds.has(sessionId)) {
+                || !branch?.cursorPromptReleased || !this.cursorBranchModelReady(session)) {
                 return { status: 'retry-unavailable', localId: row.localId }
             }
         }
@@ -2771,7 +2780,7 @@ export class SyncEngine {
                 sourceSessionId: sessionId, messageLocalId: request.messageLocalId, messageId: request.messageId,
                 boundary: request.boundary, mode: 'visible-text' as const,
                 requestFingerprint: fingerprint, state: 'launching' as const,
-                ...(request.agent === 'cursor' && request.model && { selectedCursorModel: request.model, cursorPromptLocalId: localId }),
+                ...(request.agent === 'cursor' && { selectedCursorModel: request.model, cursorPromptLocalId: localId }),
                 createdAt: Date.now(), messageCount: reference.messageCount, workspace: request.workspace
             }
             this.sessionCache.getOrCreateSession(`machine-spawn:${childId}`, {
@@ -2838,15 +2847,13 @@ export class SyncEngine {
                     }
                     if (ready !== 'ready') throw new Error('Cursor startup not confirmed')
                 }
-                if (branch.selectedCursorModel) {
+                if (request.agent === 'cursor') {
                     const child = this.sessionCache.getSession(childId)
                     if (!child || (!this.reconcileCursorBranchPrompt(child, true) && this.cursorBranchPromptPending(child))) {
                         throw new Error('Cursor branch first prompt delivery is not confirmed')
                     }
                 } else {
-                    await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' }, {
-                        releaseCursorBranchPrompt: true
-                    })
+                    await this.sendMessage(childId, { text: reference.text, localId, scheduledAt, deliveryMode: 'queue' })
                 }
             } catch (error) {
                 warning = `Launch outcome is uncertain. Inspect this child before retrying: ${error instanceof Error ? error.message : String(error)}`
@@ -2858,7 +2865,7 @@ export class SyncEngine {
                 const child = this.sessionCache.refreshSession(childId)
                 if (!child?.metadata) break
                 const current = child.metadata.conversationBranch ?? branch
-                if (branch.selectedCursorModel && (!warning || current.state === 'started')) break
+                if (request.agent === 'cursor' && (!warning || current.state === 'started')) break
                 const result = this.store.sessions.updateSessionMetadata(childId, {
                     ...child.metadata, conversationBranch: { ...current, state: warning ? 'uncertain' : 'started' }
                 }, child.metadataVersion, namespace, { touchUpdatedAt: false })
@@ -4486,6 +4493,10 @@ export class SyncEngine {
     ): Promise<void> {
         const session = this.sessionCache.getSession(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
+        if (config.model !== undefined && session?.metadata?.conversationBranch?.selectedCursorModel
+            && this.cursorBranchPromptPending(session) && !this.reconcileCursorBranchPrompt(session, false)) {
+            throw new Error('The selected Cursor branch model is fixed until its first prompt is acknowledged or cancelled')
+        }
         if (!session?.active) {
             // For inactive sessions, update the in-memory cache directly without
             // an RPC call — the CLI is not running yet. The updated value will be

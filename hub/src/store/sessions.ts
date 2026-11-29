@@ -253,7 +253,8 @@ export function mergeSessionMetadata(prior: unknown, next: unknown): unknown {
         && prior.conversationBranch.requestFingerprint === next.conversationBranch.requestFingerprint) {
         if (prior.conversationBranch.state === 'started') {
             merged = { ...(merged ?? next), conversationBranch: prior.conversationBranch }
-        } else if (typeof prior.conversationBranch.selectedCursorModel === 'string') {
+        } else if (typeof prior.conversationBranch.selectedCursorModel === 'string'
+            || typeof prior.conversationBranch.cursorPromptLocalId === 'string') {
             // Older CLIs copy the branch but drop nested Hub-owned fields.
             merged = {
                 ...(merged ?? next), conversationBranch: {

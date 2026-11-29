@@ -410,10 +410,8 @@ app.post('/sessions/:id/prepare-local-resume', async (c) => {
         }
 
         const limit = parsed.data.limit ?? 200
-        // Future-scheduled rows are excluded from CLI backfill — see
-        // messages.ts:getDeliverableMessagesAfter for the rationale.  The
-        // mature-scan path (releaseMatureScheduledMessages) is the sole
-        // emit channel for scheduled rows.
+        // Future-scheduled rows and held Cursor branch reservations are excluded.
+        // Their existing delivery paths apply the schedule or reservation gate.
         const messages = engine.getDeliverableMessagesAfter(resolved.sessionId, {
             afterSeq: parsed.data.afterSeq,
             limit,

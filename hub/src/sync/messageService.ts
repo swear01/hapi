@@ -578,12 +578,13 @@ export class MessageService {
 
     /** CLI reconnect backfill — excludes future-scheduled rows so the runner does
      *  not consume them ahead of their scheduled_at.  See messages.ts:getDeliverableMessagesAfter. */
-    getDeliverableMessagesAfter(sessionId: string, options: { afterSeq: number; limit: number; now: number }): DecryptedMessage[] {
+    getDeliverableMessagesAfter(sessionId: string, options: { afterSeq: number; limit: number; now: number; excludedLocalId?: string }): DecryptedMessage[] {
         const stored = this.store.messages.getDeliverableMessagesAfter(
             sessionId,
             options.afterSeq,
             options.now,
-            options.limit
+            options.limit,
+            options.excludedLocalId
         )
         return stored.map((message) => ({
             id: message.id,
