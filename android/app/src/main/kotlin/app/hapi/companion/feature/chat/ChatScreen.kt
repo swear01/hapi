@@ -352,11 +352,12 @@ internal fun ChatScreen(
                         onEdit = viewModel::editQueuedMessage,
                         onCancel = viewModel::cancelQueuedMessage,
                     )
+                    val presentedSteerTurn = composerState.followUpSteerTurnId
                     ChatComposer(
                         state = composerState,
+                        readFollowUpDefault = viewModel::readFollowUpDefaultForMenu,
                         onTextChange = viewModel::onComposerChange,
-                        onSend = { viewModel.sendMessage() },
-                        onSendSteer = { viewModel.sendMessage(steer = true) },
+                        onSend = { intent -> viewModel.sendMessage(intent, presentedSteerTurn) },
                         onAbort = viewModel::abortSession,
                         attachments = attachmentItems,
                         onAddAttachment = { attachmentSheetOpen = true },

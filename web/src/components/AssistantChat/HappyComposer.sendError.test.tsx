@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { ReactNode, TextareaHTMLAttributes } from 'react'
+import type { ComponentProps, ReactNode, TextareaHTMLAttributes } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
@@ -7,7 +7,7 @@ import { useSessionActions } from '@/hooks/mutations/useSessionActions'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
 import type { PendingSchedule } from '@/components/AssistantChat/ScheduleTimePicker'
-import type { ComposerSendIntent } from '@/lib/messageDelivery'
+import type { ComposerSendIntent, ComposerSendIntentRef, ComposerSendSelection } from '@/lib/messageDelivery'
 import { HappyComposer, type ComposerSendError } from './HappyComposer'
 
 /**
@@ -33,8 +33,9 @@ const runtime = vi.hoisted(() => ({
         thread: { isRunning: false, isDisabled: false },
     } as FakeRuntimeState,
     setSnapshot: null as null | ((updater: (current: FakeRuntimeState) => FakeRuntimeState) => void),
-    pendingSendIntentRef: null as null | { current: ComposerSendIntent },
+    pendingSendIntentRef: null as ComposerSendIntentRef | null,
     sentIntents: [] as ComposerSendIntent[],
+    sentTurnIds: [] as Array<string | undefined>,
     modelChanges: [] as Array<{ provider: string; modelId: string } | string | null>,
     cancelRun: () => {},
     composerEnterBehavior: 'send' as 'send' | 'newline',
@@ -55,9 +56,10 @@ vi.mock('@assistant-ui/react', async () => {
                 }))
             },
             send: () => {
-                const intent = runtime.pendingSendIntentRef?.current ?? 'default'
-                runtime.sentIntents.push(intent)
-                if (runtime.pendingSendIntentRef) runtime.pendingSendIntentRef.current = 'default'
+                const selection = runtime.pendingSendIntentRef?.current ?? { intent: 'default' }
+                runtime.sentIntents.push(selection.intent)
+                runtime.sentTurnIds.push(selection.expectedFollowUpTurnId)
+                if (runtime.pendingSendIntentRef) runtime.pendingSendIntentRef.current = { intent: 'default' }
                 runtime.setSnapshot!((current) => ({
                     ...current,
                     composer: { text: '', attachments: [] },
@@ -131,40 +133,45 @@ vi.mock('@/components/AssistantChat/StatusBar', () => ({ StatusBar: () => null }
 vi.mock('@/components/AssistantChat/SortableComposerAttachments', () => ({
     SortableComposerAttachments: () => null,
 }))
-vi.mock('@/components/AssistantChat/ComposerButtons', () => ({
-    ComposerButtons: (props: {
-        onSend: () => void
-        onAbort: () => void
-        abortDisabled: boolean
-        onSchedule: (pending: PendingSchedule) => void
-        onClearSchedule: () => void
-        pendingSchedule: PendingSchedule | null
-        expanded: boolean
-        onExpandedToggle: () => void
-        modelValueLabel?: string
-        modelValueDisabled?: boolean
-        onModelValueToggle?: () => void
-    }) => (
-        <div>
-            <button type="button" disabled={props.abortDisabled} onClick={props.onAbort}>Abort</button>
-            <button type="button" onClick={props.onExpandedToggle}>
-                {props.expanded ? 'collapse' : 'expand'}
-            </button>
-            <button type="button" onClick={() => props.onSchedule({ type: 'absolute', ms: 9000 })}>select schedule</button>
-            <button type="button" onClick={props.onClearSchedule}>clear schedule</button>
-            {props.modelValueLabel ? (
-                <button type="button" disabled={props.modelValueDisabled} onClick={props.onModelValueToggle}>{props.modelValueLabel}</button>
-            ) : null}
-            <output data-testid="pending-schedule">{JSON.stringify(props.pendingSchedule)}</output>
-        </div>
-    ),
-    // HappyComposer places UnifiedButton beside the card (omitPrimaryButton).
-    UnifiedButton: (props: { onSend: () => void; dictationCanDirectSend?: boolean }) => (
-        <button type="button" data-direct-send={props.dictationCanDirectSend} onClick={() => props.onSend()}>send</button>
-    ),
-    DictationButton: () => null,
-    isComposerPrimaryFillHeight: () => true,
-}))
+vi.mock('@/components/AssistantChat/ComposerButtons', async (importOriginal) => {
+    const { UnifiedButton } = await importOriginal<typeof import('./ComposerButtons')>()
+    return {
+        ComposerButtons: (props: {
+            onSend: () => void
+            onAbort: () => void
+            abortDisabled: boolean
+            onSchedule: (pending: PendingSchedule) => void
+            onClearSchedule: () => void
+            pendingSchedule: PendingSchedule | null
+            expanded: boolean
+            onExpandedToggle: () => void
+            modelValueLabel?: string
+            modelValueDisabled?: boolean
+            onModelValueToggle?: () => void
+        }) => (
+            <div>
+                <button type="button" disabled={props.abortDisabled} onClick={props.onAbort}>Abort</button>
+                <button type="button" onClick={props.onExpandedToggle}>
+                    {props.expanded ? 'collapse' : 'expand'}
+                </button>
+                <button type="button" onClick={() => props.onSchedule({ type: 'absolute', ms: 9000 })}>select schedule</button>
+                <button type="button" onClick={props.onClearSchedule}>clear schedule</button>
+                {props.modelValueLabel ? (
+                    <button type="button" disabled={props.modelValueDisabled} onClick={props.onModelValueToggle}>{props.modelValueLabel}</button>
+                ) : null}
+                <output data-testid="pending-schedule">{JSON.stringify(props.pendingSchedule)}</output>
+            </div>
+        ),
+        // HappyComposer places UnifiedButton beside the card (omitPrimaryButton).
+        UnifiedButton: (props: ComponentProps<typeof UnifiedButton>) => (props.followUpDefault || props.readFollowUpDefault) ? (
+            <UnifiedButton {...props} />
+        ) : (
+            <button type="button" title={props.voiceLabel} data-direct-send={props.dictationCanDirectSend} onClick={() => props.onSend('default')}>send</button>
+        ),
+        DictationButton: () => null,
+        isComposerPrimaryFillHeight: () => true,
+    }
+})
 
 type HarnessControls = {
     setError: (error: ComposerSendError | null) => void
@@ -174,6 +181,7 @@ type HarnessControls = {
     remount: () => void
     programmaticSetText: (text: string) => void
     setSending: (sending: boolean) => void
+    setFollowUpTurnId: (turnId: string | undefined) => void
     setThreadDisabled: (disabled: boolean) => void
     getClearErrorCalls: () => number
 }
@@ -182,6 +190,8 @@ function ComposerHarness(props: {
     initialText: string
     initialSchedule?: PendingSchedule | null
     piRunning?: boolean
+    followUpDefault?: 'queue' | 'steer'
+    readFollowUpDefault?: () => Promise<'queue' | 'steer' | undefined>
     abortPending?: boolean
     controls: { current: HarnessControls | null }
 }) {
@@ -192,9 +202,12 @@ function ComposerHarness(props: {
     const [schedule, setSchedule] = useState<PendingSchedule | null>(props.initialSchedule ?? null)
     const [sendError, setSendError] = useState<ComposerSendError | null>(null)
     const [isSending, setIsSending] = useState(false)
+    const [followUpTurnId, setFollowUpTurnId] = useState(
+        props.followUpDefault || props.readFollowUpDefault ? 'active-observed-turn' : undefined,
+    )
     const [composerKey, setComposerKey] = useState('composer-a')
     const clearErrorCallsRef = useRef(0)
-    const pendingSendIntentRef = useRef<ComposerSendIntent>('default')
+    const pendingSendIntentRef = useRef<ComposerSendSelection>({ intent: 'default' })
 
     runtime.snapshot = snapshot
     runtime.setSnapshot = setSnapshot
@@ -219,6 +232,7 @@ function ComposerHarness(props: {
             composer: { ...current.composer, text },
         })),
         setSending: setIsSending,
+        setFollowUpTurnId,
         setThreadDisabled: (disabled) => setSnapshot((current) => ({
             ...current,
             thread: { ...current.thread, isDisabled: disabled },
@@ -248,6 +262,9 @@ function ComposerHarness(props: {
                 )}
                 agentFlavor="pi"
                 thinking={props.piRunning}
+                followUpDefault={props.followUpDefault}
+                readFollowUpDefault={followUpTurnId ? props.readFollowUpDefault : undefined}
+                followUpTurnId={followUpTurnId}
                 model="pi-model"
                 piModels={[{ provider: 'pi', modelId: 'pi-model', name: 'Pi model' }]}
                 onModelChange={(model) => runtime.modelChanges.push(model)}
@@ -262,12 +279,24 @@ function renderComposer(
     initialSchedule: PendingSchedule | null = { type: 'absolute', ms: 1234 },
     piRunning = false,
     composerEnterBehavior: 'send' | 'newline' = 'send',
+    followUpDefault?: 'queue' | 'steer',
+    readFollowUpDefault?: () => Promise<'queue' | 'steer' | undefined>,
 ) {
     const controls: { current: HarnessControls | null } = { current: null }
     runtime.sentIntents = []
+    runtime.sentTurnIds = []
     runtime.modelChanges = []
     runtime.composerEnterBehavior = composerEnterBehavior
-    render(<ComposerHarness initialText={initialText} initialSchedule={initialSchedule} piRunning={piRunning} controls={controls} />)
+    render(
+        <ComposerHarness
+            initialText={initialText}
+            initialSchedule={initialSchedule}
+            piRunning={piRunning}
+            followUpDefault={followUpDefault}
+            readFollowUpDefault={readFollowUpDefault}
+            controls={controls}
+        />
+    )
     return controls
 }
 
@@ -557,15 +586,119 @@ describe('HappyComposer send intent gestures', () => {
         runtime.sentIntents = []
     })
 
-    it('ignores Alt/Option+Enter (the old explicit-queue gesture) entirely', () => {
+    it('ignores Alt/Option+Enter when the turn cannot steer', () => {
         renderComposer('follow-up', null, true)
 
         fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
 
-        // Every send now queues by default (issue #1466); the Alt+Enter
-        // gesture was removed with the Pi automatic steer.
         expect(runtime.sentIntents).toEqual([])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
+    })
+
+    it.each(['queue', 'steer'] as const)(
+        'sends the explicit opposite of %s shown as default',
+        (followUpDefault) => {
+            renderComposer('follow-up', null, true, 'newline', followUpDefault)
+
+            fireEvent.keyDown(input(), { key: 'Enter', shiftKey: true })
+            fireEvent.keyDown(input(), { key: 'Enter', altKey: true, isComposing: true })
+            expect(runtime.sentIntents).toEqual([])
+
+            fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+            expect(runtime.sentIntents).toEqual([followUpDefault === 'queue' ? 'steer' : 'queue'])
+            expect(runtime.sentTurnIds).toEqual([followUpDefault === 'queue' ? 'active-observed-turn' : undefined])
+            expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
+        },
+    )
+
+    it('refreshes the menu marker and Alt/Option+Enter on a focused chat', async () => {
+        const refresh = Promise.withResolvers<'steer'>()
+        const readDefault = vi.fn<() => Promise<'queue' | 'steer'>>()
+            .mockReturnValueOnce(refresh.promise)
+            .mockResolvedValueOnce('queue')
+        renderComposer('continue', null, true, 'newline', undefined, readDefault)
+
+        fireEvent.contextMenu(screen.getByRole('button', { name: 'Send' }))
+        expect(screen.getByRole('menuitem', { name: 'Queue' })).toBeInTheDocument()
+        expect(screen.getByRole('menuitem', { name: 'Steer' })).toBeInTheDocument()
+        expect(screen.queryByRole('menuitem', { name: /default/i })).not.toBeInTheDocument()
+
+        refresh.resolve('steer')
+        const verifiedSteer = await screen.findByRole('menuitem', { name: /steer.*default/i })
+        fireEvent.keyDown(verifiedSteer, { key: 'Escape' })
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+        await waitFor(() => expect(runtime.sentIntents).toEqual(['steer']))
+        expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])
+        expect(readDefault).toHaveBeenCalledTimes(2)
+    })
+
+    it('leaves an edited draft in the composer if Alt/Option+Enter is awaiting settings', async () => {
+        const refresh = Promise.withResolvers<'queue'>()
+        renderComposer('first draft', null, true, 'newline', undefined, () => refresh.promise)
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+        fireEvent.change(input(), { target: { value: 'replacement draft' } })
+        await act(async () => { refresh.resolve('queue') })
+
+        expect(runtime.sentIntents).toEqual([])
+        expect(input()).toHaveValue('replacement draft')
+    })
+
+    it.each([
+        { state: 'ends', turnId: undefined },
+        { state: 'changes', turnId: 'next-turn' },
+    ])('queues an unchanged draft when its observed turn $state during settings refresh', async ({ turnId }) => {
+        const refresh = Promise.withResolvers<'queue'>()
+        const controls = renderComposer('follow-up', null, true, 'newline', undefined, () => refresh.promise)
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+        act(() => controls.current!.setFollowUpTurnId(turnId))
+        await act(async () => { refresh.resolve('queue') })
+
+        expect(runtime.sentIntents).toEqual(['queue'])
+        expect(runtime.sentTurnIds).toEqual([undefined])
+    })
+
+    it('leaves the draft when the same turn is still active but sending becomes unavailable', async () => {
+        const refresh = Promise.withResolvers<'queue'>()
+        const controls = renderComposer('follow-up', null, true, 'newline', undefined, () => refresh.promise)
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+        act(() => controls.current!.setSending(true))
+        await act(async () => { refresh.resolve('queue') })
+
+        expect(runtime.sentIntents).toEqual([])
+        expect(input()).toHaveValue('follow-up')
+    })
+
+    it('marks Queue as the attachment default and still offers explicit Steer', async () => {
+        const controls = renderComposer('', null, true, 'newline', 'steer')
+        act(() => controls.current!.addAttachment())
+
+        fireEvent.contextMenu(screen.getByRole('button', { name: 'Send' }))
+        expect(await screen.findByRole('menuitem', { name: /queue.*default/i })).toBeInTheDocument()
+        fireEvent.click(screen.getByRole('menuitem', { name: /^steer$/i }))
+
+        expect(runtime.sentIntents).toEqual(['steer'])
+        expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])
+    })
+
+    it('uses the attachment draft default for Alt/Option+Enter', () => {
+        const controls = renderComposer('', null, true, 'newline', 'steer')
+        act(() => controls.current!.addAttachment())
+
+        fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
+
+        expect(runtime.sentIntents).toEqual(['steer'])
+        expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])
+    })
+
+    it('binds ordinary Enter to the turn visible at submit', () => {
+        renderComposer('correction', null, true, 'send', 'steer')
+        fireEvent.keyDown(input(), { key: 'Enter' })
+        expect(runtime.sentIntents).toEqual(['default'])
+        expect(runtime.sentTurnIds).toEqual(['active-observed-turn'])
     })
 
     it('uses default intent for the configured normal Enter send', () => {
@@ -574,7 +707,8 @@ describe('HappyComposer send intent gestures', () => {
         fireEvent.keyDown(input(), { key: 'Enter' })
 
         expect(runtime.sentIntents).toEqual(['default'])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.sentTurnIds).toEqual([undefined])
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 
     it('sends with Alt+S regardless of the configured Enter behavior', () => {
@@ -583,7 +717,7 @@ describe('HappyComposer send intent gestures', () => {
         fireEvent.keyDown(input(), { key: 's', code: 'KeyS', altKey: true })
 
         expect(runtime.sentIntents).toEqual(['default'])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 
     it('matches the logical S key across keyboard layouts', () => {
@@ -592,7 +726,7 @@ describe('HappyComposer send intent gestures', () => {
         fireEvent.keyDown(input(), { key: 's', code: 'KeyO', altKey: true })
 
         expect(runtime.sentIntents).toEqual(['default'])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 
     it('does not send Alt+S while an IME composition is active', () => {
@@ -601,7 +735,7 @@ describe('HappyComposer send intent gestures', () => {
         fireEvent.keyDown(input(), { key: 's', code: 'KeyS', altKey: true, isComposing: true })
 
         expect(runtime.sentIntents).toEqual([])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 
     it('does not treat modified Alt+S combinations as the send shortcut', () => {
@@ -610,7 +744,7 @@ describe('HappyComposer send intent gestures', () => {
         fireEvent.keyDown(input(), { key: 's', code: 'KeyS', altKey: true, shiftKey: true })
 
         expect(runtime.sentIntents).toEqual([])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 
     it('preserves printable Option characters that share the physical S key', () => {
@@ -619,17 +753,17 @@ describe('HappyComposer send intent gestures', () => {
         fireEvent.keyDown(input(), { key: 'ß', code: 'KeyS', altKey: true })
 
         expect(runtime.sentIntents).toEqual([])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 
     it('consumes a restored queue retry mark before resetting the shared ref', () => {
         renderComposer('retry queue', null, true)
-        runtime.pendingSendIntentRef!.current = 'queue'
+        runtime.pendingSendIntentRef!.current = { intent: 'queue' }
 
         fireEvent.keyDown(input(), { key: 'Enter' })
 
         expect(runtime.sentIntents).toEqual(['queue'])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 
     it('keeps Alt/Option+Enter inert when Pi is idle or a schedule is active', () => {
@@ -642,7 +776,7 @@ describe('HappyComposer send intent gestures', () => {
         renderComposer('scheduled', { type: 'absolute', ms: 1234 }, true)
         fireEvent.keyDown(input(), { key: 'Enter', altKey: true })
         expect(runtime.sentIntents).toEqual([])
-        expect(runtime.pendingSendIntentRef?.current).toBe('default')
+        expect(runtime.pendingSendIntentRef?.current).toEqual({ intent: 'default' })
     })
 })
 

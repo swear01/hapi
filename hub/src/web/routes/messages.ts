@@ -155,15 +155,17 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             return c.json({ error: 'Message requires text or attachments' }, 400)
         }
 
-        await engine.sendMessage(sessionId, {
+        const followUpDisposition = await engine.sendMessage(sessionId, {
             text: parsed.data.text,
             localId: parsed.data.localId,
             attachments: parsed.data.attachments,
             sentFrom: 'webapp',
             scheduledAt: parsed.data.scheduledAt,
-            deliveryMode: parsed.data.deliveryMode
+            deliveryMode: parsed.data.deliveryMode,
+            ...(parsed.data.followUpIntent === undefined ? {} : { followUpIntent: parsed.data.followUpIntent }),
+            ...(parsed.data.expectedFollowUpTurnId === undefined ? {} : { expectedFollowUpTurnId: parsed.data.expectedFollowUpTurnId })
         })
-        return c.json({ ok: true })
+        return c.json({ ok: true, ...(followUpDisposition ? { followUpDisposition } : {}) })
     })
 
     return app

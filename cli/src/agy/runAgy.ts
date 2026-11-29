@@ -168,7 +168,7 @@ export async function runAgy(opts: {
                 messageQueue.pushIsolated(formattedText, mode, localId);
                 return;
             }
-            messageQueue.push(formattedText, mode, localId);
+            messageQueue.push(formattedText, mode, localId, message.hubMessageId);
         });
 
         await agyLoop({

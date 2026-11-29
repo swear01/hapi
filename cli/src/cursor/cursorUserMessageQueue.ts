@@ -11,7 +11,8 @@ export function enqueueCursorUserMessage(
     formattedText: string,
     enhancedMode: EnhancedMode,
     localId?: string,
-    availableSlashCommands?: ReadonlySet<string>
+    availableSlashCommands?: ReadonlySet<string>,
+    hubMessageId?: string
 ): void {
     // Preserve caller localId for messages-consumed / cancel. Bridge provenance
     // is queue-owned (`internal.kind === 'model-error-bridge'`), so a forged
@@ -25,5 +26,5 @@ export function enqueueCursorUserMessage(
         messageQueue.pushIsolated(formattedText, enhancedMode, localId);
         return;
     }
-    messageQueue.push(formattedText, enhancedMode, localId);
+    messageQueue.push(formattedText, enhancedMode, localId, hubMessageId);
 }

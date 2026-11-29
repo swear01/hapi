@@ -116,7 +116,8 @@ export async function runCursor(opts: {
         const formattedText = formatMessageWithAttachments(message.content.text, message.content.attachments);
         enqueueCursorUserMessage(
             messageQueue, formattedText, enhancedMode, localId,
-            sessionWrapperRef.current?.availableSlashCommands ?? previousSlashCommands
+            sessionWrapperRef.current?.availableSlashCommands ?? previousSlashCommands,
+            message.hubMessageId
         );
     });
 

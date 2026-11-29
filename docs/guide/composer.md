@@ -10,9 +10,13 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
 
 ## Sending while the agent is working
 
-### Queue (default)
+The Hub owner can choose **Queue** or **Steer** under **Settings → Chat → Input → Follow-up default**. The setting applies to new and existing sessions across Web, iOS and Android. A new Hub starts with Steer. A saved Queue preference continues to apply.
 
-A message you send while the agent is mid-turn is **queued**. It is not lost or dropped — it waits in a small bar above the composer and is delivered when the current turn ends.
+To choose how to send one message, right-click **Send** on desktop Web or long-press it on a touchscreen. Web refreshes the default when you open the Send menu. On desktop Web, **Alt/Option+Enter** refreshes the default and sends with the opposite mode. If the turn ends or changes during the refresh, an unchanged draft is queued.
+
+### Queue
+
+A queued message waits in the bar above the composer until the current turn ends.
 
 Each queued row has:
 
@@ -20,11 +24,9 @@ Each queued row has:
 - **Cancel** — removes it.
 - **Steer** — shown only when the agent supports it (see below).
 
-Sending in the web app always queues. To push a queued message into the running turn, press its **Steer** button.
-
 ### Steer
 
-**Steer** delivers a queued message into the turn that is already running, instead of waiting for it to finish. The agent picks it up at its next safe point. A delivered message is marked **↳ Steered** in the conversation.
+**Steer** delivers a queued message into the turn that is already running, instead of waiting for it to finish. The agent picks it up at its next safe point. The **↳ Steered** label records the runner’s confirmation. Pi confirms when its native runtime accepts the steer. Claude remote and guarded Codex follow-ups can confirm pickup from a native user-message event.
 
 | Agent | Steer support |
 |-------|---------------|
@@ -33,16 +35,18 @@ Sending in the web app always queues. To push a queued message into the running 
 | OpenCode | Yes |
 | Cursor | Yes for ACP sessions. Older stream-json Cursor sessions cannot steer. |
 | Antigravity | Yes when running over `agy acp`. The steer is folded in after any running tool call finishes. |
-| Pi | Yes |
+| Pi | Yes. Automatic follow-ups require Pi 0.58.4 or later, which lets the running tool batch finish. |
 | Gemini, Kimi, Copilot, Grok Build, DeepSeek Harness | No — messages always queue |
 
 Steer appears only while the session is active, a turn is running, and the session is controlled remotely (not from the local terminal). Scheduled messages cannot be steered.
 
-If HAPI cannot confirm whether a steer reached the agent, the row says so and offers **Retry** or **Cancel**. A failed steer leaves the message in the queue.
+If HAPI cannot confirm whether a steer reached the agent, the row says so. **Retry** is available when the runner can safely resend. **Cancel** can remove the row once the runner can confirm removal. A failed steer leaves the message in the queue.
 
-### On iOS and Android
+### Steer when sending
 
-The queued-message bar works the same way, with **Steer**, **Edit**, and **Cancel** per row. The native apps also let you steer at send time: while a steerable turn is running, **long-press Send** and choose **Send & steer into current turn**. A normal tap queues.
+Updated Claude remote, Codex, Pi, OpenCode, Cursor ACP and Antigravity ACP runners advertise the turn that can accept follow-ups. Ordinary text goes to that turn at the provider’s next opportunity. While a decision is pending, Codex sends join the queue in order. With the other runners, the Hub can offer a queued message when the decision clears in the same turn. If that turn ends first, the message stays queued for the next one. Codex messages recovered after a missed delivery or reconnect also join the queue.
+
+On iOS and Android, long-press **Send** to pick a mode for the draft. The menu marks the default after refreshing Hub settings. An ordinary tap uses the Hub default, just as it does on Web. Drafts with attachments default to Queue and still offer explicit Steer when the running turn supports it. Scheduled sends and commands use the queue. Older Pi runners also offer an explicit Steer choice while a turn is running.
 
 ## Scheduled send
 

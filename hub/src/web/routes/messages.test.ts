@@ -24,6 +24,7 @@ type GetMessageContext = SyncEngine['getMessageContext']
 function createApp(opts: {
     active?: boolean
     sendMessage?: (sessionId: string, payload: unknown) => Promise<void>
+    followUpDisposition?: Awaited<ReturnType<SyncEngine['sendMessage']>>
     getMessagesPage?: GetMessagesPage
     getMessageContext?: GetMessageContext
     getQueuedState?: (sessionId: string, localIds: string[]) => {
@@ -37,6 +38,7 @@ function createApp(opts: {
     const queuedStateCalls: Array<{ sessionId: string; localIds: string[] }> = []
     const sendMessage = opts.sendMessage ?? (async (sessionId: string, payload: unknown) => {
         sentMessages.push({ sessionId, payload })
+        return opts.followUpDisposition
     })
     const getQueuedState = opts.getQueuedState ?? ((sessionId: string, localIds: string[]) => {
         queuedStateCalls.push({ sessionId, localIds })
@@ -307,6 +309,30 @@ describe('POST /api/sessions/:id/messages — #2 scheduledAt upper bound', () =>
 })
 
 describe('POST /api/sessions/:id/messages — deliveryMode', () => {
+    it('forwards the explicit composer default intent', async () => {
+        const { app, sentMessages } = createApp({})
+        const response = await app.request('/api/sessions/session-1/messages', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ text: 'follow-up', followUpIntent: 'default' })
+        })
+        expect(response.status).toBe(200)
+        expect(sentMessages[0]?.payload).toMatchObject({ followUpIntent: 'default' })
+        expect(await response.json()).toEqual({ ok: true })
+    })
+
+    it('forwards the observed turn and returns the initial steer disposition', async () => {
+        const { app, sentMessages } = createApp({ followUpDisposition: 'queued_turn_changed' })
+        const response = await app.request('/api/sessions/session-1/messages', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ text: 'correction', followUpIntent: 'steer', expectedFollowUpTurnId: 'turn-1' })
+        })
+        expect(response.status).toBe(200)
+        expect(sentMessages[0]?.payload).toMatchObject({ followUpIntent: 'steer', expectedFollowUpTurnId: 'turn-1' })
+        expect(await response.json()).toEqual({ ok: true, followUpDisposition: 'queued_turn_changed' })
+    })
+
     it('forwards an immediate steer intent to the hub', async () => {
         const { app, sentMessages } = createApp({})
 

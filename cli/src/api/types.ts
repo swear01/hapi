@@ -81,6 +81,8 @@ export const MessageMetaSchema = z.object({
     // Queue remains the default for existing clients. Pi-aware callers may
     // explicitly request native steering while a turn is streaming.
     deliveryMode: z.enum(['queue', 'steer']).optional(),
+    // Live-only hint on a fresh Codex delivery. Reconnect reads the durable queue.
+    expectedFollowUpTurnId: z.string().optional(),
     fallbackModel: z.string().nullable().optional(),
     customSystemPrompt: z.string().nullable().optional(),
     appendSystemPrompt: z.string().nullable().optional(),

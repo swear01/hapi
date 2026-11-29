@@ -85,6 +85,7 @@ class FakeAgyBackend {
     // as an open request (a steer is accepted then).
     preSendDelayMs = 0;
     postResponseDrainMs = 0;
+    postResponseDrainGate: Promise<void> | null = null;
     private draining = false;
     private openSteers = 0;
     isPromptRequestInFlight(): boolean {
@@ -124,9 +125,9 @@ class FakeAgyBackend {
             this.promptInFlight = false;
             timing?.onAnswered?.();
         }
-        if (this.postResponseDrainMs) {
+        if (this.postResponseDrainMs || this.postResponseDrainGate) {
             this.draining = true;
-            await new Promise((resolve) => setTimeout(resolve, this.postResponseDrainMs));
+            await (this.postResponseDrainGate ?? new Promise((resolve) => setTimeout(resolve, this.postResponseDrainMs)));
             this.draining = false;
         }
     }
@@ -232,6 +233,8 @@ function makeClient() {
         emitMessagesConsumed: vi.fn(),
         emitSteerIndeterminate: vi.fn(),
         setSteerDeliveryState: vi.fn(async () => true),
+        requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
+        restoreUnsentSteer: vi.fn(async (): Promise<boolean | null> => true),
         getMetadata: vi.fn(() => null),
         keepAlive: vi.fn(),
         emitSessionReady: vi.fn()
@@ -791,6 +794,35 @@ describe('AgyAcpRemoteLauncher steer', () => {
         const handlers = client.rpcHandlerManager.handlers as Handlers;
         return { session, queue, client, run, created, handlers, releaseFirst: () => releaseFirst() };
     }
+
+    it('keeps the follow-up token valid across a superseding request and closes it before late output drains', async () => {
+        const backend = new FakeAgyBackend();
+        const { queue, client, run, handlers, releaseFirst } = await startHeldTurn(backend);
+        const token = () => client.updateAgentState.mock.calls
+            .map(([update]) => update({})).filter(state => 'followUpSteerTurnId' in state).at(-1)?.followUpSteerTurnId;
+        const expectedFollowUpTurnId = token();
+        expect(expectedFollowUpTurnId).toEqual(expect.any(String));
+        const followUp = handlers.get(RPC_METHODS.SteerFollowUpMessage)!;
+        queue.push('check the output', REVIEW, 'one', 'hub-one');
+        expect(await followUp({ localId: 'one', messageId: 'hub-one', expectedFollowUpTurnId: 'old-turn' })).toMatchObject({ steered: false });
+        expect(await followUp({ localId: 'one', messageId: 'hub-one', expectedFollowUpTurnId })).toEqual({ steered: true });
+        releaseFirst();
+        await vi.waitFor(() => expect(backend.promptInFlight).toBe(false));
+        queue.push('also check errors', REVIEW, 'two', 'hub-two');
+        expect(await followUp({ localId: 'two', messageId: 'hub-two', expectedFollowUpTurnId })).toEqual({ steered: true });
+        for (const steer of backend.steerCompletions) steer.answer();
+        await vi.waitFor(() => expect(token()).toBeNull());
+        queue.push('next turn', REVIEW, 'three');
+        expect(await followUp({ localId: 'three', messageId: 'hub-three', expectedFollowUpTurnId })).toMatchObject({ steered: false });
+        expect(queue.size()).toBe(1);
+        expect(backend.steerPrompts).toHaveLength(2);
+        queue.cancelByLocalId('three');
+        queue.close();
+        for (const steer of backend.steerCompletions) steer.resolve('end_turn');
+        await run;
+    });
+
+
 
     it('injects a queued message into the running turn and ends the turn with the steer', async () => {
         const backend = new FakeAgyBackend();

@@ -254,10 +254,115 @@ describe('ApiSessionClient input buffered during initialization', () => {
         client.onCancelQueuedMessage(cancel)
         const ack = vi.fn()
         await update({ body: { t: 'cancel-queued-message', localId: 'local-1' } }, ack)
-        expect(cancel).toHaveBeenCalledWith('local-1')
+        expect(cancel).toHaveBeenCalledWith('local-1', 'discard')
         expect(ack).toHaveBeenCalledWith({
             removed: false, inFlight: result === 'in-flight', indeterminate: result === 'indeterminate', consumed: result === 'consumed',
         })
+        client.close()
+    })
+
+    it.each([true, false])('waits for reconnect to restore the original unsent Hub row, accepted=%s', async (accepted) => {
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        const request = vi.fn(async () => ({ ok: accepted }))
+        socket.emitWithAckImpl = request
+        socket.connected = false
+        socket.trigger('disconnect', 'transport close')
+
+        const restore = client.restoreUnsentSteer('original-local', 'original-row', new AbortController().signal)
+        await vi.waitFor(() => expect(socket.listeners.get('connect')).toHaveLength(2))
+        expect(request).not.toHaveBeenCalled()
+
+        socket.triggerConnect()
+        await expect(restore).resolves.toBe(accepted)
+        expect(request).toHaveBeenCalledExactlyOnceWith('messages-steer-state', {
+            sid: client.sessionId, localIds: ['original-local'], state: 'queued', messageId: 'original-row',
+        })
+        expect(socket.listeners.get('connect')).toHaveLength(1)
+        client.close()
+    })
+
+    it('retries on the same connected socket with backoff when restore ACKs are lost', async () => {
+        vi.useFakeTimers()
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        const request = vi.fn()
+            .mockRejectedValueOnce(new Error('first restore ACK lost'))
+            .mockRejectedValueOnce(new Error('second restore ACK lost'))
+            .mockResolvedValue({ ok: true })
+        socket.emitWithAckImpl = request
+        try {
+            const restore = client.restoreUnsentSteer('original-local', 'original-row')
+            await vi.advanceTimersByTimeAsync(249)
+            expect(request).toHaveBeenCalledTimes(1)
+            await vi.advanceTimersByTimeAsync(500)
+            expect(request).toHaveBeenCalledTimes(2)
+            await vi.advanceTimersByTimeAsync(1)
+            await expect(restore).resolves.toBe(true)
+            expect(request).toHaveBeenCalledTimes(3)
+            expect(socket.listeners.get('connect')).toHaveLength(1)
+        } finally {
+            client.close()
+            vi.useRealTimers()
+        }
+    })
+
+    it('bounds a silent connected Hub without waiting for another reconnect', async () => {
+        vi.useFakeTimers()
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        socket.emitWithAckImpl = () => new Promise(() => {})
+        try {
+            const restore = client.restoreUnsentSteer('original-local', 'original-row')
+            await vi.advanceTimersByTimeAsync(12_000)
+            await expect(restore).resolves.toBeNull()
+            expect(socket.listeners.get('connect')).toHaveLength(1)
+        } finally {
+            client.close()
+            vi.useRealTimers()
+        }
+    })
+
+    it('stops waiting for a steer restore when the provider closes', async () => {
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        socket.connected = false
+        const abort = new AbortController()
+
+        const restore = client.restoreUnsentSteer('original-local', 'original-row', abort.signal)
+        await vi.waitFor(() => expect(socket.listeners.get('connect')).toHaveLength(2))
+        abort.abort()
+        await expect(restore).resolves.toBe(false)
+        expect(socket.listeners.get('connect')).toHaveLength(1)
+        client.close()
+    })
+
+    it('reports retry unavailable when the runner cannot safely replace an indeterminate message', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const update = socketHarness.sockets[0]!.listeners.get('update')![0]!
+        const cancel = vi.fn(async () => 'indeterminate' as const)
+        const retry = vi.fn(async () => false)
+        const onMessage = vi.fn()
+        client.onCancelQueuedMessage(cancel)
+        client.onRetryQueuedMessage(retry)
+        client.onUserMessage(onMessage)
+        const ack = vi.fn()
+
+        await update({ body: { t: 'cancel-queued-message', localId: 'local-1', intent: 'retry' } }, ack)
+
+        expect(cancel).toHaveBeenCalledWith('local-1', 'retry')
+        expect(retry).not.toHaveBeenCalled()
+        expect(ack).toHaveBeenCalledWith({ removed: false, inFlight: false, indeterminate: true, consumed: false })
+        cancel.mockClear()
+        ack.mockClear()
+
+        await update({ body: { t: 'retry-queued-message', localId: 'local-1', message: message('original', 'local-1', 1) } }, ack)
+
+        expect(cancel).toHaveBeenCalledWith('local-1', 'retry')
+        expect(retry).toHaveBeenCalledWith('local-1')
+        expect(ack).toHaveBeenCalledWith({ removed: false, accepted: false })
+        expect(onMessage).not.toHaveBeenCalled()
         client.close()
     })
 })

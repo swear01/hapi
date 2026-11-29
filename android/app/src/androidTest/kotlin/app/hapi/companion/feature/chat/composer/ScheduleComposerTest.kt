@@ -7,18 +7,22 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import app.hapi.companion.feature.chat.ComposerUiState
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentUi
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.protocol.wire.FollowUpIntent
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -40,6 +44,42 @@ import org.junit.Test
 class ScheduleComposerTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test
+    fun sendOptionsRefreshTheDefaultEachTimeAndKeepExplicitSteer() {
+        var reply = CompletableDeferred<FollowUpIntent?>()
+        val intents = mutableListOf<FollowUpIntent>()
+        compose.setContent {
+            HapiTheme {
+                Surface {
+                    ChatComposer(
+                        state = ComposerUiState(
+                            text = "follow up", isSending = false, canSteer = true,
+                            canChooseFollowUpMode = true, followUpSteerTurnId = "active-turn",
+                        ),
+                        onTextChange = { _, _, _ -> },
+                        onSend = { intents += it },
+                        onAbort = {},
+                        readFollowUpDefault = { reply.await() },
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithContentDescription("Send").performTouchInput { longClick() }
+        compose.onNodeWithText("Queue for next turn (default)").assertDoesNotExist()
+        compose.onNodeWithText("Steer current turn").assertIsDisplayed()
+        compose.runOnIdle { reply.complete(FollowUpIntent.Queue) }
+        compose.onNodeWithText("Queue for next turn (default)").assertIsDisplayed()
+        compose.onNodeWithText("Queue for next turn (default)").performClick()
+
+        compose.runOnIdle { reply = CompletableDeferred() }
+        compose.onNodeWithContentDescription("Send").performTouchInput { longClick() }
+        compose.onNodeWithText("Queue for next turn (default)").assertDoesNotExist()
+        compose.runOnIdle { reply.complete(FollowUpIntent.Steer) }
+        compose.onNodeWithText("Steer current turn (default)").performClick()
+        compose.runOnIdle { assertEquals(listOf(FollowUpIntent.Queue, FollowUpIntent.Steer), intents) }
+    }
+
     private fun shotChip(id: String = "att-1") = ComposerAttachmentUi(
         id = id,
         filename = "shot.jpg",
@@ -60,7 +100,6 @@ class ScheduleComposerTest {
                         state = ComposerUiState(text = "", isSending = false, canSteer = false),
                         onTextChange = { _, _, _ -> },
                         onSend = {},
-                        onSendSteer = {},
                         onAbort = {},
                         attachments = attachments.value,
                         onAddAttachment = {},

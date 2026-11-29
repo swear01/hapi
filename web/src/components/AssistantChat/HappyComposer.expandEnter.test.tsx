@@ -3,7 +3,7 @@ import type { ReactNode, TextareaHTMLAttributes } from 'react'
 import { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
-import type { ComposerSendIntent } from '@/lib/messageDelivery'
+import type { ComposerSendIntent, ComposerSendIntentRef, ComposerSendSelection } from '@/lib/messageDelivery'
 import {
     HappyComposer,
     resolveComposerEnterKeyAction,
@@ -89,7 +89,7 @@ const runtime = vi.hoisted(() => ({
         thread: { isRunning: false, isDisabled: false },
     } as FakeRuntimeState,
     setSnapshot: null as null | ((updater: (current: FakeRuntimeState) => FakeRuntimeState) => void),
-    pendingSendIntentRef: null as null | { current: ComposerSendIntent },
+    pendingSendIntentRef: null as ComposerSendIntentRef | null,
     sentIntents: [] as ComposerSendIntent[],
 }))
 
@@ -105,9 +105,9 @@ vi.mock('@assistant-ui/react', async () => {
                     }))
                 },
                 send: () => {
-                    const intent = runtime.pendingSendIntentRef?.current ?? 'default'
-                    runtime.sentIntents.push(intent)
-                    if (runtime.pendingSendIntentRef) runtime.pendingSendIntentRef.current = 'default'
+                    const selection = runtime.pendingSendIntentRef?.current ?? { intent: 'default' }
+                    runtime.sentIntents.push(selection.intent)
+                    if (runtime.pendingSendIntentRef) runtime.pendingSendIntentRef.current = { intent: 'default' }
                     runtime.setSnapshot!((current) => ({
                         ...current,
                         composer: { text: '', attachments: [] },
@@ -199,7 +199,7 @@ function ComposerHarness(props: { initialText: string }) {
         composer: { text: props.initialText, attachments: [] },
         thread: { isRunning: false, isDisabled: false },
     }))
-    const pendingSendIntentRef = useRef<ComposerSendIntent>('default')
+    const pendingSendIntentRef = useRef<ComposerSendSelection>({ intent: 'default' })
 
     runtime.snapshot = snapshot
     runtime.setSnapshot = setSnapshot

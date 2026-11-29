@@ -58,7 +58,48 @@ function transport(initial: PingPeerSessionSummary, options: {
     }
 }
 
+it.each([
+    ['queued_turn_changed', 'target turn changed before steering'],
+    ['queued_unavailable', 'steering was unavailable'],
+    ['deferred_decision', 'steering is waiting for a decision'],
+] as const)('reports guarded auto disposition %s without a second send or steer', async (followUpDisposition, steerNote) => {
+    const live = target('codex')
+    live.agentState = { steeringActive: false, followUpSteerTurnId: 'observed-turn' }
+    const t = transport(live, { send: { status: 200, data: { ok: true, followUpDisposition } } })
+    const onProgress = vi.fn()
+
+    const result = await pingPeer({ ...t.input, onProgress })
+
+    expect(result).toMatchObject({ delivery: 'accepted', steerNote })
+    expect(onProgress).toHaveBeenCalledWith(`${steerNote}. Message accepted as ${result.localId}`)
+    expect(t.rows).toEqual([{ text: t.input.message, localId: result.localId,
+        followUpIntent: 'steer', expectedFollowUpTurnId: 'observed-turn' }])
+    expect(t.steers).toEqual([])
+})
+
 describe.each(flavors)('auto delivery to %s', (flavor) => {
+    it('keeps a closed guarded window queued while the manual steer flag is still true', async () => {
+        const live = target(flavor)
+        live.agentState = { steeringActive: true, followUpSteerTurnId: null }
+        const t = transport(live)
+        const result = await pingPeer(t.input)
+        expect(result.delivery).toBe('accepted')
+        expect(t.rows).toEqual([{ text: t.input.message, localId: result.localId }])
+        expect(t.steers).toEqual([])
+    })
+
+    it('sends guarded auto once with the observed turn, independently of the manual steering flag', async () => {
+        const live = target(flavor)
+        live.agentState = { steeringActive: false, followUpSteerTurnId: 'observed-turn' }
+        const t = transport(live)
+        const result = await pingPeer(t.input)
+        expect(result.delivery).toBe('accepted')
+        expect(t.rows).toEqual([{ text: t.input.message, localId: result.localId,
+            followUpIntent: 'steer', expectedFollowUpTurnId: 'observed-turn' }])
+        expect(t.steers).toEqual([])
+        expect(result.steerNote).toBeUndefined()
+    })
+
     it.each([undefined, 'auto'] as const)('steers an eligible active turn with mode %s using one ordinary queued row', async (deliveryMode) => {
         const t = transport(target(flavor))
         const result = await pingPeer({ ...t.input, deliveryMode })

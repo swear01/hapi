@@ -1654,7 +1654,7 @@ export function setMessagesDeliveryState(
     ).run(state, sessionId, ...localIds).changes
 }
 
-/** Release confirmation-only state when the owning OpenCode worker ends or is replaced. */
+/** Release confirmation-only state when the owning worker ends or is replaced. */
 export function markDispatchingMessagesIndeterminate(db: Database, sessionId: string): string[] {
     const rows = prepareCached(db, `
         UPDATE messages SET delivery_state = 'indeterminate'

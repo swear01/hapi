@@ -80,6 +80,7 @@ const harness = vi.hoisted(() => ({
     deferBeforeSend: null as Promise<void> | null,
     releaseBeforeSend: null as (() => void) | null,
     promptSends: 0,
+    pendingExtensionRequest: false,
     /** When cancelPrompt runs, reject the deferred prompt with this error. */
     rejectPromptOnCancel: null as Error | null,
     disconnectError: null as Error | null,
@@ -283,7 +284,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 _sessionId: string,
                 content: unknown[],
                 onMessage?: (message: AgentMessage) => void,
-                options?: { shouldSend?: () => boolean }
+                options?: { shouldSend?: () => boolean; timing?: { onSent?: () => void; onAnswered?: () => void } }
             ) => {
                 harness.promptCalls++;
                 harness.activeOnMessage = onMessage ?? null;
@@ -296,6 +297,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 harness.promptSends++;
                 harness.promptPermissions.push(harness.permissionPolicy?.());
                 harness.promptNativeModes.push(nativeMode);
+                options?.timing?.onSent?.();
                 harness.prompts.push(content);
                 harness.lastPromptOnUpdate = onMessage ?? null;
                 // Real AcpSdkBackend bumps generation after the pre-swap drain and
@@ -312,6 +314,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                     harness.stderrErrorHandler(harness.emitStderrOnPrompt);
                 }
                 if (harness.deferPrompt) await harness.deferPrompt;
+                options?.timing?.onAnswered?.();
                 const error = harness.promptErrors.shift();
                 if (error) throw error;
                 if (harness.promptReject) {
@@ -327,6 +330,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 }
             }),
             getPromptGeneration: vi.fn(() => harness.promptGeneration),
+            isPromptRequestInFlight: vi.fn(() => !!harness.deferPrompt),
             beginSoftSteerPrompt: vi.fn(() => ({
                 dispatched: harness.softSteerDispatchError
                     ? Promise.reject(harness.softSteerDispatchError)
@@ -368,6 +372,7 @@ vi.mock('./utils/cursorExtensionAdapter', () => ({
         constructor(_client: unknown, _backend: unknown, _onMessage: unknown, onPlanAccepted: () => void) {
             harness.acceptPlan = onPlanAccepted;
         }
+        hasPendingRequests = () => harness.pendingExtensionRequest;
         handlePermissionResponse = vi.fn(async () => false);
         cancelAll = vi.fn(async () => {});
     }
@@ -375,6 +380,7 @@ vi.mock('./utils/cursorExtensionAdapter', () => ({
 
 vi.mock('@/agent/permissionAdapter', () => ({
     PermissionAdapter: class {
+        hasPendingRequests = () => false;
         constructor(
             client: { rpcHandlerManager?: { registerHandler?: (method: string, handler: (payload: unknown) => Promise<unknown>) => void } },
             _backend: unknown,
@@ -497,12 +503,15 @@ function makeClient() {
         },
         getMetadata: vi.fn(() => null),
         updateMetadata: vi.fn(),
+        updateAgentState: vi.fn(),
         flushMetadata: vi.fn(async () => true),
         sendSessionEvent: vi.fn(),
         sendAgentMessage: vi.fn(),
         emitMessagesConsumed: vi.fn(),
         emitSteerIndeterminate: vi.fn(),
         setSteerDeliveryState: vi.fn(async () => true),
+        requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
+        restoreUnsentSteer: vi.fn(async (): Promise<boolean | null> => true),
         sendClaudeSessionMessage: vi.fn(),
         keepAlive: vi.fn(),
         emitSessionReady: vi.fn()
@@ -908,6 +917,96 @@ describe('cursorAcpRemoteLauncher', () => {
             }
         }
     );
+
+    it('binds ordinary follow-ups to the native request and keeps a row queued when a question opens before dispatch', async () => {
+        const release = Promise.withResolvers<void>();
+        harness.deferPrompt = release.promise;
+        const session = makeSession(null, { keepQueueOpen: true });
+        const mode = { permissionMode: 'default' } as EnhancedMode;
+        session.queue.push('run command', mode, 'first');
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.promptSends).toBe(1));
+            const token = vi.mocked(session.client.updateAgentState).mock.calls
+                .map(([update]) => update({}).followUpSteerTurnId).find(id => typeof id === 'string');
+            expect(token).toEqual(expect.any(String));
+            const handlers = (session.client.rpcHandlerManager as unknown as {
+                handlers: Map<string, (payload: unknown) => Promise<unknown>>
+            }).handlers;
+            const followUp = handlers.get(RPC_METHODS.SteerFollowUpMessage)!;
+            session.queue.push('check stderr', mode, 'correction', 'hub-correction');
+            await expect(followUp({ localId: 'correction', messageId: 'hub-correction', expectedFollowUpTurnId: 'previous' }))
+                .resolves.toMatchObject({ steered: false });
+            vi.mocked(session.client.requestSteerDeliveryState).mockImplementationOnce(async () => {
+                harness.pendingExtensionRequest = true;
+                return true;
+            });
+            await expect(followUp({ localId: 'correction', messageId: 'hub-correction', expectedFollowUpTurnId: token }))
+                .resolves.toEqual({ steered: false, error: 'Waiting for a user decision' });
+            expect(session.queue.size()).toBe(1);
+            harness.pendingExtensionRequest = false;
+            await expect(followUp({ localId: 'correction', messageId: 'hub-correction', expectedFollowUpTurnId: token }))
+                .resolves.toEqual({ steered: true });
+            expect(session.queue.size()).toBe(0);
+        } finally {
+            harness.pendingExtensionRequest = false;
+            session.queue.close();
+            release.resolve();
+            await run;
+        }
+    });
+
+    it('keeps later Cursor input behind a follow-up restored after the turn ends during its Hub claim', async () => {
+        const firstPrompt = Promise.withResolvers<void>();
+        const claim = Promise.withResolvers<boolean>();
+        const restore = Promise.withResolvers<boolean>();
+        harness.deferPrompt = firstPrompt.promise;
+        const session = makeSession(null, { keepQueueOpen: true });
+        const mode = { permissionMode: 'default' } as EnhancedMode;
+        const readQueue = vi.spyOn(session.queue, 'waitForMessagesAndGetAsString');
+        const requestClaim = vi.mocked(session.client.requestSteerDeliveryState).mockReturnValueOnce(claim.promise);
+        const requestRestore = vi.mocked(session.client.restoreUnsentSteer).mockReturnValueOnce(restore.promise);
+        session.queue.push('first prompt', mode, 'first');
+        const run = cursorAcpRemoteLauncher(session);
+        let steer: Promise<unknown> | undefined;
+        try {
+            await vi.waitFor(() => expect(harness.promptSends).toBe(1));
+            const expectedFollowUpTurnId = vi.mocked(session.client.updateAgentState).mock.calls
+                .map(([update]) => update({}).followUpSteerTurnId).find(id => typeof id === 'string');
+            expect(expectedFollowUpTurnId).toEqual(expect.any(String));
+            const handlers = (session.client.rpcHandlerManager as unknown as {
+                handlers: Map<string, (payload: unknown) => Promise<unknown>>
+            }).handlers;
+            session.queue.push('earlier follow-up', mode, 'earlier', 'hub-earlier');
+            steer = handlers.get(RPC_METHODS.SteerFollowUpMessage)!({
+                localId: 'earlier', messageId: 'hub-earlier', expectedFollowUpTurnId
+            });
+            await vi.waitFor(() => expect(requestClaim).toHaveBeenCalledWith(['earlier'], 'dispatching', 'hub-earlier'));
+            session.queue.push('later queued input', mode, 'later', 'hub-later');
+
+            harness.deferPrompt = null;
+            firstPrompt.resolve();
+            await vi.waitFor(() => expect(readQueue).toHaveBeenCalledTimes(2));
+            claim.resolve(true);
+            await vi.waitFor(() => expect(requestRestore).toHaveBeenCalledWith('earlier', 'hub-earlier'));
+            expect(harness.promptSends).toBe(1);
+            expect(session.queue.peekByLocalId('later')).not.toBeNull();
+
+            restore.resolve(true);
+            await expect(steer).resolves.toEqual({ steered: false, error: 'Active turn changed' });
+            await vi.waitFor(() => expect(harness.prompts[1]).toEqual([
+                { type: 'text', text: 'earlier follow-up\nlater queued input' },
+            ]));
+        } finally {
+            session.queue.close();
+            harness.deferPrompt = null;
+            firstPrompt.resolve();
+            claim.resolve(true);
+            restore.resolve(true);
+            await run;
+            await steer;
+        }
+    });
 
     it('does not auto-bridge after a soft-steer accepted newer input', async () => {
         // Cold-review Major 2026-09-12: steer B into prompt A, then A hits 429.

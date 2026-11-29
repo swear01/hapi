@@ -397,6 +397,7 @@ data class TranscriptionProviderInfo(
 @Serializable
 data class HubSettingsResponse(
     val translateInputByDefault: Boolean = false,
+    val followUpDefault: String = "queue",
     val autoBridgeTransientModelErrors: Boolean? = null,
 )
 

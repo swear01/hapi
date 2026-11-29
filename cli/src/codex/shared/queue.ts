@@ -7,10 +7,11 @@ import { isIndeterminateError } from '../codexAppServerClient';
 
 const InputSchema = z.array(z.object({ type: z.string() }).passthrough());
 export const SubmissionSchema = z.object({ id: z.string(), input: InputSchema, clientUserMessageId: z.string() });
-const StateSchema = z.enum(['unknown', 'queued', 'consumed', 'canceled', 'rejected', 'released']);
+const StateSchema = z.enum(['unknown', 'queued', 'consumed', 'canceled', 'rejected', 'released', 'awaitingClaim', 'awaitingPickup']);
 const EntrySchema = z.object({
     input: InputSchema, state: StateSchema, nativeId: z.string().optional(), batchId: z.string().optional(),
-    detachedSteer: z.boolean().optional()
+    detachedSteer: z.boolean().optional(), followUpTurnId: z.string().optional(),
+    followUpTurnEnded: z.boolean().optional(), hubMessageId: z.string().min(1).optional()
 });
 const MemberSchema = z.object({ id: z.string(), input: InputSchema });
 const RemovalSchema = z.object({
@@ -70,6 +71,10 @@ function indeterminate(error: unknown): boolean {
     return isIndeterminateError(error) || error instanceof z.ZodError;
 }
 
+class FollowUpNotSentError extends Error {
+    constructor(message: string, readonly recovery: 'claim-denied' | 'restore-queue') { super(message); }
+}
+
 /** Native queue is the only drainer. The ledger records uncertainty, not a second queue. */
 export class SharedCodexQueue {
     private entries: Record<string, Entry> = {};
@@ -78,9 +83,10 @@ export class SharedCodexQueue {
     private writes = Promise.resolve();
     constructor(private readonly client: Pick<CodexAppServerClient, 'request'>, readonly threadId: string,
         private readonly file: string, private readonly consumed: (ids: string[], steered?: boolean) => void,
-        private readonly uncertain: (ids: string[]) => void,
+        private readonly uncertain: (ids: string[], messageId?: string) => void,
         private readonly mirror?: (id: string, input: QueueInput | null) => void,
-        private readonly requeued?: (ids: string[]) => Promise<unknown>) {}
+        private readonly requeued?: (ids: string[]) => Promise<unknown>,
+        private readonly dispatching?: (ids: string[], messageId?: string) => Promise<boolean | null>) {}
 
     async load(): Promise<void> {
         let raw: unknown;
@@ -89,6 +95,11 @@ export class SharedCodexQueue {
         const current = LedgerV2Schema.safeParse(raw);
         if (current.success) {
             this.entries = current.data.entries; this.batches = current.data.batches;
+            // A previous process may have died on either side of turn/steer.
+            // Replay native history before exposing an unresolved dispatch.
+            for (const entry of Object.values(this.entries)) {
+                if (entry.state === 'awaitingPickup') entry.state = 'unknown';
+            }
             // Earlier v2 ledgers recorded confirmed shrink versions but no detached flag.
             for (const batch of Object.values(this.batches)) {
                 const version = this.currentVersion(batch);
@@ -117,9 +128,13 @@ export class SharedCodexQueue {
     }
     owns(id: string): boolean { return id in this.entries; }
     state(id: string): Entry['state'] | undefined { return this.entries[id]?.state; }
+    canRetry(id: string): boolean {
+        const entry = this.entries[id];
+        return Boolean(entry && !entry.followUpTurnId && ['rejected', 'canceled', 'released'].includes(entry.state));
+    }
 
     private nativeIdFor(entry: Entry): string | undefined {
-        if (entry.detachedSteer) return undefined;
+        if (entry.detachedSteer || entry.followUpTurnId) return undefined;
         // An append can lose its ACK before the new member receives nativeId.
         // Its persisted group still identifies the sole native submission.
         return (entry.batchId ? this.batches[entry.batchId]?.nativeId : undefined) || entry.nativeId;
@@ -203,13 +218,15 @@ export class SharedCodexQueue {
      * redelivery. For a batch synthetic client ID, only an exact accepted
      * content match may acknowledge that version's original members. */
     async committed(id: string): Promise<void>;
-    async committed(id: string, actualContent: unknown): Promise<Array<{ id: string; input: QueueInput }> | undefined>;
-    async committed(id: string, actualContent?: unknown): Promise<Array<{ id: string; input: QueueInput }> | undefined | void> {
+    async committed(id: string, actualContent: unknown, turnId?: string): Promise<Array<{ id: string; input: QueueInput }> | undefined>;
+    async committed(id: string, actualContent?: unknown, turnId?: string): Promise<Array<{ id: string; input: QueueInput }> | undefined | void> {
         const batch = this.batches[id];
         if (!batch) {
             const entry = this.entries[id] ??= { state: 'consumed', input: [] };
+            if (entry.followUpTurnId !== turnId) delete entry.followUpTurnId;
             entry.state = 'consumed';
-            await this.save(); this.consumed([id]);
+            delete entry.hubMessageId;
+            await this.save(); this.acknowledgeEntry(id, entry);
             return undefined;
         }
         const version = this.matchAccepted(batch, normalizeContent(actualContent));
@@ -242,6 +259,30 @@ export class SharedCodexQueue {
         return version.members.map(member => ({ id: member.id, input: member.input }));
     }
 
+    private acknowledgeEntry(id: string, entry: Entry): void {
+        if (entry.followUpTurnId) this.consumed([id], true);
+        else this.consumed([id]);
+    }
+
+    /** Final notifications (and refresh after disconnect) can arrive without a pickup. */
+    finishUnconfirmedSteers(ended: (turnId: string) => boolean): Promise<void> {
+        return this.serial(async () => {
+            const unresolved: string[] = [];
+            let changed = false;
+            for (const [id, entry] of Object.entries(this.entries)) {
+                if ((entry.state === 'awaitingPickup' || entry.state === 'unknown')
+                    && entry.followUpTurnId && !entry.followUpTurnEnded && ended(entry.followUpTurnId)) {
+                    entry.followUpTurnEnded = true;
+                    changed = true;
+                    if (entry.state === 'awaitingPickup') unresolved.push(id);
+                    entry.state = 'unknown';
+                }
+            }
+            if (changed) await this.save();
+            if (unresolved.length) this.uncertain(unresolved);
+        });
+    }
+
     async list(): Promise<Submission[]> {
         const items: Submission[] = [];
         let cursor: string | undefined;
@@ -264,6 +305,7 @@ export class SharedCodexQueue {
             if (entry.state !== 'consumed' && entry.state !== 'canceled') {
                 const changed = entry.nativeId !== item.id || JSON.stringify(entry.input) !== JSON.stringify(item.input);
                 entry.nativeId = item.id; entry.input = item.input; entry.state = 'queued';
+                delete entry.hubMessageId;
                 if (changed) this.mirror?.(id, item.input);
             }
         }
@@ -344,6 +386,9 @@ export class SharedCodexQueue {
      * Run only after all frontends stop submitting; no second native drainer. */
     suspend(): Promise<void> {
         return this.serial(async () => {
+            for (const entry of Object.values(this.entries)) {
+                if (entry.state === 'awaitingPickup') entry.state = 'unknown';
+            }
             try { await this.reconcileLocked(); } catch {
                 // Without a fresh snapshot even the input may have been edited.
                 // Do not delete and later restore stale contents from the ledger.
@@ -490,13 +535,58 @@ export class SharedCodexQueue {
         }
     }
 
-    enqueue(id: string, input: QueueInput, resumeInterrupted = false, batchKey?: string): Promise<void> {
-        return this.serial(() => batchKey ? this.enqueueBatched(id, input, resumeInterrupted, batchKey) : this.enqueueLegacy(id, input, resumeInterrupted));
+    /** Restore a proven unsent row before admitting it through the ordinary native queue. */
+    recoverUnsentFollowUps(
+        restore: (localId: string, messageId: string) => Promise<boolean | null>,
+        resumeInterrupted: () => boolean,
+        signal: AbortSignal,
+        followUp?: { localId: string; batchKey?: string }
+    ): Promise<void> {
+        return this.serial(async () => {
+            let hubUnconfirmed = false;
+            for (const [id, entry] of Object.entries(this.entries)) {
+                if (followUp && id !== followUp.localId) continue;
+                const messageId = entry.hubMessageId;
+                if (!messageId || (entry.state !== 'awaitingClaim' && entry.state !== 'rejected')) continue;
+                if (signal.aborted) return;
+                const restored = hubUnconfirmed ? null : await restore(id, messageId);
+                if (signal.aborted) return;
+                if (this.entries[id] !== entry || entry.hubMessageId !== messageId) continue;
+                if (restored === false) {
+                    delete this.entries[id];
+                    await this.save();
+                    continue;
+                }
+                entry.state = 'rejected';
+                if (restored === null) {
+                    // Release later inputs after one bounded Hub wait. A stale replay of
+                    // the original row cannot admit it before explicit recovery.
+                    hubUnconfirmed = true;
+                    await this.save();
+                    this.uncertain([id], messageId);
+                    continue;
+                }
+                if (followUp?.batchKey) {
+                    await this.enqueueBatched(id, entry.input, resumeInterrupted(), followUp.batchKey, messageId);
+                } else {
+                    await this.enqueueLegacy(id, entry.input, resumeInterrupted());
+                }
+            }
+        });
+    }
+
+    enqueue(id: string, input: QueueInput, resumeInterrupted = false, batchKey?: string, messageId?: string): Promise<void> {
+        return this.serial(async () => {
+            const existing = this.entries[id];
+            if (existing?.state === 'canceled' && existing.followUpTurnId) return;
+            if (existing?.hubMessageId && (!messageId || existing.hubMessageId === messageId)) return;
+            return batchKey ? this.enqueueBatched(id, input, resumeInterrupted, batchKey) : this.enqueueLegacy(id, input, resumeInterrupted);
+        });
     }
     private async enqueueLegacy(id: string, input: QueueInput, resumeInterrupted: boolean): Promise<void> {
         const existing = this.entries[id];
         if (existing && !['rejected', 'canceled', 'released'].includes(existing.state)) {
-            if (existing.state === 'consumed') this.consumed([id]);
+            if (existing.state === 'consumed') this.acknowledgeEntry(id, existing);
             else await this.reconcileLocked();
             return;
         }
@@ -523,19 +613,27 @@ export class SharedCodexQueue {
             throw error;
         }
     }
-    private async enqueueBatched(id: string, input: QueueInput, resumeInterrupted: boolean, batchKey: string): Promise<void> {
+    private async enqueueBatched(
+        id: string, input: QueueInput, resumeInterrupted: boolean, batchKey: string, restoredFollowUpMessageId?: string
+    ): Promise<void> {
         const existing = this.entries[id];
         if (existing && !['rejected', 'canceled', 'released'].includes(existing.state)) {
-            if (existing.state === 'consumed') this.consumed([id]);
+            if (existing.state === 'consumed') this.acknowledgeEntry(id, existing);
             else await this.reconcileLocked();
             return;
         }
         if (existing?.state === 'released') input = existing.input;
         // Read-only preflight cannot deliver input; keep it retryable until a mutation is journaled.
-        const entry: Entry = { state: existing?.state === 'released' ? 'released' : 'rejected', input };
+        const entry: Entry = {
+            state: existing?.state === 'released' ? 'released' : 'rejected', input,
+            ...(restoredFollowUpMessageId ? { hubMessageId: restoredFollowUpMessageId } : {})
+        };
         this.entries[id] = entry; await this.save();
         const tail = (await this.list()).at(-1);
         if (entry.state === 'consumed') return;
+        // Keep the original row recoverable through preflight. The next ledger write
+        // prepares a native mutation whose outcome must be reconciled after a crash.
+        delete entry.hubMessageId;
         entry.state = 'unknown';
         const batch = tail ? this.batches[tail.clientUserMessageId] : undefined;
         // Never cross a mode boundary, and never extend a tail whose own append/update outcome is still unknown.
@@ -610,13 +708,23 @@ export class SharedCodexQueue {
         }
     }
 
-    cancel(id: string): Promise<boolean | 'consumed' | 'indeterminate'> {
+    cancel(id: string, intent: 'discard' | 'retry' = 'discard'): Promise<boolean | 'consumed' | 'indeterminate'> {
         return this.serial(async () => {
             const entry = this.entries[id];
             if (!entry) return 'indeterminate';
             if (entry.state === 'consumed') return 'consumed';
+            if (entry.followUpTurnId) {
+                if (intent === 'retry' || !entry.followUpTurnEnded) return 'indeterminate';
+                // Keep the delivery marker to recognize a late receipt and forbid retry.
+                entry.state = 'canceled';
+                await this.save();
+                return true;
+            }
             if (entry.state === 'canceled' || entry.state === 'rejected' || entry.state === 'released') {
-                entry.state = 'canceled'; await this.save(); return true;
+                entry.state = 'canceled';
+                delete entry.hubMessageId;
+                await this.save();
+                return true;
             }
             if (entry.batchId) return this.cancelBatchMember(entry, id);
             try { await this.reconcileLocked(); }
@@ -687,11 +795,22 @@ export class SharedCodexQueue {
         }
     }
 
-    steer(id: string, expectedTurnId: string, freshInput?: QueueInput): Promise<{ steered: boolean; indeterminate?: boolean; error?: string }> {
+    steer(
+        id: string, expectedTurnId: string, freshInput?: QueueInput, guard?: () => string | null, messageId?: string
+    ): Promise<{ steered: boolean; indeterminate?: boolean; error?: string; notSent?: FollowUpNotSentError['recovery'] }> {
         return this.serial(async () => {
+            const refusal = guard?.();
+            if (refusal) return { steered: false, error: refusal };
             let entry = this.entries[id];
             if (entry?.state === 'consumed') return { steered: false, error: 'Message already consumed' };
-            if (entry?.batchId) return this.steerBatchMember(entry, id, expectedTurnId, freshInput);
+            if (entry?.followUpTurnId) {
+                if (guard && entry.state === 'awaitingPickup' && entry.followUpTurnId === expectedTurnId) return { steered: true };
+                return { steered: false, indeterminate: true };
+            }
+            // Native FIFO entries stay in place when a guarded follow-up arrives late.
+            // Codex cannot atomically promote a queued submission into the running turn.
+            if (guard && entry) return { steered: false, error: 'Message is already in the Codex queue' };
+            if (entry?.batchId) return this.steerBatchMember(entry, id, expectedTurnId);
             if (entry) {
                 try { await this.reconcileLocked(); }
                 catch { this.uncertain([id]); return { steered: false, indeterminate: true }; }
@@ -705,14 +824,24 @@ export class SharedCodexQueue {
                     if (!response.deleted) { this.uncertain([id]); return { steered: false, indeterminate: true }; }
                 } catch { this.uncertain([id]); return { steered: false, indeterminate: true }; }
             } else if (freshInput) {
-                entry = { input: freshInput, state: 'unknown' }; this.entries[id] = entry; await this.save();
+                entry = guard && messageId
+                    ? { input: freshInput, state: 'awaitingClaim', hubMessageId: messageId }
+                    : { input: freshInput, state: 'unknown' };
+                this.entries[id] = entry;
+                await this.save();
             } else return { steered: false, error: 'Message not queued' };
             try {
-                await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input: entry.input, clientUserMessageId: id });
-                entry.state = 'consumed'; await this.save(); this.consumed([id], true); return { steered: true };
+                await this.dispatchSteer(id, expectedTurnId, entry, entry.input, guard, messageId);
+                return { steered: true };
             } catch (error) {
                 if (this.state(id) === 'consumed') return { steered: true };
-                if (isIndeterminateError(error)) { this.uncertain([id]); return { steered: false, indeterminate: true }; }
+                if (isIndeterminateError(error)) {
+                    delete entry.hubMessageId;
+                    entry.state = 'unknown'; await this.save();
+                    this.uncertain([id]); return { steered: false, indeterminate: true };
+                }
+                delete entry.followUpTurnId;
+                const notSent = error instanceof FollowUpNotSentError ? error.recovery : undefined;
                 // Definitely rejected; restoring a removed queued item is safe. Never restore an unknown dispatch.
                 if (!freshInput) {
                     try {
@@ -721,12 +850,21 @@ export class SharedCodexQueue {
                         }));
                         if (entry.state !== 'consumed') { entry.state = 'queued'; entry.nativeId = response.queuedSubmission.id; }
                     } catch { if (this.state(id) !== 'consumed') { entry.state = 'unknown'; this.uncertain([id]); } }
-                } else entry.state = 'rejected';
-                await this.save(); return { steered: false, error: error instanceof Error ? error.message : String(error) };
+                } else {
+                    entry.state = 'rejected';
+                    if (guard && messageId && notSent !== 'claim-denied') entry.hubMessageId = messageId;
+                    else delete entry.hubMessageId;
+                }
+                await this.save();
+                return {
+                    steered: false,
+                    error: error instanceof Error ? error.message : String(error),
+                    ...(notSent ? { notSent } : {})
+                };
             }
         });
     }
-    private async steerBatchMember(entry: Entry, id: string, expectedTurnId: string, freshInput?: QueueInput): Promise<{ steered: boolean; indeterminate?: boolean; error?: string }> {
+    private async steerBatchMember(entry: Entry, id: string, expectedTurnId: string): Promise<{ steered: boolean; indeterminate?: boolean; error?: string }> {
         const batch = this.batches[entry.batchId!];
         if (!batch) return { steered: false, error: 'Message not queued' };
         try { await this.reconcileLocked(); }
@@ -774,11 +912,13 @@ export class SharedCodexQueue {
         // The confirmed shrink/delete separates this request from its siblings.
         entry.detachedSteer = true; await this.save();
         try {
-            await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input, clientUserMessageId: id });
-            entry.state = 'consumed'; await this.save(); this.consumed([id], true); return { steered: true };
+            await this.dispatchSteer(id, expectedTurnId, entry, input);
+            return { steered: true };
         } catch (error) {
             if (this.state(id) === 'consumed') return { steered: true };
-            if (isIndeterminateError(error)) { batch.state = 'unknown'; this.uncertain([id]); await this.save(); return { steered: false, indeterminate: true }; }
+            if (isIndeterminateError(error)) { entry.state = 'unknown'; batch.state = 'unknown'; this.uncertain([id]); await this.save(); return { steered: false, indeterminate: true }; }
+            delete entry.followUpTurnId;
+            entry.state = 'unknown';
             // Definite rejection: restore the removed input safely, keeping siblings.
             if (proposal) {
                 const restoration = this.version(version.input, version.members);
@@ -807,6 +947,30 @@ export class SharedCodexQueue {
             }
             await this.save();
             return { steered: false, error: error instanceof Error ? error.message : String(error) };
+        }
+    }
+
+    private async dispatchSteer(
+        id: string, expectedTurnId: string, entry: Entry, input: QueueInput, guard?: () => string | null, messageId?: string
+    ): Promise<void> {
+        if (guard) {
+            const claim = this.dispatching ? await this.dispatching([id], messageId) : true;
+            if (claim !== true) {
+                throw new FollowUpNotSentError('Cannot persist follow-up dispatch', claim === false ? 'claim-denied' : 'restore-queue');
+            }
+            if (this.state(id) === 'consumed') return;
+            // From this checkpoint onward, restart cannot prove the native request was unsent.
+            entry.followUpTurnId = expectedTurnId;
+            entry.state = 'awaitingPickup';
+            delete entry.hubMessageId;
+            await this.save();
+            if (this.state(id) === 'consumed') return;
+            const refusal = guard();
+            if (refusal) throw new FollowUpNotSentError(refusal, 'restore-queue');
+        }
+        await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input, clientUserMessageId: id });
+        if (!guard) {
+            entry.state = 'consumed'; await this.save(); this.consumed([id], true);
         }
     }
 

@@ -8,17 +8,20 @@ import type { EnhancedMode } from './loop'
 // ends it, mirroring how the real stream opens/closes the target.
 const harness = vi.hoisted(() => ({
     steered: [] as string[],
+    initials: [] as string[],
     steerUuids: [] as string[],
     deliveries: [] as Array<(delivered: boolean) => void>,
     endTurn: null as (() => void) | null,
     signal: null as AbortSignal | null,
-    denyPendingForSteer: vi.fn()
+    denyPendingForSteer: vi.fn(),
+    hasPendingPermissionRequests: vi.fn(() => false)
 }))
 
 vi.mock('./claudeRemote', () => ({
     claudeRemote: async (opts: any) => {
         const initial = await opts.nextMessage()
         if (!initial) return
+        harness.initials.push(initial.message)
         harness.signal = opts.signal
         let open = true
         opts.onSteerTargetChange({
@@ -50,6 +53,7 @@ vi.mock('./utils/permissionHandler', () => ({
         isAborted(): boolean { return false }
         handleModeChange(): void {}
         denyPendingForSteer = harness.denyPendingForSteer
+        hasPendingPermissionRequests = harness.hasPendingPermissionRequests
     }
 }))
 
@@ -98,6 +102,8 @@ function createClientStub() {
         emitMessagesConsumed: vi.fn(),
         emitSteerIndeterminate: vi.fn(),
         setSteerDeliveryState: vi.fn(async () => true),
+        requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
+        restoreUnsentSteer: vi.fn(async (): Promise<boolean | null> => true),
         sendClaudeSessionMessage: () => {},
         sendSessionEvent: (_event: unknown) => {},
         sendAgentMessage: vi.fn(),
@@ -136,22 +142,26 @@ async function startTurn() {
     const launched = claudeRemoteLauncher(session as any)
     await vi.waitFor(() => expect(client.agentState().steeringActive).toBe(true))
     const steer = (localId: string) => client.rpcHandlers.get(RPC_METHODS.SteerQueuedMessage)!({ localId })
+    const steerFollowUp = (localId: string, expectedFollowUpTurnId: unknown = client.agentState().followUpSteerTurnId) =>
+        client.rpcHandlers.get(RPC_METHODS.SteerFollowUpMessage)!({ localId, expectedFollowUpTurnId, messageId: 'hub-' + localId })
     const stop = async () => {
         client.rpcHandlers.get(RPC_METHODS.Switch)?.()
         await launched
         session.stopKeepAlive()
     }
-    return { client, queue, steer, stop, onNativeInputSubmitted }
+    return { client, queue, steer, steerFollowUp, stop, onNativeInputSubmitted }
 }
 
 describe('claudeRemoteLauncher steer', () => {
     afterEach(() => {
         harness.steered = []
+        harness.initials = []
         harness.steerUuids = []
         harness.deliveries = []
         harness.endTurn = null
         harness.signal = null
         harness.denyPendingForSteer.mockClear()
+        harness.hasPendingPermissionRequests.mockReset()
     })
 
     it('writes the queued row into the running turn and acks it once Claude picks it up', async () => {
@@ -203,11 +213,92 @@ describe('claudeRemoteLauncher steer', () => {
         }
     })
 
+    it('steers a composer follow-up into its matching turn without denying permissions', async () => {
+        const { client, queue, steerFollowUp, stop } = await startTurn()
+        try {
+            expect(client.agentState().followUpSteerTurnId).toEqual(expect.any(String))
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
+
+            await expect(steerFollowUp('follow-up', 'an old turn')).resolves.toMatchObject({ steered: false })
+            expect(queue.pendingLocalIds()).toEqual(['follow-up'])
+            await expect(steerFollowUp('follow-up')).resolves.toEqual({ steered: true })
+            expect(harness.steered).toEqual(['Also run lint'])
+            expect(harness.denyPendingForSteer).not.toHaveBeenCalled()
+        } finally {
+            await stop()
+        }
+    })
+
+    it('restores the original queued message when Claude never receives the steer', async () => {
+        const { client, queue, steerFollowUp, stop } = await startTurn()
+        try {
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
+            client.requestSteerDeliveryState.mockResolvedValueOnce(null)
+
+            await expect(steerFollowUp('follow-up')).resolves.toEqual({ steered: false, error: 'Follow-up returned to the queue' })
+            expect(client.restoreUnsentSteer).toHaveBeenCalledExactlyOnceWith('follow-up', 'hub-follow-up')
+            expect(harness.steered).toEqual([])
+            expect(client.emitSteerIndeterminate).not.toHaveBeenCalled()
+            expect(queue.peekByLocalId('follow-up')?.hubMessageId).toBe('hub-follow-up')
+        } finally {
+            await stop()
+        }
+    })
+
+    it('keeps later input behind a follow-up returned to the queue after its turn ends', async () => {
+        const { client, queue, steerFollowUp, stop } = await startTurn()
+        try {
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
+            queue.push('Queued later', DEFAULT_MODE, 'later')
+            let releaseClaim!: (value: boolean) => void
+            client.requestSteerDeliveryState.mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseClaim = resolve }))
+            client.restoreUnsentSteer.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(true), 20)))
+
+            const steering = steerFollowUp('follow-up')
+            await vi.waitFor(() => expect(client.requestSteerDeliveryState).toHaveBeenCalled())
+            harness.endTurn!()
+            await vi.waitFor(() => expect(client.agentState().steeringActive).toBe(false))
+            releaseClaim(true)
+
+            await expect(steering).resolves.toEqual({ steered: false, error: 'Active turn changed' })
+            await vi.waitFor(() => expect(harness.initials).toHaveLength(2))
+            expect(harness.initials[1]).toMatch(/^Also run lint/)
+            expect(harness.steered).toEqual([])
+        } finally {
+            await stop()
+        }
+    })
+
+    it.each([false, true])('keeps the follow-up queued when a permission is pending (after reservation: %s)', async afterReservation => {
+        const { client, queue, steerFollowUp, stop } = await startTurn()
+        try {
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
+            if (afterReservation) {
+                client.requestSteerDeliveryState.mockImplementationOnce(async () => {
+                    harness.hasPendingPermissionRequests.mockReturnValue(true)
+                    return true
+                })
+            } else {
+                harness.hasPendingPermissionRequests.mockReturnValue(true)
+            }
+
+            await expect(steerFollowUp('follow-up')).resolves.toEqual({ steered: false, error: 'Waiting for a user decision' })
+            expect(harness.steered).toEqual([])
+            expect(harness.denyPendingForSteer).not.toHaveBeenCalled()
+            expect(queue.pendingLocalIds()).toEqual(['follow-up'])
+            if (afterReservation) expect(client.restoreUnsentSteer).toHaveBeenLastCalledWith('follow-up', 'hub-follow-up')
+            else expect(client.requestSteerDeliveryState).not.toHaveBeenCalled()
+        } finally {
+            await stop()
+        }
+    })
+
     it('reports no steerable turn once the turn has ended', async () => {
         const { client, queue, steer, stop } = await startTurn()
         try {
             harness.endTurn!()
             await vi.waitFor(() => expect(client.agentState().steeringActive).toBe(false))
+            expect(client.agentState().followUpSteerTurnId).toBe(null)
             queue.push('Late', DEFAULT_MODE, 'late')
             await expect(steer('late')).resolves.toEqual({ steered: false, error: 'No active steerable turn' })
         } finally {

@@ -1,4 +1,5 @@
 type QueueCancelResult = boolean | 'in-flight' | 'indeterminate' | 'consumed'
+type QueueCancelIntent = 'discard' | 'retry'
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { io, type Socket } from 'socket.io-client'
@@ -185,6 +186,8 @@ function hasSameJsonValue(left: unknown, right: unknown): boolean {
     return JSON.stringify(left) === JSON.stringify(right)
 }
 
+type SessionUserMessage = UserMessage & { hubMessageId?: string }
+
 export class ApiSessionClient extends EventEmitter {
     private reconnectHandler: ((metadataRefreshed?: boolean) => void) | null = null
     onReconnect(handler: ((metadataRefreshed?: boolean) => void) | null): void { this.reconnectHandler = handler }
@@ -207,10 +210,10 @@ export class ApiSessionClient extends EventEmitter {
     private agentState: AgentState | null
     private agentStateVersion: number
     private readonly socket: Socket<ServerToClientEvents, ClientToServerEvents>
-    private pendingMessages: { message: UserMessage; localId?: string }[] = []
+    private pendingMessages: { message: SessionUserMessage; localId?: string }[] = []
     private pendingHubPromptEchoes: { text: string; localIds: string[] }[] = []
-    private pendingMessageCallback: ((message: UserMessage, localId?: string) => void) | null = null
-    private cancelQueuedMessageCallback: ((localId: string) => QueueCancelResult | Promise<QueueCancelResult>) | null = null
+    private pendingMessageCallback: ((message: SessionUserMessage, localId?: string) => void) | null = null
+    private cancelQueuedMessageCallback: ((localId: string, intent: QueueCancelIntent) => QueueCancelResult | Promise<QueueCancelResult>) | null = null
     private retryQueuedMessageCallback: ((localId: string) => boolean | Promise<boolean>) | null = null
     private readonly incomingFilter = new IncomingMessageFilter()
     private reconciledRewindOperationId: string | undefined
@@ -222,6 +225,8 @@ export class ApiSessionClient extends EventEmitter {
     private backfillInFlight: Promise<void> | null = null
     private needsBackfill = false
     private hasConnectedOnce = false
+    private connectionEpoch = 0
+    private readonly steerRestoreLifetime = new AbortController()
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
     readonly rpcHandlerManager: RpcHandlerManager
@@ -304,6 +309,7 @@ export class ApiSessionClient extends EventEmitter {
         })
 
         this.socket.on('connect', () => {
+            this.connectionEpoch += 1
             logger.debug('Socket connected successfully')
             this.emit('connection-start')
             this.awaitingMaterializedConnection = false
@@ -444,7 +450,7 @@ if (isReconnect) {
                     // reservation and bypass the normal message-id dedup.
                     let accepted = true
                     if (data.body.localId) {
-                        const cancellation = this.cancelQueuedMessage(data.body.localId)
+                        const cancellation = this.cancelQueuedMessage(data.body.localId, 'retry')
                         const cancelled = cancellation instanceof Promise ? await cancellation : cancellation
                         accepted = cancelled !== 'in-flight' && cancelled !== 'consumed'
                         if (cancelled === 'indeterminate') {
@@ -464,7 +470,7 @@ if (isReconnect) {
 
                 if (data.body.t === 'cancel-queued-message') {
                     const cancellation = data.body.localId
-                        ? this.cancelQueuedMessage(data.body.localId)
+                        ? this.cancelQueuedMessage(data.body.localId, data.body.intent)
                         : false
                     const result = cancellation instanceof Promise ? await cancellation : cancellation
                     // 'in-flight' = the row is inside an async steer: not
@@ -709,7 +715,7 @@ if (isReconnect) {
         this.pendingOutboundEvents.push({ emit, retention })
     }
 
-    onUserMessage(callback: (data: UserMessage, localId?: string) => void): void {
+    onUserMessage(callback: (data: SessionUserMessage, localId?: string) => void): void {
         this.pendingMessageCallback = callback
         while (this.pendingMessages.length > 0) {
             const pending = this.pendingMessages.shift()!
@@ -717,7 +723,7 @@ if (isReconnect) {
         }
     }
 
-    onCancelQueuedMessage(callback: (localId: string) => QueueCancelResult | Promise<QueueCancelResult>): void {
+    onCancelQueuedMessage(callback: (localId: string, intent: QueueCancelIntent) => QueueCancelResult | Promise<QueueCancelResult>): void {
         this.cancelQueuedMessageCallback = callback
     }
 
@@ -725,16 +731,16 @@ if (isReconnect) {
         this.retryQueuedMessageCallback = callback
     }
 
-    private cancelQueuedMessage(localId: string): QueueCancelResult | Promise<QueueCancelResult> {
+    private cancelQueuedMessage(localId: string, intent: QueueCancelIntent = 'discard'): QueueCancelResult | Promise<QueueCancelResult> {
         const remaining = this.pendingMessages.filter((pending) => pending.localId !== localId)
         if (remaining.length !== this.pendingMessages.length) {
             this.pendingMessages = remaining
             return true
         }
-        return this.cancelQueuedMessageCallback?.(localId) ?? false
+        return this.cancelQueuedMessageCallback?.(localId, intent) ?? false
     }
 
-    private enqueueUserMessage(message: UserMessage, localId?: string): void {
+    private enqueueUserMessage(message: SessionUserMessage, localId?: string): void {
         if (this.pendingMessageCallback) {
             this.pendingMessageCallback(message, localId)
         } else {
@@ -818,7 +824,7 @@ if (isReconnect) {
                     && message.localId)) {
                 return
             }
-            this.enqueueUserMessage(userResult.data, message.localId ?? undefined)
+            this.enqueueUserMessage({ ...userResult.data, hubMessageId: message.id }, message.localId ?? undefined)
             return
         }
 
@@ -933,6 +939,7 @@ if (isReconnect) {
     private noteHubArchived(): void {
         this.hubArchived = true
         this.allowReconnect = false
+        this.steerRestoreLifetime.abort()
         try {
             this.socket.io.opts.reconnection = false
         } catch { /* socket may be mid-teardown */ }
@@ -1423,27 +1430,72 @@ if (isReconnect) {
     }
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */
-    async setSteerDeliveryState(localIds: string[], state: 'queued' | 'dispatching'): Promise<boolean> {
-        if (localIds.length === 0 || this.state !== 'active') return false
+    async setSteerDeliveryState(localIds: string[], state: 'queued' | 'dispatching', messageId?: string): Promise<boolean> {
+        return await this.requestSteerDeliveryState(localIds, state, messageId) === true
+    }
+
+    /** Null means the Hub acknowledgement is unknown. False means the Hub declined the request. */
+    async requestSteerDeliveryState(
+        localIds: string[], state: 'queued' | 'dispatching', messageId?: string, timeoutMs = 5_000
+    ): Promise<boolean | null> {
+        if (localIds.length === 0 || this.state !== 'active' || !this.allowReconnect) return false
+        if (!this.socket.connected) return null
         try {
-            const response = await this.socket.timeout(5_000).emitWithAck('messages-steer-state', {
+            const response = await this.socket.timeout(timeoutMs).emitWithAck('messages-steer-state', {
                 sid: this.sessionId,
                 localIds,
-                state
+                state,
+                ...(messageId ? { messageId } : {})
             })
             return response?.ok === true
         } catch (error) {
             logger.debug('[API] Failed to persist steer delivery state', error)
-            return false
+            return null
         }
     }
 
+    /** Restore only the original unsent row. Null leaves explicit recovery to the caller. */
+    async restoreUnsentSteer(
+        localId: string, messageId: string | undefined, signal = this.steerRestoreLifetime.signal
+    ): Promise<boolean | null> {
+        const stop = AbortSignal.any([signal, this.steerRestoreLifetime.signal])
+        const deadline = Date.now() + 12_000
+        let backoff = 250
+        while (!stop.aborted) {
+            const remaining = deadline - Date.now()
+            if (remaining <= 0) return null
+            const epoch = this.connectionEpoch
+            if (this.socket.connected) {
+                const result = await this.requestSteerDeliveryState([localId], 'queued', messageId, Math.min(5_000, remaining))
+                if (result !== null) return !stop.aborted && result
+            }
+            if (!messageId || stop.aborted) break
+            if (this.connectionEpoch !== epoch) continue
+            const delay = Math.min(deadline - Date.now(), this.socket.connected ? backoff : Infinity)
+            if (delay <= 0) return null
+            await new Promise<void>(resolve => {
+                const resume = () => {
+                    clearTimeout(timer)
+                    this.socket.off('connect', resume)
+                    stop.removeEventListener('abort', resume)
+                    resolve()
+                }
+                const timer = setTimeout(resume, delay)
+                this.socket.on('connect', resume)
+                stop.addEventListener('abort', resume, { once: true })
+            })
+            backoff = Math.min(backoff * 2, 2_000)
+        }
+        return false
+    }
+
     /** Persist a steer whose transport completed ambiguously; no consumed ACK. */
-    emitSteerIndeterminate(localIds: string[]): void {
+    emitSteerIndeterminate(localIds: string[], messageId?: string): void {
         if (localIds.length === 0) return
         this.emitOrQueue(() => this.socket.emit('messages-indeterminate', {
             sid: this.sessionId,
-            localIds
+            localIds,
+            ...(messageId ? { messageId } : {})
         }))
     }
 
@@ -1750,6 +1802,7 @@ if (isReconnect) {
             return
         }
         this.state = 'closed'
+        this.steerRestoreLifetime.abort()
         this.materializationAbortController?.abort()
         this.materializationAbortController = null
         this.materializationRetryAbortController?.abort()

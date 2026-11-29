@@ -1,4 +1,5 @@
 import type { CursorRewindRpcParams } from '@hapi/protocol/apiTypes';
+import { claimGuardedSteer, guardedSteerMessageId, restoreGuardedSteer } from '@/modules/common/remote/guardedSteer';
 import React from 'react';
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { cursorTodosBySession } from './utils/cursorTodoSnapshot';
@@ -130,6 +131,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private readonly sessionConfigLock = new AsyncLock();
     private rejectedBatchIds: string[] = [];
     private permissionModeRecovery: ReturnType<typeof Promise.withResolvers<void>> | null = null;
+    private followUpTurnId: string | null = null;
     private activePromptModeHash: string | null = null;
     /** Concurrent soft-steer session/prompt RPCs still running after kickoff. */
     private softSteerWaiters: Promise<void>[] = [];
@@ -265,7 +267,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     protected async runMainLoop(): Promise<void> {
         const session = this.session;
         const messageBuffer = this.messageBuffer;
-        session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
+        session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false, followUpSteerTurnId: null }));
 
         const titleSync = this.titleSync;
         const { server: happyServer, mcpServers } = await buildHapiMcpBridge(session.client, {
@@ -633,9 +635,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Soft steer = Cursor GUI "Send" (next-opportune / soft inject): fire a
         // concurrent session/prompt without canceling the in-flight turn. Abort
         // remains the hard stop path (GUI "Stop & send").
-        session.client.rpcHandlerManager.registerHandler(
-            RPC_METHODS.SteerQueuedMessage,
-            async (payload: unknown) => {
+        const steerQueued =
+            async (payload: unknown, followUp: boolean) => {
                 const localId = typeof (payload as { localId?: unknown } | null)?.localId === 'string'
                     ? (payload as { localId: string }).localId
                     : '';
@@ -647,11 +648,32 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 if (!this.promptInFlight || !acpSessionId || !backend) {
                     return { steered: false, error: 'No active steerable turn' };
                 }
+                const expectedTurnId = (payload as { expectedFollowUpTurnId?: unknown }).expectedFollowUpTurnId;
+                const followUpRefusal = (): string | null => {
+                    if (!followUp) return null;
+                    if (!this.followUpTurnId || expectedTurnId !== this.followUpTurnId
+                        || this.userAbortRequested || !backend.isPromptRequestInFlight()) return 'Active turn changed';
+                    if (this.permissionAdapter?.hasPendingRequests() || this.extensionAdapter?.hasPendingRequests()) {
+                        return 'Waiting for a user decision';
+                    }
+                    return null;
+                };
+                const refusal = followUpRefusal();
+                if (refusal) return { steered: false, error: refusal };
                 const targetPromptGeneration = backend.getPromptGeneration();
-                const taken = session.queue.takeByLocalId(localId);
+                const taken = session.queue.takeByLocalId(localId, {
+                    retryIndeterminate: !followUp, hubMessageId: followUp ? guardedSteerMessageId(payload) : undefined
+                });
                 if (!taken) {
                     return { steered: false, error: 'Message not in queue' };
                 }
+                const hubMessageId = followUp ? taken.item.hubMessageId : undefined;
+                const markDeliveryUnknown = () => hubMessageId
+                    ? session.client.emitSteerIndeterminate([localId], hubMessageId)
+                    : session.client.emitSteerIndeterminate([localId]);
+                const persistQueued = () => hubMessageId
+                    ? session.client.setSteerDeliveryState([localId], 'queued', hubMessageId)
+                    : session.client.setSteerDeliveryState([localId], 'queued');
                 const isControlCommand = taken.item.isolate
                     || isCursorSlashCommand(taken.item.message, session.availableSlashCommands);
                 if (isControlCommand) {
@@ -672,13 +694,20 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 if (!session.queue.beginReservationDispatch(taken)) {
                     return { steered: false, error: 'Steer cancelled' };
                 }
-                const dispatchStatePersisted = await session.client.setSteerDeliveryState([localId], 'dispatching');
-                if (!dispatchStatePersisted) {
+                if (followUp) {
+                    const refusal = await claimGuardedSteer(session.client, session.queue, taken, () => !this.shouldExit);
+                    if (refusal) {
+                        return { steered: false, error: refusal };
+                    }
+                } else if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
                     session.queue.markReservationIndeterminate(taken);
-                    session.client.emitSteerIndeterminate([localId]);
+                    markDeliveryUnknown();
                     return { steered: false, error: 'Steer state is indeterminate' };
                 }
-                const restoreQueuedReservation = async (): Promise<boolean> => {
+                const restoreQueuedReservation = async (unsent = false): Promise<boolean> => {
+                    if (followUp && unsent) {
+                        return restoreGuardedSteer(session.client, session.queue, taken, () => !this.shouldExit);
+                    }
                     if (this.shouldExit) {
                         // Terminal switch/exit resets the shared queue without
                         // waiting for this handler, so re-admitting would
@@ -692,15 +721,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         // and keep its reservation for explicit Cancel/Retry
                         // instead of deleting it with the stamp unreverted.
                         if (!taken.originIndeterminate) {
-                            const persisted = await session.client.setSteerDeliveryState([localId], 'queued');
+                            const persisted = await persistQueued();
                             if (!persisted) {
                                 session.queue.markReservationIndeterminate(taken);
-                                session.client.emitSteerIndeterminate([localId]);
+                                markDeliveryUnknown();
                                 return false;
                             }
                         } else {
                             session.queue.markReservationIndeterminate(taken);
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                             return false;
                         }
                         session.queue.markReservationIndeterminate(taken);
@@ -708,10 +737,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         return false;
                     }
                     if (!taken.originIndeterminate) {
-                        const persisted = await session.client.setSteerDeliveryState([localId], 'queued');
+                        const persisted = await persistQueued();
                         if (!persisted) {
                             session.queue.markReservationIndeterminate(taken);
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                             return false;
                         }
                     }
@@ -728,13 +757,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         return false;
                     }
                     if (taken.state !== 'dispatching' || !session.queue.restoreReservation(taken)) {
-                        session.client.emitSteerIndeterminate([localId]);
+                        markDeliveryUnknown();
                         return false;
                     }
                     return true;
                 };
                 if (taken.state !== 'dispatching') {
-                    session.client.emitSteerIndeterminate([localId]);
+                    if (followUp) await restoreQueuedReservation(true);
+                    else markDeliveryUnknown();
                     return { steered: false, error: 'Steer cancelled' };
                 }
                 if (!this.promptInFlight
@@ -742,8 +772,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     || this.backend !== backend
                     || this.acpSessionId !== acpSessionId
                     || backend.getPromptGeneration() !== targetPromptGeneration) {
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(true);
                     return { steered: false, error: 'Active turn changed' };
+                }
+                const lateRefusal = followUpRefusal();
+                if (lateRefusal) {
+                    await restoreQueuedReservation(true);
+                    return { steered: false, error: lateRefusal };
                 }
                 let steer: { dispatched: Promise<void>; completed: Promise<string | null> };
                 try {
@@ -758,7 +793,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     if (isAcpIndeterminateError(error)) {
                         // May have reached ACP — keep turnHasSteeredInput fail-closed.
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         logger.debug('[cursor-acp] soft-steer dispatch outcome unknown', error);
                         return { steered: false, error: 'Steer outcome is being reconciled' };
@@ -784,7 +819,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 } catch (error) {
                     if (isAcpIndeterminateError(error)) {
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         logger.debug('[cursor-acp] soft-steer dispatch outcome unknown', error);
                         return { steered: false, error: 'Steer outcome is being reconciled' };
@@ -804,7 +839,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     // hold it for explicit Retry/Cancel instead of claiming it.
                     if (stopReason === 'cancelled') {
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         return;
                     }
@@ -820,7 +855,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         // it outside automatic replay and persist the ambiguous
                         // outcome; a later explicit Steer retries this same row.
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         logger.debug('[cursor-acp] soft-steer outcome unknown after dispatch; row held for explicit resolution', error);
                         return;
@@ -832,7 +867,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     });
                 });
                 return { steered: true };
-            }
+            };
+        session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, (payload: unknown) => steerQueued(payload, false));
+        // Keep later messages queued while a claimed follow-up may still be restored.
+        session.client.rpcHandlerManager.registerHandler(
+            RPC_METHODS.SteerFollowUpMessage,
+            (payload: unknown) => session.queue.waitForGuardedSteerClaim(() => steerQueued(payload, true))
         );
 
         // Restart / resume: hub metadata may still hold an unresolved error from
@@ -1281,6 +1321,18 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                 if (message.type === 'turn_complete') turnCompleted = true;
                                 this.handleAgentMessage(message);
                             }, {
+                                timing: {
+                                    onSent: () => {
+                                        if (this.userAbortRequested || this.shouldExit) return;
+                                        const followUpSteerTurnId = randomUUID();
+                                        this.followUpTurnId = followUpSteerTurnId;
+                                        session.client.updateAgentState?.((state) => ({ ...state, followUpSteerTurnId }));
+                                    },
+                                    onAnswered: () => {
+                                        this.followUpTurnId = null;
+                                        session.client.updateAgentState?.((state) => ({ ...state, followUpSteerTurnId: null }));
+                                    }
+                                },
                                 shouldSend: () => !this.userAbortRequested
                                     && !this.shouldExit
                                     && !(this.bridgingForEventId !== null
@@ -1484,7 +1536,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             } finally {
                 this.activePromptGenerationAtStart = null;
                 this.promptInFlight = false;
-                session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
+                session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false, followUpSteerTurnId: null }));
                 // Soft-steers share the ACP session; wait for them before ready /
                 // the next prompt so message handlers are not swapped mid-inject.
                 if (!this.shouldExit) {
@@ -1715,12 +1767,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 RPC_METHODS.BridgeModelError,
                 async () => ({ ok: false, reason: 'session_ended' })
             );
-            this.session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, async () => ({
-                steered: false,
-                error: 'Session ending'
-            }));
+            const ending = async () => ({ steered: false, error: 'Session ending' });
+            this.session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, ending);
+            this.session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerFollowUpMessage, ending);
             this.promptInFlight = false;
-            this.session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
+            this.session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false, followUpSteerTurnId: null }));
             this.softSteerWaiters = [];
             this.unregisterModelApplyHandler?.();
             this.unregisterModelApplyHandler = null;
@@ -3097,7 +3148,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // is unbounded and may never settle. Soft counters were already reset
         // above; only the foreground prompt was drained before continuing.
         this.softSteerWaiters = [];
-        this.session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
+        this.session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false, followUpSteerTurnId: null }));
         this.session.onThinkingChange(false);
         this.abortController.abort();
         this.abortController = new AbortController();

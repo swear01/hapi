@@ -1,4 +1,4 @@
-import { PiRpcTimeoutError, sendPiRpcAndWait } from './loop';
+import { PiRpcRejectedError, PiRpcTimeoutError, sendPiRpcAndWait } from './loop';
 import type { PiConversationHistory } from './conversationHistory';
 import type { PiSession } from './session';
 import type { PiTransport } from './piTransport';
@@ -7,12 +7,15 @@ import type { PiPreparedPrompt } from './promptQueue';
 export type PiPreparedSteer = PiPreparedPrompt & {
     /** Active Pi generation observed when this message arrived at HAPI. */
     targetStreamingGeneration: number | null;
+    expectedFollowUpTurnId?: string;
 };
 
 type ActiveSteer = {
     entry: PiPreparedSteer;
     cancelled: boolean;
     nativeSent: boolean;
+    claiming?: boolean;
+    settled?: boolean;
 };
 
 /**
@@ -25,12 +28,14 @@ export class PiSteerDispatcher {
     private readonly entries: PiPreparedSteer[] = [];
     private active: ActiveSteer | null = null;
     private stopped = false;
+    private readonly restoreAbort = new AbortController();
 
     constructor(private readonly options: {
         session: PiSession;
         transport: PiTransport;
         conversationHistory: PiConversationHistory;
         enqueuePrompt: (prompt: PiPreparedPrompt) => void;
+        canSteerFollowUp?: (expectedTurnId: string) => boolean;
         onIndeterminateTimeout: (error: PiRpcTimeoutError) => void;
         /** Re-attempt normal prompt pumping after local steer work drains. */
         onPendingStateChange?: () => void;
@@ -51,16 +56,20 @@ export class PiSteerDispatcher {
         this.options.onPendingStateChange?.();
     }
 
-    /** True only while the entry is still local and has not reached Pi stdin. */
-    cancelByLocalId(localId: string): boolean {
+    /** A guarded native dispatch owns the ID until Pi settles it. */
+    cancelByLocalId(localId: string): boolean | 'in-flight' {
         const index = this.entries.findIndex((entry) => entry.localId === localId);
         if (index !== -1) {
             this.entries.splice(index, 1);
             this.options.onPendingStateChange?.();
             return true;
         }
-        if (this.active?.entry.localId === localId && !this.active.nativeSent) {
-            this.active.cancelled = true;
+        const active = this.active;
+        if (active?.entry.localId === localId) {
+            if (active.nativeSent || active.claiming) {
+                return active.entry.expectedFollowUpTurnId !== undefined ? 'in-flight' : false;
+            }
+            active.cancelled = true;
             this.options.onPendingStateChange?.();
             return true;
         }
@@ -69,9 +78,18 @@ export class PiSteerDispatcher {
 
     /** Stop all local work; never turn a shutdown race into a queued prompt. */
     stop(): void {
+        if (this.stopped) return;
         this.stopped = true;
+        this.restoreAbort.abort();
         this.entries.length = 0;
-        if (this.active && !this.active.nativeSent) this.active.cancelled = true;
+        const active = this.active;
+        if (active) {
+            if (!active.nativeSent && !active.claiming) active.cancelled = true;
+            const { localId, expectedFollowUpTurnId, hubMessageId } = active.entry;
+            if (active.nativeSent && !active.settled && localId && expectedFollowUpTurnId !== undefined) {
+                this.options.session.client.emitSteerIndeterminate([localId], hubMessageId);
+            }
+        }
         // Shutdown must never wake the ordinary prompt pump: transport error
         // handlers call stop() before cleanup marks the runner terminal.
     }
@@ -85,11 +103,32 @@ export class PiSteerDispatcher {
             if (this.active !== active) return;
             this.active = null;
             this.pump();
-            this.options.onPendingStateChange?.();
+            if (!this.stopped) this.options.onPendingStateChange?.();
         });
     }
 
     private async dispatch(active: ActiveSteer): Promise<void> {
+        const { expectedFollowUpTurnId, localId, hubMessageId } = active.entry;
+        const guarded = expectedFollowUpTurnId !== undefined && localId !== undefined;
+        const canFollowUp = () => !guarded || this.options.canSteerFollowUp?.(expectedFollowUpTurnId) === true;
+        const restore = async (): Promise<void> => {
+            if (guarded && active.claiming) {
+                const restored = await this.options.session.client.restoreUnsentSteer(localId, hubMessageId, this.restoreAbort.signal);
+                if (restored !== true) {
+                    if (restored === null) this.options.session.client.emitSteerIndeterminate([localId], hubMessageId);
+                    return;
+                }
+            }
+            if (!this.stopped && !active.cancelled) {
+                const { message, images, outboundSequence } = active.entry;
+                this.options.enqueuePrompt({
+                    message, images, outboundSequence,
+                    ...(localId ? { localId } : {}),
+                    ...(hubMessageId ? { hubMessageId } : {}),
+                });
+            }
+        };
+        let shouldRestore = false;
         try {
             await this.options.session.runRuntimeMutation(async () => {
                 if (this.stopped || active.cancelled) return;
@@ -103,14 +142,19 @@ export class PiSteerDispatcher {
                     !this.options.session.isReady
                     || currentGeneration === null
                     || currentGeneration !== active.entry.targetStreamingGeneration
+                    || !canFollowUp()
                 ) {
-                    this.options.enqueuePrompt({
-                        message: active.entry.message,
-                        images: active.entry.images,
-                        outboundSequence: active.entry.outboundSequence,
-                        ...(active.entry.localId ? { localId: active.entry.localId } : {}),
-                    });
+                    shouldRestore = true;
                     return;
+                }
+                if (guarded) {
+                    active.claiming = true;
+                    const claimed = await this.options.session.client.requestSteerDeliveryState([localId], 'dispatching', hubMessageId);
+                    if (claimed === false) return;
+                    if (claimed === null || this.stopped || active.cancelled || !canFollowUp()) {
+                        shouldRestore = true;
+                        return;
+                    }
                 }
 
                 // Pi appends a user entry for both prompt and steer. Record it
@@ -118,20 +162,31 @@ export class PiSteerDispatcher {
                 // FIFO-correlated even with identical message text.
                 this.options.conversationHistory.registerUserEntry(active.entry.localId);
                 active.nativeSent = true;
-                await sendPiRpcAndWait(this.options.session, this.options.transport, {
+                const reply = await sendPiRpcAndWait(this.options.session, this.options.transport, {
                     type: 'steer',
                     message: active.entry.message,
                     ...(active.entry.images.length > 0 ? { images: active.entry.images } : {}),
                 });
 
-                if (this.stopped) return;
-                if (active.entry.localId) this.options.session.emitMessagesConsumed([active.entry.localId]);
+                active.settled = true;
+                if (this.stopped && !guarded) return;
+                if (localId) {
+                    // Pi correlates the RPC ACK, but gives history entries its own
+                    // IDs. This receipt means native acceptance, not model pickup.
+                    const handled = reply !== null && typeof reply === 'object'
+                        && 'disposition' in reply && reply.disposition === 'handled';
+                    if (guarded && handled) this.options.conversationHistory.rejectPendingEntry(localId);
+                    this.options.session.emitMessagesConsumed([localId], guarded && !handled ? { steered: true } : undefined);
+                }
             }, { poisonOnError: (error) => error instanceof PiRpcTimeoutError });
+            // Keep this FIFO entry pending across reconnect without holding Pi's runtime mutation lock.
+            if (shouldRestore) await restore();
         } catch (error) {
             // Transport teardown rejects outstanding RPCs. Its cleanup owns the
             // session terminal state, so do not emit an error/consume event or
             // degrade this steer into the prompt queue afterwards.
-            if (this.stopped || active.cancelled || !active.nativeSent) return;
+            if (this.stopped || active.cancelled || !active.nativeSent || active.settled) return;
+            active.settled = true;
 
             const detail = error instanceof Error ? error.message : String(error);
             this.options.conversationHistory.rejectPendingEntry(active.entry.localId);
@@ -141,28 +196,25 @@ export class PiSteerDispatcher {
             // prompt FIFO (it is delivered when the agent settles) instead of
             // consuming the hub row — a promoted queued message must not be
             // lost just because the steer was rejected.
-            if (!(error instanceof PiRpcTimeoutError)) {
-                this.options.enqueuePrompt({
-                    message: active.entry.message,
-                    images: active.entry.images,
-                    outboundSequence: active.entry.outboundSequence,
-                    ...(active.entry.localId ? { localId: active.entry.localId } : {}),
-                });
+            if (error instanceof PiRpcRejectedError || (!guarded && !(error instanceof PiRpcTimeoutError))) {
+                await restore();
                 this.options.session.sendSessionEvent({ type: 'message', message: `Pi steer failed: ${detail}` });
                 return;
             }
 
-            // Indeterminate timeout: Pi may or may not have accepted the
-            // steer. Keep the fail-closed handling (consume + escalate) rather
-            // than risking a duplicate delivery via the prompt FIFO.
-            if (active.entry.localId) {
+            // Without a rejection response, Pi may have accepted the
+            // steer. Hold a guarded row for reconciliation; preserve legacy
+            // consumption for explicit Pi delivery. Never enqueue a second copy.
+            if (guarded) {
+                this.options.session.client.emitSteerIndeterminate([localId], hubMessageId);
+            } else if (active.entry.localId) {
                 this.options.session.emitMessagesConsumed(
                     [active.entry.localId],
                     { clearQueuedThinkingGrace: true },
                 );
             }
             this.options.session.sendSessionEvent({ type: 'message', message: `Pi steer failed: ${detail}` });
-            this.options.onIndeterminateTimeout(error);
+            if (error instanceof PiRpcTimeoutError) this.options.onIndeterminateTimeout(error);
         }
     }
 }

@@ -135,7 +135,7 @@ describe('runCursor', () => {
         expect(lifecycleMock.cleanupAndExit).toHaveBeenCalled();
     });
 
-    it('queues user turns with the live session model and advertised slash commands', async () => {
+    it.each([undefined, 'hub-row-1'])('queues user turns with the live session model, advertised slash commands and Hub row ID %s', async (hubMessageId) => {
         mockCursorSession.getModel.mockReturnValue('cursor-grok-4.5-medium');
 
         await runCursor({
@@ -144,11 +144,11 @@ describe('runCursor', () => {
         });
 
         const userMessageHandler = harness.session.onUserMessage.mock.calls[0]?.[0] as
-            | ((msg: { content: { text: string } }, localId?: string) => void)
+            | ((msg: { content: { text: string }; hubMessageId?: string }, localId?: string) => void)
             | undefined;
         expect(userMessageHandler).toBeDefined();
 
-        userMessageHandler!({ content: { text: '/rename-chat New title' } }, 'local-1');
+        userMessageHandler!({ content: { text: '/rename-chat New title' }, ...(hubMessageId ? { hubMessageId } : {}) }, 'local-1');
 
         expect(enqueueCursorUserMessage).toHaveBeenCalledWith(
             expect.anything(),
@@ -158,7 +158,8 @@ describe('runCursor', () => {
                 model: 'cursor-grok-4.5-medium'
             },
             'local-1',
-            mockCursorSession.availableSlashCommands
+            mockCursorSession.availableSlashCommands,
+            hubMessageId
         );
     });
 

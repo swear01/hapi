@@ -15,6 +15,7 @@ export interface QueueItem<T> {
     mode: T;
     modeHash: string;
     localId?: string;
+    hubMessageId?: string;
     isolate?: boolean; // If true, this message must be processed alone
     /** Stable FIFO key used when an async reservation is restored later. */
     enqueueOrder?: number;
@@ -27,6 +28,7 @@ export interface QueueItem<T> {
 
 export type QueueItemOptions = {
     internal?: QueueItemInternal;
+    hubMessageId?: string;
 };
 
 export type QueueReservation<T> = {
@@ -43,6 +45,7 @@ export type QueueReservation<T> = {
 export type CollectedQueueItem = {
     message: string
     localId?: string
+    hubMessageId?: string
     internal?: QueueItemInternal
 };
 
@@ -74,6 +77,7 @@ export class MessageQueue2<T> {
     /** localIds dequeued in a deferred-ACK window and not yet settled. */
     private readonly inFlightLocalIds = new Set<string>();
     private deferredAckDepth = 0;
+    private guardedSteerClaims = 0;
     private nextEnqueueOrder = 0;
     private previousEnqueueOrder = -1;
 
@@ -96,7 +100,7 @@ export class MessageQueue2<T> {
     /**
      * Push a message to the queue with a mode.
      */
-    push(message: string, mode: T, localId?: string): void {
+    push(message: string, mode: T, localId?: string, hubMessageId?: string): void {
         if (this.closed) {
             throw new Error('Cannot push to closed queue');
         }
@@ -110,6 +114,7 @@ export class MessageQueue2<T> {
             modeHash,
             localId,
             isolate: false,
+            ...(hubMessageId ? { hubMessageId } : {}),
             enqueueOrder: this.nextEnqueueOrder++
         };
         Object.defineProperty(item, 'enqueueOrder', { value: item.enqueueOrder, enumerable: false, writable: true });
@@ -275,6 +280,7 @@ export class MessageQueue2<T> {
             localId,
             isolate: false,
             internal: options?.internal,
+            ...(options?.hubMessageId ? { hubMessageId: options.hubMessageId } : {}),
             enqueueOrder: this.previousEnqueueOrder--
         };
         Object.defineProperty(item, 'enqueueOrder', { value: item.enqueueOrder, enumerable: false, writable: true });
@@ -321,6 +327,7 @@ export class MessageQueue2<T> {
             localId,
             isolate: true,
             internal: options?.internal,
+            ...(options?.hubMessageId ? { hubMessageId: options.hubMessageId } : {}),
             enqueueOrder: this.previousEnqueueOrder--
         };
         Object.defineProperty(item, 'enqueueOrder', { value: item.enqueueOrder, enumerable: false, writable: true });
@@ -354,9 +361,9 @@ export class MessageQueue2<T> {
         for (let i = batch.items.length - 1; i >= 0; i -= 1) {
             const item = batch.items[i]!;
             if (batch.isolate) {
-                this.unshiftIsolated(item.message, batch.mode, item.localId, { internal: item.internal });
+                this.unshiftIsolated(item.message, batch.mode, item.localId, { internal: item.internal, hubMessageId: item.hubMessageId });
             } else {
-                this.unshift(item.message, batch.mode, item.localId, { internal: item.internal });
+                this.unshift(item.message, batch.mode, item.localId, { internal: item.internal, hubMessageId: item.hubMessageId });
             }
         }
     }
@@ -464,15 +471,18 @@ export class MessageQueue2<T> {
      * or null if not found. Pair with {@link restoreTakenItem} when an async
      * operation may need to put the item back in order.
      */
-    takeByLocalId(localId: string): QueueReservation<T> | null {
-        if (!localId) return null;
+    takeByLocalId(
+        localId: string, { retryIndeterminate = true, hubMessageId }: { retryIndeterminate?: boolean; hubMessageId?: string | null } = {}
+    ): QueueReservation<T> | null {
+        if (!localId || hubMessageId === null) return null;
 
         // An indeterminate steer is deliberately held outside the normal queue.
         // A later explicit Steer owns a fresh attempt, so an abandoned
         // request's late callbacks cannot mutate its replacement.
         const existing = this.reservations.get(localId);
         if (existing) {
-            if (existing.state !== 'indeterminate') return null;
+            if (!retryIndeterminate || existing.state !== 'indeterminate'
+                || (hubMessageId !== undefined && existing.item.hubMessageId !== hubMessageId)) return null;
             const retry: QueueReservation<T> = { ...existing, state: 'reserved', cancelReason: undefined };
             existing.state = 'cancelled';
             existing.cancelReason = 'explicit';
@@ -480,7 +490,8 @@ export class MessageQueue2<T> {
             return retry;
         }
 
-        const idx = this.queue.findIndex(item => item.localId === localId);
+        const idx = this.queue.findIndex(item => item.localId === localId
+            && (hubMessageId === undefined || item.hubMessageId === hubMessageId));
         if (idx === -1) return null;
         const [item] = this.queue.splice(idx, 1);
         if (!item) return null;
@@ -574,6 +585,15 @@ export class MessageQueue2<T> {
 
     restoreTakenItem(taken: QueueReservation<T>): void {
         this.restoreReservation(taken);
+    }
+
+    /** Remove a rejected reservation without consuming its row or touching a replacement. */
+    discardReservation(reservation: QueueReservation<T>): void {
+        const localId = reservation.item.localId;
+        if (!localId || this.reservations.get(localId) !== reservation) return;
+        reservation.cancelReason = 'explicit';
+        reservation.state = 'cancelled';
+        this.reservations.delete(localId);
     }
 
     /** Release a held reservation only for the explicit retry path. */
@@ -765,36 +785,24 @@ export class MessageQueue2<T> {
      * Returns { message: string, mode: T } or null if aborted/closed
      */
     async waitForMessagesAndGetAsString(abortSignal?: AbortSignal): Promise<CollectedQueueBatch<T> | null> {
-        // If we have messages, return them immediately — but never collect for
-        // an aborted signal: collectBatch fires onBatchConsumed, so an aborted
-        // caller must neither ACK nor replay a pending batch.
-        if (this.queue.length > 0) {
-            if (abortSignal?.aborted) {
-                return null;
+        while (!abortSignal?.aborted) {
+            if (this.guardedSteerClaims === 0 && this.queue.length > 0) {
+                return this.collectBatch();
             }
-            return this.collectBatch();
+            if (this.closed || !await this.waitForMessages(abortSignal)) return null;
         }
+        return null;
+    }
 
-        // If closed or already aborted, return null
-        if (this.closed || abortSignal?.aborted) {
-            return null;
+    /** Keep later inputs behind a claim that may return its reserved item to the queue. */
+    async waitForGuardedSteerClaim<R>(claim: () => Promise<R>): Promise<R> {
+        this.guardedSteerClaims += 1;
+        try {
+            return await claim();
+        } finally {
+            this.guardedSteerClaims -= 1;
+            if (this.guardedSteerClaims === 0 && this.queue.length > 0) this.waiter?.(!this.closed);
         }
-
-        // Wait for messages to arrive
-        const hasMessages = await this.waitForMessages(abortSignal);
-
-        if (!hasMessages) {
-            return null;
-        }
-
-        // Abort may have landed while we waited; do not collect (and ACK) a
-        // batch in that case — the caller re-loops and drains after the abort
-        // teardown settles.
-        if (abortSignal?.aborted) {
-            return null;
-        }
-
-        return this.collectBatch();
     }
 
     /**
@@ -823,7 +831,10 @@ export class MessageQueue2<T> {
         if (firstItem.isolate) {
             const item = this.queue.shift()!;
             sameModeMessages.push(item.message);
-            items.push({ message: item.message, localId: item.localId, internal: item.internal });
+            items.push({
+                message: item.message, localId: item.localId, internal: item.internal,
+                ...(item.hubMessageId ? { hubMessageId: item.hubMessageId } : {}),
+            });
             if (item.localId) consumedLocalIds.push(item.localId);
             logger.debug(`[MessageQueue2] Collected isolated message with mode hash: ${targetModeHash}`);
         } else {
@@ -833,7 +844,10 @@ export class MessageQueue2<T> {
                 !this.queue[0].isolate) {
                 const item = this.queue.shift()!;
                 sameModeMessages.push(item.message);
-                items.push({ message: item.message, localId: item.localId, internal: item.internal });
+                items.push({
+                    message: item.message, localId: item.localId, internal: item.internal,
+                    ...(item.hubMessageId ? { hubMessageId: item.hubMessageId } : {}),
+                });
                 if (item.localId) consumedLocalIds.push(item.localId);
             }
             logger.debug(`[MessageQueue2] Collected batch of ${sameModeMessages.length} messages with mode hash: ${targetModeHash}`);
@@ -902,7 +916,7 @@ export class MessageQueue2<T> {
             this.waiter = waiterFunc;
 
             // Check again in case messages arrived or queue closed while setting up
-            if (this.queue.length > 0) {
+            if (this.guardedSteerClaims === 0 && this.queue.length > 0) {
                 finish(true);
                 return;
             }

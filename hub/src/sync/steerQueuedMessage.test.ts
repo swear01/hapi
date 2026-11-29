@@ -1,4 +1,8 @@
 import { describe, expect, it, spyOn } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { getSettingsFile, updateSettings } from '../config/settings'
 import { Store } from '../store'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { SyncEngine } from './syncEngine'
@@ -6,14 +10,229 @@ import { RpcGateway } from './rpcGateway'
 
 function createEngine() {
     const store = new Store(':memory:')
+    const liveUpdates: Array<{ body: { message: { localId: string; content: unknown } } }> = []
     const io = {
         of: () => ({
-            to: () => ({ emit: () => {} })
+            to: () => ({ emit: (_name: string, update: (typeof liveUpdates)[number]) => liveUpdates.push(update) })
         })
     }
     const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
-    return { store, engine }
+    return { store, engine, liveUpdates }
 }
+
+describe('composer follow-up delivery', () => {
+    it('uses the Hub default, preserves one-shot and legacy queue, and steers a duplicate only once', async () => {
+        const dataDir = await mkdtemp(join(tmpdir(), 'hapi-follow-up-'))
+        const { store, engine } = createEngine()
+        engine.setSettingsDataDirForTests(dataDir)
+        const session = engine.getOrCreateSession(
+            'composer-follow-up',
+            { path: '/tmp/project', host: 'localhost', flavor: 'opencode' },
+            { followUpSteerTurnId: 'turn-1' },
+            'default'
+        )
+        engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+        const otherSession = engine.getOrCreateSession(
+            'other-composer-session',
+            { path: '/tmp/other-project', host: 'localhost', flavor: 'claude' },
+            { followUpSteerTurnId: 'other-turn' },
+            'tenant'
+        )
+        engine.handleSessionAlive({ sid: otherSession.id, time: Date.now(), thinking: true })
+        const steer = spyOn(RpcGateway.prototype, 'steerQueuedMessage').mockImplementation(async (sid, localId) => {
+            expect(store.messages.lookupQueuedMessage(sid, localId).status).toBe('queued')
+            return { steered: true }
+        })
+        try {
+            await engine.sendMessage(session.id, { text: 'unobserved turn', localId: 'stock', followUpIntent: 'default' })
+            expect(steer).not.toHaveBeenCalled()
+            await expect(engine.sendMessage(session.id, {
+                text: 'steer on purpose', localId: 'override', expectedFollowUpTurnId: 'turn-1', followUpIntent: 'steer'
+            })).resolves.toBe('requested')
+            expect(steer).toHaveBeenCalledWith(session.id, 'override', 'turn-1', expect.any(String))
+            steer.mockClear()
+            await engine.sendMessage(session.id, { text: 'other mode', localId: 'opposite', followUpIntent: 'alternate', expectedFollowUpTurnId: 'turn-1' })
+            await engine.sendMessage(session.id, { text: 'queued on purpose', localId: 'queue', followUpIntent: 'queue', expectedFollowUpTurnId: 'turn-1' })
+            await engine.sendMessage(session.id, { text: 'legacy client', localId: 'legacy' })
+            await engine.sendMessage(session.id, { text: '/compact', localId: 'command', followUpIntent: 'default', expectedFollowUpTurnId: 'turn-1' })
+            await expect(engine.sendMessage(session.id, {
+                text: 'correction for an ended turn', localId: 'stale-request',
+                followUpIntent: 'steer', expectedFollowUpTurnId: 'turn-0'
+            })).resolves.toBe('queued_turn_changed')
+            expect(store.messages.lookupQueuedMessage(session.id, 'stale-request').status).toBe('queued')
+            expect(steer).not.toHaveBeenCalled()
+
+            const correction = { text: 'new direction', localId: 'same-id', expectedFollowUpTurnId: 'turn-1', followUpIntent: 'default' as const }
+            await Promise.all([engine.sendMessage(session.id, correction), engine.sendMessage(session.id, correction)])
+            expect(steer).toHaveBeenCalledTimes(1)
+            expect(steer).toHaveBeenCalledWith(session.id, 'same-id', 'turn-1', expect.any(String))
+            await engine.sendMessage(otherSession.id, { ...correction, localId: 'other-stock', expectedFollowUpTurnId: 'other-turn' })
+            expect(steer).toHaveBeenCalledWith(otherSession.id, 'other-stock', 'other-turn', expect.any(String))
+            await updateSettings(getSettingsFile(dataDir), current => ({
+                settings: { ...current, followUpDefault: 'queue' }, result: undefined
+            }))
+            steer.mockClear()
+            await engine.sendMessage(session.id, { ...correction, localId: 'configured-queue' })
+            await engine.sendMessage(otherSession.id, { ...correction, localId: 'other-update', expectedFollowUpTurnId: 'other-turn' })
+            expect(steer).not.toHaveBeenCalled()
+            await engine.sendMessage(session.id, { ...correction, localId: 'opposite-steer', followUpIntent: 'alternate' })
+            expect(steer).toHaveBeenCalledWith(session.id, 'opposite-steer', 'turn-1', expect.any(String))
+        } finally {
+            steer.mockRestore()
+            engine.stop()
+            await rm(dataDir, { recursive: true, force: true })
+        }
+    })
+
+    it('hints only on fresh eligible Codex socket delivery and queues during blocking decisions', async () => {
+        const dataDir = await mkdtemp(join(tmpdir(), 'hapi-follow-up-'))
+        const { store, engine, liveUpdates } = createEngine()
+        engine.setSettingsDataDirForTests(dataDir)
+        const requests = { approval: { tool: 'Bash', arguments: {} } }
+        const session = engine.getOrCreateSession(
+            'codex-follow-up', { path: '/tmp', host: 'localhost', flavor: 'codex' },
+            { followUpSteerTurnId: 'turn' }, 'default'
+        )
+        engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+        const observedContents: unknown[] = []
+        const unsubscribe = engine.subscribe(event => {
+            if (event.type === 'message-received') observedContents.push(event.message.content)
+        })
+        const steer = spyOn(RpcGateway.prototype, 'steerQueuedMessage').mockResolvedValue({ steered: true })
+        const followUp = { text: 'correction', followUpIntent: 'steer' as const, expectedFollowUpTurnId: 'turn' }
+        const attachment = { id: 'a', filename: 'image', mimeType: 'image/png', size: 1, path: '/tmp/image' }
+        try {
+            await updateSettings(getSettingsFile(dataDir), current => ({
+                settings: { ...current, followUpDefault: 'steer' }, result: undefined
+            }))
+            await expect(engine.sendMessage(session.id, { ...followUp, localId: 'fresh' })).resolves.toBe('requested')
+            await engine.sendMessage(session.id, { ...followUp, localId: 'fresh' })
+            await engine.sendMessage(session.id, {
+                ...followUp, localId: 'attachment-default', followUpIntent: 'default', attachments: [attachment]
+            })
+            await engine.sendMessage(session.id, {
+                ...followUp, localId: 'attachment-alternate', followUpIntent: 'alternate', attachments: [attachment]
+            })
+            const updateRequests = (value: typeof requests | Record<string, never>, version: number) => {
+                const state = { followUpSteerTurnId: 'turn', requests: value }
+                const updated = store.sessions.updateSessionAgentState(session.id, state, version, 'default')
+                if (updated.result !== 'success') throw new Error('Could not update agent state')
+                engine.handleRealtimeEvent({
+                    type: 'session-updated', sessionId: session.id, data: { agentState: { version: updated.version, value: state } }
+                })
+                return updated.version
+            }
+            const version = updateRequests(requests, session.agentStateVersion)
+            await expect(engine.sendMessage(session.id, { ...followUp, localId: 'blocked' })).resolves.toBe('queued_unavailable')
+            updateRequests({}, version)
+            expect(steer).not.toHaveBeenCalled()
+
+            const durableQueueMeta = { deliveryMode: 'queue' }
+            const liveSteerMeta = { ...durableQueueMeta, expectedFollowUpTurnId: 'turn' }
+            expect(liveUpdates.map(update => update.body.message)).toMatchObject([
+                { localId: 'fresh', content: { meta: liveSteerMeta } },
+                { localId: 'fresh', content: { meta: durableQueueMeta } },
+                { localId: 'attachment-default', content: { meta: durableQueueMeta } },
+                { localId: 'attachment-alternate', content: { meta: liveSteerMeta } },
+                { localId: 'blocked', content: { meta: durableQueueMeta } }
+            ])
+            expect(liveUpdates.filter(update => (update.body.message.content as {
+                meta?: { expectedFollowUpTurnId?: string }
+            }).meta?.expectedFollowUpTurnId)).toHaveLength(2)
+            const rows = engine.getDeliverableMessagesAfter(session.id, { afterSeq: 0, limit: 100, now: Date.now() })
+            expect(rows.map(row => row.localId)).toEqual(['fresh', 'attachment-default', 'attachment-alternate', 'blocked'])
+            for (const content of [...observedContents, ...rows.map(row => row.content)]) {
+                expect(content).toMatchObject({ meta: durableQueueMeta })
+                expect(content).not.toHaveProperty('meta.expectedFollowUpTurnId')
+            }
+        } finally {
+            unsubscribe()
+            steer.mockRestore()
+            engine.stop()
+            store.close()
+            await rm(dataDir, { recursive: true, force: true })
+        }
+    })
+
+    it.each(['same turn', 'new turn', 'cancelled', 'unknown', 'dispatching', 'consumed', 'disconnected', 'manual steer'] as const)(
+        'reconsiders a blocked follow-up once after a decision: %s', async (outcome) => {
+            const { store, engine } = createEngine()
+            const requests = { approval: { tool: 'Bash', arguments: {} } }
+            const session = engine.getOrCreateSession(
+                'decision', { path: '/tmp', host: 'localhost', flavor: 'opencode' },
+                { followUpSteerTurnId: 'A', requests }, 'default'
+            )
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+            const steer = spyOn(RpcGateway.prototype, 'steerQueuedMessage').mockResolvedValue({ steered: true })
+            const localId = 'original'
+            try {
+                await expect(engine.sendMessage(session.id, {
+                    text: 'correction', localId, followUpIntent: 'steer', expectedFollowUpTurnId: 'A'
+                })).resolves.toBe('deferred_decision')
+                expect(steer).not.toHaveBeenCalled()
+                const row = store.messages.lookupQueuedMessage(session.id, localId)
+                expect(row.status).toBe('queued')
+                if (row.status !== 'queued') throw new Error('Missing queue row')
+                if (outcome === 'cancelled') {
+                    store.messages.deleteQueuedMessageById(session.id, row.resolvedId)
+                    engine.handleRealtimeEvent({ type: 'message-cancelled', sessionId: session.id, messageId: row.resolvedId })
+                    store.messages.addMessage(session.id, { text: 'a replacement' }, localId)
+                } else if (outcome === 'unknown' || outcome === 'dispatching') {
+                    store.messages.setMessagesDeliveryState(session.id, [localId], outcome === 'unknown' ? 'indeterminate' : 'dispatching')
+                } else if (outcome === 'consumed') {
+                    store.messages.markMessagesInvoked(session.id, [localId], Date.now())
+                } else if (outcome === 'disconnected') {
+                    engine.handleSessionEnd({ sid: session.id, time: Date.now() })
+                    engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+                } else if (outcome === 'manual steer') {
+                    steer.mockRejectedValueOnce(new Error('lost reply'))
+                    await engine.steerQueuedMessage(session.id, row.resolvedId)
+                    expect(steer).toHaveBeenCalledTimes(1)
+                    steer.mockClear()
+                }
+                // A nonblocking question can coexist with normal work.
+                const state = {
+                    followUpSteerTurnId: outcome === 'new turn' ? 'B' : 'A',
+                    requests: { optional: { tool: 'request_user_input', arguments: { isBlocking: false } } }
+                }
+                const updated = store.sessions.updateSessionAgentState(session.id, state, session.agentStateVersion, 'default')
+                if (updated.result !== 'success') throw new Error('Could not update agent state')
+                const data = { agentState: { version: updated.version, value: state } }
+                engine.handleRealtimeEvent({ type: 'session-updated', sessionId: session.id, data })
+                engine.handleRealtimeEvent({ type: 'session-updated', sessionId: session.id, data })
+                expect(steer).toHaveBeenCalledTimes(outcome === 'same turn' ? 1 : 0)
+                if (outcome === 'same turn') expect(steer).toHaveBeenCalledWith(session.id, localId, 'A', expect.any(String))
+                await Promise.resolve()
+            } finally {
+                steer.mockRestore()
+                engine.stop()
+                store.close()
+            }
+        }
+    )
+
+    it('queues with an older runner and rejects a stale guarded steer', async () => {
+        const { store, engine } = createEngine()
+        const session = engine.getOrCreateSession(
+            'composer-no-steer',
+            { path: '/tmp/project', host: 'localhost', flavor: 'claude' },
+            null,
+            'default'
+        )
+        engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+        const steer = spyOn(RpcGateway.prototype, 'steerQueuedMessage').mockResolvedValue({ steered: true })
+        try {
+            await engine.sendMessage(session.id, { text: 'correction', localId: 'one', followUpIntent: 'steer' })
+            expect(store.messages.lookupQueuedMessage(session.id, 'one').status).toBe('queued')
+            expect(await engine.steerQueuedMessage(session.id, 'one', 'ended-turn'))
+                .toMatchObject({ status: 'failed', error: 'Active turn changed' })
+            expect(steer).not.toHaveBeenCalled()
+        } finally {
+            steer.mockRestore()
+            engine.stop()
+        }
+    })
+})
 
 describe('SyncEngine.steerQueuedMessage', () => {
     it.each(['negative reply', 'lost reply'] as const)('returns the consumed row when a %s races native acceptance', async (outcome) => {

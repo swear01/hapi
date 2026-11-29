@@ -50,6 +50,8 @@ export class SharedCodexRoot {
     readonly session: ApiSessionClient;
     bridge!: HapiMcpBridge;
     threadId = '';
+    private readonly followUpRestoreAbort = new AbortController();
+    private readonly deniedRecoveredRows = new Set<string>();
     private permissions!: SharedCodexPermissions;
     private asyncQuestions!: SharedCodexAsyncQuestions;
     private queue!: SharedCodexQueue;
@@ -68,7 +70,7 @@ export class SharedCodexRoot {
     private latestTurn?: { id: string; status: string; planId?: string };
     private publishedPlanId: string | null | undefined;
     private submittingPlan = false;
-    private steeringActive: boolean | undefined;
+    private publishedSteerTurnId: string | null | undefined;
     private turnRevision = 0;
     private settingsRevision = 0;
     private refreshing?: Promise<void>;
@@ -141,7 +143,8 @@ export class SharedCodexRoot {
         this.session.onUserMessage((message, localId) => {
             this.work = this.work.catch(() => {}).then(async () => {
                 await this.bound;
-                if (this.closed || this.stopping) return;
+                if (this.closed || this.stopping
+                    || (message.hubMessageId && this.deniedRecoveredRows.has(message.hubMessageId))) return;
                 if (this.host.attached) await this.refresh();
                 if (this.closed || this.stopping) return;
                 const id = localId ?? randomUUID();
@@ -161,17 +164,32 @@ export class SharedCodexRoot {
                     allowedTools: message.meta?.allowedTools ?? null,
                     disallowedTools: message.meta?.disallowedTools ?? null
                 });
-                await this.queue.enqueue(id, buildUserInputFromMessage(resolved), this.interrupted,
-                    text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
+                const input = buildUserInputFromMessage(resolved);
+                const expectedTurnId = message.meta?.expectedFollowUpTurnId;
+                const messageId = message.hubMessageId;
+                const queueBatchKey = text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey;
+                if (expectedTurnId && localId && messageId && !this.queue.owns(id)) {
+                    const result = await this.queue.steer(id, expectedTurnId, input, () => this.followUpRefusal(expectedTurnId), messageId);
+                    if (result.steered || result.indeterminate || result.notSent === 'claim-denied') return;
+                    if (this.queue.state(id) === 'rejected') {
+                        await this.recoverUnsentFollowUps({ localId: id, batchKey: queueBatchKey });
+                        return;
+                    }
+                    if (this.closed || this.stopping) return;
+                }
+                await this.queue.enqueue(id, input, this.interrupted, queueBatchKey, messageId);
             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
         });
-        this.session.onCancelQueuedMessage(async id => { await this.bound; return this.stopping ? 'indeterminate' : this.queue.cancel(id); });
+        this.session.onCancelQueuedMessage(async (id, intent) => {
+            await this.bound;
+            return this.stopping ? 'indeterminate' : this.queue.cancel(id, intent);
+        });
         // Absence from history is NOT proof an uncertain mutation failed.
         this.session.onRetryQueuedMessage(async id => {
             await this.bound;
             if (this.stopping) return false;
             await this.refresh();
-            return ['rejected', 'canceled', 'released'].includes(this.queue.state(id) ?? '');
+            return this.queue.canRetry(id);
         });
         this.session.onReconnect(() => {
             if (!this.threadId || this.closed || this.stopping) return;
@@ -181,7 +199,7 @@ export class SharedCodexRoot {
             // The native turn keeps running across a hub-only reconnect, so the
             // active generation ledger must survive it.
             this.projection?.resetAfterHubReconnect();
-            this.steeringActive = undefined;
+            this.publishedSteerTurnId = undefined;
             this.publishedPlanId = undefined;
             this.publishedCompactionIds = undefined;
             void this.refresh().then(() => this.refreshChildren(false)).then(() => this.queue.replay())
@@ -286,11 +304,14 @@ export class SharedCodexRoot {
                 this.session.emitMessagesConsumed(ids, { steered });
                 for (const id of ids) this.dequeuedInputs.delete(id);
                 this.publishCompaction();
-            }, ids => this.session.emitSteerIndeterminate(ids),
+            }, (ids, messageId) => messageId
+                ? this.session.emitSteerIndeterminate(ids, messageId)
+                : this.session.emitSteerIndeterminate(ids),
             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
-            ids => this.session.setSteerDeliveryState(ids, 'queued'));
+            ids => this.session.setSteerDeliveryState(ids, 'queued'),
+            (ids, messageId) => this.session.requestSteerDeliveryState(ids, 'dispatching', messageId));
         await this.queue.load();
-        this.projection = new SharedCodexProjection(this.session, threadId, (id, content) => this.queue.committed(id, content),
+        this.projection = new SharedCodexProjection(this.session, threadId, (id, content, turnId) => this.queue.committed(id, content, turnId),
             undefined, async () => record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread,
             (threadId, item) => this.asyncQuestions.observeItem(threadId, item));
         this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId, capabilities: {
@@ -315,16 +336,37 @@ export class SharedCodexRoot {
     async activate(options: SharedLaunchOptions = {}): Promise<void> {
         // Restored input cannot run before the cold-resume settings are applied.
         if (!this.host.attached) await this.initialSettings(options);
+        await this.recoverUnsentFollowUps().catch(error => {
+            this.notice(`Message recovery failed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`);
+        });
         if (this.stopping) throw new Error('Codex execution is stopping');
         this.registerControls(); this.ready();
         this.heartbeat = setInterval(() => this.alive(), SESSION_KEEP_ALIVE_INTERVAL_MS); this.alive(); this.session.emitSessionReady();
     }
+    private recoverUnsentFollowUps(followUp?: { localId: string; batchKey?: string }): Promise<void> {
+        const signal = this.followUpRestoreAbort.signal;
+        return this.queue.recoverUnsentFollowUps(async (id, messageId) => {
+            const restored = await this.session.restoreUnsentSteer(id, messageId, signal);
+            // The Hub may have replayed this row before its cancellation or replacement.
+            if (restored === false && !signal.aborted) this.deniedRecoveredRows.add(messageId);
+            return restored;
+        }, () => this.interrupted, signal, followUp);
+    }
+    private steerableTurnId(): string | null {
+        if (this.stopping || this.closed || this.reconnecting || !this.client.isInitialized()) return null;
+        return this.currentTurn ?? null;
+    }
+    private followUpRefusal(expectedTurnId: string): string | null {
+        if (expectedTurnId !== this.steerableTurnId()) return 'Active turn changed';
+        if (this.permissions.hasPendingRequests(this.threadId, expectedTurnId)) return 'Waiting for a user decision';
+        return null;
+    }
     private publishSteering(): void {
         this.publishCompaction();
-        const active = Boolean(this.currentTurn) && !this.stopping && !this.closed && !this.reconnecting && this.client.isInitialized();
-        if (this.steeringActive === active) return;
-        this.steeringActive = active;
-        this.session.updateAgentState(state => ({ ...state, steeringActive: active }));
+        const followUpSteerTurnId = this.steerableTurnId();
+        if (this.publishedSteerTurnId === followUpSteerTurnId) return;
+        this.publishedSteerTurnId = followUpSteerTurnId;
+        this.session.updateAgentState(state => ({ ...state, steeringActive: followUpSteerTurnId !== null, followUpSteerTurnId }));
     }
     private publishCompaction(): void {
         const active = this.compactingTurn && this.compactingTurn === this.currentTurn
@@ -423,6 +465,9 @@ export class SharedCodexRoot {
         }
         if (this.host.attached && method === 'turn/started' && !this.stopping) await this.refresh();
         await this.projection.notification(method, params, modelAtReceipt, receivedAt);
+        if (method === 'turn/completed') {
+            await this.queue.finishUnconfirmedSteers(id => id === record(p.turn).id);
+        }
         if (this.host.attached && method === 'turn/completed' && !this.stopping) await this.refresh();
         this.publishCompaction(); this.alive();
     }
@@ -492,7 +537,9 @@ export class SharedCodexRoot {
                     conversationHistory: { ...metadata.capabilities?.conversationHistory, forkLatestCompleted: canForkLatest } }
             }));
         }
-        await this.projectHistory(this.projection, thread); await this.queue.reconcile(); this.alive();
+        await this.projectHistory(this.projection, thread); await this.queue.reconcile();
+        await this.queue.finishUnconfirmedSteers(id => id !== this.currentTurn);
+        this.alive();
     }
     private async refreshChildren(subscribe: boolean): Promise<void> {
         // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
@@ -705,6 +752,14 @@ export class SharedCodexRoot {
             if (!expectedTurnId) return { steered: false, error: 'No active turn' };
             return this.queue.steer(localId, expectedTurnId);
         });
+        rpc.registerHandler(RPC_METHODS.SteerFollowUpMessage, async raw => {
+            const { localId, expectedFollowUpTurnId } = z.object({
+                localId: z.string().min(1),
+                expectedFollowUpTurnId: z.string().min(1)
+            }).parse(raw);
+            await this.work;
+            return this.queue.steer(localId, expectedFollowUpTurnId, undefined, () => this.followUpRefusal(expectedFollowUpTurnId));
+        });
         rpc.registerHandler(RPC_METHODS.ClearConversation, async () => {
             const child = await this.newConversation(); return { sessionId: child.session.sessionId };
         });
@@ -892,6 +947,7 @@ export class SharedCodexRoot {
     }
     stopAccepting(): void {
         this.stopping = true; this.ready();
+        this.followUpRestoreAbort.abort();
         this.publishSteering();
         this.publishPlan();
         this.session.onReconnect(null); this.client.setTransportAbandonedHandler(null);

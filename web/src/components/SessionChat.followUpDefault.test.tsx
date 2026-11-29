@@ -1,0 +1,150 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, render, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ReactNode } from 'react'
+import type { ApiClient } from '@/api/client'
+import type { Session } from '@/types/api'
+import { I18nProvider } from '@/lib/i18n-context'
+import { ToastProvider } from '@/lib/toast-context'
+import { SessionChat } from './SessionChat'
+
+type ComposerProps = {
+    onModelChange?: unknown
+    onEffortChange?: unknown
+    onModelReasoningEffortChange?: unknown
+    readFollowUpDefault?: () => Promise<'queue' | 'steer' | undefined>
+    followUpTurnId?: string
+}
+
+const state = vi.hoisted(() => ({ captured: null as ComposerProps | null }))
+
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+    ...(await importOriginal<Record<string, unknown>>()),
+    useNavigate: () => async () => {}
+}))
+
+vi.mock('@/components/AssistantChat/HappyComposer', () => ({
+    HappyComposer: (props: ComposerProps) => {
+        state.captured = props
+        return null
+    }
+}))
+
+class ResizeObserverStub {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+}
+if (typeof globalThis.ResizeObserver === 'undefined') {
+    ;(globalThis as Record<string, unknown>).ResizeObserver = ResizeObserverStub
+}
+if (typeof Element.prototype.scrollTo !== 'function') {
+    Element.prototype.scrollTo = function scrollTo() {}
+}
+
+const ok = (extra: Record<string, unknown> = {}) => ({ success: true, ...extra })
+
+const hubSettings: Awaited<ReturnType<ApiClient['getHubSettings']>> = {
+    followUpDefault: 'steer',
+    sessionSummaryContract: false,
+    sessionSummaryInChat: false,
+    autoBridgeTransientModelErrors: false,
+    translateInputByDefault: false,
+    peerSpawnDefaults: { agent: 'codex', permissionMode: 'default', models: {} },
+}
+
+const api = {
+    getHubSettings: vi.fn(async () => hubSettings),
+    getSessionCodexModels: vi.fn(async () => ok({ models: [] })),
+    getMachineCodexModels: vi.fn(async () => ok({ models: [] })),
+    getSessionCursorModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    getMachineAgyModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    getMachineClaudeModels: vi.fn(async () => ok({ availableModels: [] })),
+    getSessionOpencodeModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    getSessionOpencodeReasoningEffortOptions: vi.fn(async () => ok({ options: [], currentValue: null })),
+    getSessionGrokModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    getSessionGrokReasoningEffortOptions: vi.fn(async () => ok({ options: [], currentValue: null })),
+    getSessionCopilotModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    getSessionCopilotReasoningEffortOptions: vi.fn(async () => ok({ options: [], currentValue: null })),
+    getSessionKimiModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    getSessionKimiReasoningEffortOptions: vi.fn(async () => ok({ options: [], currentValue: null })),
+    getSessionDshModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    getMachineDshModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    callPiEndpoint: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
+    fetchTranscriptionProviders: vi.fn(async () => [])
+} as unknown as ApiClient
+
+function makeSession(flavor: string | null, local: boolean, shared = false): Session {
+    return {
+        id: 'ses-visibility',
+        active: true,
+        thinking: false,
+        activeTurnStartedAt: null,
+        metadata: {
+            flavor,
+            capabilities: shared ? { concurrentClients: true } : undefined
+        },
+        agentState: { controlledByUser: local, requests: {}, completedRequests: {} }
+    } as unknown as Session
+}
+
+function shell(session: Session): ReactNode {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
+    return (
+        <QueryClientProvider client={queryClient}>
+            <I18nProvider>
+                <ToastProvider>
+                    <SessionChat
+                        api={api}
+                        session={session}
+                        messages={[]}
+                        messagesWarning={null}
+                        hasMoreMessages={false}
+                        isSyncingTail={false}
+                        isCatchingUpFromCache={false}
+                        cachedTailFirstFrame={false}
+                        isLoadingMoreMessages={false}
+                        isSending={false}
+                        viewMode="tail"
+                        messagesVersion={0}
+                        historyVersion={0}
+                        tailRevision={0}
+                        onBack={() => {}}
+                        onRefresh={() => {}}
+                        onLoadMore={async () => 'terminal-stop' as never}
+                        onCancelLoadMore={() => {}}
+                        onSend={async () => false}
+                        onViewModeChange={() => {}}
+                        onJumpToTail={() => {}}
+                    />
+                </ToastProvider>
+            </I18nProvider>
+        </QueryClientProvider>
+    )
+}
+
+afterEach(() => {
+    cleanup()
+    state.captured = null
+})
+
+it('keeps the follow-up delivery menu available during a pending approval', async () => {
+    const session = {
+        ...makeSession('codex', false),
+        thinking: true,
+        agentState: {
+            controlledByUser: false,
+            followUpSteerTurnId: 'active-turn',
+            requests: { decision: { tool: 'Bash', arguments: { command: 'pwd' } } }
+        }
+    } satisfies Session
+    render(shell(session))
+    await waitFor(() => expect(state.captured).toMatchObject({
+        readFollowUpDefault: expect.any(Function),
+        followUpTurnId: 'active-turn'
+    }))
+    const readDefault = state.captured!.readFollowUpDefault!
+    await expect(readDefault()).resolves.toBe('steer')
+    vi.mocked(api.getHubSettings).mockResolvedValueOnce({ ...hubSettings, followUpDefault: 'queue' })
+    await expect(readDefault()).resolves.toBe('queue')
+})
