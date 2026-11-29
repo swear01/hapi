@@ -37,6 +37,8 @@ data class NewSessionForm(
     val collaborationMode: String = "default",
     /** `'interactive' | 'plan' | 'autopilot'` (copilot; always sent for copilot). */
     val copilotAgentMode: String = "interactive",
+    /** New Cursor drafts store native permission separately from the shared YOLO toggle. */
+    val cursorPermissionIsNative: Boolean = false,
 ) {
     val trimmedDirectory: String get() = directory.trim()
 }
@@ -350,13 +352,14 @@ object NewSessionLogic {
         )
         val allowedModes = PermissionModes.forFlavor(base.agent).map { it.wireId }
         val sessionType = if (base.sessionType == SESSION_TYPE_WORKTREE) SESSION_TYPE_WORKTREE else SESSION_TYPE_SIMPLE
+        val legacyCursor = base.agent == "cursor" && !base.cursorPermissionIsNative
         return base.copy(
             permissionMode = when {
-                base.agent == "cursor" && base.permissionMode == "default" && base.yolo -> "yolo"
+                legacyCursor && base.permissionMode == "default" && base.yolo -> "yolo"
                 base.permissionMode in allowedModes -> base.permissionMode
                 else -> "default"
             },
-            yolo = base.yolo && base.agent != "cursor",
+            yolo = base.yolo && !legacyCursor,
             serviceTier = if (base.serviceTier == "fast") "fast" else "standard",
             collaborationMode = if (base.collaborationMode == "plan") "plan" else "default",
             copilotAgentMode = app.hapi.protocol.catalog.CopilotAgentMode.normalize(base.copilotAgentMode).wireId,

@@ -257,8 +257,7 @@ class NewSessionViewModel(
             // backing out never loses input (web `newSessionFormDraft.ts`).
             launch {
                 form.drop(1).collectLatest { current ->
-                    // Legacy Cursor drafts use yolo=true for native permission migration.
-                    val draft = if (current.agent == "cursor") current.copy(yolo = false) else current
+                    val draft = current.copy(cursorPermissionIsNative = current.agent == "cursor")
                     runCatching { prefs.writeDraft(draft) }
                 }
             }

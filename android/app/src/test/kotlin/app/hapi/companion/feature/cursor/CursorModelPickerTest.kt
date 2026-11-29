@@ -69,9 +69,10 @@ class CursorModelPickerTest {
         )
         assertTrue(CursorModelPicker.contains(response, fast))
         assertFalse(CursorModelPicker.contains(response, "cursor-grok-4.5-low"))
-        val picker = CursorModelPicker(response, high, live = true)
+        val picker = CursorModelPicker(response, high)
         assertEquals(listOf("auto", high), picker.models.map { it.value })
         assertEquals(listOf(high, fast), picker.fields.getValue("fast").map { it.value })
+        assertTrue(CursorModelPicker(response, bare, live = true).fields.isEmpty())
     }
 
     @Test fun bareOnlyRunnerAndExplicitAccountDefault() {
@@ -91,8 +92,16 @@ class CursorModelPickerTest {
         ))
         val fromWire = CursorModelPicker(response, standard, live = true)
         assertEquals(listOf(standard, wider), fromWire.fields.getValue("context").map { it.value })
-        val fromAlias = CursorModelPicker(response.copy(availableModels = listOf(CursorModelSummary(standard))), selected, live = true)
-        assertEquals(listOf("auto", selected), fromAlias.models.map { it.value })
-        assertTrue(fromAlias.fields.isEmpty())
+        assertFalse(fromWire.fields.values.flatten().any { it.value == selected })
+    }
+
+    @Test fun machineSkuWithUnspecifiedContextStaysSeparateFromThe272kWire() {
+        val wire = "gpt-5.5[context=272k,reasoning=medium,fast=false]"
+        val sku = "gpt-5.5-medium"
+        val response = catalog(wire).copy(cliModelSkus = listOf(CursorModelSummary(sku, "GPT-5.5 1M")))
+        assertTrue(CursorModelPicker.contains(response, sku))
+        val choices = CursorModelPicker(response, wire).fields.getValue("variant")
+        assertEquals(listOf(wire, sku), choices.map { it.value })
+        assertEquals("GPT-5.5 1M", choices.last().label)
     }
 }

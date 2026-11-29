@@ -10,7 +10,7 @@ import app.hapi.protocol.wire.CursorModelsResponse
 
 /** The value of every option is an actual runner ID, including when several parameters travel together. */
 internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: String, live: Boolean = false) {
-    private data class Variant(val id: String, val base: String, val params: Map<String, String>)
+    private data class Variant(val id: String, val base: String, val params: Map<String, String>, val label: String)
     private val groups: Map<String, List<Variant>>
     val models: List<OptionItem>
     val fields: Map<String, List<OptionItem>>
@@ -23,14 +23,10 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
             base.startsWith("cursor-") -> base.removePrefix("cursor-")
             else -> "cursor-$base"
         }
-        val skusByBase = catalog.cliModelSkus.orEmpty().map { parse(it.modelId) }.groupBy { advertisedBase(it.base) }
+        val skusByBase = catalog.cliModelSkus.orEmpty().map { parse(it.modelId, it.name ?: it.modelId) }
+            .groupBy { advertisedBase(it.base) }
         groups = wiresByBase.mapValues { (base, wires) ->
-            // A live wire-only model must keep the ACP combinations exactly as advertised.
-            val acceptsSkuVariants = if (live) {
-                catalog.parameterized == true && wires.any { it.id == base }
-            } else {
-                catalog.parameterized == true || wires.any { '[' in it.id }
-            }
+            val acceptsSkuVariants = !live && (catalog.parameterized == true || wires.any { '[' in it.id })
             val offers = if (live || acceptsSkuVariants) skusByBase[base].orEmpty() else emptyList()
             // Keep ACP combinations, then add only SKU choices not already
             // represented by a wire. Preserve the exact selected ID on readback.
@@ -38,15 +34,14 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
             for (sku in offers.distinctBy { it.id }) {
                 val index = wires.indices.singleOrNull { i ->
                     val row = wires[i]
-                    sku.params.all { (key, value) ->
-                        val advertised = if (key == "reasoning") row.params["reasoning"]
-                            ?: row.params["reasoning_effort"] ?: row.params["effort"] else row.params[key]
-                        advertised == value
+                    val wireParams = row.params.mapKeys { (key, _) ->
+                        if (key == "reasoning_effort" || key == "effort") "reasoning" else key
                     }
+                    wireParams == sku.params
                 }
                 val wireIndex = index?.let { i -> choices.indexOfFirst { it.id == wires[i].id } } ?: -1
                 if (wireIndex < 0) {
-                    if (acceptsSkuVariants && (!live || "thinking" !in sku.params) && choices.none { it.id == sku.id }) {
+                    if (acceptsSkuVariants && choices.none { it.id == sku.id }) {
                         choices.add(sku)
                     }
                 } else if (sku.id == selected) {
@@ -71,7 +66,8 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
     }
 
     private fun parameters(rows: List<Variant>, picked: Variant): Map<String, List<OptionItem>> {
-        val variants = mapOf("variant" to rows.map { OptionItem(it.id, it.id) })
+        val variants = mapOf("variant" to rows.map { OptionItem(it.id, it.label) })
+        if (rows.any { "context" in it.params } && rows.any { '[' !in it.id }) return variants
         val keys = rows.flatMap { it.params.keys }.distinct().filter { key ->
             rows.map { it.params[key] }.distinct().size > 1
         }
@@ -103,12 +99,12 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
         private val axes = setOf("reasoning", "reasoning_effort", "effort", "thinking", "context", "fast")
         private val suffix = Regex("-(extra-high|xhigh|high|medium|low|none|thinking|fast)$")
 
-        private fun parse(id: String): Variant {
+        private fun parse(id: String, label: String = id): Variant {
             if ('[' in id && id.endsWith(']')) {
                 val pairs = id.substringAfter('[').dropLast(1).split(',').filter { it.isNotBlank() }.associate {
                     it.substringBefore('=').trim() to it.substringAfter('=', "true").trim()
                 }
-                return Variant(id, id.substringBefore('['), pairs)
+                return Variant(id, id.substringBefore('['), pairs, label)
             }
             var base = id
             val params = mutableMapOf("fast" to "false")
@@ -118,7 +114,7 @@ internal class CursorModelPicker(catalog: CursorModelsResponse, val selected: St
                 if (value == "thinking" || value == "fast") params[value] = "true" else params["reasoning"] = value
                 base = base.removeRange(tail.range)
             }
-            return Variant(id, base, params)
+            return Variant(id, base, params, label)
         }
 
         fun contains(catalog: CursorModelsResponse, model: String): Boolean =

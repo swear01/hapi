@@ -3,14 +3,19 @@ package app.hapi.data.store
 import app.hapi.data.sse.SseSubscriptionKey
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -150,6 +155,40 @@ class SessionStoreTest {
         val row = store.sessions.value.single()
         assertEquals(1, row.pendingRequestsCount)
         assertEquals(listOf("permission"), row.pendingRequestKinds)
+    }
+
+    @Test
+    fun `late detail readback preserves the newer terminal handoff`() = runStoreTest { store, server ->
+        val before = session("s1").copy(
+            metadata = app.hapi.protocol.wire.SessionMetadata(path = "/repo", host = "runner", flavor = "cursor"),
+            agentState = app.hapi.protocol.wire.AgentState(controlledByUser = false),
+        )
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(before)))
+        val allowReadback = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!allowReadback.await(5, TimeUnit.SECONDS)) return MockResponse().setResponseCode(500)
+                return MockResponse().setHeader("Content-Type", "application/json")
+                    .setBody("""{"session":${fullSessionJson(before)}}""")
+            }
+        }
+
+        val readback = async { store.loadSessionDetail("s1") }
+        try {
+            val request = withContext(Dispatchers.IO) { server.takeRequest(5, TimeUnit.SECONDS) }
+            assertEquals("/api/sessions/s1", request?.path)
+            store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """
+                {"agentState":{"version":2,"value":{"controlledByUser":true}},
+                 "metadata":{"version":2,"value":{"path":"/repo","host":"runner","flavor":"cursor","cursorSessionProtocol":"acp"}}}
+            """.trimIndent()))
+        } finally {
+            allowReadback.countDown()
+        }
+        val detail = readback.await()
+        assertEquals(true, detail.agentState?.controlledByUser)
+        assertEquals(2L, detail.agentStateVersion)
+        assertEquals("acp", detail.metadata?.cursorSessionProtocol)
+        assertEquals(2L, detail.metadataVersion)
     }
 
     @Test

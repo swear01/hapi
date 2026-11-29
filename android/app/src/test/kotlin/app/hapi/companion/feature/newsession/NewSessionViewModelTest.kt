@@ -1135,7 +1135,7 @@ class NewSessionViewModelTest {
     }
 
     @Test
-    fun cursorKeepsAnotherAgentsYoloToggleAndSavesOnlyItsOwnPermission() = runTest {
+    fun cursorDraftKeepsAnotherAgentsYoloToggleAcrossReopening() = runTest {
         val prefs = FakePrefs()
         val vm = buildViewModel(FakeGateway(), FakeMachineStore(listOf(machine("m1"))), prefs)
         advanceUntilIdle()
@@ -1143,14 +1143,19 @@ class NewSessionViewModelTest {
         vm.setAgent("antigravity")
         vm.setYolo(true)
         vm.setAgent("cursor")
-        vm.setPermissionMode("ask")
+        vm.setPermissionMode("default")
         advanceUntilIdle()
-        assertEquals("ask", prefs.draft?.permissionMode)
-        assertEquals(false, prefs.draft?.yolo)
+        assertEquals("default", prefs.draft?.permissionMode)
+        assertEquals(true, prefs.draft?.yolo)
+        assertEquals(true, prefs.draft?.cursorPermissionIsNative)
 
-        vm.setAgent("antigravity")
+        val reopened = buildViewModel(FakeGateway(), FakeMachineStore(listOf(machine("m1"))), prefs)
         advanceUntilIdle()
-        assertTrue(vm.uiState.value.form.yolo)
+        assertEquals("cursor", reopened.uiState.value.form.agent)
+        assertEquals("default", reopened.uiState.value.form.permissionMode)
+        reopened.setAgent("antigravity")
+        advanceUntilIdle()
+        assertTrue(reopened.uiState.value.form.yolo)
     }
 
     @Test

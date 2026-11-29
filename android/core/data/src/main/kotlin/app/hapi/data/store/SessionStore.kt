@@ -168,10 +168,19 @@ class SessionStore(
 
     override suspend fun loadSessionDetail(sessionId: String): Session {
         val session = api.getSession(sessionId).session
-        _details.update { current -> current + (sessionId to session.copy(
-            contentRevision = listOfNotNull(current[sessionId]?.contentRevision, session.contentRevision).maxOrNull(),
-            readState = SessionReadState.merge(current[sessionId]?.readState, session.readState),
-        )) }
+        _details.update { current ->
+            val cached = current[sessionId]
+            val keepMetadata = cached != null && cached.metadataVersion > session.metadataVersion
+            val keepAgentState = cached != null && cached.agentStateVersion > session.agentStateVersion
+            current + (sessionId to session.copy(
+                metadata = if (keepMetadata) cached?.metadata else session.metadata,
+                metadataVersion = maxOf(cached?.metadataVersion ?: session.metadataVersion, session.metadataVersion),
+                agentState = if (keepAgentState) cached?.agentState else session.agentState,
+                agentStateVersion = maxOf(cached?.agentStateVersion ?: session.agentStateVersion, session.agentStateVersion),
+                contentRevision = listOfNotNull(cached?.contentRevision, session.contentRevision).maxOrNull(),
+                readState = SessionReadState.merge(cached?.readState, session.readState),
+            ))
+        }
         return _details.value[sessionId] ?: session
     }
 
