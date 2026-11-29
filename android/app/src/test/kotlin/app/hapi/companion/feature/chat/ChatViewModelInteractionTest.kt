@@ -238,8 +238,9 @@ private class RecordingChatApi : ChatSessionApi {
         configCalls.value = configCalls.value + "abort:$sessionId"
     }
 
+    var bridgeReply: app.hapi.protocol.wire.ModelErrorActionResponse? = null
     override suspend fun bridgeModelError(sessionId: String, eventId: String): app.hapi.protocol.wire.ModelErrorActionResponse =
-        error("Unexpected bridge")
+        bridgeReply ?: error("Unexpected bridge")
     override suspend fun acknowledgeModelError(sessionId: String, eventId: String): Unit = error("Unexpected acknowledge")
     override suspend fun clearConversation(sessionId: String): ResumeSessionResponse = error("Unexpected clear")
 
@@ -517,6 +518,28 @@ class ChatViewModelInteractionTest {
                                    capabilities = SessionCapabilities(concurrentClients = true)),
         collaborationMode = "plan",
     )
+
+    @Test
+    fun permissionCardAbortSettlesTheAcceptedCursorBridgeWithoutDisconnecting() = runTest {
+        val error = app.hapi.protocol.wire.ModelError(
+            eventId = "retry", kind = "timeout", transient = true,
+            rawSnippet = "Timeout", atTs = 1, priorAssistantClaimsDone = false,
+        )
+        val starting = detail(flavor = "cursor")
+        val harness = InteractionHarness(this, starting.copy(
+            metadata = starting.metadata?.copy(lastModelError = error),
+        ))
+        harness.api.bridgeReply = app.hapi.protocol.wire.ModelErrorActionResponse(ok = true)
+        val recovery = harness.viewModel.modelErrorRecovery
+        recovery.bridge(error.eventId)
+        recovery.state.first { it.bridging && !it.busy }
+
+        harness.viewModel.resolvePermission("retry-request", PermissionAction.Abort)
+        recovery.state.first { !it.bridging }
+        assertEquals(listOf("retry-request" to "abort"), harness.api.denyCalls.value)
+        assertEquals(error, recovery.state.value.error)
+        assertTrue(harness.sessionStore.currentDetail(IX_SESSION)?.active == true)
+    }
 
     @Test fun `only the active shared current Codex proposal is actionable`() = runTest {
         val harness = InteractionHarness(this, planDetail())

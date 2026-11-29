@@ -963,6 +963,26 @@ class ModelErrorRecoveryTest {
     }
 
     @Test
+    fun `bridge admission arriving after reconnect cannot restore the old request`() = runTest {
+        val f = Fixture(this, session())
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        assertTrue(f.recovery.state.value.busy)
+        f.store.setDetail(session(active = false))
+        runCurrent()
+        f.store.setDetail(session())
+        runCurrent()
+
+        f.api.bridgeReply.complete(ModelErrorActionResponse(ok = true))
+        runCurrent()
+        assertTrue(!f.recovery.state.value.bridging)
+        assertTrue(f.recovery.state.value.canBridge)
+        f.recovery.bridge(event.eventId)
+        runCurrent()
+        assertEquals(listOf(SESSION_ID to event.eventId, SESSION_ID to event.eventId), f.api.bridges)
+    }
+
+    @Test
     fun `dismissal works while inactive and uses readback for the displayed event`() = runTest {
         val f = Fixture(this, session(active = false))
         runCurrent()

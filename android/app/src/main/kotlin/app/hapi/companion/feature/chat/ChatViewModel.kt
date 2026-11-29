@@ -1851,7 +1851,10 @@ class ChatViewModel(
             try {
                 when (action) {
                     PermissionAction.Deny -> api.denyPermission(sessionId, requestId)
-                    PermissionAction.Abort -> api.denyPermission(sessionId, requestId, decision = "abort")
+                    PermissionAction.Abort -> {
+                        api.denyPermission(sessionId, requestId, decision = "abort")
+                        withContext(uiScope.coroutineContext.minusKey(Job)) { modelErrorRecovery.onAbort() }
+                    }
                     else -> api.approvePermission(sessionId, requestId, approveBody(requestId, action))
                 }
                 // Success: stay `Resolving`; the agentState patch clears the

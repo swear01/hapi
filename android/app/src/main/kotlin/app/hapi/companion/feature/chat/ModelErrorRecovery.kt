@@ -58,6 +58,7 @@ internal class ModelErrorRecovery(
         if (pendingBridge != eventId || !retryUnsettled) {
             pendingBridge = null
         }
+        if (session?.active != true && request?.bridge == true) request = null
         val failedRequest = failure?.request
         if (failedRequest?.eventId != eventId ||
             (failedRequest?.bridge == true && error?.recoveryStatus == ModelErrorStatus.Recovered)
@@ -94,7 +95,7 @@ internal class ModelErrorRecovery(
         render()
         scope.launch {
             try {
-                perform(operation)
+                if (request === operation) perform(operation)
             } finally {
                 if (request === operation) request = null
                 render()
