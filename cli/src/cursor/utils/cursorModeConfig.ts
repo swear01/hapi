@@ -75,6 +75,34 @@ export async function applyCursorAcpMode(
     }
 }
 
+/** Change a replacement's mode and require the native picker to confirm it. */
+export async function applyConfirmedCursorAcpMode(
+    backend: AcpSdkBackend,
+    sessionId: string,
+    mode: PermissionModeOf<typeof Flavors.cursor> | undefined
+): Promise<string> {
+    const policy = backend.getConfigOptionByCategory(sessionId, 'mode');
+    const smart = cursorSmartAutoOption(policy);
+    if (mode === 'autoReview' && !smart) throw new Error('Cursor cannot verify Smart Auto');
+    const target = mode === 'autoReview' && smart ? smart.value : toCursorAcpMode(mode);
+    if (mode === 'autoReview') {
+        await applyCursorAcpMode(backend, sessionId, mode, true);
+    } else if (policy) {
+        try {
+            await backend.setConfigOption(sessionId, policy.id, target);
+        } catch (error) {
+            if (smart) throw error;
+            await backend.setMode(sessionId, target);
+        }
+    } else {
+        await backend.setMode(sessionId, target);
+    }
+    if (backend.getConfigOptionByCategory(sessionId, 'mode')?.currentValue !== target) {
+        throw new Error('Cursor ACP did not confirm the requested permission mode');
+    }
+    return target;
+}
+
 export type ApplyCursorAcpModelResult = {
     applied: boolean;
     partiallyAppliedWireId?: string;

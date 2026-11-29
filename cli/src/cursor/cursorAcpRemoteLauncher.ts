@@ -31,6 +31,7 @@ import { setCursorAcpModelsSnapshot } from './utils/cursorAcpModelsBridge';
 import { buildCursorModelsSnapshotFromAcp } from './utils/cursorAcpModelsSnapshot';
 import { CursorExtensionAdapter } from './utils/cursorExtensionAdapter';
 import {
+    applyConfirmedCursorAcpMode,
     applyCursorAcpMode,
     applyCursorAcpModel,
     cursorSmartAutoOption,
@@ -627,7 +628,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         const previousSetModel = session.setModel.bind(session);
 
-        await applyCursorAcpMode(backend, acpSessionId, session.getPermissionMode() as PermissionMode);
+        const initialMode = session.getPermissionMode() as PermissionMode;
+        let confirmedForkMode: string | undefined;
+        if (loadingFork) {
+            confirmedForkMode = await applyConfirmedCursorAcpMode(backend, acpSessionId, initialMode);
+        } else {
+            await applyCursorAcpMode(backend, acpSessionId, initialMode);
+        }
         const modelToApply = desiredModel ?? session.model;
         if (modelToApply) {
             // If we remapped --model for spawn, restoring the original variant is
@@ -868,7 +875,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         );
 
         if (this.shouldExit) return;
-        if (loadingFork) session.client.emitSessionReady();
+        if (loadingFork) {
+            if (backend.getConfigOptionByCategory(acpSessionId, 'mode')?.currentValue !== confirmedForkMode) {
+                throw new Error('Cursor ACP did not retain the fork permission mode after startup');
+            }
+            session.client.emitSessionReady();
+        }
 
         // Restart / resume: hub metadata may still hold an unresolved error from
         // the previous process. Hydrate before the queue loop so the first newer

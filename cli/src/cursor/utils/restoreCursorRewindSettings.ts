@@ -1,6 +1,6 @@
 import type { AcpSdkBackend } from '@/agent/backends/acp';
 import type { PermissionMode } from '../loop';
-import { applyCursorAcpMode, cursorSmartAutoOption, toCursorAcpMode } from './cursorModeConfig';
+import { applyConfirmedCursorAcpMode } from './cursorModeConfig';
 
 const modelParameters = new Set(['thinking', 'context', 'fast', 'effort', 'reasoning', 'reasoning_effort', 'thought_level']);
 
@@ -12,22 +12,7 @@ function selectedModel(backend: AcpSdkBackend, id: string): string | undefined {
 export async function restoreCursorRewindSettings(
     source: AcpSdkBackend, sourceId: string, candidate: AcpSdkBackend, id: string, mode: PermissionMode
 ): Promise<void> {
-    const policy = candidate.getConfigOptionByCategory(id, 'mode');
-    const smart = cursorSmartAutoOption(policy);
-    if (mode === 'autoReview' && !smart) throw new Error('Cursor cannot verify Smart Auto at the rewind point');
-    const target = mode === 'autoReview' && smart ? smart.value : toCursorAcpMode(mode);
-    if (mode === 'autoReview') {
-        await applyCursorAcpMode(candidate, id, mode);
-    } else if (policy) {
-        try {
-            await candidate.setConfigOption(id, policy.id, target);
-        } catch (error) {
-            if (smart) throw error;
-            await candidate.setMode(id, target);
-        }
-    } else {
-        await candidate.setMode(id, target);
-    }
+    const target = await applyConfirmedCursorAcpMode(candidate, id, mode);
 
     // Copy the native model and each advertised parameter, even when HAPI stores
     // a shorter spawn-safe model name. Read from the source before changing the candidate.

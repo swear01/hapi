@@ -4,7 +4,7 @@ import type { CursorSession } from './session'
 import { CursorConversationHistory } from './cursorConversationHistory'
 
 it.each(['failed', 'interrupted'] as const)('blocks new checkpoints after a %s pending prompt, including after resume', async outcome => {
-    let metadata: Metadata = { path: '/tmp/workspace', host: 'localhost' }
+    let metadata: Metadata = { path: '/tmp/workspace', host: 'localhost', cursorSessionId: 'native' }
     const session = {
         path: metadata.path,
         client: {
@@ -35,6 +35,7 @@ it.each(['failed', 'interrupted'] as const)('blocks new checkpoints after a %s p
     resumed.confirm('native', 'next', 'checkpoint', 'ordinary prompt')
     expect(metadata.conversationHistoryPoints).toEqual({})
     expect(confirmCursorHistoryTurn).toHaveBeenCalledTimes(1)
+    metadata = { ...metadata, cursorSessionId: 'replacement' }
     resumed.reset('replacement', true)
     resumed.confirm('replacement', 'new', 'checkpoint', 'ordinary prompt')
     expect(metadata.conversationHistoryPoints).toEqual({ new: true })
@@ -42,7 +43,7 @@ it.each(['failed', 'interrupted'] as const)('blocks new checkpoints after a %s p
 
 it.each(['unsupported build', 'no previously verified prefix'] as const)('blocks new checkpoints after %s', async scenario => {
     let metadata: Metadata = {
-        path: '/tmp/workspace', host: 'localhost',
+        path: '/tmp/workspace', host: 'localhost', cursorSessionId: 'native',
         cursorHistoryTrustedSessionId: scenario === 'unsupported build' ? 'native' : undefined
     }
     const flushMetadata = vi.fn(async () => true)
@@ -72,4 +73,39 @@ it.each(['unsupported build', 'no previously verified prefix'] as const)('blocks
     expect(verifiedBuild.confirm('native', 'next', 'previous', 'ordinary prompt')).toBe(false)
     expect(confirmCursorHistoryTurn).not.toHaveBeenCalled()
     expect(metadata.conversationHistoryPoints).toEqual({})
+})
+
+it('keeps committed rewind metadata when source shutdown retries its old write', () => {
+    let metadata: Metadata = { path: '/tmp/workspace', host: 'localhost', cursorSessionId: 'source' }
+    const updates: Array<(current: Metadata) => Metadata> = []
+    const session = {
+        path: metadata.path,
+        client: {
+            getMetadata: () => metadata,
+            updateMetadata: (update: (current: Metadata) => Metadata) => { updates.push(update) }
+        }
+    } as unknown as CursorSession
+    const flush = () => {
+        for (const update of updates.splice(0)) metadata = update(metadata)
+    }
+    const confirmCursorHistoryTurn = vi.fn(() => ({ anchor: 'checkpoint', current: 'head' }))
+    const store = { confirmCursorHistoryTurn } as unknown as typeof import('./cursorHistoryStore')
+    const source = new CursorConversationHistory(session, store, 'source')
+    source.reset('source')
+    expect(source.confirm('source', 'earlier', 'previous', 'ordinary prompt')).toBe(true)
+    flush()
+
+    source.disable()
+    // The first source write may race a Hub commit. The retry receives the
+    // replacement metadata while the terminated launcher still owns the source.
+    metadata = { ...metadata, cursorSessionId: 'replacement', cursorHistoryTrustedSessionId: 'replacement', conversationHistoryPoints: {} }
+    const committed = metadata
+    flush()
+    expect(metadata).toBe(committed)
+
+    const resumed = new CursorConversationHistory(session, store)
+    resumed.reset('replacement')
+    expect(resumed.confirm('replacement', 'next', 'previous', 'ordinary prompt')).toBe(true)
+    flush()
+    expect(metadata.conversationHistoryPoints).toEqual({ next: true })
 })

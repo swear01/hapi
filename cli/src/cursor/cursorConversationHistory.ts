@@ -32,6 +32,7 @@ export class CursorConversationHistory {
     private skippedInvokedPromptSessionId: string | undefined
     private pendingInvokedPromptSessionId: string | undefined
     private trustedSessionId: string | undefined
+    private boundSessionId: string | undefined
 
     constructor(
         private readonly session: CursorSession,
@@ -87,6 +88,7 @@ export class CursorConversationHistory {
     }
 
     reset(sessionId: string, verifiedReplacement = false): void {
+        this.boundSessionId = sessionId
         this.points.clear()
         this.latest = undefined
         const saved = this.session.client.getMetadata?.()
@@ -118,23 +120,30 @@ export class CursorConversationHistory {
     }
 
     private publish(): void {
-        const enabled = this.materialized && this.trustedSessionId !== undefined
+        const sessionId = this.boundSessionId
+        const trusted = this.trustedSessionId
+        const skipped = this.skippedInvokedPromptSessionId
+        const pending = this.pendingInvokedPromptSessionId
+        const enabled = this.materialized && trusted !== undefined
+        const forkCurrent = enabled && this.latest !== undefined && !skipped && !pending
         const points = Object.fromEntries([...this.points.keys()].map(id => [id, true as const]))
-        this.session.client.updateMetadata((metadata: Metadata) => ({
-            ...metadata,
-            capabilities: {
-                ...metadata.capabilities,
-                conversationHistory: {
-                    forkCurrent: enabled && this.latest !== undefined && !this.skippedInvokedPromptSessionId && !this.pendingInvokedPromptSessionId,
-                    forkAtMessage: enabled,
-                    rewindToMessage: enabled
-                }
-            },
-            cursorHistoryGapSessionId: this.skippedInvokedPromptSessionId,
-            cursorHistoryPendingSessionId: this.pendingInvokedPromptSessionId,
-            cursorHistoryTrustedSessionId: this.trustedSessionId,
-            conversationHistoryPoints: points
-        }))
+        if (!sessionId) return
+        this.session.client.updateMetadata((metadata: Metadata) => {
+            // The Hub may have committed a rewind while this runner still describes
+            // the old ACP store. A version retry must preserve the new binding.
+            if (metadata.cursorSessionId !== sessionId) return metadata
+            return {
+                ...metadata,
+                capabilities: {
+                    ...metadata.capabilities,
+                    conversationHistory: { forkCurrent, forkAtMessage: enabled, rewindToMessage: enabled }
+                },
+                cursorHistoryGapSessionId: skipped,
+                cursorHistoryPendingSessionId: pending,
+                cursorHistoryTrustedSessionId: trusted,
+                conversationHistoryPoints: points
+            }
+        })
     }
 
     fork(id: string, localId?: string, expectedLastLocalId?: string): string {

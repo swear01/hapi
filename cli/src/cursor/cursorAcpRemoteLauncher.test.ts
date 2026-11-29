@@ -798,7 +798,7 @@ describe('cursorAcpRemoteLauncher', () => {
         const load = vi.spyOn(cursorConversationHistory, 'loadCursorHistoryStore').mockResolvedValue(store);
         const root = vi.spyOn(CursorConversationHistory.prototype, 'root').mockReturnValue('prior-native-root');
         const session = makeSession(null, { keepQueueOpen: true });
-        let metadata: Metadata = { path: session.path, host: 'localhost' };
+        let metadata: Metadata = { path: session.path, host: 'localhost', cursorSessionId: 'new-acp-session' };
         vi.mocked(session.client.getMetadata).mockImplementation(() => metadata);
         vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata) });
         const persisted = Promise.withResolvers<boolean>();
@@ -4080,6 +4080,32 @@ describe('cursorAcpRemoteLauncher', () => {
             mode.resolve();
             await running;
         }
+    });
+
+    it.each(['rejects both writes', 'omits readback'] as const)('does not emit fork readiness when Cursor %s for Plan', async failure => {
+        const session = makeSession('loaded-acp-session');
+        vi.mocked(session.client.getMetadata).mockReturnValue({ path: session.path, host: 'localhost', forkedFrom: 'source' });
+        session.setPermissionMode('plan');
+        const create = vi.mocked(createCursorAcpBackend);
+        const backend = create.getMockImplementation()!({ cwd: session.path });
+        create.mockReturnValueOnce(backend);
+        if (failure === 'rejects both writes') {
+            vi.mocked(backend.setConfigOption).mockRejectedValue(new Error('Config rejected'));
+            vi.mocked(backend.setMode).mockRejectedValue(new Error('Plan mode rejected'));
+        } else {
+            vi.mocked(backend.setConfigOption).mockResolvedValue(undefined);
+            const readOption = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
+            vi.mocked(backend.getConfigOptionByCategory).mockImplementation((id, category) => {
+                const option = readOption(id, category);
+                return category === 'mode' && option ? { ...option, currentValue: undefined } : option;
+            });
+        }
+
+        await expect(cursorAcpRemoteLauncher(session)).rejects.toThrow(
+            failure === 'rejects both writes' ? 'Plan mode rejected' : 'did not confirm the requested permission mode'
+        );
+        expect(backend.setConfigOption).toHaveBeenCalledWith('loaded-acp-session', 'mode-opt', 'plan');
+        expect(session.client.emitSessionReady).not.toHaveBeenCalled();
     });
 
     it('emits session-ready after session/load succeeds', async () => {
