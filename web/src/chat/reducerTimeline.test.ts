@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { reduceTimeline } from './reducerTimeline'
 import { buildMessageMetadataLabels } from '@/components/AssistantChat/messages/MessageMetadata'
 import { normalizeAgentRecord } from './normalizeAgent'
+import { filterConciseChatBlocks } from './conciseView'
 import { aggregateResponseGroups } from '@/lib/assistant-runtime'
 import { buildVisibleChatBlocks } from './toolGroups'
 import { toolDurationMs } from '@/components/ToolCard/toolDuration'
@@ -42,6 +43,29 @@ function makeAgentMessage(text: string, overrides?: Partial<TracedMessage>): Tra
 }
 
 describe('reduceTimeline', () => {
+    it('keeps the preceding reply in Concise when a Cursor plan clear has no existing card', () => {
+        const reply = makeAgentMessage('Finished')
+        const clear = normalizeAgentRecord('clear', null, 1_700_000_000_001, {
+            type: 'codex', data: { type: 'plan', entries: [] }
+        }) as TracedMessage
+        const { blocks } = reduceTimeline([reply, clear], makeContext())
+
+        expect(blocks.map(block => block.kind)).toEqual(['agent-text'])
+        expect(filterConciseChatBlocks(blocks)).toEqual(blocks)
+    })
+
+    it('clears an existing Cursor plan card in place', () => {
+        const plan = normalizeAgentRecord('plan', null, 1_700_000_000_000, {
+            type: 'codex', data: { type: 'plan', entries: [{ content: 'Previous task' }] }
+        }) as TracedMessage
+        const clear = normalizeAgentRecord('clear', null, 1_700_000_000_001, {
+            type: 'codex', data: { type: 'plan', entries: [] }
+        }) as TracedMessage
+        const { blocks } = reduceTimeline([plan, clear], makeContext())
+
+        expect(blocks).toMatchObject([{ kind: 'tool-call', tool: { result: { plan: [] } } }])
+    })
+
     it('renders user text as user-text block', () => {
         const text = 'Hello, this is a normal message'
         const { blocks } = reduceTimeline([makeUserMessage(text)], makeContext())

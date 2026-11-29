@@ -854,6 +854,14 @@ export function reduceTimeline(
         }
 
         if (msg.role === 'agent') {
+            const [first, second] = msg.content
+            // A Cursor plan clear updates an existing card, including in a partial history window.
+            if (msg.content.length === 2 && first?.type === 'tool-call' && first.id === 'cursor-plan-state'
+                && second?.type === 'tool-result' && second.tool_use_id === first.id
+                && isObject(first.input) && first.input.source === 'cursor'
+                && Array.isArray(first.input.plan) && first.input.plan.length === 0
+                && !toolBlocksById.has(first.id)) continue
+
             // When the message contains a Task/Agent tool_use, Claude often writes
             // the prompt as a text block before the tool_use block.  We only want to
             // suppress that exact prompt text — not every text block in the message.

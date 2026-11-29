@@ -3,7 +3,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { inspectCursorChatStore } from './cursorChatStoreStatus'
+import { fingerprintCursorChatStore, inspectCursorChatStore } from './cursorChatStoreStatus'
 
 const homes: string[] = []
 
@@ -19,6 +19,28 @@ afterEach(async () => {
 })
 
 describe('inspectCursorChatStore', () => {
+    it('detects pending and committed writes, including writes in the local legacy store', async () => {
+        const home = await makeHome()
+        const options = { home, workspacePath: '/work/project', cursorSessionId: 'cursor-1' }
+        const acp = join(home, '.cursor', 'acp-sessions', 'cursor-1', 'store.db')
+        const legacy = join(home, '.cursor', 'chats', 'workspace-hash', 'cursor-1', 'store.db')
+        await expect(fingerprintCursorChatStore(options)).resolves.toBeNull()
+        for (const file of [acp, legacy]) {
+            await mkdir(join(file, '..'), { recursive: true })
+            await writeFile(file, 'db')
+        }
+
+        const before = await fingerprintCursorChatStore(options)
+        expect(before).not.toBeNull()
+        await expect(fingerprintCursorChatStore(options)).resolves.toBe(before)
+        await writeFile(`${legacy}-wal`, 'pending rewind')
+        const pending = await fingerprintCursorChatStore(options)
+        expect(pending).not.toBe(before)
+        await writeFile(legacy, 'rewound timeline')
+        await rm(`${legacy}-wal`)
+        await expect(fingerprintCursorChatStore(options)).resolves.not.toBe(before)
+    })
+
     it('finds ACP store.db under the runner user home', async () => {
         const home = await makeHome()
         const store = join(home, '.cursor', 'acp-sessions', 'cursor-1', 'store.db')

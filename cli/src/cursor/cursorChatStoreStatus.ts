@@ -23,26 +23,53 @@ async function isFile(path: string): Promise<boolean> {
     }
 }
 
-async function hasUniqueLegacyStore(home: string, cursorSessionId: string): Promise<boolean> {
+async function findLegacyStores(home: string, cursorSessionId: string): Promise<{ paths: string[]; reliable: boolean }> {
     const chatsRoot = join(home, '.cursor', 'chats')
     let workspaceDrawers: string[]
     try {
         workspaceDrawers = await readdir(chatsRoot)
-    } catch {
-        return false
+    } catch (error) {
+        return { paths: [], reliable: (error as NodeJS.ErrnoException).code === 'ENOENT' }
     }
 
-    let matches = 0
+    const paths: string[] = []
+    let reliable = true
     for (const workspaceDrawer of workspaceDrawers) {
         const candidate = join(chatsRoot, workspaceDrawer, cursorSessionId, 'store.db')
-        if (await isFile(candidate)) {
-            matches += 1
-            if (matches > 1) {
-                return false
+        try {
+            if ((await stat(candidate)).isFile()) paths.push(candidate)
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code
+            if (code !== 'ENOENT' && code !== 'ENOTDIR') reliable = false
+        }
+    }
+    return { paths, reliable }
+}
+
+/** The database and pending SQLite writes must both be unchanged to reuse a todo baseline. */
+export async function fingerprintCursorChatStore(options: InspectCursorChatStoreOptions): Promise<string | null> {
+    const { home, workspacePath, cursorSessionId } = options
+    if (!isSafeCursorSessionId(cursorSessionId) || !workspacePath) return null
+
+    const acp = join(home, '.cursor', 'acp-sessions', cursorSessionId, 'store.db')
+    const legacy = await findLegacyStores(home, cursorSessionId)
+    if (!legacy.reliable) return null
+    const candidates = [acp, ...legacy.paths.sort()]
+    const fingerprint: string[][] = []
+    let hasDatabase = false
+    for (const path of candidates) {
+        for (const suffix of ['', '-wal', '-journal']) {
+            try {
+                const file = await stat(path + suffix, { bigint: true })
+                if (!file.isFile()) return null
+                if (!suffix) hasDatabase = true
+                fingerprint.push([path + suffix, file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String))
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null
             }
         }
     }
-    return matches === 1
+    return hasDatabase ? JSON.stringify(fingerprint) : null
 }
 
 export async function inspectCursorChatStore(
@@ -78,7 +105,7 @@ export async function inspectCursorChatStore(
         return { onDisk: true, store: 'legacy' }
     }
 
-    if (await hasUniqueLegacyStore(options.home, cursorSessionId)) {
+    if ((await findLegacyStores(options.home, cursorSessionId)).paths.length === 1) {
         return { onDisk: true, store: 'legacy' }
     }
 

@@ -1,9 +1,10 @@
-import { logger } from '@/ui/logger';
+import { homedir } from 'node:os';
 import { cursorLocal } from './cursorLocal';
 import { CursorSession } from './session';
 import { BaseLocalLauncher } from '@/modules/common/launcher/BaseLocalLauncher';
 import { convertAgentMessage } from '@/agent/messageConverter';
-import { invalidateCursorTodoSnapshot } from './utils/cursorTodoSnapshot';
+import { getCursorTodoBaseline, invalidateCursorTodoSnapshot } from './utils/cursorTodoSnapshot';
+import { fingerprintCursorChatStore } from './cursorChatStoreStatus';
 
 function permissionModeToCursorArgs(mode?: string): {
     mode?: 'plan' | 'ask' | 'debug';
@@ -43,12 +44,11 @@ export async function cursorLocalLauncher(session: CursorSession): Promise<'swit
         startedBy: session.startedBy,
         startingMode: session.startingMode,
         launch: async (abortSignal) => {
-            // Cursor's local UI can rewind without sending ACP todo updates.
-            invalidateCursorTodoSnapshot(session.client);
-            if (resumeChatId) {
-                const clearTodos = convertAgentMessage({ type: 'plan', items: [] });
-                if (clearTodos) session.sendAgentMessage(clearTodos);
-            }
+            const baseline = getCursorTodoBaseline(session.client).items;
+            const store = resumeChatId && baseline !== undefined
+                ? { home: homedir(), workspacePath: session.path, cursorSessionId: resumeChatId }
+                : null;
+            const before = store ? await fingerprintCursorChatStore(store) : null;
             await cursorLocal({
                 path: session.path,
                 chatId: resumeChatId,
@@ -61,6 +61,13 @@ export async function cursorLocalLauncher(session: CursorSession): Promise<'swit
                 worktree: session.cursorWorktree,
                 addDirs: session.cursorAddDirs,
                 onChatFound: (chatId) => session.onSessionFound(chatId)
+            }).finally(async () => {
+                if (!store || (before !== null && before === await fingerprintCursorChatStore(store))) return;
+                // Cursor can rewind locally without sending ACP todo updates.
+                invalidateCursorTodoSnapshot(session.client);
+                if (!baseline?.length) return;
+                const clearTodos = convertAgentMessage({ type: 'plan', items: [] });
+                if (clearTodos) session.sendAgentMessage(clearTodos);
             });
         },
         sendFailureMessage: (message) => {

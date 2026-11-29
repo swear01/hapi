@@ -11,9 +11,11 @@ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { CursorSession } from '../session';
 import { cursorLocal } from '../cursorLocal';
 import { cursorLocalLauncher } from '../cursorLocalLauncher';
+import { fingerprintCursorChatStore } from '../cursorChatStoreStatus';
 import { CursorExtensionAdapter } from './cursorExtensionAdapter';
 
 vi.mock('../cursorLocal', () => ({ cursorLocal: vi.fn() }));
+vi.mock('../cursorChatStoreStatus', () => ({ fingerprintCursorChatStore: vi.fn() }));
 
 type ExtensionHandler = (params: unknown, requestId: string | number | null) => Promise<unknown>;
 
@@ -265,13 +267,18 @@ describe('CursorExtensionAdapter', () => {
         expect(resumed.getAgentState().cursorTodoSnapshot).toEqual([]);
     });
 
-    it('retires the old todo list and shows deltas after a local Cursor handoff', async () => {
+    it.each([
+        { before: 'original', after: 'original', unchanged: true },
+        { before: 'original', after: 'rewound', unchanged: false },
+        { before: null, after: null, unchanged: false },
+    ])('reconciles todo deltas after a local handoff ($before → $after)', async ({ before, after, unchanged }) => {
         const { handlers, session, rpcHandlers, getAgentState, getMessages } = createHarness();
         const update = handlers.get('cursor/update_todos')!;
         const write = vi.spyOn(session, 'updateAgentState');
-        await update({ todos: [{ id: 'discarded', content: 'discarded' }] }, null);
+        await update({ todos: [{ id: 'existing', content: 'existing' }, { id: 'keep', content: 'keep' }] }, null);
         const oldWrite = write.mock.calls[0][0];
         const sendAgentMessage = vi.fn();
+        vi.mocked(fingerprintCursorChatStore).mockReset().mockResolvedValueOnce(before).mockResolvedValue(after);
 
         vi.mocked(cursorLocal).mockImplementationOnce(async () => {
             void rpcHandlers.get(RPC_METHODS.Switch)!();
@@ -279,6 +286,7 @@ describe('CursorExtensionAdapter', () => {
         const handoff = await cursorLocalLauncher({
             client: session,
             sessionId: 'cursor-native',
+            path: '/work/project',
             getPermissionMode: () => 'default',
             queue: { size: () => 0, setOnMessage: () => {} },
             onSessionFound: () => {},
@@ -288,20 +296,27 @@ describe('CursorExtensionAdapter', () => {
         } as unknown as CursorSession);
         expect(handoff).toBe('switch');
         const cleared = getAgentState();
-        expect(cleared.cursorTodoRevision).toBeTypeOf('string');
-        expect(cleared.cursorTodoSnapshot).toBeUndefined();
-        expect(oldWrite(cleared)).toBe(cleared);
-        expect(sendAgentMessage).toHaveBeenCalledWith({ type: 'plan', entries: [] });
+        if (unchanged) {
+            expect(cleared.cursorTodoSnapshot?.map(item => item.id)).toEqual(['existing', 'keep']);
+            expect(sendAgentMessage).not.toHaveBeenCalled();
+        } else {
+            expect(cleared.cursorTodoRevision).toBeTypeOf('string');
+            expect(cleared.cursorTodoSnapshot).toBeUndefined();
+            expect(oldWrite(cleared)).toBe(cleared);
+            expect(sendAgentMessage).toHaveBeenCalledWith({ type: 'plan', entries: [] });
+        }
 
-        await update({ merge: true, todos: [{ id: 'keep', content: 'keep' }] }, null);
-        expect(getMessages().at(-1)).toMatchObject({ type: 'plan', items: [{ id: 'keep' }] });
+        const retained = unchanged ? ['existing', 'keep'] : ['keep'];
+        await update({ merge: true, todos: [{ id: 'keep', content: 'keep', status: 'completed' }] }, null);
+        expect(getMessages().at(-1)).toMatchObject({ type: 'plan', items: retained.map(id => ({ id })) });
+        expect(getAgentState().cursorTodoSnapshot?.at(-1)?.status).toBe('completed');
+        expect(getAgentState().cursorTodoSnapshotPartial).toBe(unchanged ? undefined : true);
         await update({ merge: true, todos: [{ id: 'new', content: 'new' }] }, null);
-        expect(getMessages().at(-1)).toMatchObject({ type: 'plan', items: [
-            { id: 'keep' }, { id: 'new' }
-        ] });
-        expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual(['keep', 'new']);
+        expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual([...retained, 'new']);
+        expect(getAgentState().cursorTodoSnapshotPartial).toBe(unchanged ? undefined : true);
         await update({ merge: false, todos: [{ id: 'current', content: 'current' }] }, null);
         expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual(['current']);
+        expect(getAgentState().cursorTodoSnapshotPartial).toBeUndefined();
     });
 
     it('maps cursor/update_todos to plan agent messages', async () => {

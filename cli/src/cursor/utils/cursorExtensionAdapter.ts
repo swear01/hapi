@@ -1,5 +1,5 @@
 import type { ApiSessionClient } from '@/api/apiSession';
-import { cursorTodosBySession } from './cursorTodoSnapshot';
+import { cursorTodosBySession, getCursorTodoBaseline } from './cursorTodoSnapshot';
 import type { AgentState } from '@/api/types';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
 import { logger } from '@/ui/logger';
@@ -186,13 +186,11 @@ export class CursorExtensionAdapter {
     private handleTodoUpdate(params: unknown): void {
         if (!isObject(params)) return;
         if (!Array.isArray(params.todos)) return;
-        const saved = this.session.getAgentStateSnapshot?.();
-        const cached = cursorTodosBySession.get(this.session);
-        const revision = cached ? cached.revision : saved?.cursorTodoRevision;
-        const baseline = cached ? cached.items : saved?.cursorTodoSnapshot;
-        // After local control, a delta starts from an empty partial list. Only
-        // a full replacement can repopulate entries we have not observed.
-        const items = params.merge === true ? [...(baseline ?? [])] : [];
+        const { revision, items: baseline, partial: baselineIsPartial } = getCursorTodoBaseline(this.session);
+        // An unknown baseline after local control starts as an empty partial list.
+        const merge = params.merge === true;
+        const items = merge ? [...(baseline ?? [])] : [];
+        const partial = merge && (baseline === undefined || baselineIsPartial) ? true : undefined;
         for (const entry of params.todos) {
             if (!isObject(entry)) continue;
             const content = asString(entry.content) ?? asString(entry.title);
@@ -206,9 +204,9 @@ export class CursorExtensionAdapter {
             if (index < 0) items.push(item);
             else items[index] = item;
         }
-        cursorTodosBySession.set(this.session, { revision, items });
+        cursorTodosBySession.set(this.session, { revision, items, partial });
         this.session.updateAgentState(state => state.cursorTodoRevision === revision
-            ? { ...state, cursorTodoSnapshot: items }
+            ? { ...state, cursorTodoSnapshot: items, cursorTodoSnapshotPartial: partial }
             : state);
         this.onMessage({ type: 'plan', items });
     }

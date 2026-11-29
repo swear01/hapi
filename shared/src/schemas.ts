@@ -495,6 +495,8 @@ export type CursorTodoSnapshot = z.infer<typeof CursorTodoSnapshotSchema>
 export const AgentStateSchema = z.object({
     controlledByUser: z.boolean().nullish(),
     cursorTodoSnapshot: CursorTodoSnapshotSchema.optional(),
+    // A merge-only list may omit entries until Cursor supplies a replacement.
+    cursorTodoSnapshotPartial: z.boolean().optional(),
     // A committed rewind starts a new timeline. Older pending writes must not replace its snapshot.
     cursorTodoRevision: z.string().optional(),
     // Current actionable shared Codex proposal; content remains in the transcript.
