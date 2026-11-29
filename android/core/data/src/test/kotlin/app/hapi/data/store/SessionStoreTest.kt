@@ -114,14 +114,14 @@ class SessionStoreTest {
         val readback = async(start = CoroutineStart.UNDISPATCHED) { store.refreshSessionMetadata("s1") }
         try {
             assertEquals("/api/sessions/s1", server.takeRequest(5, TimeUnit.SECONDS)?.path)
-            store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """{"thinking":true,"activeTurnStartedAt":100}"""))
+            store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """{"thinking":true,"activeAt":100}"""))
         } finally {
             respond.countDown()
         }
         readback.await()
         val detail = requireNotNull(store.currentDetail("s1"))
         assertTrue(detail.thinking)
-        assertEquals(100L, detail.activeTurnStartedAt)
+        assertEquals(100L, detail.activeAt)
         assertEquals("e2", detail.metadata?.lastModelError?.eventId)
     }
 
