@@ -85,9 +85,9 @@ export class PiSteerDispatcher {
         const active = this.active;
         if (active) {
             if (!active.nativeSent && !active.claiming) active.cancelled = true;
-            const { localId, expectedFollowUpTurnId } = active.entry;
+            const { localId, expectedFollowUpTurnId, hubMessageId } = active.entry;
             if (active.nativeSent && !active.settled && localId && expectedFollowUpTurnId !== undefined) {
-                this.options.session.client.emitSteerIndeterminate([localId]);
+                this.options.session.client.emitSteerIndeterminate([localId], hubMessageId);
             }
         }
         // Shutdown must never wake the ordinary prompt pump: transport error
@@ -117,7 +117,7 @@ export class PiSteerDispatcher {
                     ? await this.options.session.client.requestSteerDeliveryState([localId], 'queued', hubMessageId)
                     : await this.options.session.client.restoreUnsentSteer(localId, hubMessageId, this.restoreAbort.signal);
                 if (restored !== true) {
-                    if (restored === null) this.options.session.client.emitSteerIndeterminate([localId]);
+                    if (restored === null) this.options.session.client.emitSteerIndeterminate([localId], hubMessageId);
                     return;
                 }
             }
@@ -208,7 +208,7 @@ export class PiSteerDispatcher {
             // steer. Hold a guarded row for reconciliation; preserve legacy
             // consumption for explicit Pi delivery. Never enqueue a second copy.
             if (guarded) {
-                this.options.session.client.emitSteerIndeterminate([localId]);
+                this.options.session.client.emitSteerIndeterminate([localId], hubMessageId);
             } else if (active.entry.localId) {
                 this.options.session.emitMessagesConsumed(
                     [active.entry.localId],

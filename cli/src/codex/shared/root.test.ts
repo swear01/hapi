@@ -950,11 +950,11 @@ describe('shared steering availability', () => {
         expect(f.uncertain).not.toHaveBeenCalled();
     });
 
-    it.each([true, false])('fences later submissions while the Hub checks an unsent follow-up, restored=%s', async restored => {
+    it.each([true, false, null])('fences later submissions while the Hub checks an unsent follow-up, restored=%s', async restored => {
         const f = await fixture();
         await f.root.activate();
         f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
-        const resumed = Promise.withResolvers<boolean>();
+        const resumed = Promise.withResolvers<boolean | null>();
         vi.mocked(f.session.requestSteerDeliveryState).mockResolvedValueOnce(null);
         vi.mocked(f.session.restoreUnsentSteer).mockReturnValueOnce(resumed.promise);
         const request = vi.spyOn(f.root.client, 'request');
@@ -974,7 +974,8 @@ describe('shared steering availability', () => {
             ...(restored ? [[expect.objectContaining({ text: 'First' })]] : []),
             [expect.objectContaining({ text: 'Second' })]
         ]);
-        expect(f.uncertain).not.toHaveBeenCalled();
+        if (restored === null) expect(f.uncertain).toHaveBeenCalledExactlyOnceWith(['first'], 'hub-first');
+        else expect(f.uncertain).not.toHaveBeenCalled();
     });
 
     it('leaves a denied claim with its current Hub owner', async () => {

@@ -49,7 +49,7 @@ describe('composer follow-up delivery', () => {
             await expect(engine.sendMessage(session.id, {
                 text: 'steer on purpose', localId: 'override', expectedFollowUpTurnId: 'turn-1', followUpIntent: 'steer'
             })).resolves.toBe('requested')
-            expect(steer).toHaveBeenCalledWith(session.id, 'override', 'turn-1')
+            expect(steer).toHaveBeenCalledWith(session.id, 'override', 'turn-1', expect.any(String))
             steer.mockClear()
             await engine.sendMessage(session.id, { text: 'other mode', localId: 'opposite', followUpIntent: 'alternate', expectedFollowUpTurnId: 'turn-1' })
             await engine.sendMessage(session.id, { text: 'queued on purpose', localId: 'queue', followUpIntent: 'queue', expectedFollowUpTurnId: 'turn-1' })
@@ -65,9 +65,9 @@ describe('composer follow-up delivery', () => {
             const correction = { text: 'new direction', localId: 'same-id', expectedFollowUpTurnId: 'turn-1', followUpIntent: 'default' as const }
             await Promise.all([engine.sendMessage(session.id, correction), engine.sendMessage(session.id, correction)])
             expect(steer).toHaveBeenCalledTimes(1)
-            expect(steer).toHaveBeenCalledWith(session.id, 'same-id', 'turn-1')
+            expect(steer).toHaveBeenCalledWith(session.id, 'same-id', 'turn-1', expect.any(String))
             await engine.sendMessage(otherSession.id, { ...correction, localId: 'other-stock', expectedFollowUpTurnId: 'other-turn' })
-            expect(steer).toHaveBeenCalledWith(otherSession.id, 'other-stock', 'other-turn')
+            expect(steer).toHaveBeenCalledWith(otherSession.id, 'other-stock', 'other-turn', expect.any(String))
             await updateSettings(getSettingsFile(dataDir), current => ({
                 settings: { ...current, followUpDefault: 'queue' }, result: undefined
             }))
@@ -76,7 +76,7 @@ describe('composer follow-up delivery', () => {
             await engine.sendMessage(otherSession.id, { ...correction, localId: 'other-update', expectedFollowUpTurnId: 'other-turn' })
             expect(steer).not.toHaveBeenCalled()
             await engine.sendMessage(session.id, { ...correction, localId: 'opposite-steer', followUpIntent: 'alternate' })
-            expect(steer).toHaveBeenCalledWith(session.id, 'opposite-steer', 'turn-1')
+            expect(steer).toHaveBeenCalledWith(session.id, 'opposite-steer', 'turn-1', expect.any(String))
         } finally {
             steer.mockRestore()
             engine.stop()
@@ -201,7 +201,7 @@ describe('composer follow-up delivery', () => {
                 engine.handleRealtimeEvent({ type: 'session-updated', sessionId: session.id, data })
                 engine.handleRealtimeEvent({ type: 'session-updated', sessionId: session.id, data })
                 expect(steer).toHaveBeenCalledTimes(outcome === 'same turn' ? 1 : 0)
-                if (outcome === 'same turn') expect(steer).toHaveBeenCalledWith(session.id, localId, 'A')
+                if (outcome === 'same turn') expect(steer).toHaveBeenCalledWith(session.id, localId, 'A', expect.any(String))
                 await Promise.resolve()
             } finally {
                 steer.mockRestore()

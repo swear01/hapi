@@ -100,6 +100,8 @@ function createClientStub() {
         emitMessagesConsumed: vi.fn(),
         emitSteerIndeterminate: vi.fn(),
         setSteerDeliveryState: vi.fn(async () => true),
+        requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
+        restoreUnsentSteer: vi.fn(async (): Promise<boolean | null> => true),
         sendClaudeSessionMessage: () => {},
         sendSessionEvent: (_event: unknown) => {},
         sendAgentMessage: vi.fn(),
@@ -139,7 +141,7 @@ async function startTurn() {
     await vi.waitFor(() => expect(client.agentState().steeringActive).toBe(true))
     const steer = (localId: string) => client.rpcHandlers.get(RPC_METHODS.SteerQueuedMessage)!({ localId })
     const steerFollowUp = (localId: string, expectedFollowUpTurnId: unknown = client.agentState().followUpSteerTurnId) =>
-        client.rpcHandlers.get(RPC_METHODS.SteerFollowUpMessage)!({ localId, expectedFollowUpTurnId })
+        client.rpcHandlers.get(RPC_METHODS.SteerFollowUpMessage)!({ localId, expectedFollowUpTurnId, messageId: 'hub-' + localId })
     const stop = async () => {
         client.rpcHandlers.get(RPC_METHODS.Switch)?.()
         await launched
@@ -212,7 +214,7 @@ describe('claudeRemoteLauncher steer', () => {
         const { client, queue, steerFollowUp, stop } = await startTurn()
         try {
             expect(client.agentState().followUpSteerTurnId).toEqual(expect.any(String))
-            queue.push('Also run lint', DEFAULT_MODE, 'follow-up')
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
 
             await expect(steerFollowUp('follow-up', 'an old turn')).resolves.toMatchObject({ steered: false })
             expect(queue.pendingLocalIds()).toEqual(['follow-up'])
@@ -224,12 +226,28 @@ describe('claudeRemoteLauncher steer', () => {
         }
     })
 
+    it('restores the original queued message when Claude never receives the steer', async () => {
+        const { client, queue, steerFollowUp, stop } = await startTurn()
+        try {
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
+            client.requestSteerDeliveryState.mockResolvedValueOnce(null)
+
+            await expect(steerFollowUp('follow-up')).resolves.toEqual({ steered: false, error: 'Follow-up returned to the queue' })
+            expect(client.restoreUnsentSteer).toHaveBeenCalledExactlyOnceWith('follow-up', 'hub-follow-up')
+            expect(harness.steered).toEqual([])
+            expect(client.emitSteerIndeterminate).not.toHaveBeenCalled()
+            expect(queue.peekByLocalId('follow-up')?.hubMessageId).toBe('hub-follow-up')
+        } finally {
+            await stop()
+        }
+    })
+
     it.each([false, true])('keeps the follow-up queued when a permission is pending (after reservation: %s)', async afterReservation => {
         const { client, queue, steerFollowUp, stop } = await startTurn()
         try {
-            queue.push('Also run lint', DEFAULT_MODE, 'follow-up')
+            queue.push('Also run lint', DEFAULT_MODE, 'follow-up', 'hub-follow-up')
             if (afterReservation) {
-                client.setSteerDeliveryState.mockImplementationOnce(async () => {
+                client.requestSteerDeliveryState.mockImplementationOnce(async () => {
                     harness.hasPendingPermissionRequests.mockReturnValue(true)
                     return true
                 })
@@ -241,8 +259,8 @@ describe('claudeRemoteLauncher steer', () => {
             expect(harness.steered).toEqual([])
             expect(harness.denyPendingForSteer).not.toHaveBeenCalled()
             expect(queue.pendingLocalIds()).toEqual(['follow-up'])
-            if (afterReservation) expect(client.setSteerDeliveryState).toHaveBeenLastCalledWith(['follow-up'], 'queued')
-            else expect(client.setSteerDeliveryState).not.toHaveBeenCalled()
+            if (afterReservation) expect(client.restoreUnsentSteer).toHaveBeenLastCalledWith('follow-up', 'hub-follow-up')
+            else expect(client.requestSteerDeliveryState).not.toHaveBeenCalled()
         } finally {
             await stop()
         }

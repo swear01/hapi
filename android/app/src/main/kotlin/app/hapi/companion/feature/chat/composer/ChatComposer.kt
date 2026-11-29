@@ -111,7 +111,7 @@ fun ChatComposer(
     onSend: (FollowUpIntent) -> Unit,
     onAbort: () -> Unit,
     modifier: Modifier = Modifier,
-    followUpDefaultIsSteer: Boolean = false,
+    readFollowUpDefault: suspend () -> FollowUpIntent? = { null },
     attachments: List<ComposerAttachmentUi> = emptyList(),
     onAddAttachment: (() -> Unit)? = null,
     onAttachmentRetry: (String) -> Unit = {},
@@ -176,6 +176,7 @@ fun ChatComposer(
         }
     }
     val gate = composerSendGate(state, attachments)
+    val allowDefaultSteer = attachments.isEmpty() && state.followUpSteerTurnId != null
     val recording = dictation as? DictationState.Recording
     val dictationBusy = dictation is DictationState.Starting || dictation is DictationState.Transcribing
     val collapsed = !focused && state.text.isEmpty() && attachments.isEmpty() && !hasSchedule &&
@@ -323,7 +324,8 @@ fun ChatComposer(
                                 gate = gate,
                                 onSend = onSend,
                                 hasSchedule = hasSchedule,
-                                followUpDefaultIsSteer = followUpDefaultIsSteer,
+                                readFollowUpDefault = readFollowUpDefault,
+                                allowDefaultSteer = allowDefaultSteer,
                                 onAbort = onAbort,
                                 modifier = Modifier.padding(end = 3.dp),
                             )
@@ -367,7 +369,8 @@ fun ChatComposer(
                                 gate = gate,
                                 onSend = onSend,
                                 hasSchedule = hasSchedule,
-                                followUpDefaultIsSteer = followUpDefaultIsSteer,
+                                readFollowUpDefault = readFollowUpDefault,
+                                allowDefaultSteer = allowDefaultSteer,
                                 onAbort = onAbort,
                             )
                         }
@@ -841,7 +844,8 @@ private fun PrimaryActionButton(
     gate: ComposerSendGate,
     onSend: (FollowUpIntent) -> Unit,
     hasSchedule: Boolean,
-    followUpDefaultIsSteer: Boolean,
+    readFollowUpDefault: suspend () -> FollowUpIntent?,
+    allowDefaultSteer: Boolean,
     onAbort: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -849,6 +853,13 @@ private fun PrimaryActionButton(
     val offersFollowUp = gate.action == ComposerPrimaryAction.Send && canSubmit &&
         state.canChooseFollowUpMode && !hasSchedule && !state.text.trimStart().startsWith('/')
     var followUpMenuOpen by remember(offersFollowUp, state.followUpSteerTurnId) { mutableStateOf(false) }
+    var verifiedDefault by remember(followUpMenuOpen, state.followUpSteerTurnId) {
+        mutableStateOf<FollowUpIntent?>(null)
+    }
+    LaunchedEffect(followUpMenuOpen, state.followUpSteerTurnId) {
+        if (followUpMenuOpen) verifiedDefault = readFollowUpDefault()
+    }
+    val effectiveDefault = verifiedDefault?.let { if (allowDefaultSteer) it else FollowUpIntent.Queue }
     Box(modifier) {
         when (gate.action) {
             ComposerPrimaryAction.Sending -> {
@@ -908,7 +919,7 @@ private fun PrimaryActionButton(
             DropdownMenu(expanded = followUpMenuOpen, onDismissRequest = { followUpMenuOpen = false }) {
                 DropdownMenuItem(
                     text = {
-                        Text(if (followUpDefaultIsSteer) queueLabel else stringResource(R.string.chat_send_default, queueLabel))
+                        Text(if (effectiveDefault == FollowUpIntent.Queue) stringResource(R.string.chat_send_default, queueLabel) else queueLabel)
                     },
                     onClick = {
                         followUpMenuOpen = false
@@ -917,7 +928,7 @@ private fun PrimaryActionButton(
                 )
                 DropdownMenuItem(
                     text = {
-                        Text(if (followUpDefaultIsSteer) stringResource(R.string.chat_send_default, steerLabel) else steerLabel)
+                        Text(if (effectiveDefault == FollowUpIntent.Steer) stringResource(R.string.chat_send_default, steerLabel) else steerLabel)
                     },
                     onClick = {
                         followUpMenuOpen = false

@@ -124,7 +124,6 @@ internal fun ChatScreen(
     val jumpToken by viewModel.jumpToken.collectAsState()
     val jumpingLatest by viewModel.jumpingLatest.collectAsState()
     val composerState by viewModel.composer.collectAsState()
-    val hubSettings by viewModel.hubSettings.collectAsState()
     val pendingSchedule by viewModel.pendingSchedule.collectAsState()
     val codexPlanActions by viewModel.codexPlanActions.collectAsState()
     val queuedRows by viewModel.queuedRows.collectAsState()
@@ -356,8 +355,7 @@ internal fun ChatScreen(
                     val presentedSteerTurn = composerState.followUpSteerTurnId
                     ChatComposer(
                         state = composerState,
-                        followUpDefaultIsSteer = presentedSteerTurn != null &&
-                            attachmentItems.isEmpty() && hubSettings.followUpDefault == "steer",
+                        readFollowUpDefault = viewModel::readFollowUpDefaultForMenu,
                         onTextChange = viewModel::onComposerChange,
                         onSend = { intent -> viewModel.sendMessage(intent, presentedSteerTurn) },
                         onAbort = viewModel::abortSession,

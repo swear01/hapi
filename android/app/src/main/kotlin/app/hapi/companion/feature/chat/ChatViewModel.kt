@@ -1573,12 +1573,24 @@ class ChatViewModel(
     }
 
     private suspend fun loadHubSettings() {
+        readHubSettings()?.let { mutableHubSettings.value = it }
+    }
+
+    internal suspend fun readFollowUpDefaultForMenu(): FollowUpIntent? =
+        when (readHubSettings()?.followUpDefault) {
+            "queue" -> FollowUpIntent.Queue
+            "steer" -> FollowUpIntent.Steer
+            else -> null
+        }
+
+    private suspend fun readHubSettings(): HubSettingsResponse? {
         try {
-            mutableHubSettings.value = api.getHubSettings()
+            return api.getHubSettings()
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
             // The normal send still lets the hub resolve the default.
+            return null
         }
     }
 

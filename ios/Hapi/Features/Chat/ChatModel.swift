@@ -298,9 +298,6 @@ final class ChatModel {
             async let features = try? api.features()
             async let settings = try? api.hubSettings()
             let hubSettings = await settings
-            if let hubSettings, !Task.isCancelled {
-                self?.interactor.followUpDefault = hubSettings.followUpDefault ?? .queue
-            }
             if let features = await features, !Task.isCancelled {
                 self?.inputTranslationAvailable = features.isInputTranslationAvailable
                 if features.isInputTranslationAvailable, let hubSettings {

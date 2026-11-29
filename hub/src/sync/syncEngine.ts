@@ -2282,7 +2282,7 @@ export class SyncEngine {
         try {
             const result = expectedFollowUpTurnId === undefined
                 ? await this.rpcGateway.steerQueuedMessage(sessionId, localId)
-                : await this.rpcGateway.steerQueuedMessage(sessionId, localId, expectedFollowUpTurnId)
+                : await this.rpcGateway.steerQueuedMessage(sessionId, localId, expectedFollowUpTurnId, lookup.resolvedId)
             const settled = this.store.messages.lookupQueuedMessage(sessionId, messageId)
             if (settled.status === 'invoked') return { status: 'invoked', message: settled.message }
             if (result.steered) {

@@ -1,3 +1,4 @@
+import { claimGuardedSteer, guardedSteerMessageId, restoreGuardedSteer } from '@/modules/common/remote/guardedSteer';
 import { randomUUID } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
@@ -1807,10 +1808,19 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                 // finds no queue entry (the live one is held as a reservation)
                 // and is rejected.
                 // Only an explicit retry may take over an indeterminate reservation.
-                const taken = session.queue.takeByLocalId(localId, { retryIndeterminate: !guarded });
+                const taken = session.queue.takeByLocalId(localId, {
+                    retryIndeterminate: !guarded, hubMessageId: guarded ? guardedSteerMessageId(payload) : undefined
+                });
                 if (!taken) {
                     return { steered: false, error: 'Message not in queue' };
                 }
+                const hubMessageId = guarded ? taken.item.hubMessageId : undefined;
+                const markDeliveryUnknown = () => hubMessageId
+                    ? session.client.emitSteerIndeterminate([localId], hubMessageId)
+                    : session.client.emitSteerIndeterminate([localId]);
+                const persistQueued = () => hubMessageId
+                    ? session.client.setSteerDeliveryState([localId], 'queued', hubMessageId)
+                    : session.client.setSteerDeliveryState([localId], 'queued');
 
                 // Registered before the first await below, and released only
                 // after every restore/consumed ACK has settled. Without this
@@ -1820,7 +1830,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                 const markUncertainNativeDelivery = () => {
                     this.invalidateNativeReceiptCorrelation();
                     if (session.queue.markReservationIndeterminate(taken)) {
-                        session.client.emitSteerIndeterminate([localId]);
+                        markDeliveryUnknown();
                     }
                 };
                 const { operation, release: releaseOperation } = this.beginSteerOperation(markUncertainNativeDelivery);
@@ -1842,17 +1852,26 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                     return { steered: false, error: 'Steer cancelled' };
                 }
 
-                const dispatchStatePersisted = await session.client.setSteerDeliveryState([localId], 'dispatching');
-                if (!dispatchStatePersisted) {
-                    // Never send without a durable dispatching state: a crash
-                    // after this point must not look like a delivered row.
+                if (guarded) {
+                    const refusal = await claimGuardedSteer(session.client, session.queue, taken, () => !this.shouldExit && !this.v2ResetInProgress);
+                    if (refusal) {
+                        releaseOperation();
+                        return { steered: false, error: refusal };
+                    }
+                } else if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
                     session.queue.markReservationIndeterminate(taken);
-                    session.client.emitSteerIndeterminate([localId]);
+                    markDeliveryUnknown();
                     releaseOperation();
                     return { steered: false, error: 'Steer state is indeterminate' };
                 }
 
-                const restoreQueuedReservation = async (shouldRestore: () => boolean = () => !this.shouldExit): Promise<'restored' | 'dropped' | 'indeterminate'> => {
+                const restoreQueuedReservation = async (
+                    shouldRestore: () => boolean = () => !this.shouldExit, unsent = false
+                ): Promise<'restored' | 'dropped' | 'indeterminate'> => {
+                    if (guarded && unsent) {
+                        const restored = await restoreGuardedSteer(session.client, session.queue, taken, shouldRestore);
+                        return restored ? 'restored' : 'indeterminate';
+                    }
                     // Includes pre-admission and stall restores, whose native
                     // entry may not yet exist or predate the active Stop. A
                     // terminal switch/exit resets the queue without waiting
@@ -1879,15 +1898,15 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                             // mode instead of deleting it with the stamp
                             // unreverted.
                             if (!taken.originIndeterminate) {
-                                const persisted = await session.client.setSteerDeliveryState([localId], 'queued');
+                                const persisted = await persistQueued();
                                 if (!persisted) {
                                     session.queue.markReservationIndeterminate(taken);
-                                    session.client.emitSteerIndeterminate([localId]);
+                                    markDeliveryUnknown();
                                     return 'indeterminate';
                                 }
                             } else {
                                 session.queue.markReservationIndeterminate(taken);
-                                session.client.emitSteerIndeterminate([localId]);
+                                markDeliveryUnknown();
                                 return 'indeterminate';
                             }
                             session.queue.markReservationIndeterminate(taken);
@@ -1897,10 +1916,10 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                         return 'indeterminate';
                     }
                     if (!taken.originIndeterminate) {
-                        const persisted = await session.client.setSteerDeliveryState([localId], 'queued');
+                        const persisted = await persistQueued();
                         if (!persisted) {
                             session.queue.markReservationIndeterminate(taken);
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                             return 'indeterminate';
                         }
                     }
@@ -1913,7 +1932,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                             // under the 'indeterminate' stamp.
                             if (taken.originIndeterminate) {
                                 session.queue.markReservationIndeterminate(taken);
-                                session.client.emitSteerIndeterminate([localId]);
+                                markDeliveryUnknown();
                                 return 'indeterminate';
                             }
                             session.queue.markReservationIndeterminate(taken);
@@ -1923,14 +1942,15 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                         return 'indeterminate';
                     }
                     if (taken.state !== 'dispatching' || !session.queue.restoreReservation(taken)) {
-                        session.client.emitSteerIndeterminate([localId]);
+                        markDeliveryUnknown();
                         return 'indeterminate';
                     }
                     return 'restored';
                 };
 
                 if (taken.state !== 'dispatching') {
-                    session.client.emitSteerIndeterminate([localId]);
+                    if (guarded) await restoreQueuedReservation(undefined, true);
+                    else markDeliveryUnknown();
                     releaseOperation();
                     return { steered: false, error: 'Steer cancelled' };
                 }
@@ -1959,18 +1979,20 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
                     || !backend.isPromptRequestInFlight()
                     || backend.getPromptGeneration() !== targetPromptGeneration
                     || (guarded && expectedFollowUpTurnId !== this.followUpSteerTurnId)) {
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(undefined, true);
                     releaseOperation();
                     return { steered: false, error: 'Active turn changed' };
                 }
 
                 if (guarded && this.permissionHandler?.hasPendingPermissionRequests()) {
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(undefined, true);
                     releaseOperation();
                     return { steered: false, error: 'Waiting for a user decision' };
                 }
                 if (this.majorVersion === 'v2') {
-                    return this.dispatchV2Steer(session, acpSessionId, localId, taken, releaseOperation, restoreQueuedReservation);
+                    return this.dispatchV2Steer(
+                        session, acpSessionId, localId, taken, releaseOperation, restoreQueuedReservation, markDeliveryUnknown
+                    );
                 }
 
                 let steer: ReturnType<AcpSdkBackend['beginSoftSteerPrompt']>;
@@ -2137,7 +2159,8 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
         localId: string,
         taken: QueueReservation<OpencodeMode>,
         release: () => void,
-        restore: (shouldRestore?: () => boolean) => Promise<'restored' | 'dropped' | 'indeterminate'>
+        restore: (shouldRestore?: () => boolean) => Promise<'restored' | 'dropped' | 'indeterminate'>,
+        markDeliveryUnknown: () => void
     ): Promise<{ steered: boolean; error?: string }> {
         const rest = this.v2RestInfo!;
         const opts = { ...rest, sessionId, text: taken.item.message, inputId: opencodeV2InputId({
@@ -2155,7 +2178,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
         const remove = () => { if (this.v2Steers.get(localId) === entry) this.v2Steers.delete(localId); };
         const unknown = () => {
             if (accepted) return;
-            if (session.queue.markReservationIndeterminate(taken)) session.client.emitSteerIndeterminate([localId]);
+            if (session.queue.markReservationIndeterminate(taken)) markDeliveryUnknown();
             release();
         };
         const consume = () => {

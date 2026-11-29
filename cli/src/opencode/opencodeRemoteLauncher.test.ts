@@ -675,7 +675,9 @@ function createSessionStub(
             Object.assign(agentState, handler(agentState));
             steeringActiveCalls.push(Boolean(agentState.steeringActive));
         },
-        setSteerDeliveryState: steerStateImpl
+        setSteerDeliveryState: steerStateImpl,
+        requestSteerDeliveryState: steerStateImpl,
+        restoreUnsentSteer: vi.fn(async (localId: string) => steerStateImpl([localId], 'queued')),
     };
 
     const killHandlers: Array<() => void | Promise<void>> = [];
@@ -5724,13 +5726,13 @@ describe('opencodeRemoteLauncher mid-turn steer', () => {
         try {
             const expectedFollowUpTurnId = stub.agentState.followUpSteerTurnId;
             expect(expectedFollowUpTurnId).toEqual(expect.any(String));
-            const payload = { localId: 'follow-up', expectedFollowUpTurnId };
+            const payload = { localId: 'follow-up', messageId: 'hub-follow-up', expectedFollowUpTurnId };
             await expect(followUp({ ...payload, expectedFollowUpTurnId: 'previous turn' })).resolves.toMatchObject({ steered: false });
             expect(preparingMessage).not.toHaveBeenCalled();
             const pending = followUp(payload);
             expect(preparingMessage).toHaveBeenCalledWith('follow-up');
             expect(harness.softSteerCalls).toEqual([]);
-            stub.session.queue.push('check the parser', createMode(), 'follow-up');
+            stub.session.queue.push('check the parser', createMode(), 'follow-up', 'hub-follow-up');
             release();
             await expect(pending).resolves.toEqual({ steered: true });
             await expect(followUp(payload)).resolves.toMatchObject({ steered: false });
@@ -5747,8 +5749,8 @@ describe('opencodeRemoteLauncher mid-turn steer', () => {
         const followUp = stub.rpcHandlers.get('steer-follow-up-message') as SteerHandler;
         try {
             harness.deferSteerState = new Promise<void>(resolve => { release = resolve; });
-            stub.session.queue.push('check the parser', createMode(), 'follow-up');
-            const pending = followUp({ localId: 'follow-up', expectedFollowUpTurnId: stub.agentState.followUpSteerTurnId });
+            stub.session.queue.push('check the parser', createMode(), 'follow-up', 'hub-follow-up');
+            const pending = followUp({ localId: 'follow-up', messageId: 'hub-follow-up', expectedFollowUpTurnId: stub.agentState.followUpSteerTurnId });
             await vi.waitFor(() => expect(harness.steerStateCalls).toContainEqual({ localIds: ['follow-up'], state: 'dispatching' }));
             harness.pendingDecision = true;
             release();
@@ -6515,9 +6517,9 @@ describe('opencodeRemoteLauncher mid-turn steer', () => {
         });
         const { stub, releasePrompt, runPromise } = await startTurn();
         try {
-            stub.session.queue.push('correction', createMode(), 'v2-steer');
+            stub.session.queue.push('correction', createMode(), 'v2-steer', 'hub-v2-steer');
             const steer = stub.rpcHandlers.get(method) as SteerHandler;
-            await expect(steer({ localId: 'v2-steer', expectedFollowUpTurnId: stub.agentState.followUpSteerTurnId })).resolves.toEqual({ steered: true });
+            await expect(steer({ localId: 'v2-steer', messageId: 'hub-v2-steer', expectedFollowUpTurnId: stub.agentState.followUpSteerTurnId })).resolves.toEqual({ steered: true });
             expect(harness.softSteerCalls).toEqual([]);
             expect(stub.emitMessagesConsumedCalls).toEqual([]);
             const event = harness.eventStreamOptions.at(-1)!.onEvent!;

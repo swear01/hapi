@@ -282,6 +282,47 @@ describe('ApiSessionClient input buffered during initialization', () => {
         client.close()
     })
 
+    it('retries on the same connected socket with backoff when restore ACKs are lost', async () => {
+        vi.useFakeTimers()
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        const request = vi.fn()
+            .mockRejectedValueOnce(new Error('first restore ACK lost'))
+            .mockRejectedValueOnce(new Error('second restore ACK lost'))
+            .mockResolvedValue({ ok: true })
+        socket.emitWithAckImpl = request
+        try {
+            const restore = client.restoreUnsentSteer('original-local', 'original-row')
+            await vi.advanceTimersByTimeAsync(249)
+            expect(request).toHaveBeenCalledTimes(1)
+            await vi.advanceTimersByTimeAsync(500)
+            expect(request).toHaveBeenCalledTimes(2)
+            await vi.advanceTimersByTimeAsync(1)
+            await expect(restore).resolves.toBe(true)
+            expect(request).toHaveBeenCalledTimes(3)
+            expect(socket.listeners.get('connect')).toHaveLength(1)
+        } finally {
+            client.close()
+            vi.useRealTimers()
+        }
+    })
+
+    it('bounds a silent connected Hub without waiting for another reconnect', async () => {
+        vi.useFakeTimers()
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const socket = socketHarness.sockets.at(-1)!
+        socket.emitWithAckImpl = () => new Promise(() => {})
+        try {
+            const restore = client.restoreUnsentSteer('original-local', 'original-row')
+            await vi.advanceTimersByTimeAsync(12_000)
+            await expect(restore).resolves.toBeNull()
+            expect(socket.listeners.get('connect')).toHaveLength(1)
+        } finally {
+            client.close()
+            vi.useRealTimers()
+        }
+    })
+
     it('stops waiting for a steer restore when the provider closes', async () => {
         const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
         const socket = socketHarness.sockets.at(-1)!

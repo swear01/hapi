@@ -1182,9 +1182,9 @@ describe('Pi steer-queued-message RPC', () => {
         harness.onEvent!({ type: 'turn_start' });
         expect(publishedFollowUpTurn()).toBe(turn);
         const send = harness.session.onUserMessage.mock.calls.at(-1)![0];
-        send({ role: 'user', content: { type: 'text', text: 'check parser' } }, 'follow');
+        send({ role: 'user', content: { type: 'text', text: 'check parser' }, hubMessageId: 'hub-follow' }, 'follow');
         const follow = harness.rpcHandlers.get(RPC_METHODS.SteerFollowUpMessage)!;
-        expect(await follow({ localId: 'follow', expectedFollowUpTurnId: turn })).toEqual({ steered: true });
+        expect(await follow({ localId: 'follow', messageId: 'hub-follow', expectedFollowUpTurnId: turn })).toEqual({ steered: true });
         await vi.advanceTimersByTimeAsync(0);
         const steers = harness.sent.filter((c) => (c as { type: string }).type === 'steer') as { id: string; message: string }[];
         expect(steers).toHaveLength(1);
@@ -1204,17 +1204,17 @@ describe('Pi steer-queued-message RPC', () => {
         harness.onEvent!({ type: 'agent_start' });
         const turn = publishedFollowUpTurn();
         const send = harness.session.onUserMessage.mock.calls.at(-1)![0];
-        send({ role: 'user', content: { type: 'text', text: 'later' } }, 'follow');
+        send({ role: 'user', content: { type: 'text', text: 'later' }, hubMessageId: 'hub-follow' }, 'follow');
         await vi.advanceTimersByTimeAsync(0);
         const follow = harness.rpcHandlers.get(RPC_METHODS.SteerFollowUpMessage)!;
-        expect(await follow({ localId: 'follow', expectedFollowUpTurnId: 'old' })).toMatchObject({ steered: false });
+        expect(await follow({ localId: 'follow', messageId: 'hub-follow', expectedFollowUpTurnId: 'old' })).toMatchObject({ steered: false });
         harness.session.requestSteerDeliveryState.mockImplementationOnce(async () => {
             harness.onEvent!({ type: 'extension_ui_request', id: 'decision', method: 'input', title: 'Answer?' });
             return true;
         });
-        expect(await follow({ localId: 'follow', expectedFollowUpTurnId: turn })).toMatchObject({ steered: true });
+        expect(await follow({ localId: 'follow', messageId: 'hub-follow', expectedFollowUpTurnId: turn })).toMatchObject({ steered: true });
         await vi.advanceTimersByTimeAsync(0);
-        expect(harness.session.restoreUnsentSteer).toHaveBeenCalledWith('follow', undefined, expect.any(AbortSignal));
+        expect(harness.session.restoreUnsentSteer).toHaveBeenCalledWith('follow', 'hub-follow', expect.any(AbortSignal));
         expect(harness.sent).not.toContainEqual(expect.objectContaining({ type: 'steer' }));
         expect(harness.sent).not.toContainEqual(expect.objectContaining({ type: 'extension_ui_response' }));
         expect(harness.session.onCancelQueuedMessage.mock.calls.at(-1)![0]('follow')).toBe(true);

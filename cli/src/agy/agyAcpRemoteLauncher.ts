@@ -1,3 +1,4 @@
+import { claimGuardedSteer, guardedSteerMessageId, restoreGuardedSteer } from '@/modules/common/remote/guardedSteer';
 import React from 'react';
 import { randomUUID } from 'node:crypto';
 import type { RawJSONLines } from '@/claude/types';
@@ -1618,8 +1619,17 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (this.permissionHandler?.hasPendingRequests()) {
             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
         }
-        const taken = session.queue.takeByLocalId(localId, { retryIndeterminate: !followUp });
+        const taken = session.queue.takeByLocalId(localId, {
+            retryIndeterminate: !followUp, hubMessageId: followUp ? guardedSteerMessageId(payload) : undefined
+        });
         if (!taken) return { steered: false, error: 'Message not in queue' };
+        const hubMessageId = followUp ? taken.item.hubMessageId : undefined;
+        const markDeliveryUnknown = () => hubMessageId
+            ? session.client.emitSteerIndeterminate([localId], hubMessageId)
+            : session.client.emitSteerIndeterminate([localId]);
+        const persistQueued = () => hubMessageId
+            ? session.client.setSteerDeliveryState([localId], 'queued', hubMessageId)
+            : session.client.setSteerDeliveryState([localId], 'queued');
         if (taken.item.isolate) {
             session.queue.restoreReservation(taken);
             return { steered: false, error: 'Control commands cannot be steered' };
@@ -1631,9 +1641,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (!session.queue.beginReservationDispatch(taken)) {
             return { steered: false, error: 'Steer cancelled' };
         }
-        if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
+        if (followUp) {
+            const refusal = await claimGuardedSteer(session.client, session.queue, taken, () => !this.shouldExit);
+            if (refusal) {
+                return { steered: false, error: refusal };
+            }
+        } else if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
             session.queue.markReservationIndeterminate(taken);
-            session.client.emitSteerIndeterminate([localId]);
+            markDeliveryUnknown();
             return { steered: false, error: 'Steer state is indeterminate' };
         }
         let resolved = false;
@@ -1644,10 +1659,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             resolved = true;
             forgetEcho();
             if (session.queue.markReservationIndeterminate(taken)) {
-                session.client.emitSteerIndeterminate([localId]);
+                markDeliveryUnknown();
             }
         };
-        const restoreQueued = async (): Promise<void> => {
+        const restoreQueued = async (unsent = false): Promise<void> => {
             if (resolved) return;
             resolved = true;
             forgetEcho();
@@ -1655,30 +1670,35 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 steerCounted = false;
                 turn.steersTaken -= 1;
             }
+            if (followUp && unsent) {
+                await restoreGuardedSteer(session.client, session.queue, taken, () => !this.shouldExit);
+                return;
+            }
             if (!taken.originIndeterminate
-                && !await session.client.setSteerDeliveryState([localId], 'queued')) {
+                && !await persistQueued()) {
                 if (session.queue.markReservationIndeterminate(taken)) {
-                    session.client.emitSteerIndeterminate([localId]);
+                    markDeliveryUnknown();
                 }
                 return;
             }
             if (taken.state !== 'dispatching' || !session.queue.restoreReservation(taken)) {
-                session.client.emitSteerIndeterminate([localId]);
+                markDeliveryUnknown();
             }
         };
         if (taken.state !== 'dispatching') {
-            session.client.emitSteerIndeterminate([localId]);
+            if (followUp) await restoreQueued(true);
+            else markDeliveryUnknown();
             return { steered: false, error: 'Steer cancelled' };
         }
         const turnChanged = () => this.turn !== turn || this.backend !== backend || turn.aborted || this.shouldExit
             || (followUp && expectedTurnId !== turn.followUpId);
         if (turnChanged()) {
-            await restoreQueued();
+            await restoreQueued(true);
             return { steered: false, error: 'Active turn changed' };
         }
         // An approval or a question may have opened while the hub answered.
         if (this.permissionHandler?.hasPendingRequests()) {
-            await restoreQueued();
+            await restoreQueued(true);
             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
         }
 
@@ -1695,11 +1715,11 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
         );
         if (turnChanged()) {
-            await restoreQueued();
+            await restoreQueued(true);
             return { steered: false, error: 'Active turn changed' };
         }
         if (this.permissionHandler?.hasPendingRequests()) {
-            await restoreQueued();
+            await restoreQueued(true);
             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
         }
 

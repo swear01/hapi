@@ -786,12 +786,15 @@ export class RpcGateway {
     async steerQueuedMessage(
         sessionId: string,
         localId: string,
-        expectedFollowUpTurnId?: string
+        expectedFollowUpTurnId?: string,
+        messageId?: string
     ): Promise<{ steered: boolean; error?: string }> {
         const method = expectedFollowUpTurnId === undefined
             ? RPC_METHODS.SteerQueuedMessage
             : RPC_METHODS.SteerFollowUpMessage
-        return await this.sessionRpc(sessionId, method, { localId, expectedFollowUpTurnId }) as {
+        return await this.sessionRpc(sessionId, method, {
+            localId, expectedFollowUpTurnId, ...(messageId ? { messageId } : {})
+        }) as {
             steered: boolean
             error?: string
         }

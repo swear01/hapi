@@ -173,7 +173,7 @@ export class SharedCodexRoot {
                             ? await this.session.restoreUnsentSteer(id, messageId, this.followUpRestoreAbort.signal)
                             : await this.session.requestSteerDeliveryState([id], 'queued', messageId);
                         if (restored !== true) {
-                            if (restored === null) this.session.emitSteerIndeterminate([id]);
+                            if (restored === null) this.session.emitSteerIndeterminate([id], messageId);
                             return;
                         }
                     }

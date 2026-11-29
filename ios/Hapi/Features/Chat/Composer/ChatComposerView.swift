@@ -36,6 +36,7 @@ struct ChatComposerView: View {
     @State private var isComposing = false
     @State private var preparingAttachment = false
     @State private var schedulePickerOpen = false
+    @State private var sendOptions: FollowUpPresentation?
     // Secondary tools are bare symbols; only the primary action is a filled
     // circle (Messages / ChatGPT / Claude). Both follow Dynamic Type.
     @ScaledMetric(relativeTo: .body) private var toolGlyphSize: CGFloat = 20
@@ -595,28 +596,25 @@ struct ChatComposerView: View {
                 .disabled(!enabled)
                 .accessibilityLabel("Schedule send")
             } else if interactor.canChooseFollowUpMode && enabled {
-                Menu {
-                    Button {
-                        interactor.sendMessage(followUpIntent: .queue)
-                    } label: {
-                        followUpLabel("Queue for next turn", isDefault: interactor.effectiveFollowUpDefault == .queue)
-                    }
-                    Button {
-                        interactor.sendMessage(followUpIntent: .steer, expectedFollowUpTurnId: presentedTurn)
-                    } label: {
-                        followUpLabel("Steer current turn", isDefault: interactor.effectiveFollowUpDefault == .steer)
-                    }
+                let openOptions = { sendOptions = FollowUpPresentation(turnId: presentedTurn) }
+                Button {
+                    interactor.sendMessage(followUpIntent: .default, expectedFollowUpTurnId: presentedTurn)
                 } label: {
                     label
-                } primaryAction: {
-                    interactor.sendMessage(followUpIntent: .default, expectedFollowUpTurnId: presentedTurn)
                 }
-                .menuStyle(.button)
-                .menuIndicator(.hidden)
-                .buttonStyle(.plain)
+                .buttonStyle(FollowUpSendButtonStyle(openOptions: openOptions))
                 .accessibilityLabel("Send")
                 .accessibilityHint("Long-press for send options")
-                .id(presentedTurn)
+                .accessibilityAction(named: Text("Send options")) { openOptions() }
+                .popover(item: $sendOptions, arrowEdge: .bottom) { presentation in
+                    FollowUpSendOptions(interactor: interactor) { intent in
+                        sendOptions = nil
+                        interactor.sendMessage(followUpIntent: intent, expectedFollowUpTurnId: presentation.turnId)
+                    }
+                    .presentationCompactAdaptation(.popover)
+                }
+                .onChange(of: presentedTurn) { _, _ in sendOptions = nil }
+                .onDisappear { sendOptions = nil }
             } else {
                 Button {
                     interactor.sendMessage(followUpIntent: .default, expectedFollowUpTurnId: presentedTurn)
@@ -627,16 +625,6 @@ struct ChatComposerView: View {
                 .disabled(!enabled)
                 .accessibilityLabel("Send")
             }
-        }
-    }
-
-    @ViewBuilder
-    private func followUpLabel(_ title: LocalizedStringKey, isDefault: Bool) -> some View {
-        if isDefault {
-            Label(title, systemImage: "checkmark")
-                .accessibilityValue("Default")
-        } else {
-            Text(title)
         }
     }
 
@@ -978,6 +966,64 @@ func formatChipSize(_ bytes: Int) -> String {
         return String(format: "%.0f KB", Double(bytes) / 1024.0)
     }
     return "\(bytes) B"
+}
+
+private struct FollowUpPresentation: Identifiable {
+    let id = UUID()
+    let turnId: String?
+}
+
+private struct FollowUpSendButtonStyle: PrimitiveButtonStyle {
+    let openOptions: () -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { press in
+                switch press {
+                case .first: openOptions()
+                case .second: configuration.trigger()
+                }
+            })
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { configuration.trigger() }
+    }
+}
+
+private struct FollowUpSendOptions: View {
+    let interactor: ChatInteractor
+    let onSelect: (FollowUpIntent) -> Void
+    @State private var verifiedDefault: MessageDeliveryMode?
+
+    var body: some View {
+        let effectiveDefault = interactor.effectiveFollowUpDefault(verified: verifiedDefault)
+        VStack(alignment: .leading, spacing: 0) {
+            option("Queue for next turn", intent: .queue, isDefault: effectiveDefault == .queue)
+            option("Steer current turn", intent: .steer, isDefault: effectiveDefault == .steer)
+        }
+        .padding(4)
+        .frame(maxWidth: 260)
+        .task {
+            let preference = await interactor.readFollowUpDefaultForMenu()
+            if !Task.isCancelled { verifiedDefault = preference }
+        }
+    }
+
+    private func option(_ title: LocalizedStringKey, intent: FollowUpIntent, isDefault: Bool) -> some View {
+        Button {
+            onSelect(intent)
+        } label: {
+            HStack {
+                Text(title)
+                Spacer(minLength: 8)
+                if isDefault { Image(systemName: "checkmark").accessibilityHidden(true) }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isDefault ? Text("Default") : Text(""))
+    }
 }
 
 // MARK: - Recording chip

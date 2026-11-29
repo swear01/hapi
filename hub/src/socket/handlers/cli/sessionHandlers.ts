@@ -533,8 +533,9 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
     })
 
-    socket.on('messages-indeterminate', (data: { sid: string; localIds: string[] }) => {
-        if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
+    socket.on('messages-indeterminate', (data: { sid: string; localIds: string[]; messageId?: string }) => {
+        if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)
+            || (data.messageId !== undefined && (typeof data.messageId !== 'string' || !data.messageId))) {
             return
         }
         const localIds = data.localIds.filter((id): id is string => typeof id === 'string')
@@ -545,7 +546,14 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             return
         }
         try {
-            store.recordMessagesIndeterminate(data.sid, localIds, sessionAccess.value.namespace)
+            if (data.messageId) {
+                const applied = store.recordSteerDeliveryState(
+                    data.sid, localIds, 'indeterminate', sessionAccess.value.namespace, data.messageId
+                )
+                if (!applied) return
+            } else {
+                store.recordMessagesIndeterminate(data.sid, localIds, sessionAccess.value.namespace)
+            }
         } catch (err) {
             console.error('recordMessagesIndeterminate failed', err)
             return

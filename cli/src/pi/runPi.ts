@@ -1,3 +1,4 @@
+import { guardedSteerMessageId } from '@/modules/common/remote/guardedSteer';
 import { randomUUID } from 'node:crypto';
 import { logger } from '@/ui/logger';
 import { convertAgentMessage } from '@/agent/messageConverter';
@@ -427,7 +428,7 @@ export async function runPi(opts: {
     // starts while the message is preparing, the dispatcher's mismatch check
     // degrades the message to the prompt FIFO instead of steering into a turn
     // the operator never targeted.
-    const steerPendingWhilePreparing = new Map<string, { targetStreamingGeneration: number; expectedFollowUpTurnId?: string }>();
+    const steerPendingWhilePreparing = new Map<string, { targetStreamingGeneration: number; expectedFollowUpTurnId?: string; expectedMessageId?: string }>();
     let preparationChain = Promise.resolve();
     let promptCommandInFlight = false;
     let abortInFlight = false;
@@ -712,7 +713,7 @@ export async function runPi(opts: {
     // gates flavor/remote/scheduled before reaching this handler. Messages
     // still being prepared are marked for steering and promoted right after
     // preparation completes, so the request is never lost to the FIFO.
-    const steerQueuedMessage = (payload: unknown, expectedFollowUpTurnId?: string) => {
+    const steerQueuedMessage = (payload: unknown, expectedFollowUpTurnId?: string, expectedMessageId?: string) => {
         if (expectedFollowUpTurnId !== undefined && !canSteerFollowUp(expectedFollowUpTurnId)) {
             return { steered: false, error: 'Pi turn changed or is waiting for a user decision' };
         }
@@ -728,7 +729,7 @@ export async function runPi(opts: {
             if (!piSession.isReady || generation === null) {
                 return { steered: false, error: 'Session is not streaming' };
             }
-            steerPendingWhilePreparing.set(localId, { targetStreamingGeneration: generation, expectedFollowUpTurnId });
+            steerPendingWhilePreparing.set(localId, { targetStreamingGeneration: generation, expectedFollowUpTurnId, expectedMessageId });
             return { steered: true };
         }
         if (!steerDispatcher) {
@@ -737,6 +738,10 @@ export async function runPi(opts: {
         const entry = promptQueue.removeByLocalId(localId);
         if (!entry) {
             return { steered: false, error: 'Message not found or already dispatched' };
+        }
+        if (expectedMessageId && (isPiSpecialQueued(entry) || entry.hubMessageId !== expectedMessageId)) {
+            promptQueue.enqueue(entry);
+            return { steered: false, error: 'Message has changed' };
         }
         // Slash commands are not steerable prompts: restoring them into the FIFO
         // lets the pump execute them in arrival order once the turn settles.
@@ -759,7 +764,9 @@ export async function runPi(opts: {
     apiSession.rpcHandlerManager.registerHandler(RPC_METHODS.SteerFollowUpMessage, async (payload: unknown) => {
         const id = (payload as { expectedFollowUpTurnId?: unknown } | null)?.expectedFollowUpTurnId;
         if (typeof id !== 'string' || !id) return { steered: false, error: 'Expected Pi turn is required' };
-        return steerQueuedMessage(payload, id);
+        const messageId = guardedSteerMessageId(payload);
+        if (!messageId) return { steered: false, error: 'Expected Hub row is required' };
+        return steerQueuedMessage(payload, id, messageId);
     });
 
     apiSession.rpcHandlerManager.registerHandler(RPC_METHODS.RewindConversation, async (payload: unknown) => {
@@ -1239,7 +1246,8 @@ export async function runPi(opts: {
                 // turn already ended, the dispatcher degrades it to the FIFO.
                 const target = steerPendingWhilePreparing.get(localId)!;
                 steerPendingWhilePreparing.delete(localId);
-                if (target.expectedFollowUpTurnId && name) {
+                if ((target.expectedFollowUpTurnId && name)
+                    || (target.expectedMessageId && target.expectedMessageId !== entry.hubMessageId)) {
                     promptQueue.enqueue(entry);
                     pumpPromptQueue();
                 } else {

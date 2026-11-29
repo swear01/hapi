@@ -275,6 +275,8 @@ function makeClient() {
         emitMessagesConsumed: vi.fn(),
         emitSteerIndeterminate: vi.fn(),
         setSteerDeliveryState: vi.fn(async () => true),
+        requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
+        restoreUnsentSteer: vi.fn(async (): Promise<boolean | null> => true),
         getMetadata: vi.fn(() => null),
         keepAlive: vi.fn(),
         emitSessionReady: vi.fn()
@@ -843,17 +845,17 @@ describe('AgyAcpRemoteLauncher steer', () => {
         const expectedFollowUpTurnId = token();
         expect(expectedFollowUpTurnId).toEqual(expect.any(String));
         const followUp = handlers.get(RPC_METHODS.SteerFollowUpMessage)!;
-        queue.push('check the output', REVIEW, 'one');
-        expect(await followUp({ localId: 'one', expectedFollowUpTurnId: 'old-turn' })).toMatchObject({ steered: false });
-        expect(await followUp({ localId: 'one', expectedFollowUpTurnId })).toEqual({ steered: true });
+        queue.push('check the output', REVIEW, 'one', 'hub-one');
+        expect(await followUp({ localId: 'one', messageId: 'hub-one', expectedFollowUpTurnId: 'old-turn' })).toMatchObject({ steered: false });
+        expect(await followUp({ localId: 'one', messageId: 'hub-one', expectedFollowUpTurnId })).toEqual({ steered: true });
         releaseFirst();
         await vi.waitFor(() => expect(backend.promptInFlight).toBe(false));
-        queue.push('also check errors', REVIEW, 'two');
-        expect(await followUp({ localId: 'two', expectedFollowUpTurnId })).toEqual({ steered: true });
+        queue.push('also check errors', REVIEW, 'two', 'hub-two');
+        expect(await followUp({ localId: 'two', messageId: 'hub-two', expectedFollowUpTurnId })).toEqual({ steered: true });
         for (const steer of backend.steerCompletions) steer.answer();
         await vi.waitFor(() => expect(token()).toBeNull());
         queue.push('next turn', REVIEW, 'three');
-        expect(await followUp({ localId: 'three', expectedFollowUpTurnId })).toMatchObject({ steered: false });
+        expect(await followUp({ localId: 'three', messageId: 'hub-three', expectedFollowUpTurnId })).toMatchObject({ steered: false });
         expect(queue.size()).toBe(1);
         expect(backend.steerPrompts).toHaveLength(2);
         queue.cancelByLocalId('three');
@@ -886,9 +888,9 @@ describe('AgyAcpRemoteLauncher steer', () => {
             const expectedFollowUpTurnId = token();
             expect(expectedFollowUpTurnId).toEqual(expect.any(String));
             const imageAttachments = [{ path: uploaded.path, mimeType: 'image/png', filename: 'steer.png' }];
-            queue.push('look at this', { ...REVIEW, imageAttachments }, 'image-steer');
+            queue.push('look at this', { ...REVIEW, imageAttachments }, 'image-steer', 'hub-image-steer');
             queue.push('next', REVIEW, 'next');
-            const steer = handlers.get(RPC_METHODS.SteerFollowUpMessage)!({ localId: 'image-steer', expectedFollowUpTurnId });
+            const steer = handlers.get(RPC_METHODS.SteerFollowUpMessage)!({ localId: 'image-steer', messageId: 'hub-image-steer', expectedFollowUpTurnId });
             await vi.waitFor(() => expect(readImage).toHaveBeenCalledTimes(1));
             releaseFirst();
             await vi.waitFor(() => expect(token()).toBeNull());
@@ -898,7 +900,7 @@ describe('AgyAcpRemoteLauncher steer', () => {
 
             await expect(steer).resolves.toEqual({ steered: false, error: 'Active turn changed' });
             expect(backend.steerPrompts).toEqual([]);
-            expect(client.setSteerDeliveryState).toHaveBeenLastCalledWith(['image-steer'], 'queued');
+            expect(client.restoreUnsentSteer).toHaveBeenLastCalledWith('image-steer', 'hub-image-steer');
             expect(queue.peekByLocalId('image-steer')).toMatchObject({ message: 'look at this', mode: { imageAttachments } });
             releaseDrain();
             await vi.waitFor(() => expect(backend.prompts.map(prompt => prompt[0])).toEqual([

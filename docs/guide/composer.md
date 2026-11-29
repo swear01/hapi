@@ -46,7 +46,7 @@ If HAPI cannot confirm whether a steer reached the agent, the row says so. **Ret
 
 Updated Claude remote, Codex, Pi, OpenCode, Cursor ACP and Antigravity ACP runners advertise the turn that can accept follow-ups. Ordinary text goes to that turn at the provider’s next opportunity. While a decision is pending, Codex sends join the queue in order. With the other runners, the Hub can offer a queued message when the decision clears in the same turn. If that turn ends first, the message stays queued for the next one. Codex messages recovered after a missed delivery or reconnect also join the queue.
 
-On iOS and Android, long-press **Send** to pick a mode for the draft. An ordinary tap uses the Hub default, just as it does on Web. Drafts with attachments default to Queue and still offer explicit Steer when the running turn supports it. Scheduled sends and commands use the queue. Older Pi runners also offer an explicit Steer choice while a turn is running.
+On iOS and Android, long-press **Send** to pick a mode for the draft. The menu marks the default after refreshing Hub settings. An ordinary tap uses the Hub default, just as it does on Web. Drafts with attachments default to Queue and still offer explicit Steer when the running turn supports it. Scheduled sends and commands use the queue. Older Pi runners also offer an explicit Steer choice while a turn is running.
 
 ## Scheduled send
 

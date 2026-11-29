@@ -295,7 +295,7 @@ describe('PiSteerDispatcher', () => {
         await vi.advanceTimersByTimeAsync(10_001);
         expect(steerCommands(h.transport)).toHaveLength(1);
         expect(h.client.requestSteerDeliveryState).toHaveBeenCalledWith(['follow'], 'dispatching', undefined);
-        expect(h.client.emitSteerIndeterminate).toHaveBeenCalledWith(['follow']);
+        expect(h.client.emitSteerIndeterminate).toHaveBeenCalledWith(['follow'], undefined);
         expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
         expect(h.enqueuePrompt).not.toHaveBeenCalled();
     });
@@ -316,7 +316,7 @@ describe('PiSteerDispatcher', () => {
         await h.session.runRuntimeMutation(async () => {});
 
         expect(h.client.requestSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['follow'], 'dispatching', undefined);
-        expect(h.client.emitSteerIndeterminate).toHaveBeenCalledExactlyOnceWith(['follow']);
+        expect(h.client.emitSteerIndeterminate).toHaveBeenCalledExactlyOnceWith(['follow'], undefined);
         if (outcome === 'accepted') {
             expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['follow'], { steered: true });
         } else {

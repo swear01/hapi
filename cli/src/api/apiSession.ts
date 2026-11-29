@@ -226,6 +226,7 @@ export class ApiSessionClient extends EventEmitter {
     private needsBackfill = false
     private hasConnectedOnce = false
     private connectionEpoch = 0
+    private readonly steerRestoreLifetime = new AbortController()
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
     readonly rpcHandlerManager: RpcHandlerManager
@@ -934,6 +935,7 @@ if (isReconnect) {
     private noteHubArchived(): void {
         this.hubArchived = true
         this.allowReconnect = false
+        this.steerRestoreLifetime.abort()
         try {
             this.socket.io.opts.reconnection = false
         } catch { /* socket may be mid-teardown */ }
@@ -1430,12 +1432,12 @@ if (isReconnect) {
 
     /** Null means the Hub acknowledgement is unknown. False means the Hub declined the request. */
     async requestSteerDeliveryState(
-        localIds: string[], state: 'queued' | 'dispatching', messageId?: string
+        localIds: string[], state: 'queued' | 'dispatching', messageId?: string, timeoutMs = 5_000
     ): Promise<boolean | null> {
         if (localIds.length === 0 || this.state !== 'active' || !this.allowReconnect) return false
         if (!this.socket.connected) return null
         try {
-            const response = await this.socket.timeout(5_000).emitWithAck('messages-steer-state', {
+            const response = await this.socket.timeout(timeoutMs).emitWithAck('messages-steer-state', {
                 sid: this.sessionId,
                 localIds,
                 state,
@@ -1448,39 +1450,48 @@ if (isReconnect) {
         }
     }
 
-    /** An unsent native request may restore its original Hub row across a socket reconnect. */
-    async restoreUnsentSteer(localId: string, messageId: string | undefined, signal: AbortSignal): Promise<boolean> {
-        let connectionEpoch = this.connectionEpoch
-        let result = await this.requestSteerDeliveryState([localId], 'queued', messageId)
-        // An ACK may have timed out even though the connection is still usable.
-        if (result === null && messageId && !signal.aborted && this.socket.connected && this.connectionEpoch === connectionEpoch) {
-            result = await this.requestSteerDeliveryState([localId], 'queued', messageId)
-        }
-        while (result === null && messageId && !signal.aborted) {
-            if (!this.socket.connected || this.connectionEpoch === connectionEpoch) {
-                await new Promise<void>(resolve => {
-                    const resume = () => {
-                        this.socket.off('connect', resume)
-                        signal.removeEventListener('abort', resume)
-                        resolve()
-                    }
-                    this.socket.on('connect', resume)
-                    signal.addEventListener('abort', resume, { once: true })
-                })
+    /** Restore only the original unsent row. Null leaves explicit recovery to the caller. */
+    async restoreUnsentSteer(
+        localId: string, messageId: string | undefined, signal = this.steerRestoreLifetime.signal
+    ): Promise<boolean | null> {
+        const stop = AbortSignal.any([signal, this.steerRestoreLifetime.signal])
+        const deadline = Date.now() + 12_000
+        let backoff = 250
+        while (!stop.aborted) {
+            const remaining = deadline - Date.now()
+            if (remaining <= 0) return null
+            const epoch = this.connectionEpoch
+            if (this.socket.connected) {
+                const result = await this.requestSteerDeliveryState([localId], 'queued', messageId, Math.min(5_000, remaining))
+                if (result !== null) return !stop.aborted && result
             }
-            if (signal.aborted) break
-            connectionEpoch = this.connectionEpoch
-            result = await this.requestSteerDeliveryState([localId], 'queued', messageId)
+            if (!messageId || stop.aborted) break
+            if (this.connectionEpoch !== epoch) continue
+            const delay = Math.min(deadline - Date.now(), this.socket.connected ? backoff : Infinity)
+            if (delay <= 0) return null
+            await new Promise<void>(resolve => {
+                const resume = () => {
+                    clearTimeout(timer)
+                    this.socket.off('connect', resume)
+                    stop.removeEventListener('abort', resume)
+                    resolve()
+                }
+                const timer = setTimeout(resume, delay)
+                this.socket.on('connect', resume)
+                stop.addEventListener('abort', resume, { once: true })
+            })
+            backoff = Math.min(backoff * 2, 2_000)
         }
-        return !signal.aborted && result === true
+        return false
     }
 
     /** Persist a steer whose transport completed ambiguously; no consumed ACK. */
-    emitSteerIndeterminate(localIds: string[]): void {
+    emitSteerIndeterminate(localIds: string[], messageId?: string): void {
         if (localIds.length === 0) return
         this.emitOrQueue(() => this.socket.emit('messages-indeterminate', {
             sid: this.sessionId,
-            localIds
+            localIds,
+            ...(messageId ? { messageId } : {})
         }))
     }
 
@@ -1808,6 +1819,7 @@ if (isReconnect) {
             return
         }
         this.state = 'closed'
+        this.steerRestoreLifetime.abort()
         this.materializationAbortController?.abort()
         this.materializationAbortController = null
         this.materializationRetryAbortController?.abort()

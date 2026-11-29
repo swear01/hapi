@@ -1,3 +1,4 @@
+import { claimGuardedSteer, guardedSteerMessageId, restoreGuardedSteer } from '@/modules/common/remote/guardedSteer';
 import React from 'react';
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { randomUUID } from 'node:crypto';
@@ -629,10 +630,19 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 const refusal = followUpRefusal();
                 if (refusal) return { steered: false, error: refusal };
                 const targetPromptGeneration = backend.getPromptGeneration();
-                const taken = session.queue.takeByLocalId(localId, { retryIndeterminate: !followUp });
+                const taken = session.queue.takeByLocalId(localId, {
+                    retryIndeterminate: !followUp, hubMessageId: followUp ? guardedSteerMessageId(payload) : undefined
+                });
                 if (!taken) {
                     return { steered: false, error: 'Message not in queue' };
                 }
+                const hubMessageId = followUp ? taken.item.hubMessageId : undefined;
+                const markDeliveryUnknown = () => hubMessageId
+                    ? session.client.emitSteerIndeterminate([localId], hubMessageId)
+                    : session.client.emitSteerIndeterminate([localId]);
+                const persistQueued = () => hubMessageId
+                    ? session.client.setSteerDeliveryState([localId], 'queued', hubMessageId)
+                    : session.client.setSteerDeliveryState([localId], 'queued');
                 const isControlCommand = Boolean(taken.item.isolate)
                     || parseCursorSpecialCommand(taken.item.message).type !== null;
                 if (isControlCommand) {
@@ -653,13 +663,20 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 if (!session.queue.beginReservationDispatch(taken)) {
                     return { steered: false, error: 'Steer cancelled' };
                 }
-                const dispatchStatePersisted = await session.client.setSteerDeliveryState([localId], 'dispatching');
-                if (!dispatchStatePersisted) {
+                if (followUp) {
+                    const refusal = await claimGuardedSteer(session.client, session.queue, taken, () => !this.shouldExit);
+                    if (refusal) {
+                        return { steered: false, error: refusal };
+                    }
+                } else if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
                     session.queue.markReservationIndeterminate(taken);
-                    session.client.emitSteerIndeterminate([localId]);
+                    markDeliveryUnknown();
                     return { steered: false, error: 'Steer state is indeterminate' };
                 }
-                const restoreQueuedReservation = async (): Promise<boolean> => {
+                const restoreQueuedReservation = async (unsent = false): Promise<boolean> => {
+                    if (followUp && unsent) {
+                        return restoreGuardedSteer(session.client, session.queue, taken, () => !this.shouldExit);
+                    }
                     if (this.shouldExit) {
                         // Terminal switch/exit resets the shared queue without
                         // waiting for this handler, so re-admitting would
@@ -673,15 +690,15 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         // and keep its reservation for explicit Cancel/Retry
                         // instead of deleting it with the stamp unreverted.
                         if (!taken.originIndeterminate) {
-                            const persisted = await session.client.setSteerDeliveryState([localId], 'queued');
+                            const persisted = await persistQueued();
                             if (!persisted) {
                                 session.queue.markReservationIndeterminate(taken);
-                                session.client.emitSteerIndeterminate([localId]);
+                                markDeliveryUnknown();
                                 return false;
                             }
                         } else {
                             session.queue.markReservationIndeterminate(taken);
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                             return false;
                         }
                         session.queue.markReservationIndeterminate(taken);
@@ -689,10 +706,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         return false;
                     }
                     if (!taken.originIndeterminate) {
-                        const persisted = await session.client.setSteerDeliveryState([localId], 'queued');
+                        const persisted = await persistQueued();
                         if (!persisted) {
                             session.queue.markReservationIndeterminate(taken);
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                             return false;
                         }
                     }
@@ -709,13 +726,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         return false;
                     }
                     if (taken.state !== 'dispatching' || !session.queue.restoreReservation(taken)) {
-                        session.client.emitSteerIndeterminate([localId]);
+                        markDeliveryUnknown();
                         return false;
                     }
                     return true;
                 };
                 if (taken.state !== 'dispatching') {
-                    session.client.emitSteerIndeterminate([localId]);
+                    if (followUp) await restoreQueuedReservation(true);
+                    else markDeliveryUnknown();
                     return { steered: false, error: 'Steer cancelled' };
                 }
                 if (!this.promptInFlight
@@ -723,12 +741,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     || this.backend !== backend
                     || this.acpSessionId !== acpSessionId
                     || backend.getPromptGeneration() !== targetPromptGeneration) {
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(true);
                     return { steered: false, error: 'Active turn changed' };
                 }
                 const lateRefusal = followUpRefusal();
                 if (lateRefusal) {
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(true);
                     return { steered: false, error: lateRefusal };
                 }
                 let steer: { dispatched: Promise<void>; completed: Promise<string | null> };
@@ -744,7 +762,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     if (isAcpIndeterminateError(error)) {
                         // May have reached ACP — keep turnHasSteeredInput fail-closed.
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         logger.debug('[cursor-acp] soft-steer dispatch outcome unknown', error);
                         return { steered: false, error: 'Steer outcome is being reconciled' };
@@ -770,7 +788,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 } catch (error) {
                     if (isAcpIndeterminateError(error)) {
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         logger.debug('[cursor-acp] soft-steer dispatch outcome unknown', error);
                         return { steered: false, error: 'Steer outcome is being reconciled' };
@@ -790,7 +808,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     // hold it for explicit Retry/Cancel instead of claiming it.
                     if (stopReason === 'cancelled') {
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         return;
                     }
@@ -806,7 +824,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         // it outside automatic replay and persist the ambiguous
                         // outcome; a later explicit Steer retries this same row.
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         logger.debug('[cursor-acp] soft-steer outcome unknown after dispatch; row held for explicit resolution', error);
                         return;

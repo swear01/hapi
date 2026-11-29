@@ -390,8 +390,6 @@ struct ChatInteractorTests {
     @Test func ordinaryPiFollowUpUsesTheObservedTurn() async throws {
         let state = AgentState(followUpSteerTurnId: "pi-turn")
         let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "pi", thinking: true, agentState: state))
-        harness.interactor.followUpDefault = .steer
-        #expect(harness.interactor.effectiveFollowUpDefault == .steer)
         harness.interactor.setComposerText("update")
         harness.interactor.sendMessage()
         #expect(await eventually { await harness.row(localId: "local-1")?.status == .queued })
@@ -399,14 +397,32 @@ struct ChatInteractorTests {
         #expect(sends == [#"{"expectedFollowUpTurnId":"pi-turn","followUpIntent":"default","localId":"local-1","text":"update"}"#])
     }
 
+    @Test func reopeningSendOptionsReadsTheUpdatedHubPreference() async throws {
+        let state = AgentState(followUpSteerTurnId: "active-turn")
+        let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))
+        let interactor = harness.interactor
+        #expect(interactor.effectiveFollowUpDefault(verified: nil) == nil)
+        await harness.performer.serve("GET", "/api/hub-settings", json: #"{"followUpDefault":"queue"}"#)
+        let first = await interactor.readFollowUpDefaultForMenu()
+        #expect(interactor.effectiveFollowUpDefault(verified: first) == .queue)
+
+        await harness.performer.serve("GET", "/api/hub-settings", json: #"{"followUpDefault":"steer"}"#)
+        let reopened = await interactor.readFollowUpDefaultForMenu()
+        #expect(interactor.effectiveFollowUpDefault(verified: reopened) == .steer)
+
+        await harness.performer.serve("GET", "/api/hub-settings", status: 503, json: "{}")
+        let unavailable = await interactor.readFollowUpDefaultForMenu()
+        #expect(interactor.effectiveFollowUpDefault(verified: unavailable) == nil)
+        #expect(interactor.canChooseFollowUpMode)
+    }
+
     @Test func attachmentDefaultsToQueueWithExplicitSteerStillAvailable() async throws {
         let state = AgentState(followUpSteerTurnId: "active-turn")
         let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))
-        harness.interactor.followUpDefault = .steer
-        #expect(harness.interactor.effectiveFollowUpDefault == .steer)
+        #expect(harness.interactor.effectiveFollowUpDefault(verified: .steer) == .steer)
         harness.interactor.attachments.add(preparedShot())
         #expect(await eventually { harness.interactor.attachments.allReady })
-        #expect(harness.interactor.effectiveFollowUpDefault == .queue)
+        #expect(harness.interactor.effectiveFollowUpDefault(verified: .steer) == .queue)
         #expect(harness.interactor.canChooseFollowUpMode)
 
         harness.interactor.sendMessage(followUpIntent: .steer)
@@ -431,7 +447,6 @@ struct ChatInteractorTests {
     @Test func pendingApprovalStillAllowsAnExplicitQueueFollowUp() async throws {
         let state = AgentState(requests: ["request": bashRequest()], followUpSteerTurnId: "active-turn")
         let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true, agentState: state))
-        harness.interactor.followUpDefault = .steer
         #expect(harness.interactor.canChooseFollowUpMode)
         harness.interactor.setComposerText("wait for the next turn")
         harness.interactor.sendMessage(followUpIntent: .queue)
@@ -445,9 +460,8 @@ struct ChatInteractorTests {
     @Test(arguments: [false, true])
     func livePiKeepsExplicitLegacySteerAndShowsQueueAsDefault(borrowedAttachment: Bool) async throws {
         let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "pi", thinking: true))
-        harness.interactor.followUpDefault = .steer
         #expect(harness.interactor.canChooseFollowUpMode)
-        #expect(harness.interactor.effectiveFollowUpDefault == .queue)
+        #expect(harness.interactor.effectiveFollowUpDefault(verified: .steer) == .queue)
         if borrowedAttachment {
             harness.interactor.attachments.restoreScratchlist([
                 ScratchlistAttachment(id: "attachment-1", filename: "notes.txt", mimeType: "text/plain", size: 2,

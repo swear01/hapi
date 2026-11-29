@@ -476,6 +476,8 @@ function makeClient() {
         emitMessagesConsumed: vi.fn(),
         emitSteerIndeterminate: vi.fn(),
         setSteerDeliveryState: vi.fn(async () => true),
+        requestSteerDeliveryState: vi.fn(async (): Promise<boolean | null> => true),
+        restoreUnsentSteer: vi.fn(async (): Promise<boolean | null> => true),
         sendClaudeSessionMessage: vi.fn(),
         keepAlive: vi.fn(),
         emitSessionReady: vi.fn()
@@ -697,18 +699,18 @@ describe('cursorAcpRemoteLauncher', () => {
                 handlers: Map<string, (payload: unknown) => Promise<unknown>>
             }).handlers;
             const followUp = handlers.get(RPC_METHODS.SteerFollowUpMessage)!;
-            session.queue.push('check stderr', mode, 'correction');
-            await expect(followUp({ localId: 'correction', expectedFollowUpTurnId: 'previous' }))
+            session.queue.push('check stderr', mode, 'correction', 'hub-correction');
+            await expect(followUp({ localId: 'correction', messageId: 'hub-correction', expectedFollowUpTurnId: 'previous' }))
                 .resolves.toMatchObject({ steered: false });
-            vi.mocked(session.client.setSteerDeliveryState).mockImplementationOnce(async () => {
+            vi.mocked(session.client.requestSteerDeliveryState).mockImplementationOnce(async () => {
                 harness.pendingExtensionRequest = true;
                 return true;
             });
-            await expect(followUp({ localId: 'correction', expectedFollowUpTurnId: token }))
+            await expect(followUp({ localId: 'correction', messageId: 'hub-correction', expectedFollowUpTurnId: token }))
                 .resolves.toEqual({ steered: false, error: 'Waiting for a user decision' });
             expect(session.queue.size()).toBe(1);
             harness.pendingExtensionRequest = false;
-            await expect(followUp({ localId: 'correction', expectedFollowUpTurnId: token }))
+            await expect(followUp({ localId: 'correction', messageId: 'hub-correction', expectedFollowUpTurnId: token }))
                 .resolves.toEqual({ steered: true });
             expect(session.queue.size()).toBe(0);
         } finally {

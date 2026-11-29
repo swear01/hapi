@@ -266,11 +266,15 @@ public final class ChatInteractor {
         )
     }
 
-    public var followUpDefault: MessageDeliveryMode = .queue
+    public func readFollowUpDefaultForMenu() async -> MessageDeliveryMode? {
+        guard let settings = try? await api.hubSettings(), !Task.isCancelled else { return nil }
+        return settings.followUpDefault ?? .queue
+    }
 
-    public var effectiveFollowUpDefault: MessageDeliveryMode {
+    public func effectiveFollowUpDefault(verified: MessageDeliveryMode?) -> MessageDeliveryMode? {
+        guard let verified else { return nil }
         if !attachments.items.isEmpty { return .queue }
-        return currentFlavor() == "pi" && followUpSteerTurnId == nil ? .queue : followUpDefault
+        return currentFlavor() == "pi" && followUpSteerTurnId == nil ? .queue : verified
     }
 
     public var followUpSteerTurnId: String? {

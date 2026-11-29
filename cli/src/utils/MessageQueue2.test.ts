@@ -88,12 +88,12 @@ describe('MessageQueue2', () => {
         expect(queueWithoutAck.cancelByLocalId('L2')).toBe(false);
     });
 
-    it('unshiftBatch restores a dequeued batch in original order with localIds intact and no extra ACK', async () => {
+    it('unshiftBatch restores a dequeued batch in original order with Hub row identities intact and no extra ACK', async () => {
         const queue = new MessageQueue2<string>(mode => mode);
         const consumed: string[][] = [];
         queue.onBatchConsumed = ids => { consumed.push(ids); };
-        queue.push('a', 'local', 'id-a');
-        queue.push('b', 'local', 'id-b');
+        queue.push('a', 'local', 'id-a', 'hub-a');
+        queue.push('b', 'local', 'id-b', 'hub-b');
         const batch = await queue.waitForMessagesAndGetAsString();
         expect(batch?.items.map(item => item.localId)).toEqual(['id-a', 'id-b']);
         expect(queue.size()).toBe(0);
@@ -102,6 +102,7 @@ describe('MessageQueue2', () => {
         const again = await queue.waitForMessagesAndGetAsString();
         expect(again?.message).toBe('a\nb');
         expect(again?.items.map(item => item.localId)).toEqual(['id-a', 'id-b']);
+        expect(again?.items.map(item => item.hubMessageId)).toEqual(['hub-a', 'hub-b']);
         // One ACK per collection: the unshift itself fired none.
         expect(consumed).toEqual([['id-a', 'id-b'], ['id-a', 'id-b']]);
     });

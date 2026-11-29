@@ -288,7 +288,7 @@ export interface ClientToServerEvents {
         time: number
     }) => void
     'messages-consumed': (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => void
-    'messages-indeterminate': (data: { sid: string; localIds: string[] }) => void
+    'messages-indeterminate': (data: { sid: string; localIds: string[]; messageId?: string }) => void
     /** Native shared-engine queue projection. null = positively acknowledged removal. */
     'native-queue-message': (data: { sid: string; localId: string; text: string | null }) => void
     'messages-steer-state': (data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching'; messageId?: string }, cb: (response: { ok: boolean }) => void) => void

@@ -967,7 +967,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             }
 
             const planPrompt = formatMessageWithAttachments(specialCommand.prompt, message.content.attachments);
-            messageQueue.push(planPrompt, enhancedMode, localId);
+            messageQueue.push(planPrompt, enhancedMode, localId, message.hubMessageId);
             logger.debugLargeJson('[start] /plan command prompt pushed to queue:', message);
             return;
         }
@@ -983,7 +983,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             allowedTools: messageAllowedTools,
             disallowedTools: messageDisallowedTools
         };
-        messageQueue.push(formattedText, enhancedMode, localId);
+        messageQueue.push(formattedText, enhancedMode, localId, message.hubMessageId);
         logger.debugLargeJson('User message pushed to queue:', message)
     };
     const sleepWithAbort = (ms: number, signal: AbortSignal): Promise<boolean> => {

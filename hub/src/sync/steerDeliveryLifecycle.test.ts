@@ -49,6 +49,7 @@ it('restores the exact unsent row idempotently and leaves consumed, scheduled, o
         const replacement = store.messages.addMessage(session.id, { text: 'new row' }, 'reused')
         store.messages.setMessagesDeliveryState(session.id, ['reused'], 'dispatching')
         expect(store.recordSteerDeliveryState(session.id, ['reused'], 'queued', 'default', cancelled.id)).toBe(false)
+        expect(store.recordSteerDeliveryState(session.id, ['reused'], 'indeterminate', 'default', cancelled.id)).toBe(false)
         expect(store.messages.lookupQueuedMessage(session.id, 'reused')).toMatchObject({ status: 'dispatching', resolvedId: replacement.id })
 
         const scheduled = store.messages.addMessage(session.id, { text: 'scheduled' }, 'scheduled', Date.now() + 1000)

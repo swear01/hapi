@@ -1,3 +1,4 @@
+import { claimGuardedSteer, guardedSteerMessageId, restoreGuardedSteer } from '@/modules/common/remote/guardedSteer';
 import { randomUUID } from 'node:crypto';
 import { Session } from "./session";
 import { claudeRemote, type ClaudeSteerTarget, type CompactSummaryPayload } from "./claudeRemote";
@@ -209,10 +210,19 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 if (fromComposer && permissionHandler.hasPendingPermissionRequests()) {
                     return { steered: false, error: 'Waiting for a user decision' };
                 }
-                const taken = session.queue.takeByLocalId(localId, { retryIndeterminate: !fromComposer });
+                const taken = session.queue.takeByLocalId(localId, {
+                    retryIndeterminate: !fromComposer, hubMessageId: fromComposer ? guardedSteerMessageId(payload) : undefined
+                });
                 if (!taken) {
                     return { steered: false, error: 'Message not in queue' };
                 }
+                const hubMessageId = fromComposer ? taken.item.hubMessageId : undefined;
+                const markDeliveryUnknown = () => hubMessageId
+                    ? session.client.emitSteerIndeterminate([localId], hubMessageId)
+                    : session.client.emitSteerIndeterminate([localId]);
+                const persistQueued = () => hubMessageId
+                    ? session.client.setSteerDeliveryState([localId], 'queued', hubMessageId)
+                    : session.client.setSteerDeliveryState([localId], 'queued');
                 if (taken.item.isolate || parseSpecialCommand(taken.item.message).type !== null) {
                     session.queue.restoreReservation(taken);
                     return { steered: false, error: 'Control commands cannot be steered' };
@@ -224,37 +234,45 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 if (!session.queue.beginReservationDispatch(taken)) {
                     return { steered: false, error: 'Steer cancelled' };
                 }
-                const dispatchStatePersisted = await session.client.setSteerDeliveryState([localId], 'dispatching');
-                if (!dispatchStatePersisted) {
+                if (fromComposer) {
+                    const refusal = await claimGuardedSteer(session.client, session.queue, taken, () => !session.queue.isClosed());
+                    if (refusal) {
+                        return { steered: false, error: refusal };
+                    }
+                } else if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
                     session.queue.markReservationIndeterminate(taken);
-                    session.client.emitSteerIndeterminate([localId]);
+                    markDeliveryUnknown();
                     return { steered: false, error: 'Steer state is indeterminate' };
                 }
-                const restoreQueuedReservation = async (): Promise<boolean> => {
+                const restoreQueuedReservation = async (unsent = false): Promise<boolean> => {
+                    if (fromComposer && unsent) {
+                        return restoreGuardedSteer(session.client, session.queue, taken, () => !session.queue.isClosed());
+                    }
                     if (!taken.originIndeterminate) {
-                        const persisted = await session.client.setSteerDeliveryState([localId], 'queued');
+                        const persisted = await persistQueued();
                         if (!persisted) {
                             session.queue.markReservationIndeterminate(taken);
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                             return false;
                         }
                     }
                     if (taken.state !== 'dispatching' || !session.queue.restoreReservation(taken)) {
-                        session.client.emitSteerIndeterminate([localId]);
+                        markDeliveryUnknown();
                         return false;
                     }
                     return true;
                 };
                 if (taken.state !== 'dispatching') {
-                    session.client.emitSteerIndeterminate([localId]);
+                    if (fromComposer) await restoreQueuedReservation(true);
+                    else markDeliveryUnknown();
                     return { steered: false, error: 'Steer cancelled' };
                 }
                 if (this.steerTarget !== active || active.signal.aborted) {
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(true);
                     return { steered: false, error: 'Active turn changed' };
                 }
                 if (fromComposer && permissionHandler.hasPendingPermissionRequests()) {
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(true);
                     return { steered: false, error: 'Waiting for a user decision' };
                 }
 
@@ -263,7 +281,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 const delivery = active.target.steer(deliveredText);
                 if (!delivery) {
                     session.client.discardPendingHubPromptEcho(localId);
-                    await restoreQueuedReservation();
+                    await restoreQueuedReservation(true);
                     return { steered: false, error: 'Active turn changed' };
                 }
                 if (!fromComposer) permissionHandler.denyPendingForSteer();
@@ -288,7 +306,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         // hold it for explicit Retry/Cancel instead of replaying
                         // it into a turn the user just stopped.
                         if (session.queue.markReservationIndeterminate(taken)) {
-                            session.client.emitSteerIndeterminate([localId]);
+                            markDeliveryUnknown();
                         }
                         return;
                     }
