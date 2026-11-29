@@ -249,7 +249,8 @@ describe('legacy history baseline (#2086)', () => {
             messageIds: ['codex:thread:user:imported-user', 'codex:thread:imported:imported-agent:agent_message'], pending: []
         });
         expect(new Set(f.sendUser.mock.calls.map(([, , localId]) => localId))).toEqual(new Set(['codex:thread:user:native-user']));
-        expect(new Set(f.send.mock.calls.map(([, localId]) => localId))).toEqual(new Set(['codex:thread:native:native-agent:agent_message']));
+        const nativeReply = 'codex:thread:native:native-agent:agent_message';
+        expect(f.send.mock.calls.map(([, localId]) => localId)).toEqual([nativeReply, nativeReply]);
     });
 
     it('matches imported rows on both sides of an interrupted turn and replays its unmatched output', async () => {
@@ -279,6 +280,30 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
+    it('matches queued inputs in invocation order', async () => {
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            { ...storedUser(1, 'first input'), createdAt: 10, invokedAt: 11 },
+            { ...storedUser(2, 'queued input'), createdAt: 20, invokedAt: 40 },
+            { ...storedAgent(3, 'first reply'), createdAt: 30, invokedAt: null },
+            { ...storedAgent(4, 'second reply'), createdAt: 50, invokedAt: null },
+        ], native: { turns: [
+            { id: 'first', status: 'completed', items: [
+                { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'first input' }] },
+                { id: 'a1', type: 'agentMessage', text: 'first reply' },
+            ] },
+            { id: 'second', status: 'completed', items: [
+                { id: 'u2', type: 'userMessage', content: [{ type: 'text', text: 'queued input' }] },
+                { id: 'a2', type: 'agentMessage', text: 'second reply' },
+            ] },
+        ] } });
+        expect(f.sendUser).not.toHaveBeenCalled();
+        expect(f.send).not.toHaveBeenCalled();
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:u1', 'codex:thread:first:a1:agent_message',
+            'codex:thread:user:u2', 'codex:thread:second:a2:agent_message',
+        ]);
+    });
+
     it('matches older replies past a legacy reasoning tool with no native call ID', async () => {
         const legacyReasoning = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
             id: String(seq), seq, createdAt: 1, invokedAt: 1, localId: null,
@@ -297,15 +322,20 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual(['codex:thread:stored:a:agent_message']);
     });
 
-    it('matches native history past a legacy HAPI-only status exchange', async () => {
-        const status = [
+    it.each([
+        ['/status', [
             '**Codex status**', '',
             '- permission: `default`', '- collaboration: `default`', '- model: `auto`',
             '- reasoning: `default`', '- personality: `unset`',
-        ].join('\n');
+        ].join('\n')],
+        ['/model', 'Codex model: gpt-5'],
+        ['/model auto', 'Codex model set to auto'],
+    ])('matches native history past a legacy HAPI-only %s exchange', async (command, reply) => {
         const f = await fixture({ metadata: legacy(), storedMessages: [
-            storedUser(1, '/status', 'hapi-status'), storedAgent(2, status),
-            storedUser(3, 'look here', 'stored-user'), storedAgent(4, 'stored reply'),
+            { ...storedUser(1, command, 'hapi-command'), createdAt: 10, invokedAt: 40 },
+            { ...storedUser(2, 'look here', 'stored-user'), createdAt: 20, invokedAt: 50 },
+            { ...storedAgent(3, reply), createdAt: 30, invokedAt: null },
+            { ...storedAgent(4, 'stored reply'), createdAt: 60, invokedAt: null },
         ], native: { turns: [
             { id: 'stored', status: 'completed', items: [
                 { id: 'user', type: 'userMessage', content: [{ type: 'text', text: 'look here' }] },
@@ -345,6 +375,36 @@ describe('legacy history baseline (#2086)', () => {
         ]);
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
             'codex:thread:stored:stored-r:agent_reasoning', 'codex:thread:stored:a:agent_message',
+        ]);
+    });
+
+    it.each(['completed', 'canceled'] as const)('matches titled legacy reasoning only if its tool result was %s', async (status) => {
+        const reasoning = { type: 'reasoning', text: '**Look ahead**\n\n First step' };
+        const store = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
+            ...storedAgent(seq, ''),
+            content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data } },
+        });
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            store(1, { type: 'tool-call', name: 'CodexReasoning', callId: 'legacy-reasoning', input: { title: 'Look ahead' } }),
+            store(2, { type: 'tool-call-result', callId: 'legacy-reasoning', output: { status, content: 'First step' } }),
+            storedAgent(3, 'stored reply'),
+        ], native: { turns: [
+            { id: 'stored', status: 'completed', items: [
+                { id: 'stored-r', ...reasoning }, { id: 'a', type: 'agentMessage', text: 'stored reply' },
+            ] },
+            { id: 'offline', status: 'completed', items: [
+                { id: 'offline-r', ...reasoning }, { id: 'b', type: 'agentMessage', text: 'new reply' },
+            ] },
+        ] } });
+        const expectedStored = 'codex:thread:stored:stored-r:agent_reasoning';
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            ...(status === 'canceled' ? [expectedStored] : []),
+            'codex:thread:offline:offline-r:agent_reasoning',
+            'codex:thread:offline:b:agent_message',
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            ...(status === 'completed' ? [expectedStored] : []),
+            'codex:thread:stored:a:agent_message',
         ]);
     });
 

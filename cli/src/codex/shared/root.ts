@@ -194,18 +194,18 @@ export class SharedCodexRoot {
         this.session.onReconnect(() => {
             if (!this.threadId || this.closed || this.stopping) return;
             if (!this.bindingReady) { this.pendingHubReplay = true; return; }
-            this.replayAfterHubReconnect();
+            void this.replayAfterHubReconnect();
         });
     }
 
-    private replayAfterHubReconnect(): void {
+    private replayAfterHubReconnect(): Promise<void> {
         const wasActivated = Boolean(this.heartbeat);
         // Hub-only reconnect replays durable history and keeps the live generation ledger.
         this.projection.resetAfterHubReconnect();
         this.steeringActive = undefined;
         this.publishedPlanId = undefined;
         this.publishedCompactionIds = undefined;
-        void this.refresh().then(() => this.refreshChildren(false)).then(() => this.queue.replay())
+        return this.refresh().then(() => this.refreshChildren(false)).then(() => this.queue.replay())
             .then(() => {
                 if (wasActivated && this.heartbeat && !this.closed && !this.stopping && this.client.isInitialized()) this.session.emitSessionReady();
             })
@@ -363,7 +363,7 @@ export class SharedCodexRoot {
         this.bindingReady = true;
         if (this.pendingHubReplay) {
             this.pendingHubReplay = false;
-            this.replayAfterHubReconnect();
+            await this.replayAfterHubReconnect();
         }
     }
     private async readStoredHistory(): Promise<MatchStoredHistory> {
