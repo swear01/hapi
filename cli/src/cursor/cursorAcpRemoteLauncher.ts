@@ -34,7 +34,7 @@ import {
     setCursorModelOption,
     wireIdForCursorSessionState
 } from './utils/cursorModeConfig';
-import { CURSOR_AUTO_MODEL_ID, cursorSpawnModelId, isCursorAutoModelId } from '@hapi/protocol';
+import { CURSOR_AUTO_MODEL_ID, cursorModelBaseId, cursorSpawnModelId, isCursorAutoModelId } from '@hapi/protocol';
 import { CURSOR_PLAN_CONTINUE } from './utils/cursorPlanContinue';
 import { cursorPassThroughStatusMessage, parseCursorSpecialCommand } from './cursorSpecialCommands';
 import { buildCursorModelsSeedPayload, seedCursorModelsCache } from '@/modules/common/cursorModels';
@@ -2335,7 +2335,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const previousModel = this.currentBackendModel ?? this.session.model ?? null;
 
         if (!requested || isCursorAutoModelId(requested)) {
-            const rollbackSpawnModel = this.spawnModel;
+            let rollbackSpawnModel = this.spawnModel;
+            if (cursorSpawnModelId(rollbackSpawnModel) === CURSOR_AUTO_MODEL_ID) {
+                // The recovery launch must be independent of the Auto target that failed.
+                const concrete = previousModel && !isCursorAutoModelId(previousModel)
+                    ? resolveCursorSpawnModel(previousModel)
+                    : undefined;
+                rollbackSpawnModel = concrete ? cursorModelBaseId(concrete) : undefined;
+            }
             const modelOption = backend.getConfigOptionByCategory?.(acpSessionId, 'model');
             const autoWire = modelOption?.options?.find(
                 (option) => option.value.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID

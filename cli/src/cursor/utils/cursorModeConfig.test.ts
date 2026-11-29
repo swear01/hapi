@@ -6,6 +6,7 @@ import {
     isCursorAutoReviewMode,
     resolveCursorAcpWireId,
     resolveCursorModeAfterPlanApproval,
+    setCursorModelOption,
     toCursorAcpMode,
     wireIdForCursorSessionState
 } from './cursorModeConfig';
@@ -366,6 +367,36 @@ describe('applyCursorAcpModel', () => {
             applied: false, partiallyAppliedWireId: selected
         });
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', selected);
+    });
+
+    it.each([['auto', 'default[]'], ['default[]', 'auto']])(
+        'does not confirm live Auto when metadata %s conflicts with config %s',
+        async (metadata, configured) => {
+            const option = { id: 'model-opt', options: [{ value: 'auto' }, { value: 'default[]' }] };
+            const backend = mockModelBackend({
+                setConfigOption: vi.fn().mockResolvedValue({
+                    currentModelId: metadata,
+                    options: [{ ...option, currentValue: configured }]
+                })
+            });
+            expect(await setCursorModelOption(backend, 's', option, 'auto', { requireReadback: true }))
+                .toBe('default[]');
+        }
+    );
+
+    it('accepts reordered whole-wire parameters and pins the reported wire', async () => {
+        const requested = 'agent-model[effort=high,fast=false]';
+        const received = 'agent-model[fast=false,effort=high]';
+        const option = { id: 'model-opt', options: [{ value: requested }] };
+        const backend = mockModelBackend({
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: () => option,
+            setConfigOption: vi.fn().mockResolvedValue({ currentModelId: received })
+        });
+        expect(await applyCursorAcpModel(backend, 's', requested)).toEqual({
+            applied: true, requestedWireId: requested, resolvedWireId: received
+        });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', received);
     });
 
     it('prefers fresh same-base config wire over bare model metadata', async () => {

@@ -186,7 +186,7 @@ agent --version
 
 ### Cursor model changes
 
-When the running Cursor session exposes thinking, context, speed or effort as separate options, HAPI applies the selected model variant through those options. If Cursor accepts only part of a change, HAPI reports the error and the last known active selection. If Cursor cannot confirm a live switch to Auto, HAPI needs an idle session to restart Cursor with `--model auto` and resume the conversation. If that restart fails, HAPI tries to restore the previous Cursor process configuration. The Web and iOS session pickers display a reported Account default separately from CLI Auto.
+When the running Cursor session exposes thinking, context, speed or effort as separate options, HAPI applies the selected model variant through those options. If Cursor accepts only part of a change, HAPI reports the error and the last known active selection. If Cursor cannot confirm a live switch to Auto, HAPI needs an idle session to restart Cursor with `--model auto` and resume the conversation. If that restart fails, HAPI tries to restore the previously active model and settings. The Web and iOS session pickers display a reported Account default separately from CLI Auto.
 
 ### Usage
 

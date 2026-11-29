@@ -4230,20 +4230,31 @@ describe('cursorAcpRemoteLauncher', () => {
         const concrete = 'composer-2.5[fast=false]';
         const session = makeSession(null, { keepQueueOpen: true });
         session.setModel('auto');
+        const backendFactory = vi.mocked(createCursorAcpBackend);
+        const create = backendFactory.getMockImplementation()!;
+        let rejectAuto = false;
+        backendFactory.mockImplementation((opts) => {
+            const backend = create(opts);
+            if (rejectAuto && opts?.model === 'auto') {
+                vi.mocked(backend.initialize).mockRejectedValue(new Error('Auto launch refused'));
+            }
+            return backend;
+        });
         const run = cursorAcpRemoteLauncher(session);
         let releaseRestore!: () => void;
         try {
             await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
             await session.applyModelConfig(concrete);
             expect(session.model).toBe(concrete);
-            harness.failNextInitialize = new Error('first Auto launch refused');
+            rejectAuto = true;
             harness.deferSetConfigOption = new Promise<void>((resolve) => { releaseRestore = resolve; });
-            const relaunch = expect(session.applyModelConfig('auto')).rejects.toThrow('first Auto launch refused');
+            const relaunch = expect(session.applyModelConfig('auto')).rejects.toThrow('Auto launch refused');
 
             await vi.waitFor(() => expect(harness.setConfigOptionWaiting).toBe(1));
             const backends = vi.mocked(createCursorAcpBackend).mock.calls;
             expect(backends.at(0)?.[0]?.model).toBe('auto');
-            expect(backends.at(-1)?.[0]?.model).toBe('auto');
+            expect(backends.at(-2)?.[0]?.model).toBe('auto');
+            expect(backends.at(-1)?.[0]?.model).toBe('composer-2.5');
             session.queue.push('wait for the concrete model', { permissionMode: 'default' }, 'after-rollback');
             await vi.waitFor(() => expect(session.queue.size()).toBe(0));
             expect(harness.promptCalls).toBe(0);
@@ -4254,6 +4265,7 @@ describe('cursorAcpRemoteLauncher', () => {
             await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
             expect(session.model).toBe(concrete);
 
+            rejectAuto = false;
             const beforeRetry = backends.length;
             await expect(session.applyModelConfig('auto')).resolves.toBe('auto');
             expect(backends).toHaveLength(beforeRetry + 1);
@@ -4261,7 +4273,7 @@ describe('cursorAcpRemoteLauncher', () => {
             harness.deferSetConfigOption = null;
             releaseRestore?.();
             session.queue.close();
-            await run;
+            await run.finally(() => backendFactory.mockImplementation(create));
         }
     });
 

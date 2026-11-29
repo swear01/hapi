@@ -159,20 +159,36 @@ export async function setCursorModelOption(
     options?: { requireReadback: boolean }
 ): Promise<string | undefined> {
     const receipt = await backend.setConfigOption(sessionId, option.id, value);
-    if (receipt) return modelReadback(receipt, option);
+    if (receipt) return modelReadback(receipt, option, options?.requireReadback);
     return options?.requireReadback ? undefined : value;
 }
 
 function modelReadback(
-    receipt: NonNullable<Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>>, option: ConfigOption
+    receipt: NonNullable<Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>>, option: ConfigOption,
+    requireReadback = false
 ): string | undefined {
     const metadata = receipt.currentModelId;
     const configured = receipt.options?.find(entry => entry.id === option.id)?.currentValue;
+    if (requireReadback && metadata && configured && metadata.trim() !== configured.trim()) {
+        // A single literal Auto cannot override a contradictory fresh field.
+        if (metadata.trim() === 'auto') return configured;
+        if (configured.trim() === 'auto') return metadata;
+    }
     if (metadata && configured?.includes('[') && !metadata.includes('[')
         && !isCursorAutoModelId(metadata) && cursorModelBaseMatches(metadata, cursorModelBaseId(configured))) {
         return configured;
     }
     return metadata ?? configured;
+}
+
+function sameCursorWire(actual: string, expected: string): boolean {
+    if (actual === expected) return true;
+    if (!actual.includes('[') || !expected.includes('[')
+        || !cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))) return false;
+    const params = Object.entries(parseCursorWireParams(actual));
+    const expectedParams = parseCursorWireParams(expected);
+    return params.length === Object.keys(expectedParams).length
+        && params.every(([key, value]) => expectedParams[key] === value);
 }
 
 function cursorRequestBaseId(modelId: string, modelOption?: ConfigOption): string {
@@ -421,8 +437,8 @@ export async function applyCursorAcpModel(
             const actual = await setCursorModelOption(backend, sessionId, modelOption, resolved);
             if (!actual) return { applied: false };
             backend.pinSessionModelWireId(sessionId, actual);
-            if (actual !== resolved) return { applied: false, partiallyAppliedWireId: actual };
-            return { applied: true, resolvedWireId: resolved, requestedWireId: trimmed };
+            if (!sameCursorWire(actual, resolved)) return { applied: false, partiallyAppliedWireId: actual };
+            return { applied: true, resolvedWireId: actual, requestedWireId: trimmed };
         } catch (error) {
             logger.debug('[cursor-acp] session/set_config_option failed for model', error);
         }
