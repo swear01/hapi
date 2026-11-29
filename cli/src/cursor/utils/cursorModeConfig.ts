@@ -156,9 +156,15 @@ function optionHasValue(option: ConfigOption | undefined, value: string): boolea
 /** ACP acknowledgements may be empty. Only use values explicitly refreshed by this request. */
 export async function setCursorModelOption(
     backend: AcpSdkBackend, sessionId: string, option: ConfigOption, value: string
-): Promise<string> {
+): Promise<string | undefined> {
     const receipt = await backend.setConfigOption(sessionId, option.id, value);
-    return receipt?.find((entry) => entry.id === option.id)?.currentValue ?? value;
+    return receipt ? modelReadback(receipt, option) : value;
+}
+
+function modelReadback(
+    receipt: NonNullable<Awaited<ReturnType<AcpSdkBackend['setConfigOption']>>>, option: ConfigOption
+): string | undefined {
+    return receipt.currentModelId ?? receipt.options?.find(entry => entry.id === option.id)?.currentValue;
 }
 
 function cursorRequestBaseId(modelId: string, modelOption?: ConfigOption): string {
@@ -202,7 +208,7 @@ function reportedModelParameters(receipt: readonly ConfigOption[] | undefined): 
 }
 
 function modelWireWithParameters(base: string, params: ReadonlyMap<string, string>): string {
-    if (params.size === 0) return base;
+    if (params.size === 0 || base.includes('[')) return base;
     const settings = [...MODEL_PARAMETER_KEYS].filter(key => params.has(key))
         .map(key => `${key}=${params.get(key)}`);
     return `${base}[${settings.join(',')}]`;
@@ -266,8 +272,9 @@ async function applyParameterizedCursorModel(
     let partiallyAppliedWireId: string | undefined;
     try {
         const modelReceipt = await backend.setConfigOption(sessionId, modelOption.id, baseModel);
-        const activeBase = modelReceipt?.find((entry) => entry.id === modelOption.id)?.currentValue ?? baseModel;
-        let confirmedParams = reportedModelParameters(modelReceipt);
+        const activeBase = modelReceipt ? modelReadback(modelReceipt, modelOption) : baseModel;
+        if (!activeBase) return 'failed';
+        let confirmedParams = reportedModelParameters(modelReceipt?.options);
         partiallyAppliedWireId = modelWireWithParameters(activeBase, confirmedParams);
         if (activeBase !== baseModel) {
             throw new Error(`Cursor reported model ${activeBase} after requesting ${baseModel}`);
@@ -294,18 +301,18 @@ async function applyParameterizedCursorModel(
             appliedParams.set(option.id, value);
             // A refreshed list replaces even omitted values. Empty acknowledgements
             // from older agents are the only time a requested value fills the gap.
-            if (receipt?.length) {
-                confirmedParams = reportedModelParameters(receipt);
-            } else {
+            if (receipt?.options) {
+                confirmedParams = reportedModelParameters(receipt.options);
+            } else if (!receipt) {
                 confirmedParams.set(modelParameterKey(option) ?? key, value);
             }
-            const confirmedBase = receipt?.find((entry) => entry.id === modelOption.id)?.currentValue ?? baseModel;
+            const confirmedBase = (receipt && modelReadback(receipt, modelOption)) ?? baseModel;
             partiallyAppliedWireId = modelWireWithParameters(confirmedBase, confirmedParams);
             if (confirmedBase !== baseModel) {
                 throw new Error(`Cursor changed the active model to ${confirmedBase}`);
             }
-            if (receipt?.length && [...appliedParams].some(([id, requestedValue]) =>
-                receipt.find((entry) => entry.id === id)?.currentValue !== requestedValue
+            if (receipt && [...appliedParams].some(([id, requestedValue]) =>
+                receipt.options?.find((entry) => entry.id === id)?.currentValue !== requestedValue
             )) {
                 throw new Error(`Cursor did not confirm the requested parameters: ${partiallyAppliedWireId}`);
             }
@@ -376,6 +383,7 @@ export async function applyCursorAcpModel(
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
             const actual = await setCursorModelOption(backend, sessionId, modelOption, resolved);
+            if (!actual) return { applied: false };
             backend.pinSessionModelWireId(sessionId, actual);
             if (actual !== resolved) return { applied: false, partiallyAppliedWireId: actual };
             return { applied: true, resolvedWireId: resolved, requestedWireId: trimmed };

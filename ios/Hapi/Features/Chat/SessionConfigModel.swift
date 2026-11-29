@@ -35,7 +35,10 @@ final class SessionConfigModel {
     }
 
     var modelLabel: String {
-        config.modelOptions?.first { $0.value == currentModel }?.label
+        if config.flavor == "cursor", AgentModelCatalog.isCursorAccountDefault(currentModel) {
+            return "Account default"
+        }
+        return config.modelOptions?.first { $0.value == currentModel }?.label
             ?? currentModel ?? "Default"
     }
 

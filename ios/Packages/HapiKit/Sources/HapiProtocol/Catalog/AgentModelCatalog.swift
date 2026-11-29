@@ -146,8 +146,8 @@ public enum AgentModelCatalog {
     // MARK: - Session settings
 
     /// The current model as a picker value. Pi resolves `provider/modelId`
-    /// (metadata first, then the bare id); cursor collapses its auto
-    /// aliases; flavors without a Default row show the running model.
+    /// (metadata first, then the bare id); Cursor preserves the account
+    /// default separately from CLI Auto.
     public static func sessionCurrentModel(
         flavor: AgentFlavor,
         response: AgentModelsResponse,
@@ -165,7 +165,7 @@ public enum AgentModelCatalog {
                 .map { modelValue($0, flavor: .pi) } ?? id
         case .cursor:
             let normalized = sessionModel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            return ["", "auto", "default", "default[]"].contains(normalized) ? "auto" : sessionModel
+            return ["", "auto"].contains(normalized) ? "auto" : sessionModel
         case .opencode, .agy:
             return sessionModel ?? response.currentModelId
         default:
@@ -193,14 +193,23 @@ public enum AgentModelCatalog {
         case .copilot:
             options = [CatalogOption(value: nil, label: "Auto")] + rows
         case .cursor:
-            // Cursor's Auto is an explicit wire id.
-            options = rows.isEmpty ? [] : [CatalogOption(value: "auto", label: "Auto")] + rows
+            let selectable = rows.filter { !isCursorAccountDefault($0.value) }
+            // The sheet displays the account default as a read-only current value.
+            if isCursorAccountDefault(currentModel) {
+                return [CatalogOption(value: "auto", label: "Auto")] + selectable
+            }
+            options = rows.isEmpty ? [] : [CatalogOption(value: "auto", label: "Auto")] + selectable
         case .grok, .kimi:
             options = [CatalogOption(value: nil, label: "Default")] + rows
         default:
             options = []
         }
         return withCurrentModelOption(options, current: currentModel)
+    }
+
+    public static func isCursorAccountDefault(_ modelId: String?) -> Bool {
+        let normalized = modelId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "default" || normalized == "default[]"
     }
 
     /// `withCurrentModelOption`: an unlisted current model stays visible,

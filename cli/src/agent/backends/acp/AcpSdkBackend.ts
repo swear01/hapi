@@ -1,5 +1,5 @@
 import type { AgentFlavor } from '@hapi/protocol';
-import type { AgentBackend, AgentMessage, AgentSessionConfig, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
+import type { AgentBackend, AgentMessage, AgentSessionConfig, AgentSessionConfigReceipt, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
 import { asString, isObject } from '@hapi/protocol';
 import { AcpStdioTransport, isAcpIndeterminateError, type AcpStderrError } from './AcpStdioTransport';
 import { AcpMessageHandler, type AcpTextChunkMode } from './AcpMessageHandler';
@@ -707,7 +707,7 @@ export class AcpSdkBackend implements AgentBackend {
         sessionId: string,
         configId: string,
         value: string
-    ): Promise<AcpConfigOptionDescriptor[] | undefined> {
+    ): Promise<AgentSessionConfigReceipt | undefined> {
         if (!this.transport) {
             throw new Error('ACP transport not initialized');
         }
@@ -722,7 +722,12 @@ export class AcpSdkBackend implements AgentBackend {
         const previous = this.sessionConfigOptions.get(sessionId);
         this.captureSessionMetadata(sessionId, response);
         const captured = this.sessionConfigOptions.get(sessionId);
-        return captured === previous ? undefined : captured;
+        if (!isObject(response) || Object.keys(response).length === 0) return undefined;
+
+        return {
+            options: captured === previous ? undefined : captured,
+            currentModelId: this.extractReportedModelId(response)
+        };
     }
 
     /**
@@ -2175,14 +2180,18 @@ export class AcpSdkBackend implements AgentBackend {
         return null;
     }
 
+    private extractReportedModelId(response: Record<string, unknown>): string | undefined {
+        const models = isObject(response.models) ? response.models : null;
+        return asString(response.currentModelId) ?? asString(models?.currentModelId)
+            ?? this.extractModelConfigOption(response)?.currentValue ?? undefined;
+    }
+
     private captureSessionModelsMetadata(sessionId: string, response: unknown): void {
         if (!isObject(response)) return;
 
         const directList = response.availableModels;
-        const directCurrent = response.currentModelId;
         const nested = isObject(response.models) ? response.models : null;
         const nestedList = nested?.availableModels;
-        const nestedCurrent = nested?.currentModelId;
 
         const configModelOption = this.extractModelConfigOption(response);
         const rawModels = Array.isArray(directList)
@@ -2190,11 +2199,7 @@ export class AcpSdkBackend implements AgentBackend {
             : Array.isArray(nestedList)
                 ? nestedList
                 : configModelOption?.options ?? null;
-        const rawCurrent = typeof directCurrent === 'string'
-            ? directCurrent
-            : typeof nestedCurrent === 'string'
-                ? nestedCurrent
-                : configModelOption?.currentValue ?? null;
+        const rawCurrent = this.extractReportedModelId(response) ?? null;
 
         if (rawModels === null && rawCurrent === null) {
             return;

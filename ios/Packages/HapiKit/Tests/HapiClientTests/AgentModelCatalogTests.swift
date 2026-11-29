@@ -184,10 +184,19 @@ struct AgentSessionConfigTests {
             .isEmpty)
         #expect(AgentModelCatalog.sessionModelOptions(flavor: .cursor, response: response, currentModel: "auto").first
             == CatalogOption(value: "auto", label: "Auto"))
-        #expect(AgentModelCatalog.sessionCurrentModel(flavor: .cursor, response: response, sessionModel: "default[]", piSelectedModel: nil)
-            == "auto")
         #expect(AgentModelCatalog.sessionCurrentModel(flavor: .opencode, response: response, sessionModel: nil, piSelectedModel: nil)
             == "b")
+    }
+
+    @Test(arguments: ["default", "default[]"])
+    func cursorAccountDefaultRemainsCurrentAndCannotBeSelected(_ reported: String) {
+        let response = AgentModelsResponse(success: true, availableModels: [
+            AgentModelSummary(modelId: "default[]", name: "Auto"),
+        ], currentModelId: reported)
+        let config = buildSessionConfigState(detail: detail(flavor: "cursor", model: reported), summary: nil,
+                                             codexModels: .idle, agentModels: .loaded(response))
+        #expect(config.model == reported)
+        #expect(config.modelOptions == [CatalogOption(value: "auto", label: "Auto")])
     }
 
     @Test func discoveredFlavorsStayHiddenUntilLoadedAndWhileInactive() {

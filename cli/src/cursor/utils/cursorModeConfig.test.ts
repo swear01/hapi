@@ -276,8 +276,8 @@ describe('applyCursorAcpModel', () => {
         const setConfigOption = vi.fn(async (_session: string, id: string, value: string) => {
             options.find(option => option.id === id)!.currentValue = value;
             if (readback === 'reset' && id === 'effort') options.find(option => option.id === 'context')!.currentValue = '300k';
-            if (readback === 'omitted' && id === 'effort') return options.filter(option => option.id !== 'context');
-            return options;
+            if (readback === 'omitted' && id === 'effort') return { options: options.filter(option => option.id !== 'context') };
+            return { options };
         });
         const backend = mockModelBackend({
             setConfigOption,
@@ -303,7 +303,7 @@ describe('applyCursorAcpModel', () => {
 
     it.each(['context=2m', 'effort=unsupported'])('keeps reported settings when explicit dimension %s is unavailable', async (param) => {
         const options = separateOptions();
-        const setConfigOption = vi.fn(async () => options);
+        const setConfigOption = vi.fn(async () => ({ options }));
         const backend = mockModelBackend({
             setConfigOption,
             getSessionModelsMetadata: () => undefined,
@@ -334,12 +334,29 @@ describe('applyCursorAcpModel', () => {
         const backend = mockModelBackend({
             getSessionModelsMetadata: () => undefined,
             getConfigOptionByCategory: () => model,
-            setConfigOption: async () => [{ ...model, currentValue: selected }]
+            setConfigOption: async () => ({ options: [{ ...model, currentValue: selected }] })
         });
         expect(await applyCursorAcpModel(backend, 's', requested)).toEqual({
             applied: false, partiallyAppliedWireId: selected
         });
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', selected);
+    });
+
+    it.each(['default[]', undefined])('requires fresh confirmation before applying parameters (%s)', async (currentModelId) => {
+        const options = separateOptions();
+        const setConfigOption = vi.fn(async () => ({
+            currentModelId,
+            options: options.filter(option => option.id !== 'model')
+        }));
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+        expect(await applyCursorAcpModel(backend, 's', 'agent-model[fast=false]')).toEqual(currentModelId
+            ? { applied: false, partiallyAppliedWireId: currentModelId }
+            : { applied: false });
+        expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', 'agent-model');
     });
 
     it('applies parameterized Cursor Composer fast=false for base CLI sku requests', async () => {

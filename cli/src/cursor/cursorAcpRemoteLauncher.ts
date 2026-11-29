@@ -124,6 +124,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     /** True when ACP process was spawned with `--auto-review`. */
     private spawnedWithAutoReview = false;
     /** True when this ACP process was spawned with `--model auto`. */
+    private spawnModel: string | null | undefined;
     private spawnedWithCliAuto = false;
     /**
      * Resolves when an in-place ACP relaunch finishes (success or failed restore).
@@ -537,6 +538,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             throw new Error('Failed to establish Cursor ACP session');
         }
         this.acpSessionId = acpSessionId;
+        this.spawnModel = spawnModel;
         this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
 
         if (acpSessionId !== resumeSessionId) {
@@ -2333,9 +2335,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const previousModel = this.currentBackendModel ?? this.session.model ?? null;
 
         if (!requested || isCursorAutoModelId(requested)) {
-            const rollbackSpawnModel = this.spawnedWithCliAuto
-                ? CURSOR_AUTO_MODEL_ID
-                : resolveCursorSpawnModel(previousModel);
+            const rollbackSpawnModel = this.spawnModel;
             const modelOption = backend.getConfigOptionByCategory?.(acpSessionId, 'model');
             const autoWire = modelOption?.options?.find(
                 (option) => option.value.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID
@@ -2344,14 +2344,16 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             if (modelOption && autoWire) {
                 try {
                     const actual = await setCursorModelOption(backend, acpSessionId, modelOption, autoWire);
-                    appliedLive = actual.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID;
+                    appliedLive = actual?.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID;
                     if (appliedLive) {
                         backend.pinSessionModelWireId(acpSessionId, autoWire);
                     } else {
                         this.spawnedWithCliAuto = false;
-                        this.currentBackendModel = actual;
-                        previousSetModel(actual);
-                        this.session.pushKeepAlive();
+                        if (actual) {
+                            this.currentBackendModel = actual;
+                            previousSetModel(actual);
+                            this.session.pushKeepAlive();
+                        }
                     }
                 } catch (error) {
                     logger.debug('[cursor-acp] Failed to set auto model via ACP', error);
@@ -2530,6 +2532,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 resumeSessionId
             });
             this.spawnedWithAutoReview = autoReview;
+            this.spawnModel = spawnModel;
             this.spawnedWithCliAuto = cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID;
             logger.info(
                 `[cursor-acp] In-place relaunch with --model ${cursorSpawnModelId(spawnModel) ?? spawnModel} (session=${this.acpSessionId})`
@@ -2544,6 +2547,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     resumeSessionId
                 });
                 this.spawnedWithAutoReview = rollbackAutoReview;
+                this.spawnModel = rollbackSpawnModel;
                 this.spawnedWithCliAuto = cursorSpawnModelId(rollbackSpawnModel) === CURSOR_AUTO_MODEL_ID;
             } catch (restoreError) {
                 logger.warn('[cursor-acp] Prior-spawn restore after failed relaunch also failed', restoreError);

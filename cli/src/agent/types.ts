@@ -161,12 +161,17 @@ export type AgentSessionConfigOptionDescriptor = {
     options: Array<{ value: string; name?: string }>;
 };
 
+export type AgentSessionConfigReceipt = {
+    options?: AgentSessionConfigOptionDescriptor[];
+    currentModelId?: string;
+};
+
 export interface AgentBackend {
     initialize(): Promise<void>;
     newSession(config: AgentSessionConfig): Promise<string>;
     setModel?(sessionId: string, modelId: string, opts?: { flavor?: AgentFlavor }): Promise<void>;
-    /** ACP can return the newly acknowledged config options; older backends return no metadata. */
-    setConfigOption?(sessionId: string, configId: string, value: string): Promise<AgentSessionConfigOptionDescriptor[] | void>;
+    /** ACP can return the fresh config and model readback; older backends return no metadata. */
+    setConfigOption?(sessionId: string, configId: string, value: string): Promise<AgentSessionConfigReceipt | void>;
     getSessionModelsMetadata?(sessionId: string): AgentSessionModelsMetadata | undefined;
     getThoughtLevelConfigOption?(sessionId: string): AgentSessionConfigOptionDescriptor | undefined;
     prompt(

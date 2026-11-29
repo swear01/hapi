@@ -3988,13 +3988,23 @@ describe('cursorAcpRemoteLauncher', () => {
             session.queue.push('next', { permissionMode: 'default' }, 'queued');
             harness.modelOptionValues = ['auto', prior];
             const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
-            vi.mocked(backend.setConfigOption).mockResolvedValueOnce([
-                { id: 'model-opt', currentValue: actual, options: [] }
-            ]);
+            vi.mocked(backend.setConfigOption).mockResolvedValueOnce({ currentModelId: actual });
             await expect(session.applyModelConfig('auto')).rejects.toThrow(/in flight/);
             expect(session.model).toBe(actual);
             expect(session.queue.pendingLocalIds()).toContain('queued');
             expect(harness.loadSessionCalled).toBe(false);
+            if (actual === 'default[]') {
+                harness.deferPrompt = null;
+                finish();
+                await vi.waitFor(() => expect(harness.promptCalls).toBe(2));
+                await vi.waitFor(() => expect(session.queue.size()).toBe(0));
+                harness.modelOptionValues = [prior];
+                harness.failNextInitialize = new Error('auto spawn refused');
+                await expect(session.applyModelConfig('auto')).rejects.toThrow(/auto spawn refused/);
+                const backends = vi.mocked(createCursorAcpBackend).mock.calls;
+                expect(backends.at(-2)?.[0]?.model).toBe('auto');
+                expect(backends.at(-1)?.[0]?.model).toBe(backends.at(0)?.[0]?.model);
+            }
         } finally {
             harness.deferPrompt = null;
             finish();
@@ -4200,9 +4210,7 @@ describe('cursorAcpRemoteLauncher', () => {
         if (contradicted) {
             harness.modelOptionValues = ['auto', 'composer-2.5[fast=false]', 'composer-2.5[fast=true]'];
             const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
-            vi.mocked(backend.setConfigOption).mockResolvedValueOnce([
-                { id: 'model-opt', currentValue: 'default[]', options: [] }
-            ]);
+            vi.mocked(backend.setConfigOption).mockResolvedValueOnce({ currentModelId: 'default[]' });
         }
         harness.failNextInitialize = new Error('auto spawn refused');
         await expect(session.applyModelConfig('auto')).rejects.toThrow(/relaunch with --model auto failed/i);
