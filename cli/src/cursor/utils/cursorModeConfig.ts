@@ -420,7 +420,7 @@ async function applyParameterizedCursorModel(
                     keepOpaqueModelParameters(confirmedParams, reportedParams);
                 }
                 confirmedParams = reportedParams;
-            } else {
+            } else if (!requireStoredParameters) {
                 setReportedParameter(confirmedParams, parameter, value);
             }
             if (readback?.conflicted || !cursorModelBaseMatches(confirmedBase, baseModel)) {
@@ -433,6 +433,11 @@ async function applyParameterizedCursorModel(
             )) {
                 throw new Error(`Cursor did not confirm the requested parameters: ${partiallyAppliedWireId}`);
             }
+        }
+        if (requireStoredParameters && Object.entries(params).some(([key, value]) =>
+            !confirmsModelParameter(confirmedParams, key, value)
+        )) {
+            throw new Error(`Cursor did not confirm the stored model settings: ${partiallyAppliedWireId}`);
         }
         const resolved = partiallyAppliedWireId;
         backend.pinSessionModelWireId(sessionId, resolved);
@@ -503,12 +508,15 @@ export async function applyCursorAcpModel(
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-            const { wireId: actual, conflicted } = await setCursorModelOption(backend, sessionId, modelOption, resolved);
+            const { wireId: actual, conflicted } = await setCursorModelOption(backend, sessionId, modelOption, resolved, {
+                requireReadback: requireStoredParameters
+            });
             if (!actual) return { applied: false };
             backend.pinSessionModelWireId(sessionId, actual);
-            if (conflicted || !confirmsCursorWire(actual, resolved)) {
+            const expected = requireStoredParameters ? trimmed : resolved;
+            if (conflicted || !confirmsCursorWire(actual, expected)) {
                 return { applied: false, partiallyAppliedWireId: actual,
-                    ...incompleteCursorWireReadback(resolved, actual, modelOption) };
+                    ...incompleteCursorWireReadback(expected, actual, modelOption) };
             }
             return { applied: true, resolvedWireId: actual, requestedWireId: trimmed };
         } catch (error) {

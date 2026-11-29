@@ -234,7 +234,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                     { modelId: 'cursor-grok-4.5-medium' },
                     { modelId: 'cursor-grok-4.5-medium-fast' },
                 ],
-                currentModelId: spawn === 'auto' ? 'default[]' : 'composer-2.5[fast=true]'
+                currentModelId: spawn === 'auto' ? 'auto' : 'composer-2.5[fast=true]'
             })),
             getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) => {
                 if (category === 'fast' && (harness.failFastConfigOption || harness.modelOptionValues.includes('grok-4.6'))) {
@@ -4478,6 +4478,11 @@ describe('cursorAcpRemoteLauncher', () => {
         let recovering = false;
         factory.mockImplementation((opts) => {
             const backend = create(opts);
+            if (!recovering) {
+                vi.mocked(backend.getSessionModelsMetadata).mockReturnValue({
+                    availableModels: [{ modelId: base }], currentModelId: prior
+                });
+            }
             const getConfig = vi.mocked(backend.getConfigOptionByCategory).getMockImplementation()!;
             vi.mocked(backend.getConfigOptionByCategory).mockImplementation((id, key) =>
                 knobs[key] ? { id: key, options: [{ value: knobs[key] }] } : getConfig(id, key)
@@ -5099,6 +5104,10 @@ describe('cursorAcpRemoteLauncher', () => {
 
     it.each([
         { reported: null, configModel: undefined, error: undefined },
+        { reported: 'auto', configModel: undefined, error: undefined },
+        { reported: 'default', configModel: undefined, error: 'Cursor reported default after Auto relaunch' },
+        { reported: 'default[]', configModel: undefined, error: 'Cursor reported default[] after Auto relaunch' },
+        { reported: null, configModel: 'default[]', error: 'Cursor reported default[] after Auto relaunch' },
         { reported: 'composer-2.5[fast=true]', configModel: undefined, error: 'Cursor reported composer-2.5[fast=true]' },
         { reported: 'auto', configModel: 'composer-2.5[fast=true]', error: 'conflicting model values' }
     ])('checks the replacement selection before declaring Auto successful ($reported, $configModel)', async ({

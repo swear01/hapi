@@ -353,6 +353,51 @@ describe('applyCursorAcpModel', () => {
         expect(setConfigOption.mock.calls).toEqual([['s', 'model', 'agent-model']]);
     });
 
+    it.each([undefined, 'restricted', 'standard'])('checks an opaque stored field without writing it (%s)', async (quota) => {
+        const base = 'agent-model';
+        const requested = `${base}[fast=false,quota=standard]`;
+        const reported = `${base}[fast=false${quota ? `,quota=${quota}` : ''}]`;
+        const options = separateOptions();
+        const setConfigOption = vi.fn(async (_session: string, _key: string, _value: string) => ({ currentModelId: reported }));
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => undefined,
+            getSessionConfigOptions: () => options,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+
+        const result = await applyCursorAcpModel(backend, 's', requested, {
+            restoreStoredModel: true,
+            requireStoredParameters: true
+        });
+
+        expect(result).toEqual(quota === 'standard'
+            ? { applied: true, resolvedWireId: requested, requestedWireId: requested }
+            : { applied: false, partiallyAppliedWireId: reported, ...(quota ? {} : { incompleteReadback: true }) });
+        expect(backend.pinSessionModelWireId).toHaveBeenCalledExactlyOnceWith('s', reported);
+        expect(setConfigOption.mock.calls.map((call) => call.slice(1))).toEqual([
+            ['model', base], ['fast', 'false']
+        ]);
+    });
+
+    it('does not assume strict restore settings from an empty whole-model acknowledgement', async () => {
+        const requested = 'agent-model[fast=false,quota=standard]';
+        const model = { id: 'model', options: [{ value: requested }] };
+        const setConfigOption = vi.fn(async () => undefined);
+        const backend = mockModelBackend({
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: () => model,
+            setConfigOption
+        });
+
+        await expect(applyCursorAcpModel(backend, 's', requested, {
+            restoreStoredModel: true,
+            requireStoredParameters: true
+        })).resolves.toEqual({ applied: false });
+        expect(backend.pinSessionModelWireId).not.toHaveBeenCalled();
+        expect(setConfigOption).toHaveBeenCalledExactlyOnceWith('s', 'model', requested);
+    });
+
     it('rejects an unknown model dimension before changing the base', async () => {
         const setConfigOption = vi.fn();
         const backend = mockModelBackend({

@@ -2740,7 +2740,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
         if (requireAuto) {
             const readback = reportedCursorModelReadback(backend, acpSessionId);
-            if (readback.conflicted || (readback.wireId && !isCursorAutoModelId(readback.wireId))) {
+            if (readback.conflicted || (readback.wireId !== undefined && readback.wireId !== CURSOR_AUTO_MODEL_ID)) {
                 await this.disconnectBackend(backend).catch(() => {});
                 throw new Error(readback.conflicted
                     ? 'Cursor reported conflicting model values after Auto relaunch'
