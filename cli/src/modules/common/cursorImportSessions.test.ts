@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 // Exercise the production bun:sqlite implementation against temporary Cursor homes.
 const scenario = `
+import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,7 +11,8 @@ import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
 import { prepareCursorImportOnDisk, rollbackCursorLegacyResume } from './cursorImportSessions'
 
-const home = mkdtempSync(join(tmpdir(), 'hapi-cursor-import-test-'))
+const suppliedHome = process.argv[2]
+const home = suppliedHome || mkdtempSync(join(tmpdir(), 'hapi-cursor-import-test-'))
 try {
     const uuid = 'test-session'
     const workspacePath = join(home, 'workspace')
@@ -19,13 +21,24 @@ try {
     const drawer = createHash('md5').update(requestedPath).digest('hex')
     const legacy = join(home, '.cursor', 'chats', drawer, uuid)
     const destination = join(home, '.cursor', 'acp-sessions', uuid)
-    mkdirSync(legacy, { recursive: true })
-    mkdirSync(join(home, '.local', 'bin'), { recursive: true })
-    writeFileSync(join(home, '.local', 'bin', 'agent'), '')
     const source = join(legacy, 'store.db')
-    const db = new Database(source, { create: true })
-    db.exec("CREATE TABLE blobs (data TEXT); INSERT INTO blobs VALUES ('synthetic history')")
-    db.close()
+    if (!suppliedHome) {
+        mkdirSync(legacy, { recursive: true })
+        if (mode === 'windows-shim') {
+            const windowsPath = join(home, 'cursor-bin')
+            mkdirSync(windowsPath)
+            writeFileSync(join(windowsPath, 'agent.cmd'), '')
+            Object.defineProperty(process, 'platform', { value: 'win32' })
+            process.env.PATH = windowsPath
+            process.env.PATHEXT = '.EXE;.CMD'
+        } else {
+            mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+            writeFileSync(join(home, '.local', 'bin', 'agent'), '')
+        }
+        const db = new Database(source, { create: true })
+        db.exec("CREATE TABLE blobs (data TEXT); INSERT INTO blobs VALUES ('synthetic history')")
+        db.close()
+    }
     const original = readFileSync(source)
     if (mode === 'symlink') {
         renameSync(source, join(home, 'unrelated.db'))
@@ -63,6 +76,7 @@ try {
             link: (from, to) => {
                 if (mode === 'second-link' && ++links === 2) throw new Error('second link failed')
                 if (mode === 'expire-while-linking' && ++links === 2) now = deadlineAt
+                if (mode === 'crash-before-store' && ++links === 2) process.exit(75)
                 linkSync(from, to)
             },
             createProbe: () => ({
@@ -76,6 +90,12 @@ try {
             })
         }
     })
+    let interrupted = false
+    if (mode === 'restart') {
+        const child = spawnSync(process.execPath, ['-e', process.argv[3], 'crash-before-store', home])
+        interrupted = child.status === 75 && existsSync(join(destination, 'meta.json'))
+            && !existsSync(join(destination, 'store.db'))
+    }
     const result = await run(attemptId)
     let rolledBack
     let retry
@@ -93,19 +113,31 @@ try {
     console.log(JSON.stringify({
         result, originalPreserved: original.equals(readFileSync(source)),
         copyMatches: placed?.equals(original) ?? false, existingPreserved: placed?.toString() === 'unrelated',
-        destinationExists: existsSync(destination), rolledBack, retry
+        destinationExists: existsSync(destination), interrupted, rolledBack, retry
     }))
 } finally {
-    rmSync(home, { recursive: true, force: true })
+    if (!suppliedHome) rmSync(home, { recursive: true, force: true })
 }
 `
 
 describe('legacy resume on the owning Cursor runner', () => {
     function run(mode: string) {
-        const child = spawnSync('bun', ['-e', scenario, mode], { cwd: __dirname, encoding: 'utf8' })
+        const args = ['-e', scenario, mode]
+        if (mode === 'restart') args.push('', scenario)
+        const child = spawnSync('bun', args, { cwd: __dirname, encoding: 'utf8' })
         expect(child.status, child.stderr).toBe(0)
         return JSON.parse(child.stdout.trim())
     }
+
+    it('recovers a partial publication made by a process that exited before linking the store', () => {
+        expect(run('restart')).toMatchObject({
+            interrupted: true, result: { success: true }, originalPreserved: true, copyMatches: true
+        })
+    })
+
+    it('accepts a Windows PATH containing only the agent.cmd shim', () => {
+        expect(run('windows-shim')).toMatchObject({ result: { success: true }, copyMatches: true })
+    })
 
     it('copies the verified snapshot and retains the original', () => {
         expect(run('valid')).toMatchObject({

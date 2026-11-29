@@ -493,19 +493,20 @@ async function verifyCursorStore(args: {
 }
 
 function findAgentBinary(home: string): string | null {
-    const candidates = [
-        join(home, '.local', 'bin', 'agent'),
-        join(home, '.npm-global', 'bin', 'agent')
+    const windows = process.platform === 'win32'
+    const extensions = windows
+        ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+        : ['']
+    const dirs = [
+        ...(process.env.PATH ?? '').split(windows ? ';' : ':').filter(Boolean),
+        join(home, '.local', 'bin'),
+        join(home, '.npm-global', 'bin')
     ]
-    for (const candidate of candidates) {
-        if (existsSync(candidate)) return candidate
-    }
-    const pathEnv = process.env.PATH ?? ''
-    const dirs = pathEnv.split(process.platform === 'win32' ? ';' : ':')
     for (const dir of dirs) {
-        if (!dir) continue
-        const candidate = join(dir, process.platform === 'win32' ? 'agent.exe' : 'agent')
-        if (existsSync(candidate)) return candidate
+        for (const extension of extensions) {
+            const candidate = join(dir, `agent${extension.toLowerCase()}`)
+            if (existsSync(candidate)) return candidate
+        }
     }
     return null
 }
@@ -569,7 +570,7 @@ function prepareLegacyStoreForImport(storeDbPath: string): { ok: true; fingerpri
 }
 
 type OwnedPath = { path: string; identity: BigIntStats }
-type LegacyResumeCopy = { home: string; directory: OwnedPath; files: OwnedPath[] }
+type LegacyResumeCopy = { home: string; directory: OwnedPath; files: OwnedPath[]; intent?: OwnedPath }
 
 const legacyResumeCopies = new Map<string, LegacyResumeCopy>()
 const LEGACY_RESUME_MARKER = '.hapi-legacy-preparation.json'
@@ -578,32 +579,59 @@ function pathIdentity(identity: BigIntStats): string {
     return `${identity.dev}:${identity.ino}`
 }
 
-function fileIdentity(identity: BigIntStats): string {
-    return `${pathIdentity(identity)}:${identity.size}:${identity.mtimeNs}:${identity.ctimeNs}`
+function fileIdentity(identity: BigIntStats, includeCtime: boolean): string {
+    const linked = `${pathIdentity(identity)}:${identity.size}:${identity.mtimeNs}`
+    return includeCtime ? `${linked}:${identity.ctimeNs}` : linked
+}
+
+function legacyResumeIntentPath(destination: string): string {
+    return join(dirname(destination), `.hapi-legacy-${basename(destination)}.json`)
+}
+
+function readLegacyResumeRecord(path: string, hapiSessionId: string, attemptId: string) {
+    const identity = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+    if (!identity?.isFile() || identity.size > 4096n) return undefined
+    const record: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    if (!isObject(record) || record.hapiSessionId !== hapiSessionId
+        || typeof record.attemptId !== 'string' || record.attemptId === attemptId) return undefined
+    return { file: { path, identity }, record, attemptId: record.attemptId }
 }
 
 function reconcileLegacyResumeCopy(home: string, destination: string, hapiSessionId: string, attemptId: string): boolean {
     const marker = join(destination, LEGACY_RESUME_MARKER)
+    const intentPath = legacyResumeIntentPath(destination)
     try {
         if (hasStoreSymlink(home, destination, destination)) return false
-        const markerStat = lstatSync(marker, { bigint: true })
-        if (!markerStat.isFile() || markerStat.size > 4096n) return false
-        const record: unknown = JSON.parse(readFileSync(marker, 'utf8'))
-        if (!isObject(record) || record.hapiSessionId !== hapiSessionId
-            || typeof record.attemptId !== 'string' || record.attemptId === attemptId) return false
-
-        const directory = { path: destination, identity: lstatSync(destination, { bigint: true }) }
-        if (!directory.identity.isDirectory() || pathIdentity(directory.identity) !== record.directory) return false
+        const intent = readLegacyResumeRecord(intentPath, hapiSessionId, attemptId)
+        if (lstatSync(intentPath, { throwIfNoEntry: false }) && !intent) return false
+        const identity = lstatSync(destination, { bigint: true, throwIfNoEntry: false })
+        if (!identity) {
+            // Publication can stop after writing the intent and before mkdir.
+            if (!intent || !matchesOwnedFile(intent.file, true)) return false
+            unlinkSync(intent.file.path)
+            return true
+        }
+        if (!identity.isDirectory()) return false
+        const directory = { path: destination, identity }
+        const owner = readLegacyResumeRecord(marker, hapiSessionId, attemptId)
+        if (!owner) {
+            // Before the internal marker is linked, the implementation cannot
+            // have published any data. rmdir refuses a nonempty directory.
+            return !!intent && removeLegacyResumeCopy({ home, directory, files: [], intent: intent.file }, true)
+        }
+        if (pathIdentity(identity) !== owner.record.directory
+            || (intent && intent.attemptId !== owner.attemptId)) return false
         const files: OwnedPath[] = []
         for (const name of ['meta.json', 'store.db']) {
             const path = join(destination, name)
-            const identity = lstatSync(path, { bigint: true })
-            if (!identity.isFile() || fileIdentity(identity) !== record[name]) return false
-            files.push({ path, identity })
+            const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+            if (!stat && owner.record.partial === true) continue
+            if (!stat?.isFile() || fileIdentity(stat, owner.record.partial !== true) !== owner.record[name]) return false
+            files.push({ path, identity: stat })
         }
-        files.push({ path: marker, identity: markerStat })
-        if (!removeLegacyResumeCopy({ home, directory, files }, true)) return false
-        legacyResumeCopies.delete(record.attemptId)
+        files.push(owner.file)
+        if (!removeLegacyResumeCopy({ home, directory, files, intent: intent?.file }, true)) return false
+        legacyResumeCopies.delete(owner.attemptId)
         return true
     } catch {
         return false
@@ -641,6 +669,7 @@ function removeLegacyResumeCopy(copy: LegacyResumeCopy, complete: boolean): bool
         const after = lstatSync(copy.directory.path, { bigint: true, throwIfNoEntry: false })
         if (!after?.isDirectory() || !samePathIdentity(after, copy.directory.identity)) return false
         rmdirSync(copy.directory.path)
+        if (copy.intent && matchesOwnedFile(copy.intent, complete)) unlinkSync(copy.intent.path)
         return true
     } catch {
         return false
@@ -743,7 +772,7 @@ export async function prepareCursorImportOnDisk(options: {
         return failure('corrupted_store', `cursor session ${options.uuid}: ${sanity.message}`)
     }
 
-    if (strict && existsSync(acpSessionDir)) {
+    if (strict && (existsSync(acpSessionDir) || lstatSync(legacyResumeIntentPath(acpSessionDir), { throwIfNoEntry: false }))) {
         // The Hub only requests strict preparation for this HAPI row while it is
         // still bound to stream-json. Only a matching, unmodified copy is ours.
         if (!options.hapiSessionId || !options.attemptId
@@ -803,6 +832,7 @@ export async function prepareCursorImportOnDisk(options: {
         let stage: string | undefined
         let createdDestination = false
         let ownedCopy: LegacyResumeCopy | undefined
+        let intent: OwnedPath | undefined
         try {
             if (strict && hasStoreSymlink(options.home, sourceStorePath, acpSessionDir)) {
                 return failure('missing_on_disk_store', 'Cursor store path changed during verification')
@@ -842,14 +872,41 @@ export async function prepareCursorImportOnDisk(options: {
             writeFileSync(outputMeta, JSON.stringify(sidecar), { mode: 0o600, flag: 'wx' })
             if (stage) {
                 if (expired()) return timeout()
+                const sources = [[outputMeta, acpMetaPath], [outputStore, acpStorePath]].map(([source, path]) => ({
+                    source, path, identity: lstatSync(source, { bigint: true })
+                }))
+                const owner = options.hapiSessionId && options.attemptId
+                    ? { hapiSessionId: options.hapiSessionId, attemptId: options.attemptId }
+                    : undefined
+                if (owner) {
+                    // Persist intent before mkdir. A process can only leave an
+                    // empty directory until the ownership marker is in place.
+                    const stagedIntent = join(stage, 'intent.json')
+                    writeFileSync(stagedIntent, JSON.stringify(owner), { mode: 0o600, flag: 'wx' })
+                    const path = legacyResumeIntentPath(acpSessionDir)
+                    const identity = lstatSync(stagedIntent, { bigint: true })
+                    linkSync(stagedIntent, path)
+                    intent = { path, identity }
+                }
                 reserveDestination()
                 const directory = { path: acpSessionDir, identity: lstatSync(acpSessionDir, { bigint: true }) }
-                ownedCopy = { home: options.home, directory, files: [] }
-                const link = deps.link ?? linkSync
-                for (const [source, path] of [[outputMeta, acpMetaPath], [outputStore, acpStorePath]]) {
-                    const identity = lstatSync(source, { bigint: true })
-                    link(source, path)
+                ownedCopy = { home: options.home, directory, files: [], intent }
+                if (owner) {
+                    const stagedMarker = join(stage, LEGACY_RESUME_MARKER)
+                    writeFileSync(stagedMarker, JSON.stringify({
+                        ...owner, partial: true, directory: pathIdentity(directory.identity),
+                        ...Object.fromEntries(sources.map(({ path, identity }) => [basename(path), fileIdentity(identity, false)]))
+                    }), { mode: 0o600, flag: 'wx' })
+                    const path = join(acpSessionDir, LEGACY_RESUME_MARKER)
+                    const identity = lstatSync(stagedMarker, { bigint: true })
+                    linkSync(stagedMarker, path)
                     ownedCopy.files.push({ path, identity })
+                }
+                const link = deps.link ?? linkSync
+                for (const { source, path, identity } of sources) {
+                    link(source, path)
+                    // Remove the marker last so partial rollback stays recoverable.
+                    ownedCopy.files.unshift({ path, identity })
                 }
                 if (expired()) {
                     removeLegacyResumeCopy(ownedCopy, false)
@@ -857,6 +914,7 @@ export async function prepareCursorImportOnDisk(options: {
                 }
             }
         } catch (err) {
+            if (!ownedCopy && intent && !createdDestination && matchesOwnedFile(intent, false)) unlinkSync(intent.path)
             if (!createdDestination && (err as NodeJS.ErrnoException).code === 'EEXIST') {
                 return failure('target_already_exists', 'ACP destination already exists; refusing to overwrite')
             }
@@ -879,15 +937,11 @@ export async function prepareCursorImportOnDisk(options: {
                     return { path: file.path, identity }
                 })
                 const attemptId = options.attemptId
-                if (options.hapiSessionId) {
-                    const marker = join(acpSessionDir, LEGACY_RESUME_MARKER)
-                    writeFileSync(marker, JSON.stringify({
-                        hapiSessionId: options.hapiSessionId,
-                        attemptId,
-                        directory: pathIdentity(ownedCopy.directory.identity),
-                        ...Object.fromEntries(ownedCopy.files.map(file => [basename(file.path), fileIdentity(file.identity)]))
-                    }), { mode: 0o600, flag: 'wx' })
-                    ownedCopy.files.push({ path: marker, identity: lstatSync(marker, { bigint: true }) })
+                if (ownedCopy.intent) {
+                    const { path, identity: initial } = ownedCopy.intent
+                    const identity = lstatSync(path, { bigint: true })
+                    if (!sameLinkedFile(identity, initial)) throw new Error('ACP copy intent changed during publication')
+                    ownedCopy.intent = { path, identity }
                 }
                 legacyResumeCopies.set(attemptId, ownedCopy)
                 setTimeout(() => legacyResumeCopies.delete(attemptId), 60_000).unref()
