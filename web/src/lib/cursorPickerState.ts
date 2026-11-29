@@ -45,6 +45,7 @@ export type CursorPickerState = {
     modelOptions: CursorPickerOption[]
     effortOptions: CursorPickerOption[]
     showEffortPicker: boolean
+    liveParameterBase?: string
 }
 
 /**

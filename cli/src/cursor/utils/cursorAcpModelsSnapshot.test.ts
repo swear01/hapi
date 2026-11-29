@@ -92,6 +92,28 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
         expect(snapshot?.availableModels.map((entry) => entry.modelId)).toEqual(['composer-2.5']);
         expect(snapshot?.currentModelId).toBe('composer-2.5');
         expect(snapshot?.parameterized).toBe(true);
-        expect(snapshot?.activeFastMode).toEqual({ modelId: 'composer-2.5', currentValue: 'false' });
+        expect(snapshot?.activeModelParameters).toEqual({ modelId: 'composer-2.5', fast: 'false' });
+    });
+
+    it('reports the selected bare Grok model and its separately advertised effort values', () => {
+        const modelId = 'grok-4.6';
+        const backend = {
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: (_sessionId: string, category: string) => {
+                if (category === 'model') {
+                    return { id: 'model', currentValue: modelId, options: [{ value: modelId }] };
+                }
+                if (category === 'thought_level') {
+                    return { id: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map(value => ({ value })) };
+                }
+                return undefined;
+            }
+        };
+
+        const snapshot = buildCursorModelsSnapshotFromAcp(backend, 's1');
+        expect(snapshot?.availableModels.map(row => row.modelId)).toEqual([modelId]);
+        expect(snapshot?.activeModelParameters).toEqual({
+            modelId, effort: { currentValue: 'medium', choices: ['low', 'medium', 'high'] }
+        });
     });
 });

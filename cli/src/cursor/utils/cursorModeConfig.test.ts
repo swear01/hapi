@@ -293,6 +293,33 @@ describe('applyCursorAcpModel', () => {
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s1', actual);
     });
 
+    it.each([false, true])('changes a live effort setting without selecting the model again (context changed=%s)', async (contextChanged) => {
+        const base = 'grok-4.6';
+        const requested = `${base}[effort=high]`;
+        const options = [
+            { id: 'model', currentValue: base, options: [{ value: base }] },
+            { id: 'context', currentValue: '272k', options: [{ value: '272k' }, { value: '1m' }] },
+            { id: 'fast', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }] },
+            { id: 'thought_level', currentValue: 'medium', options: [{ value: 'medium' }, { value: 'high' }] }
+        ];
+        const setConfigOption = vi.fn(async (_session: string, id: string, value: string) => {
+            options.find(option => option.id === id)!.currentValue = value;
+            if (contextChanged) options[1].currentValue = '1m';
+        });
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => undefined,
+            getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
+        });
+
+        const result = await applyCursorAcpModel(backend, 's1', requested);
+        const reported = `${base}[context=${contextChanged ? '1m' : '272k'},fast=false,effort=high]`;
+        expect(setConfigOption.mock.calls).toEqual([['s1', 'thought_level', 'high']]);
+        expect(result.applied).toBe(!contextChanged);
+        expect(result.resolvedWireId ?? result.partiallyAppliedWireId).toBe(reported);
+        expect(wireIdForCursorSessionState(requested, reported)).toBe(reported);
+    });
+
     it('applies parameterized Cursor Composer fast=false for base CLI sku requests', async () => {
         const setConfigOption = vi.fn(async () => {});
         const backend = mockModelBackend({

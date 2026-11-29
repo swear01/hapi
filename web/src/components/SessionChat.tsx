@@ -1359,7 +1359,7 @@ function SessionChatInner(props: SessionChatProps) {
         return buildSessionCursorPickerState({
             sessionModels: cursorModelsState.availableModels,
             cliModelSkus: cursorModelsState.cliModelSkus,
-            activeFastMode: cursorModelsState.activeFastMode,
+            activeModelParameters: cursorModelsState.activeModelParameters,
             sessionModel: props.session.model,
             sessionCurrentModelId: cursorModelsState.currentModelId,
             accountDefaultLabel: t('newSession.model.default')
@@ -1369,7 +1369,7 @@ function SessionChatInner(props: SessionChatProps) {
         cursorModelsState.availableModels,
         cursorModelsState.currentModelId,
         cursorModelsState.cliModelSkus,
-        cursorModelsState.activeFastMode,
+        cursorModelsState.activeModelParameters,
         props.session.model,
         t
     ])

@@ -24,6 +24,14 @@ export function resolveSessionCursorModelChange(
     }
     if (!value || value === picker.wireId || !picker.catalog.wireToBase.has(value)) return null
     if (kind === 'parameter' && picker.catalog.wireToBase.get(value) !== picker.baseKey) return null
+    if (kind === 'parameter' && picker.liveParameterBase && picker.wireId) {
+        const previous = parseCursorWireParams(picker.wireId)
+        const changed = Object.entries(parseCursorWireParams(value))
+            .filter(([key, next]) => previous[key] !== next)
+        if (changed.length !== 1) return null
+        const [[key, next]] = changed
+        return `${picker.liveParameterBase}[${key}=${next}]`
+    }
     return value
 }
 
@@ -63,7 +71,7 @@ export function resolveSessionCursorVariantSelectValue(
 export function buildSessionCursorPickerState(args: {
     sessionModels: readonly CursorModelSummary[]
     cliModelSkus?: readonly CursorModelSummary[]
-    activeFastMode?: CursorModelsResponse['activeFastMode']
+    activeModelParameters?: CursorModelsResponse['activeModelParameters']
     sessionModel: string | null | undefined
     sessionCurrentModelId: string | null
     autoRestartLabel?: string
@@ -71,7 +79,8 @@ export function buildSessionCursorPickerState(args: {
 }): CursorPickerState {
     const requested = args.sessionModel ?? args.sessionCurrentModelId
     let currentWireId = requested
-    const splitFast = args.activeFastMode
+    const editable = args.activeModelParameters
+    let liveParameterBase: string | undefined
     const completeFamilies = args.sessionModels
         .filter(row => isCursorAcpWireModelId(row.modelId))
         .map(row => cursorModelBaseId(row.modelId))
@@ -80,16 +89,22 @@ export function buildSessionCursorPickerState(args: {
         isCursorAcpWireModelId(row.modelId) || !hasCompleteWires(row.modelId)
     )
 
-    if (requested && splitFast && !hasCompleteWires(splitFast.modelId)
-        && cursorModelBaseMatches(cursorCliSkuBaseId(requested), splitFast.modelId)) {
-        const bare = liveRows.findIndex(row => row.modelId === splitFast.modelId)
+    if (requested && editable && !hasCompleteWires(editable.modelId)
+        && cursorModelBaseMatches(cursorCliSkuBaseId(requested), editable.modelId)) {
+        const bare = liveRows.findIndex(row => row.modelId === editable.modelId)
         if (bare >= 0) {
-            // These are actions for the Fast option on the current ACP model.
-            // They are never sent to the CLI as spawn model IDs.
-            liveRows.splice(bare, 1, ...['false', 'true'].map(value => ({
-                modelId: `${splitFast.modelId}[fast=${value}]`
-            })))
-            currentWireId = `${splitFast.modelId}[fast=${splitFast.currentValue}]`
+            const wire = (effort?: string, fast?: string) => {
+                const params = [effort && `effort=${effort}`, fast && `fast=${fast}`].filter(Boolean)
+                return `${editable.modelId}[${params.join(',')}]`
+            }
+            // Display combinations, but send only the changed option to the
+            // live model. These are not spawn IDs.
+            const efforts = editable.effort?.choices ?? [undefined]
+            const speeds = editable.fast ? ['false', 'true'] : [undefined]
+            const variants = efforts.flatMap(effort => speeds.map(fast => ({ modelId: wire(effort, fast) })))
+            liveRows.splice(bare, 1, ...variants)
+            currentWireId = wire(editable.effort?.currentValue, editable.fast)
+            liveParameterBase = editable.modelId
         }
     }
     const catalog = buildCursorModelCatalog(liveRows)
@@ -105,6 +120,7 @@ export function buildSessionCursorPickerState(args: {
         }
     }
     const picker = buildCursorPickerState({ catalog, currentWireId })
+    picker.liveParameterBase = liveParameterBase
     // A default catalog hint is common on startup, including when launched with
     // --model auto. An explicit default reported in the session state is distinct:
     // show it as the current model and keep the Auto action available to retry.

@@ -6,19 +6,31 @@ export type CursorModelsSnapshot = {
     currentModelId: string | null;
     /** ACP advertised the parameterized picker (bare bases + fast/thought_level options). */
     parameterized?: boolean;
-    activeFastMode?: CursorModelsResponse['activeFastMode'];
+    activeModelParameters?: CursorModelsResponse['activeModelParameters'];
 };
 
-type CursorAcpModelSnapshotBackend = Pick<AcpSdkBackend, 'getSessionModelsMetadata' | 'getConfigOptionByCategory'>
+type CursorOptionsBackend = Pick<AcpSdkBackend, 'getConfigOptionByCategory'>
     & Partial<Pick<AcpSdkBackend, 'getSessionConfigOptions'>>;
+type CursorAcpModelSnapshotBackend = CursorOptionsBackend & Pick<AcpSdkBackend, 'getSessionModelsMetadata'>;
 
-function findConfigOption(
-    backend: CursorAcpModelSnapshotBackend,
+export function findCursorConfigOption(
+    backend: CursorOptionsBackend,
     sessionId: string,
     key: string
 ) {
     return backend.getConfigOptionByCategory?.(sessionId, key)
         ?? backend.getSessionConfigOptions?.(sessionId)?.find((option) => option.id === key || option.category === key);
+}
+
+const EFFORT_KEYS = ['effort', 'reasoning', 'reasoning_effort', 'thought_level'] as const;
+const EFFORT_LEVELS = new Set(['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'extra-high', 'max', 'ultra']);
+
+export function findCursorEffortOption(backend: CursorOptionsBackend, sessionId: string) {
+    for (const key of EFFORT_KEYS) {
+        const option = findCursorConfigOption(backend, sessionId, key);
+        if (option?.currentValue && EFFORT_LEVELS.has(option.currentValue)) return option;
+    }
+    return undefined;
 }
 
 function mergeModelEntries(
@@ -58,7 +70,7 @@ export function buildCursorModelsSnapshotFromAcp(
     sessionId: string
 ): CursorModelsSnapshot | null {
     const metadata = backend.getSessionModelsMetadata(sessionId);
-    const modelOption = findConfigOption(backend, sessionId, 'model');
+    const modelOption = findCursorConfigOption(backend, sessionId, 'model');
 
     if (!metadata && !modelOption) {
         return null;
@@ -88,20 +100,26 @@ export function buildCursorModelsSnapshotFromAcp(
             return value.length > 0 && !value.includes('[');
         })
     );
-    const fastOption = parameterized ? findConfigOption(backend, sessionId, 'fast') : undefined;
+    const fastOption = parameterized ? findCursorConfigOption(backend, sessionId, 'fast') : undefined;
     const fastValue = fastOption?.currentValue;
     const selectedBase = modelOption?.currentValue;
-    const activeFastMode: CursorModelsSnapshot['activeFastMode'] = selectedBase && merged.has(selectedBase)
-        && (fastValue === 'false' || fastValue === 'true')
+    const fast = (fastValue === 'false' || fastValue === 'true')
         && fastOption?.options?.some(option => option.value === 'false')
         && fastOption.options.some(option => option.value === 'true')
-        ? { modelId: selectedBase, currentValue: fastValue }
-        : undefined;
+        ? fastValue : undefined;
+    const effortOption = parameterized ? findCursorEffortOption(backend, sessionId) : undefined;
+    const effortValues = [...new Set(effortOption?.options?.map(option => option.value)
+        .filter(value => EFFORT_LEVELS.has(value)))];
+    const effort = effortOption?.currentValue && effortValues.length > 1
+        && effortValues.includes(effortOption.currentValue)
+        ? { currentValue: effortOption.currentValue, choices: effortValues } : undefined;
+    const activeModelParameters = selectedBase && merged.has(selectedBase) && (fast || effort)
+        ? { modelId: selectedBase, fast, effort } : undefined;
 
     return {
         availableModels: [...merged.values()],
         currentModelId: metadata?.currentModelId ?? modelOption?.currentValue ?? null,
         ...(parameterized ? { parameterized: true } : {}),
-        ...(activeFastMode && { activeFastMode })
+        ...(activeModelParameters && { activeModelParameters })
     };
 }

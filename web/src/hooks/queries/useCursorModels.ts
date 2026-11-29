@@ -11,7 +11,7 @@ export function useCursorModels(args: {
     availableModels: CursorModelSummary[]
     cliModelSkus: CursorModelSummary[]
     currentModelId: string | null
-    activeFastMode?: CursorModelsResponse['activeFastMode']
+    activeModelParameters?: CursorModelsResponse['activeModelParameters']
     isLoading: boolean
     error: string | null
 } {
@@ -40,7 +40,7 @@ export function useCursorModels(args: {
         availableModels: query.data?.availableModels ?? [],
         cliModelSkus: query.data?.cliModelSkus ?? [],
         currentModelId: query.data?.currentModelId ?? null,
-        activeFastMode: query.data?.activeFastMode,
+        activeModelParameters: query.data?.activeModelParameters,
         isLoading: query.isLoading,
         error: query.data?.success === false
             ? (query.data.error ?? 'Failed to load Cursor models')

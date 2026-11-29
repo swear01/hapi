@@ -33,7 +33,7 @@ describe('in-session cursor catalog with CLI skus', () => {
         const modelId = 'composer-2.5'
         const picker = buildSessionCursorPickerState({
             sessionModels: [{ modelId }],
-            activeFastMode: { modelId, currentValue: 'false' },
+            activeModelParameters: { modelId, fast: 'false' },
             sessionModel: modelId,
             sessionCurrentModelId: modelId
         })
@@ -50,12 +50,30 @@ describe('in-session cursor catalog with CLI skus', () => {
         const modelId = 'composer-2.5'
         const picker = buildSessionCursorPickerState({
             sessionModels: [{ modelId }],
-            activeFastMode: { modelId, currentValue: 'true' },
+            activeModelParameters: { modelId, fast: 'true' },
             sessionModel: 'auto',
             sessionCurrentModelId: modelId
         })
         expect(picker.wireId).toBe('auto')
         expect(picker.effortOptions).toEqual([])
+    })
+
+    it('keeps live Grok effort choices and changes only the selected dimension', () => {
+        const modelId = 'grok-4.6'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [{ modelId }],
+            cliModelSkus: [{ modelId: 'cursor-grok-4.6-high' }],
+            activeModelParameters: { modelId, fast: 'false', effort: { currentValue: 'medium', choices: ['medium', 'high'] } },
+            sessionModel: modelId,
+            sessionCurrentModelId: modelId
+        })
+        expect(picker.wireId).toBe('grok-4.6[effort=medium,fast=false]')
+        expect(resolveSessionCursorModelChange(picker, 'parameter', 'grok-4.6[effort=high,fast=false]'))
+            .toBe('grok-4.6[effort=high]')
+        expect(resolveSessionCursorModelChange(picker, 'parameter', 'grok-4.6[effort=medium,fast=true]'))
+            .toBe('grok-4.6[fast=true]')
+        expect(resolveSessionCursorModelChange(picker, 'parameter', 'grok-4.6[effort=high,fast=true]')).toBeNull()
+        expect(resolveSessionCursorModelChange(picker, 'parameter', 'cursor-grok-4.6-high')).toBeNull()
     })
 
     it('does not highlight a nearby SKU when its speed or effort differs from the confirmed wire', () => {
