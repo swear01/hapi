@@ -157,6 +157,21 @@ describe('HappyComposer generic model/effort value buttons', () => {
         expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy()
     })
 
+    it('shows the rejected Auto readback as a read-only account Default', () => {
+        const onModelChange = vi.fn()
+        renderComposer('cursor', {
+            model: 'default[]',
+            selectedModelBase: 'default[]',
+            availableModelOptions: [{ value: 'auto', label: 'Auto' }, { value: 'default[]', label: 'Account default' }],
+            onModelChange,
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Account default' }))
+        const accountDefault = screen.getAllByRole<HTMLButtonElement>('button', { name: 'Account default' })
+        expect(accountDefault.some(button => button.disabled)).toBe(true)
+        fireEvent.click(screen.getByRole('button', { name: 'Auto' }))
+        expect(onModelChange).toHaveBeenCalledExactlyOnceWith('auto')
+    })
+
     it('shows the AGY model family and its available effort as separate controls', () => {
         const onEffortChange = vi.fn()
         renderComposer('agy', {

@@ -146,6 +146,19 @@ describe('resolveSessionCursorModelChange', () => {
         expect(resolveSessionCursorBaseSelectValue(defaultPicker, 'auto')).toBe('auto')
     })
 
+    it.each(['default', 'default[]'])('shows reported account default (%s) while allowing Auto to be retried', (model) => {
+        const state = buildSessionCursorPickerState({
+            sessionModels, machineModels: [], sessionModel: model, sessionCurrentModelId: 'auto',
+        })
+        expect(resolveSessionCursorBaseSelectValue(state, 'auto')).toBe(model)
+        expect(state.modelOptions).toContainEqual({ value: model, label: 'Default' })
+        const choose = (value: string) => resolveSessionCursorModelChange({
+            picker: state, sessionModel: model, cursorSelectedBase: 'auto', kind: 'base', value,
+        })
+        expect(choose(model).ok).toBe(false)
+        expect(choose('auto')).toMatchObject({ ok: true, wireId: 'auto', shouldApply: true })
+    })
+
     // Cursor ACP without parameterizedModelPicker returns one wire per base = flat picker.
     // The picker row for 'Default' is value='auto', so the resolver must yield 'auto' when
     // session.model is null, otherwise HappyComposer's `selectedModelBase === option.value`

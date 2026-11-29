@@ -271,11 +271,12 @@ describe('applyCursorAcpModel', () => {
         { id: 'fast', currentValue: 'true', options: [{ value: 'true' }, { value: 'false' }] }
     ];
 
-    it.each([false, true])('applies the explicit thinking, context, speed and effort (later reset: %s)', async (reset) => {
+    it.each(['unchanged', 'reset', 'omitted'] as const)('confirms explicit model settings after a later reply (%s)', async (readback) => {
         const options = separateOptions();
         const setConfigOption = vi.fn(async (_session: string, id: string, value: string) => {
             options.find(option => option.id === id)!.currentValue = value;
-            if (reset && id === 'effort') options.find(option => option.id === 'context')!.currentValue = '300k';
+            if (readback === 'reset' && id === 'effort') options.find(option => option.id === 'context')!.currentValue = '300k';
+            if (readback === 'omitted' && id === 'effort') return options.filter(option => option.id !== 'context');
             return options;
         });
         const backend = mockModelBackend({
@@ -289,8 +290,10 @@ describe('applyCursorAcpModel', () => {
         expect(setConfigOption.mock.calls.map(([, id, value]) => [id, value])).toEqual([
             ['model', 'agent-model'], ['thinking', 'false'], ['context', '1m'], ['fast', 'false'], ['effort', 'high']
         ]);
-        if (reset) {
-            const actual = 'agent-model[thinking=false,context=300k,fast=false,effort=high]';
+        if (readback !== 'unchanged') {
+            const actual = readback === 'reset'
+                ? 'agent-model[thinking=false,context=300k,fast=false,effort=high]'
+                : 'agent-model[thinking=false,fast=false,effort=high]';
             expect(result).toEqual({ applied: false, partiallyAppliedWireId: actual });
             expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s', actual);
         } else {
@@ -298,9 +301,9 @@ describe('applyCursorAcpModel', () => {
         }
     });
 
-    it.each(['context=2m', 'effort=unsupported'])('rejects unsupported explicit model dimension %s', async (param) => {
+    it.each(['context=2m', 'effort=unsupported'])('keeps reported settings when explicit dimension %s is unavailable', async (param) => {
         const options = separateOptions();
-        const setConfigOption = vi.fn(async () => undefined);
+        const setConfigOption = vi.fn(async () => options);
         const backend = mockModelBackend({
             setConfigOption,
             getSessionModelsMetadata: () => undefined,
@@ -308,7 +311,7 @@ describe('applyCursorAcpModel', () => {
             getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
         });
         expect(await applyCursorAcpModel(backend, 's', `agent-model[${param}]`)).toEqual({
-            applied: false, partiallyAppliedWireId: 'agent-model'
+            applied: false, partiallyAppliedWireId: 'agent-model[thinking=true,context=300k,fast=true,effort=low]'
         });
         expect(setConfigOption.mock.calls).toEqual([['s', 'model', 'agent-model']]);
     });

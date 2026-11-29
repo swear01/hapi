@@ -224,6 +224,7 @@ export function getNextModelForFlavor(
     }
     if (customOptions && customOptions.length > 0) {
         const options = getModelOptionsForFlavor(flavor, currentModel, customOptions)
+            .filter((option) => flavor !== 'cursor' || (option.value !== 'default' && option.value !== 'default[]'))
         const currentIndex = options.findIndex((option) => option.value === (normalizeCurrentModel(currentModel) ?? null))
         if (currentIndex === -1) {
             return options.find((option) => option.value !== null)?.value ?? null

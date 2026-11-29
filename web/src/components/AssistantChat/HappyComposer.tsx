@@ -1899,7 +1899,7 @@ export function HappyComposer(props: {
         if (modelOptions.length === 0) return undefined
         const rawKey = selectedModelBase !== undefined ? selectedModelBase : model
         const normalizedKey = agentFlavor === 'cursor'
-            ? (!rawKey || rawKey === 'auto' || rawKey === 'default' || rawKey === 'default[]' ? 'auto' : rawKey)
+            ? (rawKey || 'auto')
             : (!rawKey || rawKey === 'auto' || rawKey === 'default' ? null : rawKey)
         const option = modelOptions.find((candidate) => candidate.value === normalizedKey)
         return option?.label ?? rawKey ?? undefined
@@ -2022,6 +2022,8 @@ export function HappyComposer(props: {
                                         const isSelected = selectedModelBase !== undefined
                                             ? selectedModelBase === option.value
                                             : model === option.value
+                                        const accountDefault = agentFlavor === 'cursor' &&
+                                            (option.value === 'default' || option.value === 'default[]')
                                         const startsGroup = option.group !== undefined
                                             && option.group !== modelOptions[index - 1]?.group
                                         return (
@@ -2033,7 +2035,7 @@ export function HappyComposer(props: {
                                         ) : null}
                                         <button
                                             type="button"
-                                            disabled={modelEffortControlsDisabled}
+                                            disabled={modelEffortControlsDisabled || accountDefault}
                                             className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm transition-colors ${
                                                 modelEffortControlsDisabled
                                                     ? 'cursor-not-allowed opacity-50'

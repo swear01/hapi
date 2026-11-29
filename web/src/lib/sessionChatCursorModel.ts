@@ -21,6 +21,9 @@ export function resolveSessionCursorBaseSelectValue(
     picker: CursorPickerState,
     cursorSelectedBase: string
 ): string {
+    if (picker.wireId === 'default' || picker.wireId === 'default[]') {
+        return picker.wireId
+    }
     if (picker.mode !== 'dual') {
         return picker.wireId ?? 'auto'
     }
@@ -42,6 +45,9 @@ export function resolveSessionCursorModelChange(args: {
     value: string | null
 }): { ok: true; wireId: string | null; nextSelectedBase: string; shouldApply: boolean } | { ok: false; reason: string } {
     const { picker, sessionModel, cursorSelectedBase, kind, value } = args
+    if (value === 'default' || value === 'default[]') {
+        return { ok: false, reason: 'account default is read-only' }
+    }
 
     if (kind === 'base') {
         if (!value || value === 'auto') {
@@ -209,6 +215,7 @@ export function buildSessionCursorPickerState(args: {
     sessionModel: string | null | undefined
     sessionCurrentModelId: string | null
     autoRestartLabel?: string
+    accountDefaultLabel?: string
 }): CursorPickerState {
     const catalog = buildCursorCatalogFromSources({
         sessionModels: args.sessionModels,
@@ -223,6 +230,12 @@ export function buildSessionCursorPickerState(args: {
         currentWireId: args.sessionModel ?? args.sessionCurrentModelId,
         defaultValue: 'auto'
     })
+    const reported = args.sessionModel?.trim()
+    if (reported === 'default' || reported === 'default[]') {
+        picker.wireId = reported
+        picker.baseKey = reported
+        picker.modelOptions.push({ value: reported, label: args.accountDefaultLabel ?? 'Default' })
+    }
     const autoRestartLabel = args.autoRestartLabel
     if (autoRestartLabel && !args.sessionModels.some(model => model.modelId.trim() === 'auto')) {
         picker.modelOptions = picker.modelOptions.map(option => option.value === 'auto'

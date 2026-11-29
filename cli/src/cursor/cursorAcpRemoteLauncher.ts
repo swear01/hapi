@@ -2333,6 +2333,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const previousModel = this.currentBackendModel ?? this.session.model ?? null;
 
         if (!requested || isCursorAutoModelId(requested)) {
+            const rollbackSpawnModel = this.spawnedWithCliAuto
+                ? CURSOR_AUTO_MODEL_ID
+                : resolveCursorSpawnModel(previousModel);
             const modelOption = backend.getConfigOptionByCategory?.(acpSessionId, 'model');
             const autoWire = modelOption?.options?.find(
                 (option) => option.value.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID
@@ -2360,9 +2363,24 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             // session under `--model auto` + session/load (#1908).
             if (!appliedLive && !this.spawnedWithCliAuto) {
                 try {
-                    await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID);
+                    await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID, rollbackSpawnModel);
                 } catch (error) {
                     logger.warn('[cursor-acp] In-place Auto relaunch failed', error);
+                    if (this.backend && this.backend !== backend && this.acpSessionId) {
+                        const restoredBackend = this.backend;
+                        const restoredSessionId = this.acpSessionId;
+                        const restored = previousModel && !isCursorAutoModelId(previousModel)
+                            ? await applyCursorAcpModel(restoredBackend, restoredSessionId, previousModel)
+                            : null;
+                        this.currentBackendModel = previousModel && restored?.resolvedWireId
+                            ? wireIdForCursorSessionState(previousModel, restored.resolvedWireId)
+                            : restored?.partiallyAppliedWireId
+                                ?? restoredBackend.getSessionModelsMetadata(restoredSessionId)?.currentModelId
+                                ?? previousModel;
+                        previousSetModel(this.currentBackendModel);
+                        this.session.pushKeepAlive();
+                        syncCursorModelsFromAcp(restoredBackend, restoredSessionId);
+                    }
                     if (options.throwOnFailure) {
                         const detail = error instanceof Error ? error.message : String(error);
                         throw new Error(
@@ -2444,7 +2462,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
      * On failure after disconnect, best-effort restore the prior spawn so the
      * launcher is not left without a backend.
      */
-    private async relaunchAcpWithSpawnModel(spawnModel: string): Promise<void> {
+    private async relaunchAcpWithSpawnModel(
+        spawnModel: string,
+        rollbackSpawnModel: string | null | undefined
+    ): Promise<void> {
         if (this.acpRelaunchPromise) {
             await this.acpRelaunchPromise;
             if (this.spawnedWithCliAuto && cursorSpawnModelId(spawnModel) === CURSOR_AUTO_MODEL_ID) {
@@ -2459,7 +2480,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.acpRelaunchPromise = relaunchDone;
 
         try {
-            await this.relaunchAcpWithSpawnModelLocked(spawnModel);
+            await this.relaunchAcpWithSpawnModelLocked(spawnModel, rollbackSpawnModel);
         } finally {
             settleRelaunch();
             if (this.acpRelaunchPromise === relaunchDone) {
@@ -2468,7 +2489,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         }
     }
 
-    private async relaunchAcpWithSpawnModelLocked(spawnModel: string): Promise<void> {
+    private async relaunchAcpWithSpawnModelLocked(
+        spawnModel: string,
+        rollbackSpawnModel: string | null | undefined
+    ): Promise<void> {
         const session = this.session;
         const resumeSessionId = this.acpSessionId ?? session.sessionId;
         if (!resumeSessionId) {
@@ -2485,9 +2509,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.softSteerWaiters = [];
         }
 
-        const rollbackSpawnModel = this.spawnedWithCliAuto
-            ? CURSOR_AUTO_MODEL_ID
-            : resolveCursorSpawnModel(this.currentBackendModel ?? session.model);
         const rollbackAutoReview = this.spawnedWithAutoReview;
         const autoReview = isCursorAutoReviewMode(session.getPermissionMode() as PermissionMode);
 

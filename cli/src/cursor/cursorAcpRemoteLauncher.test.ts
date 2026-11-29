@@ -4159,7 +4159,7 @@ describe('cursorAcpRemoteLauncher', () => {
         await runPromise;
     });
 
-    it('restores the prior ACP spawn when Auto relaunch initialize fails', async () => {
+    it.each([false, true])('restores the prior ACP spawn when Auto relaunch fails (contradicted: %s)', async (contradicted) => {
         const queue = new MessageQueue2<EnhancedMode>((mode) => mode.permissionMode);
         const client = {
             rpcHandlerManager: { registerHandler: vi.fn() },
@@ -4197,9 +4197,18 @@ describe('cursorAcpRemoteLauncher', () => {
         await session.applyModelConfig('composer-2.5[fast=false]');
         expect(session.model).toBe('composer-2.5[fast=false]');
 
+        if (contradicted) {
+            harness.modelOptionValues = ['auto', 'composer-2.5[fast=false]', 'composer-2.5[fast=true]'];
+            const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(backend.setConfigOption).mockResolvedValueOnce([
+                { id: 'model-opt', currentValue: 'default[]', options: [] }
+            ]);
+        }
         harness.failNextInitialize = new Error('auto spawn refused');
         await expect(session.applyModelConfig('auto')).rejects.toThrow(/relaunch with --model auto failed/i);
         expect(session.model).toBe('composer-2.5[fast=false]');
+        expect(vi.mocked(createCursorAcpBackend).mock.calls.at(-2)?.[0]?.model).toBe('auto');
+        expect(vi.mocked(createCursorAcpBackend).mock.calls.at(-1)?.[0]?.model).not.toBe('auto');
 
         // Prior spawn restored — concrete model apply still works.
         await session.applyModelConfig('composer-2.5[fast=true]');

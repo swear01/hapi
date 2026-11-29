@@ -183,6 +183,29 @@ const EFFORT_OPTION_VALUES: Readonly<Record<string, readonly string[]>> = {
 
 /** Cursor exposes the effort axis under different ids per model family. */
 const EFFORT_OPTION_IDS = ['effort', 'reasoning', 'reasoning_effort'] as const;
+const MODEL_PARAMETER_KEYS = new Set<string>(['thinking', 'context', 'fast', ...EFFORT_OPTION_IDS]);
+
+function modelParameterKey(option: ConfigOption): string | undefined {
+    if (MODEL_PARAMETER_KEYS.has(option.id)) return option.id;
+    if (option.category && MODEL_PARAMETER_KEYS.has(option.category)) return option.category;
+    if (option.category === 'thought_level') return 'effort';
+}
+
+function reportedModelParameters(receipt: readonly ConfigOption[] | undefined): Map<string, string> {
+    const params = new Map<string, string>();
+    for (const option of receipt ?? []) {
+        const key = modelParameterKey(option);
+        if (key !== undefined) params.set(key, option.currentValue);
+    }
+    return params;
+}
+
+function modelWireWithParameters(base: string, params: ReadonlyMap<string, string>): string {
+    if (params.size === 0) return base;
+    const settings = [...MODEL_PARAMETER_KEYS].filter(key => params.has(key))
+        .map(key => `${key}=${params.get(key)}`);
+    return `${base}[${settings.join(',')}]`;
+}
 
 function resolveOptionValue(option: ConfigOption | undefined, candidates: readonly string[]): string | null {
     if (!option?.options?.length) {
@@ -237,13 +260,14 @@ async function applyParameterizedCursorModel(
         return 'unsupported';
     }
 
-    const knownKeys = ['thinking', 'context', 'fast', ...EFFORT_OPTION_IDS];
-    if (Object.keys(params).some((key) => !knownKeys.includes(key))) return 'failed';
+    if (Object.keys(params).some((key) => !MODEL_PARAMETER_KEYS.has(key))) return 'failed';
 
     let partiallyAppliedWireId: string | undefined;
     try {
-        const activeBase = await setCursorModelOption(backend, sessionId, modelOption, baseModel);
-        partiallyAppliedWireId = activeBase;
+        const modelReceipt = await backend.setConfigOption(sessionId, modelOption.id, baseModel);
+        const activeBase = modelReceipt?.find((entry) => entry.id === modelOption.id)?.currentValue ?? baseModel;
+        let confirmedParams = reportedModelParameters(modelReceipt);
+        partiallyAppliedWireId = modelWireWithParameters(activeBase, confirmedParams);
         if (activeBase !== baseModel) {
             throw new Error(`Cursor reported model ${activeBase} after requesting ${baseModel}`);
         }
@@ -267,22 +291,23 @@ async function applyParameterizedCursorModel(
             }
             const receipt = await backend.setConfigOption(sessionId, option.id, value);
             appliedParams.set(option.id, value);
-            // A later setting can reset an earlier one. Prefer fresh readback for every
-            // dimension we set, while permitting older agents to acknowledge without it.
+            // A refreshed list replaces even omitted values. Empty acknowledgements
+            // from older agents are the only time a requested value fills the gap.
+            if (receipt?.length) {
+                confirmedParams = reportedModelParameters(receipt);
+            } else {
+                confirmedParams.set(modelParameterKey(option) ?? key, value);
+            }
             const confirmedBase = receipt?.find((entry) => entry.id === modelOption.id)?.currentValue ?? baseModel;
+            partiallyAppliedWireId = modelWireWithParameters(confirmedBase, confirmedParams);
             if (confirmedBase !== baseModel) {
-                partiallyAppliedWireId = confirmedBase;
                 throw new Error(`Cursor changed the active model to ${confirmedBase}`);
             }
-            let matches = true;
-            const confirmedParams: string[] = [];
-            for (const [id, requestedValue] of appliedParams) {
-                const actual = receipt?.find((entry) => entry.id === id)?.currentValue ?? requestedValue;
-                confirmedParams.push(`${id}=${actual}`);
-                if (actual !== requestedValue) matches = false;
+            if (receipt?.length && [...appliedParams].some(([id, requestedValue]) =>
+                receipt.find((entry) => entry.id === id)?.currentValue !== requestedValue
+            )) {
+                throw new Error(`Cursor did not confirm the requested parameters: ${partiallyAppliedWireId}`);
             }
-            partiallyAppliedWireId = `${baseModel}[${confirmedParams.join(',')}]`;
-            if (!matches) throw new Error(`Cursor confirmed different parameters: ${partiallyAppliedWireId}`);
         }
         const resolved = partiallyAppliedWireId;
         backend.pinSessionModelWireId(sessionId, resolved);
