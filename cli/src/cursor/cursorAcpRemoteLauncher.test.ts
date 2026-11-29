@@ -4623,6 +4623,37 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
+    it('uses the replacement for a prompt queued after a partial startup model apply', async () => {
+        _resetSharedCursorModelsCacheForTests();
+        const launchModel = 'composer-2.5[fast=true]';
+        const replacement = 'gpt-5.3-codex[reasoning=medium,fast=false]';
+        harness.newSessionError = new Error(
+            `ACP process exited (code=1, signal=null). stderr: Cannot use this model: ${launchModel}. Available models: auto, composer-2.5`
+        );
+        harness.modelOptionValues = ['composer-2.5', replacement];
+        harness.failFastConfigOption = true;
+        const session = makeSession(null, { keepQueueOpen: true });
+        session.model = launchModel;
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(JSON.stringify(vi.mocked(session.client.sendAgentMessage).mock.calls))
+                .toContain('Select a supported model to continue'));
+            expect(harness.setConfigOptionCalls).toContainEqual(expect.objectContaining({
+                configId: 'model-opt', value: 'composer-2.5'
+            }));
+            expect(session.client.emitSessionReady).not.toHaveBeenCalled();
+            expect(session.getModel()).toBe(launchModel);
+            session.queue.push('queued after partial model', { permissionMode: 'plan', model: session.getModel() ?? undefined }, 'after-partial');
+            await expect(session.applyModelConfig(replacement)).resolves.toBe(replacement);
+            await vi.waitFor(() => expect(harness.promptNativeModels).toEqual([replacement]));
+            expect(harness.promptNativeModes).toEqual(['plan']);
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['after-partial']);
+        } finally {
+            session.queue.close();
+            await running;
+        }
+    });
+
     it('rejects unavailable Smart Auto without publishing it or dispatching an unconfirmed toggle', async () => {
         const session = makeSession(null, { keepQueueOpen: true });
         const running = cursorAcpRemoteLauncher(session);

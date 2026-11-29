@@ -581,7 +581,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         await this.applyLiveModelLocked(modelToApply, previousSetModel, {
                             optimistic: false,
                             throwOnFailure: mustRestoreDesiredModel,
-                            allowRecoveryRelaunch: true
+                            allowRecoveryRelaunch: true,
+                            publishPartialModel: !mustRestoreDesiredModel
                         });
                     } else if (this.currentBackendModel && !isCursorAutoModelId(this.currentBackendModel)) {
                         this.pushModelStatusLine(this.currentBackendModel);
@@ -2414,7 +2415,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 const applied = await this.applyLiveModelLocked(model, previousSetModel, {
                     optimistic: false,
                     throwOnFailure: true,
-                    allowRecoveryRelaunch: startup?.permissionConfirmed
+                    allowRecoveryRelaunch: startup?.permissionConfirmed,
+                    publishPartialModel: !startup
                 });
                 if (startup) {
                     startup.modelConfirmed = true;
@@ -2447,7 +2449,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModelLocked(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean; allowRecoveryRelaunch?: boolean }
+        options: { optimistic: boolean; throwOnFailure: boolean; allowRecoveryRelaunch?: boolean; publishPartialModel?: boolean }
     ): Promise<string | null> {
         const backend = this.backend;
         const acpSessionId = this.acpSessionId;
@@ -2526,9 +2528,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
 
             if (result.partiallyAppliedWireId) {
                 this.currentBackendModel = result.partiallyAppliedWireId;
-                previousSetModel(result.partiallyAppliedWireId);
-                this.pushModelStatusLine(result.partiallyAppliedWireId);
-                this.session.pushKeepAlive();
+                // Track ACP's state without letting a failed startup choice become
+                // the selected model that newly queued prompts inherit.
+                if (options.publishPartialModel !== false) {
+                    previousSetModel(result.partiallyAppliedWireId);
+                    this.pushModelStatusLine(result.partiallyAppliedWireId);
+                    this.session.pushKeepAlive();
+                }
             } else if (options.optimistic) {
                 this.currentBackendModel = previousModel;
                 previousSetModel(previousModel ?? undefined);
