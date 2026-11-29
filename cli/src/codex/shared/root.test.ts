@@ -1058,11 +1058,31 @@ describe('legacy history baseline (#2086)', () => {
     });
 
     it('keeps stable-id replay for sessions already created by the shared launcher', async () => {
-        expect(legacyHistoryCapture({ path: '/repo', host: 'test', codexSessionId: 'thread', capabilities: { concurrentClients: true } })).toEqual({});
-        const f = await fixture({ metadata: { codexSessionId: 'thread' },
+        const current = { path: '/repo', host: 'test', codexSessionId: 'thread', capabilities: { concurrentClients: true } };
+        const f = await fixture({ metadata: { ...current, ...legacyHistoryCapture(current) },
             native: { turns: [{ id: 'unseen', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: 'undelivered' }] }] } });
         expect(f.send.mock.calls.map(([body]) => body.message)).toEqual(['undelivered']);
         expect(f.metadata().codexHistoryBaseline).toMatchObject({ turns: [], pending: [] });
+    });
+
+    it('reconciles legacy rows after an interrupted pre-fix shared replay', async () => {
+        const current = { path: '/repo', host: 'test', codexSessionId: 'thread', capabilities: { concurrentClients: true } };
+        const stableId = 'codex:thread:already-replayed:stable-reply:agent_message';
+        const turns: NativeTurn[] = [
+            { id: 'legacy', status: 'completed', items: [{ id: 'legacy-reply', type: 'agentMessage', text: 'legacy reply' }] },
+            { id: 'already-replayed', status: 'completed', items: [{ id: 'stable-reply', type: 'agentMessage', text: 'stable reply' }] },
+            { id: 'missing', status: 'completed', items: [{ id: 'missing-reply', type: 'agentMessage', text: 'missing reply' }] },
+        ];
+        const f = await fixture({ metadata: { ...current, ...legacyHistoryCapture(current) }, native: { turns }, storedMessages: [
+            storedAgent(1, 'legacy reply', { turnId: 'legacy' }),
+            storedAgent(2, 'stable reply', { localId: stableId, turnId: 'already-replayed' }),
+        ] });
+
+        // The stable row is replayed with its original ID for Hub deduplication.
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([stableId, 'codex:thread:missing:missing-reply:agent_message']);
+        expect(f.metadata().codexHistoryBaseline).toMatchObject({
+            messageIds: ['codex:thread:legacy:legacy-reply:agent_message'], capture: false,
+        });
     });
 
     it('records the empty baseline with the thread before an interruptible first import', async () => {

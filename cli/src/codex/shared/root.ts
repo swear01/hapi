@@ -48,11 +48,11 @@ const SettingsSchema = z.object({
 });
 
 /**
- * The pre-shared launcher stored history without local ids (#2086). Mark the
- * one-time capture in bootstrap's own write, before it claims concurrentClients.
+ * Mark bound history for one-time reconciliation during bootstrap. A previous
+ * shared runner could have advertised concurrent clients before replaying it.
  */
 export function legacyHistoryCapture(current: Metadata | null | undefined): Partial<Metadata> {
-    if (current?.codexHistoryBaseline || !current?.codexSessionId || current.capabilities?.concurrentClients) return {};
+    if (current?.codexHistoryBaseline || !current?.codexSessionId) return {};
     return { codexHistoryBaseline: { turns: [], before: Math.floor(Date.now() / 1000), pending: [], capture: true } };
 }
 
