@@ -376,7 +376,7 @@ export class SharedCodexRoot {
             if (page.length < limit) break;
             cursor = page[page.length - 1]!.seq;
         }
-        return matchStoredHistory(this.threadId, messages);
+        return matchStoredHistory(this.threadId, messages, this.bootstrap.metadata?.conversationHistoryTurns);
     }
     private persistBaseline(): void {
         const baseline = { turns: [...this.historyBaseline.turns], messageIds: [...this.historyBaseline.messageIds],

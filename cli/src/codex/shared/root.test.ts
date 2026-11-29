@@ -304,6 +304,65 @@ describe('legacy history baseline (#2086)', () => {
         ]);
     });
 
+    it.each(['native client ID', 'stored turn link'] as const)('reserves a repeated web turn by its %s', async (identity) => {
+        const turnLink = identity === 'stored turn link' ? { 'web-prompt': 'web' } : undefined;
+        const turns = ['native', 'web', 'unmatched'].map(id => ({
+            id, status: 'completed', items: [
+                { id: `${id}-user`, type: 'userMessage',
+                    ...(id === 'web' && !turnLink ? { clientId: 'web-prompt' } : {}),
+                    content: [{ type: 'text', text: 'same question' }] },
+                { id: `${id}-reply`, type: 'agentMessage', text: 'same reply' },
+            ],
+        }));
+        const f = await fixture({ metadata: { ...legacy(), conversationHistoryTurns: turnLink }, native: { turns },
+            storedMessages: [storedUser(1, 'same question', 'web-prompt'), storedAgent(2, 'same reply')] });
+
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
+            'codex:thread:user:native-user', 'codex:thread:user:unmatched-user',
+        ]));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            'codex:thread:native:native-reply:agent_message',
+            'codex:thread:unmatched:unmatched-reply:agent_message',
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            turnLink ? 'codex:thread:user:web-user' : 'web-prompt', 'codex:thread:web:web-reply:agent_message',
+        ]);
+    });
+
+    it.each([true, false])('uses the first client ID and exact text for a legacy batch (shared ACK=%s)', async (sharedAck) => {
+        const turn = (id: string, text: string, reply: string, clientId: string): NativeTurn => ({
+            id, status: 'completed', items: [
+                { id: `${id}-u`, type: 'userMessage', clientId, content: [{ type: 'text', text }] },
+                { id: `${id}-a`, type: 'agentMessage', text: reply },
+            ],
+        });
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            { ...storedUser(1, 'initial question', 'initial-id'), createdAt: 10, invokedAt: 11 },
+            { ...storedUser(2, 'one', 'batch-first'), createdAt: 20, invokedAt: 40 },
+            { ...storedUser(3, 'two\nmore', 'batch-second'), createdAt: 21, invokedAt: sharedAck ? 40 : 41 },
+            { ...storedAgent(4, 'initial reply'), createdAt: 30, invokedAt: null },
+            { ...storedAgent(5, 'batch reply'), createdAt: 50, invokedAt: null },
+            { ...storedUser(6, 'subsequent question', 'subsequent-id'), createdAt: 55, invokedAt: 60 },
+            { ...storedAgent(7, 'subsequent reply'), createdAt: 70, invokedAt: null },
+        ], native: { turns: [
+            turn('initial', 'initial question', 'initial reply', 'initial-id'),
+            turn('batch', 'one\ntwo\nmore', 'batch reply', 'batch-first'),
+            turn('subsequent', 'subsequent question', 'subsequent reply', 'subsequent-id'),
+            turn('offline', 'subsequent question', 'subsequent reply', 'offline-id'),
+        ] } });
+
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set(['offline-id']));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            ...(sharedAck ? [] : ['codex:thread:batch:batch-a:agent_message']),
+            'codex:thread:offline:offline-a:agent_message',
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'initial-id', 'codex:thread:initial:initial-a:agent_message', 'batch-first',
+            ...(sharedAck ? ['codex:thread:batch:batch-a:agent_message'] : []),
+            'subsequent-id', 'codex:thread:subsequent:subsequent-a:agent_message',
+        ]);
+    });
+
     it('matches older replies past a legacy reasoning tool with no native call ID', async () => {
         const legacyReasoning = (seq: number, data: Record<string, unknown>): StoredMessages[number] => ({
             id: String(seq), seq, createdAt: 1, invokedAt: 1, localId: null,
@@ -348,6 +407,41 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.send.mock.calls.map(([, id]) => id)).toEqual(['codex:thread:offline:b:agent_message']);
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
             'codex:thread:user:user', 'codex:thread:stored:a:agent_message',
+        ]);
+    });
+
+    it('matches stored turns on both sides of a legacy /compact with only status events', async () => {
+        const status = (seq: number, message: string): StoredMessages[number] => ({
+            ...storedAgent(seq, ''), createdAt: seq * 10, invokedAt: null,
+            content: { role: 'agent', content: { type: 'event', data: { type: 'message', message } } },
+        });
+        const f = await fixture({ metadata: legacy(), storedMessages: [
+            { ...storedUser(1, 'before', 'before-input'), invokedAt: 10 },
+            { ...storedUser(2, '/compact', 'compact-input'), createdAt: 15, invokedAt: 30 },
+            { ...storedAgent(3, 'first reply'), createdAt: 20, invokedAt: null },
+            { ...storedUser(4, 'after', 'after-input'), createdAt: 35, invokedAt: 70 },
+            status(5, 'Compaction started'), status(6, 'Compaction completed'),
+            { ...storedAgent(7, 'second reply'), createdAt: 80, invokedAt: null },
+        ], native: { turns: [
+            { id: 'before', status: 'completed', items: [
+                { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'before' }] },
+                { id: 'a1', type: 'agentMessage', text: 'first reply' },
+            ] },
+            { id: 'manual-compact', status: 'completed', items: [{ id: 'c', type: 'contextCompaction' }] },
+            { id: 'after', status: 'completed', items: [
+                { id: 'u2', type: 'userMessage', content: [{ type: 'text', text: 'after' }] },
+                { id: 'a2', type: 'agentMessage', text: 'second reply' },
+            ] },
+            { id: 'offline', status: 'completed', items: [{ id: 'a3', type: 'agentMessage', text: 'new reply' }] },
+        ] } });
+
+        expect(f.sendUser).not.toHaveBeenCalled();
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            'codex:thread:manual-compact:c:context_compacted', 'codex:thread:offline:a3:agent_message',
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:thread:user:u1', 'codex:thread:before:a1:agent_message',
+            'codex:thread:user:u2', 'codex:thread:after:a2:agent_message',
         ]);
     });
 

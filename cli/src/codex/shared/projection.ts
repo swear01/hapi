@@ -49,7 +49,7 @@ function metadataHasDisplayTitle(metadata: { name?: string; summary?: { text: st
 /** `before` (unix seconds) bounds matching to history predating the bind. */
 export type HistoryBaseline = { turns: Set<string>; messageIds: Set<string>; before: number };
 export type HistoryReplayScope = 'all' | 'latest' | 'none';
-type SuppressHistoryMessage = (id: string, role: 'user' | 'agent', body: Record<string, unknown>) => boolean;
+type SuppressHistoryMessage = (id: string, role: 'user' | 'agent', body: Record<string, unknown>, clientId?: string) => boolean;
 
 /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
 export class SharedCodexProjection {
@@ -177,10 +177,11 @@ export class SharedCodexProjection {
         }
         const itemId = string(item.id) ?? string(p.itemId);
         if (!this.parentThreadId && (method === 'item/started' || method === 'item/completed') && item.type === 'userMessage') {
-            const id = string(item.clientId ?? item.clientUserMessageId) ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
+            const clientId = string(item.clientId ?? item.clientUserMessageId);
+            const id = clientId ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
             if (id && captureOnly) {
                 const displayText = userMessageDisplayText(item);
-                if (displayText) suppress?.(id, 'user', { type: 'text', text: displayText });
+                if (displayText) suppress?.(id, 'user', { type: 'text', text: displayText }, clientId);
             } else if (id) {
                 const aliases = await this.committed(id, item.content);
                 for (const member of aliases ?? [{ id, input: item.content }]) {
@@ -189,7 +190,7 @@ export class SharedCodexProjection {
                     const text = inputText(member.input);
                     const replies = asyncQuestionReplies(text);
                     const displayText = replies.length ? replies.map(reply => [reply.question, reply.answer].filter(Boolean).join('\n')).join('\n\n') : text;
-                    if (displayText && !suppress?.(member.id, 'user', { type: 'text', text: displayText })) {
+                    if (displayText && !suppress?.(member.id, 'user', { type: 'text', text: displayText }, aliases ? member.id : clientId)) {
                         this.session.sendUserMessage(displayText, undefined, member.id);
                     }
                     this.session.updateMetadata(metadata => ({ ...metadata, conversationHistoryTurns: Object.fromEntries(this.turns),
@@ -358,6 +359,18 @@ export class SharedCodexProjection {
         if (record(thread).id === this.threadId) this.summaryThread = thread;
         const turns = record(thread).turns;
         if (!Array.isArray(turns)) return;
+        const nativeClientIds = new Set<string>();
+        if (matchStored && !this.parentThreadId) {
+            for (const value of turns) {
+                const items = record(value).items;
+                if (!Array.isArray(items)) continue;
+                for (const value of items) {
+                    const item = record(value);
+                    const clientId = item.type === 'userMessage' && string(item.clientId ?? item.clientUserMessageId);
+                    if (clientId) nativeClientIds.add(clientId);
+                }
+            }
+        }
         const titleRevision = this.titleRevision;
         let latestTitle: string | undefined;
         for (const [index, value] of turns.entries()) {
@@ -382,10 +395,10 @@ export class SharedCodexProjection {
                 }
             }
             let itemIndex = 0;
-            const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body) => {
+            const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body, clientId) => {
                 if (baseline.messageIds.has(id)) return true;
                 if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)
-                    || !matchStored(this.threadId, turnId, role, body, followingReplies[itemIndex])) return false;
+                    || !matchStored(this.threadId, turnId, role, body, { clientId, nativeClientIds, followingReply: followingReplies[itemIndex] })) return false;
                 baseline.messageIds.add(id);
                 return true;
             });

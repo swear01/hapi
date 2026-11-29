@@ -3,14 +3,19 @@ import { resolveCodexSlashCommand } from '../utils/slashCommands';
 import { record, string } from './gateway';
 
 export type MatchStoredHistory = (
-    threadId: string, turnId: string | undefined, role: 'user' | 'agent', body: Record<string, unknown>, followingReply?: string
+    threadId: string, turnId: string | undefined, role: 'user' | 'agent', body: Record<string, unknown>,
+    context: { followingReply?: string; clientId?: string; nativeClientIds: ReadonlySet<string> }
 ) => boolean;
 
 type StoredItem = { key: string; turnId?: string; used: boolean; precedingReasoning?: StoredReasoning[] };
+type StoredPrompt = StoredItem & { text: string; invokedAt: number; localId?: string };
 type StoredReasoning = { key: string; items: StoredItem[] };
 type StoredSequence = {
-    items: StoredItem[];
+    items: Array<StoredItem | StoredPrompt>;
     index: number;
+    promptPositions: Map<string, number>;
+    firstPromptByTurn: Map<string, number>;
+    turn?: { id?: string; index: number; promptMatched?: boolean };
     reasoning: StoredReasoning[];
     reasoningCalls: Map<string, { title: string; item: StoredItem }>;
 };
@@ -21,6 +26,7 @@ type StoredHistoryEntry = {
     turnId?: string;
     body: Record<string, unknown>;
     key: string;
+    status?: true;
 };
 
 function messageKey(role: 'user' | 'agent', body: Record<string, unknown>): string | undefined {
@@ -32,7 +38,9 @@ function messageKey(role: 'user' | 'agent', body: Record<string, unknown>): stri
     return undefined;
 }
 
-function readStoredEntries(rootId: string, rows: CliMessagesResponse['messages']): StoredHistoryEntry[] {
+function readStoredEntries(
+    rootId: string, rows: CliMessagesResponse['messages'], storedTurns: Readonly<Record<string, string>>
+): StoredHistoryEntry[] {
     const entries: StoredHistoryEntry[] = [];
     for (const row of rows) {
         if (row.localId?.startsWith('codex:')) continue;
@@ -45,7 +53,15 @@ function readStoredEntries(rootId: string, rows: CliMessagesResponse['messages']
         let turnId: string | undefined;
         if (role === 'user') {
             if (row.invokedAt == null) continue;
+            if (row.localId && Object.hasOwn(storedTurns, row.localId)) turnId = storedTurns[row.localId];
         } else {
+            if (content.type === 'event' && row.localId == null) {
+                body = record(content.data);
+                if (body.type === 'message' && typeof body.message === 'string') {
+                    entries.push({ row, role, threadId, body, key: '', status: true });
+                }
+                continue;
+            }
             if (content.type !== AGENT_MESSAGE_PAYLOAD_TYPE || (row.localId != null && !row.localId.startsWith('codex-desktop:'))) continue;
             const data = record(content.data);
             body = data;
@@ -104,8 +120,22 @@ function matchesLocalCommandReply(text: string, reply: string): boolean {
     }
 }
 
-function nativeTranscript(rootId: string, rows: CliMessagesResponse['messages']): StoredHistoryEntry[] {
-    const entries = readStoredEntries(rootId, rows);
+function matchesLocalCommandStatus(text: string, status: string): boolean {
+    const command = text.trim();
+    if (command === '/compact') {
+        return status === 'Nothing to compact' || status === 'Compaction started'
+            || status === 'Compaction completed' || status.startsWith('Compaction failed: ');
+    }
+    if (command === '/clear') return status === 'Context was reset';
+    if (command.startsWith('/compact ')) return status === '/compact does not accept arguments';
+    if (command.startsWith('/clear ')) return status === '/clear does not accept arguments';
+    return false;
+}
+
+function nativeTranscript(
+    rootId: string, rows: CliMessagesResponse['messages'], storedTurns: Readonly<Record<string, string>>
+): StoredHistoryEntry[] {
+    const entries = readStoredEntries(rootId, rows, storedTurns);
     const skipped = new Set<StoredHistoryEntry>();
     const pendingCommands: StoredHistoryEntry[] = [];
     // The launcher wrote each local reply before acknowledging its command.
@@ -113,25 +143,35 @@ function nativeTranscript(rootId: string, rows: CliMessagesResponse['messages'])
     for (const entry of entries) {
         if (entry.threadId !== rootId) continue;
         if (entry.role === 'user') {
-            if (!entry.row.localId?.startsWith('codex-desktop:') && String(entry.body.text).trimStart().startsWith('/')) {
+            if (!entry.turnId && !entry.row.localId?.startsWith('codex-desktop:') && String(entry.body.text).trimStart().startsWith('/')) {
                 pendingCommands.push(entry);
             }
             continue;
         }
         if (entry.body.type !== 'message') continue;
         const reply = string(entry.body.message);
-        const index = reply && !entry.turnId && entry.row.localId == null
-            ? pendingCommands.findIndex(command => matchesLocalCommandReply(String(command.body.text), reply))
-            : -1;
+        let index = -1;
+        if (reply && !entry.turnId && entry.row.localId == null) {
+            index = pendingCommands.findIndex(command => entry.status
+                // The legacy special-command handler emitted status after dequeue ACK.
+                ? entry.row.createdAt >= command.row.invokedAt! && matchesLocalCommandStatus(String(command.body.text), reply)
+                : matchesLocalCommandReply(String(command.body.text), reply));
+        }
         if (index < 0) {
-            pendingCommands.length = 0;
+            if (!entry.status) {
+                // Inputs may be inserted while the previous native turn is
+                // running. Its reply doesn't settle a command still queued.
+                for (let i = pendingCommands.length - 1; i >= 0; i--) {
+                    if (pendingCommands[i]!.row.invokedAt! <= entry.row.createdAt) pendingCommands.splice(i, 1);
+                }
+            }
             continue;
         }
         const [command] = pendingCommands.splice(index, 1);
         skipped.add(command!);
         skipped.add(entry);
     }
-    return entries.filter(entry => !skipped.has(entry)).sort(({ row: a }, { row: b }) =>
+    return entries.filter(entry => !entry.status && !skipped.has(entry)).sort(({ row: a }, { row: b }) =>
         (a.invokedAt ?? a.createdAt) - (b.invokedAt ?? b.createdAt) || a.seq - b.seq);
 }
 
@@ -144,22 +184,69 @@ function legacyReasoningKey(text: string): string {
     return titleEnd < 0 ? `reasoning:${text}` : titledReasoningKey(text.slice(2, titleEnd), text.slice(titleEnd + 2));
 }
 
+function consumeStoredPrompt(
+    sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
+    clientId: string | undefined, nativeClientIds: ReadonlySet<string>
+): number | undefined {
+    const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
+        : turnId ? sequence.firstPromptByTurn.get(turnId) : undefined;
+    const identifiedPosition = identity !== undefined && !sequence.items[identity]?.used ? identity : undefined;
+    const position = identifiedPosition ?? index;
+    const first = sequence.items[position];
+    if (!first || !('text' in first) || first.used || (first.turnId !== undefined && first.turnId !== turnId)) return;
+    let end = position + 1;
+    if (identifiedPosition === undefined) {
+        // Reserve rows with a proven native identity for that prompt, even
+        // when an earlier native-only turn repeats its text.
+        if ((first.localId && (clientId || nativeClientIds.has(first.localId))) || first.turnId || first.text !== text) return;
+    } else if (first.text !== text) {
+        // The old queue emitted one ACK for all members and submitted their
+        // exact newline-joined text with the first member's client ID.
+        let joined = first.text;
+        for (let candidateIndex = end; text.startsWith(`${joined}\n`); candidateIndex++) {
+            const candidate = sequence.items[candidateIndex];
+            if (!candidate || !('text' in candidate) || candidate.used || !candidate.localId
+                || nativeClientIds.has(candidate.localId) || candidate.invokedAt !== first.invokedAt
+                || (candidate.turnId !== undefined && candidate.turnId !== turnId)) break;
+            joined += `\n${candidate.text}`;
+            if (joined === text) {
+                end = candidateIndex + 1;
+                break;
+            }
+        }
+    }
+    for (let index = position; index < end; index++) sequence.items[index]!.used = true;
+    return end;
+}
+
 /** Match each stored row at most once. Legacy output can carry native turn IDs
  * while older imports only have ordered rows identified by their local IDs. */
-export function matchStoredHistory(rootId: string, rows: CliMessagesResponse['messages']): MatchStoredHistory {
+export function matchStoredHistory(
+    rootId: string, rows: CliMessagesResponse['messages'], storedTurns: Readonly<Record<string, string>> = {}
+): MatchStoredHistory {
     const sequences = new Map<string, StoredSequence>();
     const exactItems = new Map<string, StoredItem[]>();
-    for (const { threadId, role, turnId, body, key } of nativeTranscript(rootId, rows)) {
+    for (const { row, threadId, role, turnId, body, key } of nativeTranscript(rootId, rows, storedTurns)) {
         const item: StoredItem = { key, turnId, used: false };
         const callId = string(body.callId);
         if (role === 'user' || body.type === 'message' || (!turnId && (body.type === 'reasoning' || callId))) {
             let sequence = sequences.get(threadId);
-            if (!sequence) sequences.set(threadId, sequence = { items: [], index: 0, reasoning: [], reasoningCalls: new Map() });
+            if (!sequence) sequences.set(threadId, sequence = {
+                items: [], index: 0, promptPositions: new Map(), firstPromptByTurn: new Map(),
+                reasoning: [], reasoningCalls: new Map(),
+            });
             if (role === 'user' || body.type === 'message') {
                 if (body.type === 'message' && sequence.reasoning.length) item.precedingReasoning = sequence.reasoning;
                 sequence.reasoning = [];
                 sequence.reasoningCalls.clear();
-                sequence.items.push(item);
+                if (role === 'user') {
+                    const localId = row.localId?.startsWith('codex-desktop:') ? undefined : row.localId ?? undefined;
+                    if (localId) sequence.promptPositions.set(localId, sequence.items.length);
+                    if (turnId && !sequence.firstPromptByTurn.has(turnId)) sequence.firstPromptByTurn.set(turnId, sequence.items.length);
+                    sequence.items.push({ ...item, text: String(body.text), invokedAt: row.invokedAt!, localId });
+                } else {
+                    sequence.items.push(item);
+                }
             } else if (body.type === 'reasoning' && typeof body.callId !== 'string' && typeof body.message === 'string') {
                 sequence.reasoning.push({ key: legacyReasoningKey(body.message), items: [item] });
             } else if (callId && body.type === 'tool-call' && body.name === 'CodexReasoning') {
@@ -174,14 +261,14 @@ export function matchStoredHistory(rootId: string, rows: CliMessagesResponse['me
                 }
             }
         }
-        if (turnId || typeof body.callId === 'string') {
+        if (role === 'agent' && (turnId || typeof body.callId === 'string')) {
             const identity = JSON.stringify([threadId, turnId, key]);
             const exact = exactItems.get(identity) ?? [];
             exact.push(item);
             exactItems.set(identity, exact);
         }
     }
-    return (threadId, turnId, role, body, followingReply) => {
+    return (threadId, turnId, role, body, { followingReply, clientId, nativeClientIds }) => {
         const key = messageKey(role, body);
         if (!key) return false;
         const exactKey = JSON.stringify([threadId, turnId, key]);
@@ -194,8 +281,21 @@ export function matchStoredHistory(rootId: string, rows: CliMessagesResponse['me
         }
         const sequence = sequences.get(threadId);
         if (!sequence) return false;
-        while (sequence.items[sequence.index]?.used) sequence.index++;
-        const next = sequence.items[sequence.index];
+        let turn = sequence.turn;
+        if (!turn || turn.id !== turnId) sequence.turn = turn = { id: turnId, index: sequence.index };
+        while (sequence.items[turn.index]?.used) turn.index++;
+        if (role === 'user' && typeof body.text === 'string') {
+            const end = consumeStoredPrompt(sequence, turn.index, turnId, body.text, clientId, nativeClientIds);
+            turn.promptMatched = end !== undefined;
+            if (end === undefined) return false;
+            // A known prompt can also recover its assistant segment when the
+            // Hub's invocation order differs from the native turn order.
+            turn.index = end;
+            sequence.index = Math.max(sequence.index, end);
+            return true;
+        }
+        if (turn.promptMatched === false) return false;
+        const next = sequence.items[turn.index];
         if (body.type === 'reasoning' && typeof body.message === 'string' && followingReply && next?.key === `message:${followingReply}`
             && (next.turnId === undefined || next.turnId === turnId) && next.precedingReasoning) {
             const reasoningKey = legacyReasoningKey(body.message);
@@ -207,7 +307,8 @@ export function matchStoredHistory(rootId: string, rows: CliMessagesResponse['me
         }
         if (next?.key !== key || next.turnId !== undefined) return false;
         next.used = true;
-        sequence.index++;
+        turn.index++;
+        sequence.index = Math.max(sequence.index, turn.index);
         return true;
     };
 }
