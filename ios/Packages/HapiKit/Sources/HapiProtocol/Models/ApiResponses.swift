@@ -91,7 +91,14 @@ public struct HubSettingsResponse: Codable, Equatable, Sendable {
     public var translateInputByDefault: Bool?
     public var followUpDefault: MessageDeliveryMode?
 
-    public init(translateInputByDefault: Bool? = nil, followUpDefault: MessageDeliveryMode? = nil) {
+    public var autoBridgeTransientModelErrors: Bool?
+
+    public init(
+        translateInputByDefault: Bool? = nil,
+        followUpDefault: MessageDeliveryMode? = nil,
+        autoBridgeTransientModelErrors: Bool? = nil
+    ) {
+        self.autoBridgeTransientModelErrors = autoBridgeTransientModelErrors
         self.translateInputByDefault = translateInputByDefault
         self.followUpDefault = followUpDefault
     }

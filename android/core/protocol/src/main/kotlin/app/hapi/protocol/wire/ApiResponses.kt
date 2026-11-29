@@ -385,6 +385,7 @@ data class TranscriptionProviderInfo(
 data class HubSettingsResponse(
     val translateInputByDefault: Boolean = false,
     val followUpDefault: String = "queue",
+    val autoBridgeTransientModelErrors: Boolean? = null,
 )
 
 /** `inputTranslation` in `GET /api/features` — true when the hub has a translation provider. */
