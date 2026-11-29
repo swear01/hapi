@@ -468,27 +468,31 @@ describe('listLocalCodexSessionSummaries', () => {
             row(1, 'response_item', { type: 'function_call', name: 'shell', call_id: 'malformed', arguments: {} }),
             row(2, 'response_item', { type: 'function_call_output', call_id: 'malformed', output: { content: 'invalid' } }),
             row(3, 'response_item', { type: 'function_call', name: 'exec_command', call_id: 'call-native', arguments: '{"cmd":"pwd"}' }),
-            row(4, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'call-native', command: ['private command'], aggregated_output: 'private output' } }),
-            row(5, 'response_item', { type: 'function_call_output', call_id: 'call-native', output: [{ type: 'input_text', text: '/tmp' }] }),
+            row(4, 'response_item', { type: 'function_call_output', call_id: 'call-native', output: 'Process running with session ID 34712' }),
+            row(5, 'response_item', { type: 'function_call', name: 'write_stdin', call_id: 'call-poll', arguments: '{"session_id":34712,"chars":""}' }),
+            row(6, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'call-native', process_id: '34712', command: ['private command'], aggregated_output: 'private output' } }),
+            row(7, 'response_item', { type: 'function_call_output', call_id: 'call-poll', output: [{ type: 'input_text', text: '/tmp' }] }),
             ''
         ].join('\n')
         writeFileSync(join(sessionsDir, 'parent.jsonl'), prefix)
         writeFileSync(join(sessionsDir, 'fork.jsonl'), [
-            row(6, 'session_meta', { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(prefix) } }),
-            row(7, 'event_msg', { type: 'user_message', message: 'after the fork' })
+            row(8, 'session_meta', { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 8, end_byte_offset: Buffer.byteLength(prefix) } }),
+            row(9, 'event_msg', { type: 'user_message', message: 'after the fork' })
         ].join('\n'))
 
         try {
             const [session] = await listLocalCodexSessionsWithMessagesByIds(new Set(['fork']))
-            expect(session).toMatchObject({ messages: [
+            expect(session).toMatchObject({ historyMode: 'paginated', messages: [
                 { content: { data: { type: 'tool-call', name: 'exec_command', callId: 'call-native', input: { cmd: 'pwd' } } } },
+                { content: { data: { type: 'tool-call-result', callId: 'call-native', output: 'Process running with session ID 34712' } } },
+                { content: { data: { type: 'tool-call', name: 'write_stdin', callId: 'call-poll', input: { session_id: 34712, chars: '' } } } },
                 { content: { data: {
                     type: 'tool-call-result',
                     callId: 'call-native',
-                    output: { type: 'exec_command_end', call_id: 'call-native' },
+                    output: { type: 'exec_command_end', call_id: 'call-native', process_id: '34712' },
                     codexImportedComparisonOnly: true
                 } } },
-                { content: { data: { type: 'tool-call-result', callId: 'call-native', output: [{ type: 'input_text', text: '/tmp' }] } } },
+                { content: { data: { type: 'tool-call-result', callId: 'call-poll', output: [{ type: 'input_text', text: '/tmp' }] } } },
                 { content: { text: 'after the fork' } }
             ] })
             expect(JSON.stringify(session)).not.toMatch(/private command|private output/)

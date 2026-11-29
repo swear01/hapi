@@ -79,6 +79,8 @@ export type LocalTranscriptSummary = z.infer<typeof LocalTranscriptSummarySchema
 
 export const LocalTranscriptSchema = LocalTranscriptSummarySchema.extend({
     messages: z.array(LocalTranscriptMessageSchema),
+    /** Codex history reconstructed from verified paginated rollout records. */
+    historyMode: z.literal('paginated').optional(),
     /** Ordered native anchors of the active branch (Pi activeEntryIds). */
     anchorOrder: z.array(z.string().min(1)).optional(),
     /** Native fork cursor (Pi leafEntryId). */
@@ -163,6 +165,7 @@ export function codexToTranscriptSummary(session: CodexLocalSessionSummary): Loc
 export function codexToTranscript(session: CodexLocalSessionWithMessages): LocalTranscript {
     return {
         ...codexToTranscriptSummary(session),
+        ...(session.historyMode ? { historyMode: session.historyMode } : {}),
         // No createdAt: Codex transcripts carry no per-record timestamps, so
         // the importer stamps the import time (existing hub behavior).
         messages: session.messages.map((content, index) => ({

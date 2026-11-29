@@ -133,7 +133,10 @@ describe('explicit import vs agent-id dedup', () => {
             engine,
             namespace: 'default',
             source: CODEX_LOCAL_SESSION_SOURCE,
-            transcript: codexTranscript('thread-1', [userContent('hello'), agentContent('hi')]),
+            transcript: {
+                ...codexTranscript('thread-1', [userContent('hello'), agentContent('hi')]),
+                historyMode: 'paginated'
+            },
             machine: machine('machine-a')
         })
         expect(outcome).toMatchObject({ action: 'created', appended: 2 })
@@ -192,7 +195,10 @@ describe('explicit import vs agent-id dedup', () => {
             engine,
             namespace: 'default',
             source: CODEX_LOCAL_SESSION_SOURCE,
-            transcript: codexTranscript('thread-1', [userContent('hello'), agentContent('hi')]),
+            transcript: {
+                ...codexTranscript('thread-1', [userContent('hello'), agentContent('hi')]),
+                historyMode: 'paginated'
+            },
             machine: machine('machine-a')
         })
         expect(outcome).toMatchObject({ action: 'created', appended: 2 })
@@ -204,6 +210,60 @@ describe('explicit import vs agent-id dedup', () => {
         expect(kept).not.toBeNull()
         expect((kept!.metadata as Record<string, unknown>).lifecycleState).toBe('archived')
         expect(store.messages.getAllMessages(archived)).toHaveLength(1)
+    })
+
+    it('leaves the original Codex session accessible when a paginated rewind retains the native id', async () => {
+        const { store, engine } = setup()
+        const original = seedSession(store, engine, 'codex-original', {
+            flavor: 'codex',
+            machineId: 'machine-a',
+            codexSessionId: 'thread-1'
+        }, ['retained turn', 'rewound turn'])
+        const originalSession = store.sessions.getSessionByNamespace(original, 'default')
+        const originalMessages = store.messages.getAllMessages(original)
+
+        const outcome = await importLocalTranscript({
+            store,
+            engine,
+            namespace: 'default',
+            source: CODEX_LOCAL_SESSION_SOURCE,
+            transcript: {
+                ...codexTranscript('thread-1', [userContent('retained turn')]),
+                file: '/tmp/replacement-rollout.jsonl',
+                historyMode: 'paginated'
+            },
+            machine: machine('machine-a')
+        })
+
+        expect(outcome).toMatchObject({
+            sessionId: 'thread-1', hapiSessionId: original,
+            error: { code: 'transcript_diverged', message: expect.stringContaining('original HAPI session') }
+        })
+        expect(store.sessions.getSessionsByNamespace('default').map((row) => row.id)).toEqual([original])
+        expect(store.sessions.getSessionByNamespace(original, 'default')).toEqual(originalSession)
+        expect(store.messages.getAllMessages(original)).toEqual(originalMessages)
+    })
+
+    it('retains the legacy fallback for a Codex transcript with no paginated history mode', async () => {
+        const { store, engine } = setup()
+        const original = seedSession(store, engine, 'codex-legacy', {
+            flavor: 'codex',
+            machineId: 'machine-a',
+            codexSessionId: 'thread-1'
+        }, ['different legacy turn'])
+
+        const outcome = await importLocalTranscript({
+            store,
+            engine,
+            namespace: 'default',
+            source: CODEX_LOCAL_SESSION_SOURCE,
+            transcript: codexTranscript('thread-1', [userContent('legacy import')]),
+            machine: machine('machine-a')
+        })
+
+        expect(outcome).toMatchObject({ action: 'created', appended: 1 })
+        expect(outcome.hapiSessionId).not.toBe(original)
+        expect(store.messages.getAllMessages(original)).toHaveLength(1)
     })
 
     it("keeps another machine's Claude session with the same native id untouched", async () => {

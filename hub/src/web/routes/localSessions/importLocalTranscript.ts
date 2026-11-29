@@ -313,13 +313,15 @@ export function runLocalImportSync(options: {
                     compareKey: source.match.compareKey,
                     isComparisonOnly: source.match.isComparisonOnly,
                     findRedundantRows: source.match.findRedundantRows,
+                    rejectDivergence: source.flavor === 'codex' && transcript.historyMode === 'paginated',
                     getAllMessages: (sessionId) => store.messages.getAllMessages(sessionId)
                 })
-                if (result.status === 'session_active') {
+                if (result.status !== 'ok') {
                     return finishErrorState({
                         sessionId: transcript.id,
-                        error: { code: 'session_active', message: result.message }
-                    }, 'failed')
+                        ...(result.targetSessionId ? { hapiSessionId: result.targetSessionId } : {}),
+                        error: { code: result.status, message: result.message }
+                    }, result.status === 'transcript_diverged' ? 'diverged' : 'failed')
                 }
                 if (result.targetSessionId) {
                     const resolved = store.sessions.getSessionByNamespace(result.targetSessionId, namespace)

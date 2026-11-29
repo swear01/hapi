@@ -131,6 +131,7 @@ export type LocalCodexSessionSummary = {
 }
 
 export type LocalCodexSessionWithMessages = LocalCodexSessionSummary & {
+    historyMode?: 'paginated'
     messages: CodexImportedMessageContent[]
 }
 
@@ -309,12 +310,13 @@ function buildImportedAgentMessage(data: unknown): CodexImportedMessageContent {
     return { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data }, meta: { sentFrom: 'cli' } }
 }
 
-function readCodexCompletedCommandId(record: Record<string, unknown>): string | null {
+function readCodexCompletedCommand(record: Record<string, unknown>): { id: string; processId: string | null } | null {
     if (record.type !== 'event_msg') return null
     const payload = asRecord(record.payload)
     if (payload?.type !== 'item_completed') return null
     const item = asRecord(payload.item)
-    return item?.type === 'CommandExecution' ? asString(item.id) : null
+    const id = item?.type === 'CommandExecution' ? asString(item.id) : null
+    return id ? { id, processId: asString(item?.process_id) } : null
 }
 
 function convertCodexRecordToImportedMessage(record: Record<string, unknown>): CodexImportedMessageEntry | null {
@@ -583,7 +585,7 @@ function projectCodexRolloutRecords(
         }
         const mayBeSuppressed = (unvalidatedCutoffStart !== undefined && ordinal >= unvalidatedCutoffStart)
             || (ordinal < nextOrdinal && unvalidatedRanges.some((range) => range.start <= ordinal && ordinal < range.end))
-        if (mayBeSuppressed && (readCodexCompletedCommandId(record) || convertCodexRecordToImportedMessage(record))) {
+        if (mayBeSuppressed && (readCodexCompletedCommand(record) || convertCodexRecordToImportedMessage(record))) {
             throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in rollout ${rolloutId}`)
         }
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
@@ -649,11 +651,12 @@ async function resolveCodexRolloutSegments(
 function readCodexLocalSession(
     filePath: string,
     sessionIndexTitles: Map<string, CodexSessionIndexTitle>
-): { summary: LocalCodexSessionSummary; lines: string[] } | null {
+): { summary: LocalCodexSessionSummary; lines: string[]; paginated: boolean } | null {
     let content: string
     try { content = readFileSync(filePath, 'utf-8') } catch { return null }
     const lines = content.split(/\r?\n/).filter(Boolean)
-    const metadata = findCodexSessionMetadata(parseCodexRecords(lines))?.payload
+    const sessionMetadata = findCodexSessionMetadata(parseCodexRecords(lines))
+    const metadata = sessionMetadata?.payload
     if (isCodexSubagentSource(metadata?.source)) return null
     const sessionId = asString(metadata?.id) ?? inferSessionIdFromFileName(filePath)
     if (!sessionId) return null
@@ -688,11 +691,12 @@ function readCodexLocalSession(
         threadSource: asString(metadata?.thread_source),
         forkedFromId: asString(metadata?.forked_from_id)
     }
-    return { summary, lines }
+    return { summary, lines, paginated: sessionMetadata?.paginated ?? false }
 }
 
 async function loadCodexLocalMessages(
-    summary: LocalCodexSessionSummary, lines: string[], ancestorCwds: Array<string | null>
+    { summary, lines, paginated }: NonNullable<ReturnType<typeof readCodexLocalSession>>,
+    ancestorCwds: Array<string | null>
 ): Promise<LocalCodexSessionWithMessages | LocalCodexSessionSummary> {
     let segments: Record<string, unknown>[][]
     try {
@@ -704,17 +708,21 @@ async function loadCodexLocalMessages(
     const messages = segments.flatMap((records) => {
         const entries: CodexImportedMessageEntry[] = []
         for (const record of records) {
-            const commandId = segments.length > 1 ? readCodexCompletedCommandId(record) : null
-            if (commandId) {
-                if (executionIds.has(commandId)) continue
-                executionIds.add(commandId)
+            const command = paginated ? readCodexCompletedCommand(record) : null
+            if (command) {
+                if (executionIds.has(command.id)) continue
+                executionIds.add(command.id)
                 // Native IDs join the live and persisted items. Keep raw executor output local.
                 entries.push({
                     source: 'event_msg',
                     message: buildImportedAgentMessage({
                         type: 'tool-call-result',
-                        callId: commandId,
-                        output: { type: 'exec_command_end', call_id: commandId },
+                        callId: command.id,
+                        output: {
+                            type: 'exec_command_end',
+                            call_id: command.id,
+                            ...(command.processId ? { process_id: command.processId } : {})
+                        },
                         codexImportedComparisonOnly: true
                     })
                 })
@@ -725,7 +733,7 @@ async function loadCodexLocalMessages(
         }
         return deduplicateCodexTranscriptMessages(entries)
     })
-    return { ...summary, messages }
+    return { ...summary, messages, ...(paginated ? { historyMode: 'paginated' } : {}) }
 }
 
 export function listLocalCodexSessionSummaries(limit = DEFAULT_CODEX_SESSION_SCAN_LIMIT): LocalCodexSessionSummary[] {
@@ -783,7 +791,7 @@ export async function listLocalCodexSessionsWithMessagesByIds(
             const local = readCodexLocalSession(entry.file, sessionIndexTitles)
             if (!local || local.summary.id !== id) continue
             const ancestorCwds: Array<string | null> = []
-            const session = await loadCodexLocalMessages(local.summary, local.lines, ancestorCwds)
+            const session = await loadCodexLocalMessages(local, ancestorCwds)
             if ('messages' in session && isSessionWithinWorkspaceRoots && ancestorCwds.length > 0) {
                 const withinRoots = await Promise.all(ancestorCwds.map((cwd) => isSessionWithinWorkspaceRoots({ cwd })))
                 if (withinRoots.includes(false)) {

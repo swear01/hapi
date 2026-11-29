@@ -179,27 +179,56 @@ const findRedundantCodexShellRows: FindRedundantTranscriptRows = (transcript, st
     const redundant = new Set<number>()
     if (completedIds.size === 0) return redundant
 
-    const markerIds = new Set<string>()
-    const shellCallIds = new Set<string>()
+    const markerPositions = new Map<string, number>()
+    const executionByProcess = new Map<string, string | null>()
+    const shellCallPositions = new Map<string, number>()
     const rawRows = new Map<number, string>()
     transcript.forEach((row, index) => {
         const data = codexAgentPayload(row.content)
-        if (!isObject(data) || typeof data.callId !== 'string' || !completedIds.has(data.callId)) return
-        if (data.type === 'tool-call' && (data.name === 'exec_command' || data.name === 'shell_command')) {
-            shellCallIds.add(data.callId)
-            rawRows.set(index, data.callId)
-        } else if (data.type === 'tool-call-result') {
-            if (codexShellEvent(data) === 'exec_command_end') {
-                if (data.codexImportedComparisonOnly === true) markerIds.add(data.callId)
-            } else {
-                rawRows.set(index, data.callId)
+        if (!isObject(data) || typeof data.callId !== 'string') return
+        if (data.codexImportedComparisonOnly === true && codexShellEvent(data) === 'exec_command_end') {
+            markerPositions.set(data.callId, index)
+            const processId = isObject(data.output) ? data.output.process_id : undefined
+            if (typeof processId === 'string') {
+                executionByProcess.set(processId, executionByProcess.has(processId) ? null : data.callId)
             }
+            return
+        }
+        if (!completedIds.has(data.callId)) return
+        if (data.type === 'tool-call' && (data.name === 'exec_command' || data.name === 'shell_command')) {
+            if (!shellCallPositions.has(data.callId)) shellCallPositions.set(data.callId, index)
+            rawRows.set(index, data.callId)
+        } else if (data.type === 'tool-call-result' && codexShellEvent(data) !== 'exec_command_end') {
+            rawRows.set(index, data.callId)
         }
     })
     // Require both views of the same native id before skipping a raw shell row.
     for (const [index, callId] of rawRows) {
-        if (shellCallIds.has(callId) && markerIds.has(callId)) redundant.add(index)
+        if (shellCallPositions.has(callId) && markerPositions.has(callId)) redundant.add(index)
     }
+    if (executionByProcess.size === 0) return redundant
+
+    const polls = new Set<string>()
+    transcript.forEach((row, index) => {
+        const data = codexAgentPayload(row.content)
+        if (!isObject(data) || typeof data.callId !== 'string') return
+        if (data.type === 'tool-call' && data.name === 'write_stdin' && isObject(data.input)) {
+            const { session_id, chars } = data.input
+            if (!Number.isSafeInteger(session_id) || (chars !== undefined && chars !== '')) return
+            const execution = executionByProcess.get(String(session_id))
+            if (!execution) return
+            const start = shellCallPositions.get(execution)
+            const end = markerPositions.get(execution)
+            // Ignore a read-only poll only inside the exact execution it queried.
+            if (start !== undefined && end !== undefined && start < index && index < end) {
+                polls.add(data.callId)
+                redundant.add(index)
+            }
+        } else if (data.type === 'tool-call-result' && polls.has(data.callId)
+            && codexShellEvent(data) !== 'exec_command_end') {
+            redundant.add(index)
+        }
+    })
     return redundant
 }
 

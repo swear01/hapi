@@ -283,6 +283,7 @@ export const CodexLocalSessionSummarySchema = z.object({
 })
 
 export const CodexLocalSessionWithMessagesSchema = CodexLocalSessionSummarySchema.extend({
+    historyMode: z.literal('paginated').optional(),
     messages: z.array(CodexImportedMessageSchema)
 })
 

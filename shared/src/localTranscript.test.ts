@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { CodexLocalSessionWithMessagesSchema } from './apiTypes'
 import type {
     ClaudeLocalSessionWithMessages,
     CodexLocalSessionWithMessages,
@@ -214,5 +215,12 @@ describe('local transcript mappers', () => {
             sessions: [piToTranscript(piSession), opencodeToTranscript(opencodeSession)]
         }).success).toBe(true)
         expect(ListLocalSessionsRpcResponseSchema.parse({ success: false, error: 'nope' }).success).toBe(false)
+    })
+
+    it('preserves verified paginated Codex history across both runner formats', () => {
+        const legacy = CodexLocalSessionWithMessagesSchema.parse({ ...codexSession, historyMode: 'paginated' })
+        expect(legacy.historyMode).toBe('paginated')
+        expect(LocalTranscriptSchema.parse(codexToTranscript(legacy)).historyMode).toBe('paginated')
+        expect(LocalTranscriptSchema.parse(codexToTranscript(codexSession)).historyMode).toBeUndefined()
     })
 })

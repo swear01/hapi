@@ -84,7 +84,7 @@ export type ContentPrefixMatchResult =
         deltaStartIndex: number
         redundantRows?: ReadonlySet<number>
     }
-    | { status: 'session_active'; message: string }
+    | { status: 'session_active' | 'transcript_diverged'; message: string; targetSessionId?: string }
 
 export type FindRedundantTranscriptRows = (
     transcript: LocalTranscript['messages'],
@@ -158,6 +158,7 @@ export function matchContentPrefix(options: {
     compareKey?: (content: unknown) => string | null
     isComparisonOnly?: (content: unknown) => boolean
     findRedundantRows?: FindRedundantTranscriptRows
+    rejectDivergence?: boolean
     getAllMessages: (sessionId: string) => StoredMessage[]
 }): ContentPrefixMatchResult {
     const { candidates, transcript, nativeIdKeys, sourceMachineId } = options
@@ -208,6 +209,16 @@ export function matchContentPrefix(options: {
     }
 
     if (bestSessionId === null || bestDeltaStart < 0) {
+        const conflict = options.rejectDivergence && sourceMachineId
+            ? ordered.find((candidate) => candidate.metadata?.machineId === sourceMachineId)
+            : undefined
+        if (conflict) {
+            return {
+                status: 'transcript_diverged',
+                targetSessionId: conflict.sessionId,
+                message: 'The local transcript differs from the original HAPI session. The original session is still available.'
+            }
+        }
         return { status: 'ok', targetSessionId: null, deltaStartIndex: 0 }
     }
     return { status: 'ok', targetSessionId: bestSessionId, deltaStartIndex: bestDeltaStart, redundantRows: bestRedundantRows }
