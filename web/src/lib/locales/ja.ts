@@ -1451,6 +1451,7 @@ export default {
   'misc.collaborationMode': 'コラボレーションモード',
   'misc.copilotAgentMode': 'Agent モード',
   'misc.permissionMode': '権限モード',
+  'misc.applyingPermissionMode': '{mode} を適用中…',
   'misc.model': 'モデル',
   'misc.otherModels': 'その他のモデル',
   'misc.effort': '推論強度',

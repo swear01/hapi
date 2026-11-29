@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render } from '@testing-library/react'
+import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { ApiClient } from '@/api/client'
-import type { Session } from '@/types/api'
+import type { PermissionMode, Session, SessionResponse } from '@/types/api'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ToastProvider } from '@/lib/toast-context'
+import { queryKeys } from '@/lib/query-keys'
 import { SessionChat } from './SessionChat'
 
 type ComposerProps = {
+    permissionMode?: PermissionMode
+    pendingPermissionMode?: PermissionMode
+    onPermissionModeChange?: (mode: PermissionMode) => Promise<void>
     onModelChange?: unknown
     onEffortChange?: unknown
     onModelReasoningEffortChange?: unknown
@@ -43,6 +47,7 @@ if (typeof Element.prototype.scrollTo !== 'function') {
 const ok = (extra: Record<string, unknown> = {}) => ({ success: true, ...extra })
 
 const api = {
+    setPermissionMode: vi.fn(async () => {}),
     getSessionCodexModels: vi.fn(async () => ok({ models: [] })),
     getMachineCodexModels: vi.fn(async () => ok({ models: [] })),
     getSessionCursorModels: vi.fn(async () => ok({ availableModels: [], currentModelId: null })),
@@ -76,8 +81,10 @@ function makeSession(flavor: string | null, local: boolean, shared = false): Ses
     } as unknown as Session
 }
 
-function shell(session: Session): ReactNode {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
+function shell(
+    session: Session,
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
+): ReactNode {
     return (
         <QueryClientProvider client={queryClient}>
             <I18nProvider>
@@ -114,6 +121,29 @@ function shell(session: Session): ReactNode {
 afterEach(() => {
     cleanup()
     state.captured = null
+})
+
+it('keeps the confirmed Cursor mode while Ask waits for acknowledgment', async () => {
+    const agentAcknowledgment = Promise.withResolvers<void>()
+    vi.mocked(api.setPermissionMode).mockReturnValueOnce(agentAcknowledgment.promise)
+    const session = { ...makeSession('cursor', false), permissionMode: 'yolo' } as const
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    queryClient.setQueryData(queryKeys.session(session.id), { session })
+    render(shell(session, queryClient))
+
+    let change: Promise<void> | undefined
+    act(() => { change = state.captured?.onPermissionModeChange?.('ask') })
+    expect(state.captured?.permissionMode).toBe('yolo')
+    expect(state.captured?.pendingPermissionMode).toBe('ask')
+    expect(queryClient.getQueryData<SessionResponse>(queryKeys.session(session.id))?.session.permissionMode).toBe('yolo')
+    await waitFor(() => expect(api.setPermissionMode).toHaveBeenCalledWith(session.id, 'ask'))
+
+    await act(async () => {
+        agentAcknowledgment.resolve()
+        await change
+    })
+    expect(state.captured?.pendingPermissionMode).toBeUndefined()
+    expect(queryClient.getQueryData<SessionResponse>(queryKeys.session(session.id))?.session.permissionMode).toBe('ask')
 })
 
 const FLAVORS = [

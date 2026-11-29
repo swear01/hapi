@@ -1519,6 +1519,7 @@ export default {
   'misc.collaborationMode': '协作模式',
   'misc.copilotAgentMode': '代理模式',
   'misc.permissionMode': '权限模式',
+  'misc.applyingPermissionMode': '正在应用 {mode}…',
   'misc.model': '模型',
   'misc.otherModels': '其他模型',
   'misc.effort': '推理强度',

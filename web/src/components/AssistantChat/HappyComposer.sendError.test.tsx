@@ -161,8 +161,8 @@ vi.mock('@/components/AssistantChat/ComposerButtons', () => ({
         </div>
     ),
     // HappyComposer places UnifiedButton beside the card (omitPrimaryButton).
-    UnifiedButton: (props: { onSend: () => void; dictationCanDirectSend?: boolean; voiceLabel?: string }) => (
-        <button type="button" title={props.voiceLabel} data-direct-send={props.dictationCanDirectSend} onClick={() => props.onSend()}>send</button>
+    UnifiedButton: (props: { onSend: () => void; dictationCanDirectSend?: boolean; voiceLabel?: string; controlsDisabled?: boolean }) => (
+        <button type="button" title={props.voiceLabel} data-direct-send={props.dictationCanDirectSend} data-controls-disabled={props.controlsDisabled} onClick={() => props.onSend()}>send</button>
     ),
     DictationButton: () => null,
     isComposerPrimaryFillHeight: () => true,
@@ -316,6 +316,35 @@ function setError(controls: { current: HarnessControls | null }, error: Composer
 function input(): HTMLTextAreaElement {
     return screen.getByRole('textbox') as HTMLTextAreaElement
 }
+
+it('holds the Cursor draft across Send and keyboard shortcuts while Ask is pending', () => {
+    const controls: { current: HarnessControls | null } = { current: null }
+    runtime.sentIntents = []
+    runtime.composerEnterBehavior = 'send'
+    const view = render(
+        <ComposerHarness initialText="check the configuration" controls={controls}
+            composerOverrides={{ agentFlavor: 'cursor', permissionMode: 'yolo', pendingPermissionMode: 'ask' }} />
+    )
+    try {
+        expect(screen.getByText('Applying Ask Mode…')).toHaveAttribute('role', 'status')
+        expect(screen.getByRole('button', { name: 'send' })).toHaveAttribute('data-controls-disabled', 'true')
+        send()
+        fireEvent.keyDown(input(), { key: 'Enter' })
+        expect(fireEvent.keyDown(input(), { key: 's', code: 'KeyS', altKey: true })).toBe(false)
+        fireEvent.submit(input().form!)
+        expect(runtime.sentIntents).toEqual([])
+        expect(input()).toHaveValue('check the configuration')
+
+        view.rerender(<ComposerHarness initialText="check the configuration" controls={controls}
+            composerOverrides={{ agentFlavor: 'cursor', permissionMode: 'ask' }} />)
+        expect(screen.queryByText('Applying Ask Mode…')).not.toBeInTheDocument()
+        expect(screen.getByRole('button', { name: 'send' })).toHaveAttribute('data-controls-disabled', 'false')
+        send()
+        expect(runtime.sentIntents).toEqual(['default'])
+    } finally {
+        cleanup()
+    }
+})
 
 describe('HappyComposer send-error atomic restore', () => {
     afterEach(() => {

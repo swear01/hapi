@@ -1344,6 +1344,7 @@ export default {
   'misc.collaborationMode': 'Режим совместной работы',
   'misc.copilotAgentMode': 'Режим агента',
   'misc.permissionMode': 'Режим разрешений',
+  'misc.applyingPermissionMode': 'Применяется режим {mode}…',
   'misc.model': 'Модель',
   'misc.effort': 'Уровень рассуждений',
   'misc.fastMode': 'Быстрый режим',

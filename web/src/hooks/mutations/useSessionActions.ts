@@ -147,7 +147,18 @@ export function useSessionActions(
             }
             await api.setPermissionMode(sessionId, mode)
         },
-        onSuccess: () => void invalidateSession(),
+        onMutate: () => agentFlavor === 'cursor' && sessionId
+            ? queryClient.getQueryData<SessionResponse>(queryKeys.session(sessionId))?.session.permissionMode
+            : undefined,
+        onSuccess: (_result, mode, priorMode) => {
+            if (agentFlavor === 'cursor' && sessionId) {
+                queryClient.setQueryData<SessionResponse>(queryKeys.session(sessionId), (current) => {
+                    if (!current?.session || current.session.permissionMode !== priorMode) return current
+                    return { ...current, session: { ...current.session, permissionMode: mode } }
+                })
+            }
+            void invalidateSession()
+        },
     })
 
     const collaborationMutation = useMutation({

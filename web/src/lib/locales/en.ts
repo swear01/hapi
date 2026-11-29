@@ -1521,6 +1521,7 @@ export default {
   'misc.collaborationMode': 'Collaboration Mode',
   'misc.copilotAgentMode': 'Agent Mode',
   'misc.permissionMode': 'Permission Mode',
+  'misc.applyingPermissionMode': 'Applying {mode}…',
   'misc.model': 'Model',
   'misc.otherModels': 'Other models',
   'misc.effort': 'Effort',

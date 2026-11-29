@@ -1,6 +1,7 @@
 import {
     getCodexCollaborationModeOptions,
     getCopilotAgentModeOptions,
+    getPermissionModeLabel,
     getPermissionModeOptionsForFlavor,
     type CopilotAgentMode
 } from '@hapi/protocol'
@@ -318,6 +319,7 @@ export function HappyComposer(props: {
     isAborting?: boolean
     onAbortParkedPlan?: () => Promise<void>
     permissionMode?: PermissionMode
+    pendingPermissionMode?: PermissionMode
     collaborationMode?: CodexCollaborationMode
     copilotAgentMode?: CopilotAgentMode
     model?: string | null
@@ -447,6 +449,7 @@ export function HappyComposer(props: {
         sessionId,
         disabled = false,
         permissionMode: rawPermissionMode,
+        pendingPermissionMode,
         collaborationMode: rawCollaborationMode,
         copilotAgentMode: rawCopilotAgentMode,
         model: rawModel,
@@ -742,7 +745,7 @@ export function HappyComposer(props: {
     // hidden persisted) / a pending schedule / scratchlist mode handleSend
     // falls back to dictation.toggle() (stop + transcribe), so a visible
     // "Send" control would be misleading.
-    const dictationCanDirectSend = dictationActive
+    const dictationCanDirectSend = dictationActive && !pendingPermissionMode
         && dictationDirectSendEligible({
             active,
             resolveSessionIdAvailable: props.resolveSessionIdForVoice !== undefined,
@@ -750,7 +753,8 @@ export function HappyComposer(props: {
             pendingSchedule,
             scratchlistMode: props.scratchlistMode ?? false,
         })
-    const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled
+    const draftReady = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled
+    const canSend = draftReady && !pendingPermissionMode
 
     useEffect(() => {
         if (!sessionId) return
@@ -1211,6 +1215,7 @@ export function HappyComposer(props: {
     }, [pendingSendIntentRef])
 
     const handleSend = useCallback(async (intent: ComposerSendIntent = 'default') => {
+        if (pendingPermissionMode) return
         if (dictationActive && (dictation.status === 'connected' || dictation.status === 'connecting')) {
             const canDirectSend = dictation.status === 'connected'
                 && dictationDirectSendEligible({
@@ -1354,6 +1359,7 @@ export function HappyComposer(props: {
         hasAttachments,
         hasText,
         onSuppressSendErrorRestore,
+        pendingPermissionMode,
         pendingSchedule,
         props.onParkScratchlist,
         props.onResumeStoredDraft,
@@ -1680,11 +1686,11 @@ export function HappyComposer(props: {
     }, [attachmentsReady])
 
     const handlePermissionChange = useCallback((mode: PermissionMode) => {
-        if (!onPermissionModeChange || controlsDisabled) return
+        if (!onPermissionModeChange || controlsDisabled || pendingPermissionMode) return
         onPermissionModeChange(mode)
         dismissSettings()
         haptic('light')
-    }, [onPermissionModeChange, controlsDisabled, haptic, dismissSettings])
+    }, [onPermissionModeChange, controlsDisabled, pendingPermissionMode, haptic, dismissSettings])
 
     const handleCollaborationChange = useCallback((mode: CodexCollaborationMode) => {
         if (!onCollaborationModeChange || controlsDisabled) return
@@ -2198,9 +2204,9 @@ export function HappyComposer(props: {
                                     <button
                                         key={option.mode}
                                         type="button"
-                                        disabled={controlsDisabled}
+                                        disabled={controlsDisabled || Boolean(pendingPermissionMode)}
                                         className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm transition-colors ${
-                                            controlsDisabled
+                                            controlsDisabled || pendingPermissionMode
                                                 ? 'cursor-not-allowed opacity-50'
                                                 : 'cursor-pointer hover:bg-[var(--app-secondary-bg)]'
                                         }`}
@@ -2406,6 +2412,7 @@ export function HappyComposer(props: {
         collaborationModeOptions,
         copilotAgentModeOptions,
         permissionModeOptions,
+        pendingPermissionMode,
         handleCollaborationChange,
         handleCopilotAgentModeChange,
         copilotAgentMode,
@@ -2465,6 +2472,12 @@ export function HappyComposer(props: {
                         agentFlavor={agentFlavor}
                         voiceStatus={effectiveVoiceStatus}
                     />
+
+                    {pendingPermissionMode ? (
+                        <p role="status" className="mb-2 text-xs text-[var(--app-hint)]">
+                            {t('misc.applyingPermissionMode', { mode: getPermissionModeLabel(pendingPermissionMode) })}
+                        </p>
+                    ) : null}
 
                     {dictationActive && dictation.partialTranscript ? (
                         <div
@@ -2682,12 +2695,12 @@ export function HappyComposer(props: {
                             }
                         >
                             <UnifiedButton
-                                canSend={canSend}
+                                canSend={draftReady}
                                 voiceStatus={effectiveVoiceStatus}
                                 voiceEnabled={voiceEnabled}
                                 dictationEnabled={dictationActive}
                                 dictationCanDirectSend={dictationCanDirectSend}
-                                controlsDisabled={controlsDisabled}
+                                controlsDisabled={controlsDisabled || Boolean(pendingPermissionMode && effectiveVoiceStatus !== 'connected' && effectiveVoiceStatus !== 'connecting')}
                                 onSend={handleSend}
                                 onVoiceToggle={effectiveVoiceToggle ?? (() => {})}
                                 voiceLabel={voiceLabel}
