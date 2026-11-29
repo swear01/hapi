@@ -354,6 +354,48 @@ describe('AcpSdkBackend', () => {
         expect(backend.getSessionConfigOptions('s1')).toMatchObject([{ ...fast, currentValue: 'true' }, thinking]);
     });
 
+    it('moves an empty Cursor family switch to the new model and waits for its parameter options', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
+        const previous = 'composer-2.5';
+        const next = 'gpt-5.5';
+        const model = {
+            id: 'model-choice', category: 'model', currentValue: previous, options: [{ value: previous }, { value: next }]
+        };
+        const mode = { id: 'mode', currentValue: 'agent', options: [{ value: 'agent' }] };
+        const oldOptions = [
+            { id: 'speed', category: 'fast', currentValue: 'true', options: [{ value: 'false' }, { value: 'true' }] },
+            { id: 'reasoning', category: 'thought_level', currentValue: 'high', options: [{ value: 'medium' }, { value: 'high' }] },
+            { id: 'context', currentValue: '1m', options: [{ value: '272k' }, { value: '1m' }] },
+            { id: 'thinking', currentValue: 'true', options: [{ value: 'false' }, { value: 'true' }] }
+        ];
+        const newModel = { ...model, currentValue: next };
+        const newSpeed = { ...oldOptions[0], currentValue: 'false' };
+        const sendRequest = vi.fn()
+            .mockResolvedValueOnce({ configOptions: [model, mode, ...oldOptions] })
+            .mockResolvedValueOnce({})
+            .mockResolvedValueOnce({ configOptions: [newModel, mode, newSpeed] });
+        Object.assign(backend, { transport: { sendRequest } });
+        await backend.setConfigOption('s1', 'mode', 'agent');
+        expect(buildCursorModelsSnapshotFromAcp(backend, 's1')?.activeModelParameters?.modelId).toBe(previous);
+        sendRequest.mockClear();
+
+        expect(await applyCursorAcpModel(backend, 's1', next)).toMatchObject({
+            applied: true, resolvedWireId: next, requestedWireId: next
+        });
+        expect(sendRequest).toHaveBeenCalledExactlyOnceWith('session/set_config_option', {
+            sessionId: 's1', configId: model.id, value: next
+        });
+        expect(backend.getSessionConfigOptions('s1')).toMatchObject([newModel, mode]);
+        const nextSnapshot = buildCursorModelsSnapshotFromAcp(backend, 's1');
+        expect(nextSnapshot?.currentModelId).toBe(next);
+        expect(nextSnapshot?.activeModelParameters).toBeUndefined();
+
+        await backend.setConfigOption('s1', 'mode', 'agent');
+        expect(buildCursorModelsSnapshotFromAcp(backend, 's1')?.activeModelParameters).toMatchObject({
+            modelId: next, fast: 'false'
+        });
+    });
+
     it('restores Cursor context and thought_level, edits thinking, and restores the resulting wire', async () => {
         const base = 'claude-opus';
         const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });

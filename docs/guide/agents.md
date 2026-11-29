@@ -220,6 +220,7 @@ Cursor ACP questions accept the options offered by the agent. Skip leaves the qu
 
 ### Cursor-native worktree & multi-root
 
+- In New Session, Cursor model options include context sizes when the machine advertises variants with different context sizes for the selected model.
 - New Session **Worktree** for Cursor uses Cursor's `--worktree` (`~/.cursor/worktrees/<repo>/<name>`), not HAPI's sibling-directory worktree.
 - Exception: if the spawn `directory` is **already** a linked git worktree (HAPI feature worktree, `driver/`, etc.), the runner does **not** pass `--cursor-worktree` — nesting hangs ACP initialize ([#1085](https://github.com/tiann/hapi/issues/1085)). Use the directory as cwd instead.
 - Mid-session: send `/worktree`, `/apply-worktree`, `/delete-worktree`, or `/add-dir <path>` (isolated pass-through).

@@ -109,6 +109,24 @@ describe('in-session cursor catalog with CLI skus', () => {
         })
     })
 
+    it('resolves reordered live readback for a saved bare model before editing a variant', () => {
+        const advertised = 'grok[reasoning_effort=medium,fast=false]'
+        const target = 'grok[reasoning_effort=high,fast=false]'
+        const live = 'grok[fast=false,reasoning=medium]'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [advertised, target].map(modelId => ({ modelId })),
+            selectableModelIds: [advertised, target],
+            sessionModel: 'grok',
+            sessionCurrentModelId: live
+        })
+        expect(picker.wireId).toBe(advertised)
+        expect(resolveSessionCursorVariantSelectValue(picker.wireId, picker.effortOptions)).toBe(advertised)
+        expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
+            expectedModelId: 'grok',
+            variant: { expectedWireId: advertised, targetWireId: target }
+        })
+    })
+
     it('does not guess a selected row when multiple variants are equivalent', () => {
         const confirmed = 'grok[reasoning=xhigh,fast=false]'
         const picker = buildSessionCursorPickerState({

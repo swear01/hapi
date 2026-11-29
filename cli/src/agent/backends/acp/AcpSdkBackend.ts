@@ -723,7 +723,18 @@ export class AcpSdkBackend implements AgentBackend {
         const previousOptions = this.sessionConfigOptions.get(sessionId);
         this.captureSessionMetadata(sessionId, response);
         if (!isObject(response) || Object.keys(response).length === 0) {
-            if (assumeValueOnEmpty && previousOptions) {
+            const model = previousOptions?.find(option =>
+                option.id === configId && (option.id === 'model' || option.category === 'model'));
+            if (this.options.flavor === 'cursor' && previousOptions && model && !value.includes('[')
+                && !cursorModelBaseMatches(cursorModelBaseId(model.currentValue ?? ''), value)) {
+                // The acknowledgement selects the new family but doesn't advertise
+                // its options yet. Never apply the previous family's options to it.
+                const next = previousOptions.filter(option => !this.cursorModelParameterAxis(option));
+                this.sessionConfigOptions.set(sessionId, next.map(option => option === model
+                    ? { ...option, currentValue: value }
+                    : option));
+                this.updateCurrentModelOptimistic(sessionId, value);
+            } else if (assumeValueOnEmpty && previousOptions) {
                 this.sessionConfigOptions.set(sessionId, previousOptions.map(option => option.id === configId
                     ? { ...option, currentValue: value }
                     : option));
@@ -2016,6 +2027,13 @@ export class AcpSdkBackend implements AgentBackend {
         )));
     }
 
+    private cursorModelParameterAxis(option: AcpConfigOptionDescriptor): string | undefined {
+        const keys = [option.id, option.category];
+        return keys.find(key => key === 'context' || key === 'thinking' || key === 'fast')
+            ?? (keys.some(key => key === 'effort' || key === 'reasoning' || key === 'reasoning_effort' || key === 'thought_level')
+                ? 'effort' : undefined);
+    }
+
     private syncCursorParameterOptions(
         sessionId: string,
         wireId: string,
@@ -2032,11 +2050,9 @@ export class AcpSdkBackend implements AgentBackend {
         const effort = params.effort ?? params.reasoning ?? params.reasoning_effort ?? params.thought_level;
         this.sessionConfigOptions.set(sessionId, options.map(option => {
             if (fresh && option.currentValue !== undefined) return option;
-            const keys = [option.id, option.category];
-            const scalar = keys.find(key => key === 'context' || key === 'thinking' || key === 'fast');
-            const isEffort = !scalar && keys.some(key =>
-                key === 'effort' || key === 'reasoning' || key === 'reasoning_effort' || key === 'thought_level');
-            const value = scalar ? params[scalar] : isEffort ? effort : undefined;
+            const axis = this.cursorModelParameterAxis(option);
+            const isEffort = axis === 'effort';
+            const value = isEffort ? effort : axis ? params[axis] : undefined;
             const alias = isEffort && value === 'xhigh' ? 'extra-high'
                 : isEffort && value === 'extra-high' ? 'xhigh' : undefined;
             const confirmed = [value, alias].find(candidate =>

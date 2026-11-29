@@ -327,8 +327,7 @@ export function resolveCursorBaseKey(
 }
 
 /**
- * Variant rows for the picker. When CLI skus exist for a base, hide the raw ACP wire row
- * (e.g. `context=272k,reasoning=medium,fast=false`) and show user-facing sku names only.
+ * Prefer named CLI SKUs unless ACP wires expose choices that the SKU cannot encode.
  */
 export function resolveCursorVariantOptions(
     baseKey: string | null,
@@ -339,10 +338,12 @@ export function resolveCursorVariantOptions(
     }
     const variants = catalog.variantsByBase.get(baseKey) ?? []
     const cliSkus = variants.filter((entry) => !isCursorAcpWireModelId(entry.wireId))
-    if (cliSkus.length > 0) {
-        return cliSkus
-    }
-    return variants
+    if (cliSkus.length === 0) return variants
+
+    const wireIds = variants.map(({ wireId }) => wireId).filter(isCursorAcpWireModelId)
+    const hasAcpOnlyChoices = cursorVaryingWireParamKeys(wireIds)
+        .some(key => !['effort', 'reasoning', 'reasoning_effort', 'thought_level', 'thinking', 'fast'].includes(key))
+    return hasAcpOnlyChoices ? variants : cliSkus
 }
 
 /** True when at least one base model has multiple ACP wire variants. */

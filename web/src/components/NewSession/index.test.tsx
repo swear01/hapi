@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
         'agy', 'claude', 'codex', 'dsh', 'copilot', 'cursor', 'grok', 'kimi', 'opencode', 'pi'
     ].map((agent) => ({ agent, available: true })) as AgentAvailabilityEntry[],
     cursorModels: [] as Array<{ modelId: string }>,
+    cursorCliModelSkus: [] as Array<{ modelId: string }>,
     codexModelsLoading: false,
     agyModelsLoading: false,
     agyModels: [{ modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' }],
@@ -150,7 +151,7 @@ vi.mock('@/hooks/queries/useDshModels', () => ({
 vi.mock('@/hooks/queries/useCursorModelsForMachine', () => ({
     useCursorModelsForMachine: () => ({
         availableModels: mocks.cursorModels,
-        cliModelSkus: [],
+        cliModelSkus: mocks.cursorCliModelSkus,
         currentModelId: null,
         isLoading: false,
         error: null,
@@ -398,6 +399,7 @@ describe('NewSession launch preferences', () => {
         mocks.copilotModels = []
         mocks.copilotModelsLoading = false
         mocks.cursorModels = []
+        mocks.cursorCliModelSkus = []
         mocks.kimiModels = []
         mocks.kimiModelsLoading = false
         mocks.kimiModelsError = null
@@ -684,6 +686,26 @@ describe('NewSession launch preferences', () => {
         fireEvent.click(screen.getByTestId('create'))
         await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({
             agent: 'cursor', model: fast ? quick : normal
+        })))
+    })
+
+    it('launches the selected Cursor context wire even when the catalog also has a matching CLI SKU', async () => {
+        const small = 'example[context=272k,reasoning=medium,fast=false]'
+        const large = 'example[context=1m,reasoning=medium,fast=false]'
+        mocks.cursorModels = [small, large].map(modelId => ({ modelId }))
+        mocks.cursorCliModelSkus = [{ modelId: 'example-medium' }]
+        mocks.nextModelValue = 'example'
+        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'cursor-session' })
+        renderWithQuery(<NewSession api={api} machines={[machine]} initialMachineId="machine-1"
+            initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />)
+        fireEvent.click(screen.getByLabelText('Cursor'))
+        fireEvent.click(screen.getByTestId('model'))
+        const context = await screen.findByRole('combobox', { name: 'misc.contextWindow' })
+        expect(context).toHaveValue(small)
+        fireEvent.change(context, { target: { value: large } })
+        fireEvent.click(screen.getByTestId('create'))
+        await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({
+            agent: 'cursor', model: large
         })))
     })
 

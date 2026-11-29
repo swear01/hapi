@@ -149,15 +149,16 @@ export function buildSessionCursorPickerState(args: {
     const catalog = buildCursorModelCatalog(liveRows)
     if (currentWireId && !catalog.wireToBase.has(currentWireId) && currentWireId !== 'auto') {
         const live = args.sessionCurrentModelId
-        if (isCursorAcpWireModelId(currentWireId)) {
-            const advertised = [...catalog.wireToBase.keys()]
-                .filter(isCursorAcpWireModelId)
-                .map(value => ({ value }))
-            currentWireId = resolveSessionCursorVariantSelectValue(currentWireId, advertised) ?? currentWireId
-        } else if (live && catalog.wireToBase.has(live)
-            && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))) {
-            currentWireId = live
-        } else if (args.cliModelSkus?.some(row => row.modelId === currentWireId)) {
+        const candidate = live && !isCursorAcpWireModelId(currentWireId)
+            && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))
+            ? live : currentWireId
+        const advertised = [...catalog.wireToBase.keys()]
+            .filter(value => isCursorAcpWireModelId(value) || value === candidate)
+            .map(value => ({ value }))
+        const matched = resolveSessionCursorVariantSelectValue(candidate, advertised)
+        if (matched) {
+            currentWireId = matched
+        } else if (!isCursorAcpWireModelId(currentWireId) && args.cliModelSkus?.some(row => row.modelId === currentWireId)) {
             const alias = currentWireId
             const matches = liveRows.filter(row => resolveSessionCursorVariantSelectValue(row.modelId, [{ value: alias }]))
             if (matches.length === 1) currentWireId = matches[0].modelId
