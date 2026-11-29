@@ -726,7 +726,7 @@ describe('ApiMachineClient Codex transcript handlers', () => {
             id: 'fork-session-id',
             cwd: workspaceRoot,
             history_base: { thread_id: 'missing-parent-rollout', end_ordinal_exclusive: 2, end_byte_offset: 1 }
-        }, 'later prompt')
+        }, 'later prompt', 2)
 
         writeCodexTranscript(codexHome, 'valid.jsonl', {
             id: 'valid-session-id',
