@@ -1068,6 +1068,29 @@ struct ChatInteractorTests {
         #expect(detailLoads >= 2)
     }
 
+    @Test func cursorHoldsDraftUntilPermissionModeIsConfirmed() async throws {
+        let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "cursor", permissionMode: .yolo))
+        let interactor = harness.interactor
+        await harness.performer.gate("POST", pathSuffix: "/permission-mode")
+
+        interactor.setComposerText("check the configuration")
+        interactor.setPermissionMode(.ask)
+        #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/permission-mode") == 1 })
+        #expect(interactor.config.permissionMode == .yolo)
+        #expect(interactor.pendingPermissionMode == .ask)
+
+        interactor.sendMessage()
+        #expect(interactor.composerText == "check the configuration")
+        #expect(await harness.performer.count("POST", pathSuffix: "/messages") == 0)
+
+        await harness.performer.openGates()
+        #expect(await eventually { !interactor.configOpPending })
+        #expect(interactor.pendingPermissionMode == nil)
+        #expect(interactor.config.permissionMode == .ask)
+        interactor.sendMessage()
+        #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/messages") == 1 })
+    }
+
     @Test func modelAndEffortSwitchesRoutePerFlavor() async throws {
         let harness = try await ChatInteractionHarness(
             detail: chatDetail(flavor: "claude", model: "sonnet", effort: nil)

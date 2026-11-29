@@ -539,9 +539,9 @@ struct ChatComposerView: View {
         // A scheduled send is text-only and never steers.
         let attachmentsBusy = attachments.contains { $0.status != .ready }
         let attachmentsReady = !attachments.isEmpty && !attachmentsBusy
-        let canSubmit = scheduled
-            ? hasText && attachments.isEmpty && !composer.isSending
-            : (hasText || attachmentsReady) && !attachmentsBusy && !composer.isSending
+        let canSubmit = interactor.pendingPermissionMode == nil && !composer.isSending && (scheduled
+            ? hasText && attachments.isEmpty
+            : (hasText || attachmentsReady) && !attachmentsBusy)
         return if composer.isSending {
             .sending
         } else if composer.canSteer && !hasDraft {

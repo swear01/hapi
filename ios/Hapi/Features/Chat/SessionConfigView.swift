@@ -233,8 +233,14 @@ struct SessionConfigView: View {
         if model.isApplying || notice != nil {
             VStack(alignment: .leading, spacing: 8) {
                 if model.isApplying {
-                    ProgressView("Applying changes…")
-                        .accessibilityIdentifier("session-config-applying")
+                    ProgressView {
+                        if let pending = model.interactor.pendingPermissionMode {
+                            Text("Applying \(pending.label)…")
+                        } else {
+                            Text("Applying changes…")
+                        }
+                    }
+                    .accessibilityIdentifier("session-config-applying")
                 }
                 if let notice {
                     Label {

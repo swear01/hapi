@@ -276,8 +276,11 @@ private class RecordingChatApi : ChatSessionApi {
         denyCalls.value = denyCalls.value + (requestId to decision)
     }
 
+    var permissionModeGate: CompletableDeferred<Unit>? = null
+
     override suspend fun setPermissionMode(sessionId: String, mode: String) {
         configCalls.value = configCalls.value + "mode:$mode"
+        permissionModeGate?.await()
         configFailure?.let { throw it }
     }
 
@@ -1570,6 +1573,30 @@ class ChatViewModelInteractionTest {
         assertEquals("default", harness.sessionStore.currentDetail(IX_SESSION)?.permissionMode)
         assertTrue(harness.sessionStore.calls.value.count { it == "loadDetail:$IX_SESSION" } >= 2)
         assertEquals(listOf("mode:acceptEdits"), harness.api.configCalls.value)
+    }
+
+    @Test
+    fun `Cursor waits for permission confirmation before sending the draft`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "cursor", permissionMode = "yolo"))
+        val confirmation = CompletableDeferred<Unit>()
+        harness.api.permissionModeGate = confirmation
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        harness.viewModel.setComposerText("check the configuration")
+        harness.viewModel.setPermissionMode(PermissionMode.Ask)
+        val pending = harness.viewModel.config.first { it.pendingPermissionMode == PermissionMode.Ask }
+        assertEquals("yolo", pending.permissionMode)
+        harness.viewModel.sendMessage()
+        assertTrue(harness.api.sendCalls.value.isEmpty())
+        assertEquals("check the configuration", harness.viewModel.composer.first {
+            it.isPermissionModePending
+        }.text)
+
+        confirmation.complete(Unit)
+        harness.viewModel.config.first { it.pendingPermissionMode == null && it.permissionMode == "ask" }
+        harness.viewModel.sendMessage()
+        assertEquals("check the configuration", harness.api.sendCalls.first { it.isNotEmpty() }.single().second.text)
     }
 
     @Test

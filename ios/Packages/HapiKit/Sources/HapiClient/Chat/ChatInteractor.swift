@@ -80,6 +80,7 @@ public final class ChatInteractor {
     /// One config POST at a time (compare-and-set, like the Android
     /// `configOpPending`); exposed so the sheet can render a busy state.
     public private(set) var configOpPending = false
+    public private(set) var pendingPermissionMode: PermissionMode?
     /// One delete/reopen at a time (the Android `sessionOpPending`).
     public private(set) var sessionOpPending = false
     /// One fork/rewind at a time (web `historyActionPending`).
@@ -387,7 +388,7 @@ public final class ChatInteractor {
     /// an unsettled chip (uploading/failed) blocks the send with a notice.
     /// Text may be empty when attachments exist (wire: text OR attachments).
     public func sendMessage(steer: Bool = false) {
-        guard !isSending, !scratchlistBusy else { return }
+        guard !isSending, !scratchlistBusy, pendingPermissionMode == nil else { return }
         if composerDestination == .scratchlist {
             parkComposerDraft()
             return
@@ -927,14 +928,22 @@ public final class ChatInteractor {
         )
     }
 
-    /// `POST /permission-mode` with an optimistic detail flip; server truth
-    /// on error.
+    /// Cursor mode changes stay pending until the native agent confirms them.
     public func setPermissionMode(_ mode: PermissionMode) {
         let api = api
         let sessionId = sessionId
+        let waitsForConfirmation = currentFlavor() == "cursor"
+        let confirmed = sessionStore.detail(for: sessionId)?.permissionMode
         runConfigChange(
-            optimistic: { $0.permissionMode = mode },
-            call: { try await api.setPermissionMode(sessionId: sessionId, mode: mode) }
+            optimistic: { if !waitsForConfirmation { $0.permissionMode = mode } },
+            pendingPermission: waitsForConfirmation ? mode : nil,
+            call: { try await api.setPermissionMode(sessionId: sessionId, mode: mode) },
+            onSuccess: { [weak self] in
+                guard waitsForConfirmation, let self else { return }
+                self.sessionStore.updateDetailLocal(sessionId) {
+                    if $0.permissionMode == confirmed { $0.permissionMode = mode }
+                }
+            }
         )
     }
 
@@ -1104,15 +1113,20 @@ public final class ChatInteractor {
 
     private func runConfigChange(
         optimistic: (inout Session) -> Void,
+        pendingPermission: PermissionMode? = nil,
         call: @escaping @Sendable () async throws -> Void,
         onSuccess: (@MainActor () -> Void)? = nil
     ) {
         guard !configOpPending else { return }
         configOpPending = true
+        pendingPermissionMode = pendingPermission
         sessionStore.updateDetailLocal(sessionId, optimistic)
         Task { [weak self] in
             guard let self else { return }
-            defer { self.configOpPending = false }
+            defer {
+                self.pendingPermissionMode = nil
+                self.configOpPending = false
+            }
             do {
                 try await call()
                 onSuccess?()

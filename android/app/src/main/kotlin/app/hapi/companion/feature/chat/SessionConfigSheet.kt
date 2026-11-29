@@ -102,11 +102,19 @@ internal fun SessionConfigSheetContent(
         val permissionSwitchWithheld = config.flavor == "copilot" && config.controlledByUser
         if (config.permissionModes.isNotEmpty() && !permissionSwitchWithheld) {
             SectionTitle(stringResource(R.string.chat_config_permission_mode))
+            config.pendingPermissionMode?.let { mode ->
+                Text(
+                    text = stringResource(R.string.chat_config_applying_permission_mode, mode.label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.hapi.hint,
+                )
+            }
             config.permissionModes.forEach { mode ->
                 OptionRow(
                     label = mode.label,
                     selected = mode.wireId == (config.permissionMode ?: "default"),
                     tone = mode.tone,
+                    enabled = config.pendingPermissionMode == null,
                     onClick = { onSetPermissionMode(mode) },
                 )
             }
@@ -181,17 +189,18 @@ private fun SectionTitle(text: String) {
 private fun OptionRow(
     label: String,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     tone: PermissionModeTone? = null,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .selectable(selected = selected, onClick = onClick)
+            .selectable(selected = selected, enabled = enabled, onClick = onClick)
             .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(selected = selected, onClick = null)
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium,

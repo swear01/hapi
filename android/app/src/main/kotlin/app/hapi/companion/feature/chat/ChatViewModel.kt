@@ -184,6 +184,7 @@ data class ComposerUiState(
     /** Local focus intent; does not replace or send the draft. */
     val focusRequest: Long = 0,
     val isImportingShare: Boolean = false,
+    val isPermissionModePending: Boolean = false,
     /**
      * Where the caret rests after a VM-driven text change (mention insert,
      * draft prefill, send-clear) — consumed by the composer when it adopts
@@ -231,6 +232,7 @@ data class SessionConfigUi(
     val effort: String?,
     /** null → hide the effort section. */
     val effortOptions: List<CatalogOption>?,
+    val pendingPermissionMode: PermissionMode? = null,
 )
 
 /** One-shot side effects for the screen. */
@@ -531,6 +533,7 @@ class ChatViewModel(
     private val queuedOpPending = MutableStateFlow(false)
     private val permissionOverrides = MutableStateFlow<Map<String, PermissionRowOverride>>(emptyMap())
     private val configOpPending = MutableStateFlow(false)
+    private val pendingPermissionMode = MutableStateFlow<PermissionMode?>(null)
     private val composerFocusRequest = MutableStateFlow(0L)
     private data class CodexPlanOperations(
         val pendingPlanId: String? = null,
@@ -624,17 +627,18 @@ class ChatViewModel(
     /** Composer bar state (text is VM-owned so drafts and edit-prefill flow through it). */
     val composer: StateFlow<ComposerUiState> = combine(
         composerDraft,
-        sendInFlight,
+        combine(sendInFlight, pendingPermissionMode) { sending, pending -> sending to pending },
         sessionStateFlow(),
         composerFocusRequest,
         importingShare,
-    ) { draft, sending, session, focusRequest, importing ->
+    ) { draft, (sending, pending), session, focusRequest, importing ->
         ComposerUiState(
             text = draft.text,
             isSending = sending,
             canSteer = session.thinking && session.active,
             focusRequest = focusRequest,
             isImportingShare = importing,
+            isPermissionModePending = pending != null,
             caretPosition = draft.selectionEnd,
         )
     }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
@@ -662,9 +666,9 @@ class ChatViewModel(
         sessionStore.sessionDetail(sessionId),
         summaryFlow(),
         codexModels,
-        configOpPending,
-    ) { detail, summary, models, _ ->
-        buildConfigUi(detail, summary, models)
+        pendingPermissionMode,
+    ) { detail, summary, models, pending ->
+        buildConfigUi(detail, summary, models, pending)
     }.stateIn(scope, SharingStarted.Eagerly, buildConfigUi(null, null, CodexModels.Idle))
 
     /**
@@ -1281,7 +1285,7 @@ class ChatViewModel(
      * cleared with the draft once the send consumes it.
      */
     fun sendMessage(steer: Boolean = false) {
-        if (sendInFlight.value || importingShare.value) return
+        if (sendInFlight.value || importingShare.value || pendingPermissionMode.value != null) return
         if (attachments.hasUnsettled()) {
             _events.tryEmit(ChatEvent.Notice(ChatNotice.AttachmentsUploading))
             return
@@ -2000,17 +2004,24 @@ class ChatViewModel(
     private fun terminalControlled(detail: Session?): Boolean =
         detail?.agentState?.controlledByUser == true && detail?.metadata?.capabilities?.concurrentClients != true
 
-    /**
-     * `POST /permission-mode` with an optimistic detail flip; server truth on
-     * error. Inactive sessions stay switchable (web parity — the send path
-     * auto-resumes); only copilot sessions under local terminal control lose
-     * the switcher (web withholds the callback, SessionChat.tsx:2159-2163).
-     */
+    /** Cursor mode changes stay pending until the native agent confirms them. */
     fun setPermissionMode(mode: PermissionMode) {
-        if (currentFlavor() == "copilot" && terminalControlled(currentDetail())) return
+        val flavor = currentFlavor()
+        val detail = currentDetail()
+        if (flavor == "copilot" && terminalControlled(detail)) return
+        val waitsForConfirmation = flavor == "cursor"
+        val confirmed = detail?.permissionMode
         runConfigChange(
-            optimistic = { it.copy(permissionMode = mode.wireId) },
-            call = { api.setPermissionMode(sessionId, mode.wireId) },
+            optimistic = { if (waitsForConfirmation) it else it.copy(permissionMode = mode.wireId) },
+            pendingPermission = mode.takeIf { waitsForConfirmation },
+            call = {
+                api.setPermissionMode(sessionId, mode.wireId)
+                if (waitsForConfirmation) {
+                    sessionStore.updateDetailLocal(sessionId) {
+                        if (it.permissionMode == confirmed) it.copy(permissionMode = mode.wireId) else it
+                    }
+                }
+            },
         )
     }
 
@@ -2066,8 +2077,13 @@ class ChatViewModel(
         }
     }
 
-    private fun runConfigChange(optimistic: (Session) -> Session, call: suspend () -> Unit) {
+    private fun runConfigChange(
+        optimistic: (Session) -> Session,
+        pendingPermission: PermissionMode? = null,
+        call: suspend () -> Unit,
+    ) {
         if (!configOpPending.compareAndSet(expect = false, update = true)) return
+        pendingPermissionMode.value = pendingPermission
         sessionStore.updateDetailLocal(sessionId, optimistic)
         scope.launch {
             try {
@@ -2080,12 +2096,18 @@ class ChatViewModel(
                 runCatching { sessionStore.loadSessionDetail(sessionId) }
                 _events.tryEmit(ChatEvent.Notice(ChatNotice.ConfigUpdateFailed(error.message)))
             } finally {
+                pendingPermissionMode.value = null
                 configOpPending.value = false
             }
         }
     }
 
-    private fun buildConfigUi(detail: Session?, summary: SessionSummary?, models: CodexModels): SessionConfigUi {
+    private fun buildConfigUi(
+        detail: Session?,
+        summary: SessionSummary?,
+        models: CodexModels,
+        pendingPermission: PermissionMode? = null,
+    ): SessionConfigUi {
         val flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor
         val model = detail?.model
         val modelOptions: List<CatalogOption>?
@@ -2133,6 +2155,7 @@ class ChatViewModel(
             active = detail?.active ?: summary?.active ?: false,
             controlledByUser = terminalControlled(detail),
             permissionMode = detail?.permissionMode,
+            pendingPermissionMode = pendingPermission,
             permissionModes = PermissionModes.forFlavor(flavor).filterNot {
                 flavor == "cursor" && detail?.active == true && !terminalControlled(detail) &&
                     detail.metadata?.cursorAcpPermissionModes?.contains(it.wireId) == false
