@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import type { PropsWithChildren, ReactNode } from 'react'
+import { useState, type PropsWithChildren, type ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
 
@@ -726,6 +726,45 @@ describe('width reflow inside a long message', () => {
 })
 
 describe('search target loading', () => {
+    it('expands a long prompt before locating a match beyond its preview', async () => {
+        const onInitialTargetConsumed = vi.fn()
+        function LongPrompt() {
+            const [expanded, setExpanded] = useState(false)
+            return (
+                <div data-hapi-source-message-id="target-message" data-hapi-message-role="user">
+                    <div>{expanded ? 'preview followed by a hidden phrase' : 'preview'}</div>
+                    <button
+                        type="button"
+                        data-hapi-expand-user-prompt="true"
+                        aria-expanded={expanded}
+                        onClick={() => setExpanded(true)}
+                    >
+                        Show more
+                    </button>
+                </div>
+            )
+        }
+        searchTargetTestState.extras = { messagesVersion: 1, historyVersion: 0 }
+        searchTargetTestState.renderMessages = () => <LongPrompt />
+        const { renderHappyThread } = renderSearchThread({
+            initialTargetMessageId: 'target-message',
+            initialTargetMessageQuery: 'hidden phrase',
+            onLoadMessageContext: vi.fn().mockResolvedValue(true),
+            onInitialTargetConsumed,
+            messagesVersion: 1,
+            historyVersion: 0,
+            rawMessagesCount: 1
+        })
+
+        const result = render(renderHappyThread())
+        await act(async () => { await Promise.resolve() })
+        expect(result.container.querySelector('[data-hapi-expand-user-prompt]')).toHaveAttribute('aria-expanded', 'true')
+        act(() => { vi.advanceTimersByTime(100) })
+        const marker = result.container.querySelector('[data-hapi-source-search-match="true"]')
+        expect(marker?.textContent).toBe('hidden phrase')
+        expect(onInitialTargetConsumed).toHaveBeenCalledOnce()
+    })
+
     it('keeps both navigation arrows active for a single result and re-jumps to it', async () => {
         const onLoadMessageContext = vi.fn().mockResolvedValue(true)
         const onInitialTargetConsumed = vi.fn()

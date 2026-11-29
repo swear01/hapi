@@ -12,6 +12,22 @@ import { isLongMessage } from '@/lib/longMessage'
 import { useTranslation } from '@/lib/use-translation'
 import { MessageTimestamp } from '@/components/AssistantChat/messages/MessageTimestamp'
 
+const collapsedUserPrompts = new WeakMap<HTMLElement, string>()
+const promptPreviewSelector = '[data-hapi-user-prompt-preview="true"]'
+
+export function snapshotCollapsedUserPrompt(message: HTMLElement): { html: string; text: string } | null {
+    const preview = message.querySelector<HTMLElement>(promptPreviewSelector)
+    const text = preview && collapsedUserPrompts.get(preview)
+    if (!text) return null
+
+    const clone = message.cloneNode(true) as HTMLElement
+    const clonedPreview = clone.querySelector<HTMLElement>(promptPreviewSelector)!
+    clonedPreview.textContent = text
+    clonedPreview.classList.remove('line-clamp-10')
+    clonedPreview.removeAttribute('data-hapi-user-prompt-preview')
+    return { html: clone.outerHTML, text }
+}
+
 export function HappyUserMessage() {
     const ctx = useHappyChatContext()
     const { t } = useTranslation()
@@ -180,11 +196,20 @@ export function HappyUserMessage() {
                             <>
                                 <div id={textId}>
                                     {preview !== null ? (
-                                        <div className="line-clamp-10 whitespace-pre-wrap [overflow-wrap:anywhere]">{preview}</div>
+                                        <div
+                                            ref={(element) => {
+                                                if (element) collapsedUserPrompts.set(element, visibleText)
+                                            }}
+                                            data-hapi-user-prompt-preview="true"
+                                            className="line-clamp-10 whitespace-pre-wrap [overflow-wrap:anywhere]"
+                                        >
+                                            {preview}
+                                        </div>
                                     ) : <UserBubbleContent text={visibleText} />}
                                 </div>
                                 <button
                                     type="button"
+                                    data-hapi-expand-user-prompt="true"
                                     aria-controls={textId}
                                     aria-expanded={expanded}
                                     onClick={() => setExpanded((value) => !value)}

@@ -5,7 +5,7 @@ import type { HappyChatContextValue } from '@/components/AssistantChat/context'
 import * as clipboard from '@/lib/clipboard'
 import { I18nProvider } from '@/lib/i18n-context'
 import { findLatestCompletedBoundaryId } from '@/lib/assistant-runtime'
-import { HappyUserMessage } from './UserMessage'
+import { HappyUserMessage, snapshotCollapsedUserPrompt } from './UserMessage'
 
 const onBranch = vi.fn()
 const onFork = vi.fn(async (_localId?: string) => {})
@@ -312,6 +312,16 @@ describe('long user prompts', () => {
             const content = document.getElementById(showMore.getAttribute('aria-controls')!)
             expect(content?.textContent).toBe(preview)
             expect(showMore.getAttribute('aria-expanded')).toBe('false')
+
+            const root = showMore.closest<HTMLElement>('[data-hapi-message-role="user"]')!
+            const snapshot = snapshotCollapsedUserPrompt(root)
+            expect(snapshot?.text).toBe(text)
+            const template = document.createElement('template')
+            template.innerHTML = snapshot?.html ?? ''
+            const sharedContent = template.content.querySelector('[id$="-text"]')
+            expect(sharedContent?.textContent).toBe(text)
+            expect(sharedContent?.querySelector('.line-clamp-10')).toBeNull()
+            expect(content?.textContent).toBe(preview)
 
             fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
             await waitFor(() => expect(copy).toHaveBeenCalledWith(text))

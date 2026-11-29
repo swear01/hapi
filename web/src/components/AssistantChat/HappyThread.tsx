@@ -18,7 +18,7 @@ import {
     type OlderHistoryLoadResult
 } from '@/components/AssistantChat/context'
 import { HappyAssistantMessage } from '@/components/AssistantChat/messages/AssistantMessage'
-import { HappyUserMessage } from '@/components/AssistantChat/messages/UserMessage'
+import { HappyUserMessage, snapshotCollapsedUserPrompt } from '@/components/AssistantChat/messages/UserMessage'
 import { HappySystemMessage } from '@/components/AssistantChat/messages/SystemMessage'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/Spinner'
@@ -2044,7 +2044,10 @@ export function HappyThread(props: {
             ? findConversationMessageAnchor(targetMessageId, targetSearchQuery)
             : null
         if (target instanceof HTMLElement) {
-            const targetRange = targetSearchQuery
+            const expandPrompt = targetSearchQuery
+                ? target.querySelector<HTMLButtonElement>('[data-hapi-expand-user-prompt="true"][aria-expanded="false"]')
+                : null
+            const targetRange = targetSearchQuery && !expandPrompt
                 ? findConversationMessageTextRange(target, targetSearchQuery)
                 : null
             if (
@@ -2052,6 +2055,7 @@ export function HappyThread(props: {
                 && !targetRange
                 && searchTargetQueryRetryCountRef.current < MAX_SEARCH_TARGET_QUERY_RETRIES
             ) {
+                expandPrompt?.click()
                 searchTargetQueryRetryCountRef.current += 1
                 scheduleSearchTargetRetry(SEARCH_TARGET_QUERY_RETRY_DELAY_MS)
                 return
@@ -2835,7 +2839,7 @@ export function HappyThread(props: {
             }
             const role = current.getAttribute('data-hapi-message-role')
             if (role === 'user' || role === 'assistant') {
-                snapshots.push({
+                snapshots.push(snapshotCollapsedUserPrompt(current) ?? {
                     html: current.outerHTML,
                     text: (current.innerText || current.textContent || '').trim()
                 })
@@ -2844,7 +2848,7 @@ export function HappyThread(props: {
         }
 
         if (snapshots.length === 0 && target instanceof HTMLElement) {
-            snapshots.push({
+            snapshots.push(snapshotCollapsedUserPrompt(target) ?? {
                 html: target.outerHTML,
                 text: (target.innerText || target.textContent || '').trim()
             })

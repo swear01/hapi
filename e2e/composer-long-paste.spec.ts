@@ -16,7 +16,7 @@ async function paste(input: Locator, text: string) {
     }, text)
 }
 
-test('undoes and redoes two consecutive long pastes in the textarea', async ({ page }) => {
+test('undoes and redoes long pastes alongside typing in the textarea', async ({ page }) => {
     await page.goto(fixture)
     const input = page.getByRole('textbox')
     const dialog = page.getByRole('dialog', { name: 'Long paste' })
@@ -30,6 +30,10 @@ test('undoes and redoes two consecutive long pastes in the textarea', async ({ p
         await expect(input).toHaveValue(text === firstPaste ? firstPaste : firstPaste + secondPaste)
     }
 
+    await input.pressSequentially('xy')
+    await expect(input).toHaveValue(firstPaste + secondPaste + 'xy')
+    await input.press('Control+z')
+    await expect(input).toHaveValue(firstPaste + secondPaste)
     await input.press('Control+z')
     await expect(input).toHaveValue(firstPaste)
     await input.press('Control+z')
@@ -38,6 +42,8 @@ test('undoes and redoes two consecutive long pastes in the textarea', async ({ p
     await expect(input).toHaveValue(firstPaste)
     await input.press('Control+Shift+z')
     await expect(input).toHaveValue(firstPaste + secondPaste)
+    await input.press('Control+Shift+z')
+    await expect(input).toHaveValue(firstPaste + secondPaste + 'xy')
 })
 
 test.describe('expanded touch composer', () => {

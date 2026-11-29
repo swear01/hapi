@@ -85,6 +85,26 @@ export interface TextInputState {
     selection: { start: number; end: number }
 }
 
+type TextareaHistory = {
+    current: TextInputState
+    undo: TextInputState[]
+    redo: TextInputState[]
+    typingKind?: string
+}
+
+function recordTextareaEdit(history: TextareaHistory, next: TextInputState, typingKind?: string) {
+    if (
+        !typingKind || history.typingKind !== typingKind
+        || history.current.selection.start !== history.current.selection.end
+    ) {
+        history.undo.push(history.current)
+        if (history.undo.length > 50) history.undo.shift()
+    }
+    history.redo.length = 0
+    history.current = next
+    history.typingKind = typingKind
+}
+
 export function getComposerEscapeAction(input: {
     hasSuggestions: boolean
     showSettings?: boolean
@@ -646,12 +666,10 @@ export function HappyComposer(props: {
     const setPendingSchedule = isControlled ? onScheduleProp : setPendingScheduleLocal
 
     const textareaRef = useRef<HTMLTextAreaElement>(null)
-    type TextareaPasteEdit = { before: TextInputState; after: TextInputState }
-    const textareaPasteHistory = useRef<{ undo: TextareaPasteEdit[]; redo: TextareaPasteEdit[] } | null>(null)
+    const textareaHistory = useRef<TextareaHistory | null>(null)
     useEffect(() => {
-        const history = textareaPasteHistory.current
-        const current = history?.undo.at(-1)?.after ?? history?.redo.at(-1)?.before
-        if (current && composerText !== current.text) textareaPasteHistory.current = null
+        const history = textareaHistory.current
+        if (history && composerText !== history.current.text) textareaHistory.current = null
     }, [composerText])
     const richInputRef = useRef<RichComposerInputHandle>(null)
     const richComposerFueAnchorRef = useRef<HTMLDivElement>(null)
@@ -1410,6 +1428,35 @@ export function HappyComposer(props: {
         })
     }, [api, handleUserEdit])
 
+    const moveTextareaHistory = useCallback((input: HTMLTextAreaElement, undo: boolean) => {
+        const history = textareaHistory.current
+        if (!history || input.value !== history.current.text) return false
+
+        const from = undo ? history.undo : history.redo
+        const to = undo ? history.redo : history.undo
+        const next = from.pop()
+        if (!next) return false
+
+        to.push(history.current)
+        history.current = next
+        history.typingKind = undefined
+        applyTextareaEdit(input, next)
+        return true
+    }, [applyTextareaEdit])
+
+    useEffect(() => {
+        const input = textareaRef.current
+        if (!input) return
+        const beforeInput = (event: InputEvent) => {
+            const undo = event.inputType === 'historyUndo'
+            if (event.cancelable && (undo || event.inputType === 'historyRedo') && moveTextareaHistory(input, undo)) {
+                event.preventDefault()
+            }
+        }
+        input.addEventListener('beforeinput', beforeInput)
+        return () => input.removeEventListener('beforeinput', beforeInput)
+    }, [isExpanded, moveTextareaHistory])
+
     const handleKeyDown = useCallback((e: ReactKeyboardEvent<HTMLTextAreaElement | HTMLDivElement>) => {
         const key = e.key
 
@@ -1418,23 +1465,14 @@ export function HappyComposer(props: {
             return
         }
 
-        const history = textareaPasteHistory.current
         const input = e.currentTarget
-        if (history && input instanceof HTMLTextAreaElement && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (input instanceof HTMLTextAreaElement && (e.ctrlKey || e.metaKey) && !e.altKey) {
             const shortcut = key.toLowerCase()
             const undo = shortcut === 'z' && !e.shiftKey
             const redo = (shortcut === 'z' && e.shiftKey) || (shortcut === 'y' && !e.shiftKey)
-            if (undo || redo) {
-                const from = undo ? history.undo : history.redo
-                const to = undo ? history.redo : history.undo
-                const edit = from.at(-1)
-                if (edit && input.value === (undo ? edit.after.text : edit.before.text)) {
-                    e.preventDefault()
-                    from.pop()
-                    to.push(edit)
-                    applyTextareaEdit(input, undo ? edit.before : edit.after)
-                    return
-                }
+            if ((undo || redo) && moveTextareaHistory(input, undo)) {
+                e.preventDefault()
+                return
             }
         }
 
@@ -1535,7 +1573,7 @@ export function HappyComposer(props: {
             haptic('light')
         }
     }, [
-        applyTextareaEdit,
+        moveTextareaHistory,
         suggestions,
         selectedIndex,
         moveUp,
@@ -1563,21 +1601,32 @@ export function HappyComposer(props: {
     ])
 
     const handleChange = useCallback((e: ReactChangeEvent<HTMLTextAreaElement>) => {
-        textareaPasteHistory.current = null
-        const selection = {
-            start: e.target.selectionStart,
-            end: e.target.selectionEnd
+        const next = {
+            text: e.target.value,
+            selection: { start: e.target.selectionStart, end: e.target.selectionEnd }
         }
-        setInputState({ text: e.target.value, selection })
+        const history = textareaHistory.current
+        if (history && history.current.text !== next.text) {
+            const { inputType } = e.nativeEvent as InputEvent
+            const typingKind = inputType === 'insertText' || inputType === 'deleteContentBackward' || inputType === 'deleteContentForward'
+                ? inputType : undefined
+            recordTextareaEdit(history, next, typingKind)
+        }
+        setInputState(next)
         handleUserEdit()
     }, [handleUserEdit])
 
     const handleSelect = useCallback((e: ReactSyntheticEvent<HTMLTextAreaElement>) => {
         const target = e.target as HTMLTextAreaElement
-        setInputState(prev => ({
-            ...prev,
-            selection: { start: target.selectionStart, end: target.selectionEnd }
-        }))
+        const selection = { start: target.selectionStart, end: target.selectionEnd }
+        const history = textareaHistory.current
+        if (history?.current.text === target.value && (
+            history.current.selection.start !== selection.start || history.current.selection.end !== selection.end
+        )) {
+            history.current = { ...history.current, selection }
+            history.typingKind = undefined
+        }
+        setInputState(prev => ({ ...prev, selection }))
     }, [])
 
     const [longPaste, setLongPaste] = useState<{ text: string; insert: () => void } | null>(null)
@@ -1620,10 +1669,12 @@ export function HappyComposer(props: {
                     text: currentText.slice(0, start) + pastedText + currentText.slice(end),
                     selection: { start: cursor, end: cursor },
                 }
-                const history = textareaPasteHistory.current ??= { undo: [], redo: [] }
-                history.undo.push({ before: { text: currentText, selection: { start, end } }, after })
-                if (history.undo.length > 50) history.undo.shift()
-                history.redo.length = 0
+                // Ordinary edits join this history after a dialog inserts a paste
+                // programmatically, which the textarea's native undo cannot track.
+                const before = { text: currentText, selection: { start, end } }
+                const history = textareaHistory.current ??= { current: before, undo: [], redo: [] }
+                history.current = before
+                recordTextareaEdit(history, after)
                 applyTextareaEdit(input, after)
             })
             if (handled) e.preventDefault()
