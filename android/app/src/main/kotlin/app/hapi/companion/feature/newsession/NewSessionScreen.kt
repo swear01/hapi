@@ -189,6 +189,7 @@ internal fun NewSessionContent(
                 enabled = !state.isSpawning && !state.modelsLoading && (state.modelsError == null || form.agent == "cursor"),
                 loading = state.modelsLoading,
                 supportingError = state.modelsError,
+                selectedLabelFallback = if (form.agent == "cursor") form.model else "",
                 onSelect = onModelSelected,
             )
         }

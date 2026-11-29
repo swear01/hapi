@@ -106,6 +106,24 @@ class CursorModelPickerTest {
         assertFalse(fromWire.fields.values.flatten().any { it.value == selected })
     }
 
+    @Test fun confirmedLiveWireSuppliesCurrentContextForStoredSku() {
+        val standard = "gpt-5.5[context=272k,reasoning=medium,fast=false]"
+        val fast = standard.replace("false", "true")
+        val wider = standard.replace("272k", "1m")
+        val selected = "gpt-5.5-medium"
+        val response = catalog(standard, fast, wider).copy(
+            cliModelSkus = listOf(CursorModelSummary(selected)),
+            currentModelId = standard,
+        )
+        val picker = CursorModelPicker(response, selected, live = true)
+        assertEquals(standard, picker.selection)
+        assertEquals(listOf("auto", standard), picker.models.map { it.value })
+        assertEquals(listOf(standard, fast), picker.fields.getValue("fast").map { it.value })
+        assertEquals(listOf(standard, wider), picker.fields.getValue("context").map { it.value })
+        assertEquals(standard, CursorModelPicker(response.copy(cliModelSkus = null), selected, live = true).selection)
+        assertTrue(CursorModelPicker(response.copy(currentModelId = "other[]"), selected, live = true).fields.isEmpty())
+    }
+
     @Test fun machineSkuWithUnspecifiedContextStaysSeparateFromThe272kWire() {
         val wire = "gpt-5.5[context=272k,reasoning=medium,fast=false]"
         val sku = "gpt-5.5-medium"

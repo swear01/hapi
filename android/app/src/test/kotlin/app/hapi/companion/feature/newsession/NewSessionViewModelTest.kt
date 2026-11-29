@@ -1171,6 +1171,40 @@ class NewSessionViewModelTest {
     }
 
     @Test
+    fun emptyCursorCatalogKeepsTheDraftUntilRetryOrExplicitAuto() = runTest {
+        val wire = "composer-2.5[fast=false]"
+        val gateway = FakeGateway().apply {
+            cursorCatalog = app.hapi.protocol.wire.CursorModelsResponse(true, emptyList())
+        }
+        val draft = NewSessionForm(machineId = "m1", directory = "/repo", agent = "cursor", model = wire)
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs(draft = draft))
+        advanceUntilIdle()
+
+        assertEquals(wire, vm.uiState.value.form.model)
+        assertTrue(vm.uiState.value.modelsError != null)
+        assertFalse(vm.uiState.value.canCreate)
+        vm.create()
+        advanceUntilIdle()
+        assertTrue(gateway.spawnCalls.isEmpty())
+
+        gateway.cursorCatalog = app.hapi.protocol.wire.CursorModelsResponse(
+            true, listOf(app.hapi.protocol.wire.CursorModelSummary(wire)),
+        )
+        vm.retryModels()
+        advanceUntilIdle()
+        assertEquals(wire, vm.uiState.value.form.model)
+        assertTrue(vm.uiState.value.canCreate)
+
+        gateway.cursorCatalog = app.hapi.protocol.wire.CursorModelsResponse(true, emptyList())
+        vm.retryModels()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.canCreate)
+        vm.setModel("auto")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.canCreate)
+    }
+
+    @Test
     fun cursorOpensACPCatalogAndSpawnsTheSelectedWireAndMode() = runTest {
         val wire = "grok-4.7[reasoning_effort=high,fast=true]"
         val gateway = FakeGateway().apply {

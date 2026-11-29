@@ -147,6 +147,7 @@ class SessionStore(
 
     private class DetailReadback {
         var model: OptionalField<String?> = OptionalField.Absent
+        var permissionMode: OptionalField<String?> = OptionalField.Absent
     }
 
     private val detailReadbacks = mutableMapOf<String, MutableSet<DetailReadback>>()
@@ -181,18 +182,20 @@ class SessionStore(
         try {
             val session = api.getSession(sessionId).session
             synchronized(detailReadbacks) {
-                // Hub config writes can leave updatedAt unchanged. Keep a model SSE
-                // observation received during this request, including an explicit reset.
-                val model = when (val observed = readback.model) {
-                    is OptionalField.Present -> observed.value
-                    OptionalField.Absent -> session.model
-                }
+                // Hub config writes can leave updatedAt unchanged. Keep settings
+                // observed by SSE during this request, including an explicit reset.
+                fun settingsValue(observation: OptionalField<String?>, fallback: String?): String? =
+                    when (observation) {
+                        is OptionalField.Present -> observation.value
+                        OptionalField.Absent -> fallback
+                    }
                 _details.update { current ->
                     val cached = current[sessionId]
                     val keepMetadata = cached != null && cached.metadataVersion > session.metadataVersion
                     val keepAgentState = cached != null && cached.agentStateVersion > session.agentStateVersion
                     current + (sessionId to session.copy(
-                        model = model,
+                        model = settingsValue(readback.model, session.model),
+                        permissionMode = settingsValue(readback.permissionMode, session.permissionMode),
                         metadata = if (keepMetadata) cached?.metadata else session.metadata,
                         metadataVersion = maxOf(cached?.metadataVersion ?: session.metadataVersion, session.metadataVersion),
                         agentState = if (keepAgentState) cached?.agentState else session.agentState,
@@ -417,8 +420,11 @@ class SessionStore(
         if (full != null) {
             synchronized(detailReadbacks) {
                 val cached = _details.value[sessionId]
-                if (cached == null || cached.model != full.model) {
-                    detailReadbacks[sessionId]?.forEach { it.model = OptionalField.Present(full.model) }
+                detailReadbacks[sessionId]?.forEach { readback ->
+                    if (cached == null || cached.model != full.model) readback.model = OptionalField.Present(full.model)
+                    if (cached == null || cached.permissionMode != full.permissionMode) {
+                        readback.permissionMode = OptionalField.Present(full.permissionMode)
+                    }
                 }
                 _details.update { current -> current + (sessionId to full.copy(
                     contentRevision = listOfNotNull(current[sessionId]?.contentRevision, full.contentRevision).maxOrNull(),
@@ -431,8 +437,9 @@ class SessionStore(
         val patch = SessionPatches.parse(data)
         if (patch != null) {
             synchronized(detailReadbacks) {
-                if (patch.model is OptionalField.Present) {
-                    detailReadbacks[sessionId]?.forEach { it.model = patch.model }
+                detailReadbacks[sessionId]?.forEach { readback ->
+                    if (patch.model is OptionalField.Present) readback.model = patch.model
+                    patch.permissionMode?.let { readback.permissionMode = OptionalField.Present(it) }
                 }
                 patchDetail(sessionId, patch)
             }

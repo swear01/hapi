@@ -755,7 +755,7 @@ class NewSessionViewModel(
             val state = try {
                 if (current.agent == "cursor") {
                     val response = gateway.cursorModels(machineId)
-                    if (response.success) MachineModelsUi.Cursor(response)
+                    if (response.success && !response.availableModels.isNullOrEmpty()) MachineModelsUi.Cursor(response)
                     else MachineModelsUi.Failed(response.error ?: "Cursor")
                 } else {
                     val response = gateway.codexModels(machineId)

@@ -163,6 +163,7 @@ class SessionStoreTest {
             metadata = app.hapi.protocol.wire.SessionMetadata(path = "/repo", host = "runner", flavor = "cursor"),
             agentState = app.hapi.protocol.wire.AgentState(controlledByUser = false),
             model = "composer-2.5",
+            permissionMode = "ask",
         )
         store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(before)))
         val allowReadback = CountDownLatch(1)
@@ -178,7 +179,7 @@ class SessionStoreTest {
         try {
             val request = withContext(Dispatchers.IO) { server.takeRequest(5, TimeUnit.SECONDS) }
             assertEquals("/api/sessions/s1", request?.path)
-            val newer = before.copy(model = "composer-2.5-fast")
+            val newer = before.copy(model = "composer-2.5-fast", permissionMode = "yolo")
             store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(newer)))
             store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """
                 {"agentState":{"version":2,"value":{"controlledByUser":true}},
@@ -190,6 +191,8 @@ class SessionStoreTest {
         val detail = readback.await()
         assertEquals("composer-2.5-fast", detail.model)
         assertEquals("composer-2.5-fast", store.currentDetail("s1")?.model)
+        assertEquals("yolo", detail.permissionMode)
+        assertEquals("yolo", store.currentDetail("s1")?.permissionMode)
         assertEquals(true, detail.agentState?.controlledByUser)
         assertEquals(2L, detail.agentStateVersion)
         assertEquals("acp", detail.metadata?.cursorSessionProtocol)
