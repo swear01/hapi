@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import agySteeredTurn from './__fixtures__/agy-steered-turn.json';
 import type { AgentMessage, PermissionRequest } from '@/agent/types';
 import { logger } from '@/ui/logger';
+import { applyCursorAcpModel, applyCursorAcpParameterEdit } from '@/cursor/utils/cursorModeConfig';
 import { buildCursorModelsSnapshotFromAcp } from '@/cursor/utils/cursorAcpModelsSnapshot';
 import { AcpSdkBackend } from './AcpSdkBackend';
 import { AcpMessageHandler } from './AcpMessageHandler';
@@ -351,6 +352,35 @@ describe('AcpSdkBackend', () => {
         await expect(backend.setConfigOption('s1', 'fast', 'false')).resolves.toMatchObject({ options: [fast, thinking] });
         await expect(backend.setConfigOption('s1', 'fast', 'true', true)).resolves.toBeUndefined();
         expect(backend.getSessionConfigOptions('s1')).toMatchObject([{ ...fast, currentValue: 'true' }, thinking]);
+    });
+
+    it('restores Cursor context and thought_level, edits thinking, and restores the resulting wire', async () => {
+        const base = 'claude-opus';
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
+        const configOptions = [
+            { id: 'model', category: 'model', currentValue: base, options: [{ value: base }] },
+            { id: 'context', currentValue: '272k', options: [{ value: '272k' }, { value: '1m' }] },
+            { id: 'thinking', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }] },
+            { id: 'thought_level', currentValue: 'medium', options: [{ value: 'medium' }, { value: 'high' }] }
+        ];
+        const sendRequest = vi.fn().mockResolvedValueOnce({ configOptions }).mockResolvedValue({});
+        Object.assign(backend, { transport: { sendRequest } });
+        await backend.setConfigOption('s1', 'model', base);
+
+        const restored = await applyCursorAcpModel(backend, 's1', `${base}[context=1m,thought_level=high]`);
+        expect(restored).toMatchObject({ applied: true, resolvedWireId: `${base}[context=1m,effort=high]` });
+        expect(backend.getSessionConfigOptions('s1')?.find(option => option.id === 'context')?.currentValue).toBe('1m');
+
+        const edited = await applyCursorAcpParameterEdit(backend, 's1', {
+            expectedModelId: base, key: 'thinking', value: 'true'
+        });
+        expect(edited).toMatchObject({ applied: true, resolvedWireId: `${base}[context=1m,effort=high,thinking=true]` });
+
+        const resumed = await applyCursorAcpModel(backend, 's1', edited.resolvedWireId);
+        expect(resumed).toMatchObject({ applied: true, resolvedWireId: `${base}[thinking=true,context=1m,effort=high]` });
+        expect(sendRequest).toHaveBeenCalledWith('session/set_config_option', {
+            sessionId: 's1', configId: 'thought_level', value: 'high'
+        });
     });
 
     it('refreshes Picker options from a Cursor wire-only reply without overriding fresh config values', async () => {

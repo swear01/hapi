@@ -152,6 +152,23 @@ export function parseCursorWireParams(modelId: string): Record<string, string> {
     return params;
 }
 
+function normalizedVariantParameters(wireId: string): Record<string, string> {
+    const { effort, reasoning, reasoning_effort, thought_level, ...parameters } = parseCursorWireParams(wireId);
+    const level = effort ?? reasoning ?? reasoning_effort ?? thought_level;
+    if (level !== undefined) parameters.effort = level === 'extra-high' ? 'xhigh' : level;
+    return parameters;
+}
+
+/** Compare the active settings of two complete ACP wires independent of parameter order and aliases. */
+export function sameCursorVariant(actual: string, expected: string): boolean {
+    if (!cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))) return false;
+    const actualParams = normalizedVariantParameters(actual);
+    const expectedParams = normalizedVariantParameters(expected);
+    const entries = Object.entries(actualParams);
+    return entries.length === Object.keys(expectedParams).length
+        && entries.every(([key, value]) => expectedParams[key] === value);
+}
+
 /**
  * Parameter hints carried by a CLI `agent --list-models` sku
  * (effort/reasoning/thinking/fast suffixes).

@@ -51,6 +51,60 @@ describe('in-session cursor catalog with CLI skus', () => {
             .toBe('composer-2.5[fast=true]')
     })
 
+    it.each([1, 2])('prefers separate controls over %i same-family metadata wires', (rowCount) => {
+        const modelId = 'grok-4.7'
+        const metadataWires = [`${modelId}[context=128k,reasoning=high]`, `${modelId}[context=256k,reasoning=high]`]
+            .slice(0, rowCount)
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [modelId, ...metadataWires, 'other[fast=false]', 'other[fast=true]'].map(modelId => ({ modelId })),
+            activeModelParameters: {
+                modelId, fast: 'false', effort: { currentValue: 'medium', choices: ['medium', 'high'] }
+            },
+            sessionModel: modelId,
+            sessionCurrentModelId: metadataWires[0]
+        })
+        expect(picker.wireId).toBe(`${modelId}[effort=medium,fast=false]`)
+        expect(picker.effortOptions.map(row => row.value)).toEqual([
+            `${modelId}[effort=medium,fast=false]`, `${modelId}[effort=high,fast=false]`, `${modelId}[effort=medium,fast=true]`
+        ])
+        expect(resolveSessionCursorParameterEdit(picker, `${modelId}[effort=medium,fast=true]`))
+            .toEqual({ expectedModelId: modelId, key: 'fast', value: 'true' })
+        for (const metadataWire of metadataWires) {
+            expect(picker.catalog.wireToBase.has(metadataWire)).toBe(false)
+        }
+        expect(picker.catalog.wireToBase.has('other[fast=true]')).toBe(true)
+    })
+
+    it('uses the unique equivalent advertised wire for selection and the guarded edit', () => {
+        const confirmed = 'grok[fast=false,thought_level=xhigh,context=1m]'
+        const advertised = 'grok[context=1m,reasoning_effort=extra-high,fast=false]'
+        const target = 'grok[context=1m,reasoning_effort=high,fast=false]'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [advertised, target, 'grok[context=272k,effort=xhigh,fast=false]']
+                .map(modelId => ({ modelId })),
+            sessionModel: confirmed,
+            sessionCurrentModelId: confirmed
+        })
+        expect(picker.wireId).toBe(advertised)
+        expect(resolveSessionCursorVariantSelectValue(confirmed, picker.effortOptions)).toBe(advertised)
+        expect(resolveSessionCursorParameterEdit(picker, target)).toEqual({
+            expectedModelId: 'grok',
+            variant: { expectedWireId: advertised, targetWireId: target }
+        })
+    })
+
+    it('does not guess a selected row when multiple variants are equivalent', () => {
+        const confirmed = 'grok[reasoning=xhigh,fast=false]'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: ['grok[effort=xhigh,fast=false]', 'grok[fast=false,reasoning_effort=extra-high]']
+                .map(modelId => ({ modelId })),
+            sessionModel: confirmed,
+            sessionCurrentModelId: confirmed
+        })
+        expect(picker.wireId).toBe(confirmed)
+        expect(resolveSessionCursorVariantSelectValue(confirmed, picker.effortOptions)).toBeNull()
+    })
+
     it('does not override explicit Auto with a separate Fast option for a concrete model', () => {
         const modelId = 'composer-2.5'
         const picker = buildSessionCursorPickerState({

@@ -1,4 +1,4 @@
-import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, parseCursorSkuParamHints, parseCursorWireParams } from '@hapi/protocol'
+import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, parseCursorSkuParamHints, parseCursorWireParams, sameCursorVariant } from '@hapi/protocol'
 import type { CursorParameterEdit } from '@hapi/protocol/apiTypes'
 import { buildCursorModelCatalog, resolveDefaultCursorVariantWire } from '@/lib/cursorModelOptions'
 import type { CursorModelsResponse, CursorModelSummary } from '@/types/api'
@@ -68,6 +68,10 @@ export function resolveSessionCursorVariantSelectValue(
     }
 
     if (!isCursorAcpWireModelId(trimmed)) return null
+    const equivalent = effortOptions.filter(({ value }) =>
+        isCursorAcpWireModelId(value) && sameCursorVariant(trimmed, value))
+    if (equivalent.length > 0) return equivalent.length === 1 ? equivalent[0].value : null
+
     const params = parseCursorWireParams(trimmed)
     if (Object.keys(params).some(key => !['reasoning', 'reasoning_effort', 'effort', 'fast', 'thinking', 'context'].includes(key))) return null
     const effort = params.reasoning ?? params.reasoning_effort ?? params.effort
@@ -97,18 +101,22 @@ export function buildSessionCursorPickerState(args: {
 }): CursorPickerState {
     const requested = args.sessionModel ?? args.sessionCurrentModelId
     let currentWireId = requested
-    const editable = args.activeModelParameters
+    const advertisedParameters = args.activeModelParameters
+    const editable = requested && advertisedParameters
+        && cursorModelBaseMatches(cursorCliSkuBaseId(requested), advertisedParameters.modelId)
+        ? advertisedParameters : undefined
     let liveParameterBase: string | undefined
-    const completeFamilies = args.sessionModels
+    // The selected bare config option owns its parameter controls. Bracket
+    // rows for that family may only be metadata and cannot be written.
+    const selectableRows = args.sessionModels.filter(row => !editable || !isCursorAcpWireModelId(row.modelId)
+        || !cursorModelBaseMatches(cursorModelBaseId(row.modelId), editable.modelId))
+    const completeFamilies = selectableRows
         .filter(row => isCursorAcpWireModelId(row.modelId))
         .map(row => cursorModelBaseId(row.modelId))
-    const hasCompleteWires = (base: string) => completeFamilies.some(family => cursorModelBaseMatches(family, base))
-    const liveRows = args.sessionModels.filter(row =>
-        isCursorAcpWireModelId(row.modelId) || !hasCompleteWires(row.modelId)
-    )
+    const liveRows = selectableRows.filter(row => isCursorAcpWireModelId(row.modelId)
+        || !completeFamilies.some(family => cursorModelBaseMatches(family, row.modelId)))
 
-    if (requested && editable && !hasCompleteWires(editable.modelId)
-        && cursorModelBaseMatches(cursorCliSkuBaseId(requested), editable.modelId)) {
+    if (requested && editable) {
         const bare = liveRows.findIndex(row => row.modelId === editable.modelId)
         if (bare >= 0) {
             const confirmed = parseCursorWireParams(requested)
@@ -137,7 +145,12 @@ export function buildSessionCursorPickerState(args: {
     const catalog = buildCursorModelCatalog(liveRows)
     if (currentWireId && !catalog.wireToBase.has(currentWireId) && currentWireId !== 'auto') {
         const live = args.sessionCurrentModelId
-        if (live && !isCursorAcpWireModelId(currentWireId) && catalog.wireToBase.has(live)
+        if (isCursorAcpWireModelId(currentWireId)) {
+            const advertised = [...catalog.wireToBase.keys()]
+                .filter(isCursorAcpWireModelId)
+                .map(value => ({ value }))
+            currentWireId = resolveSessionCursorVariantSelectValue(currentWireId, advertised) ?? currentWireId
+        } else if (live && catalog.wireToBase.has(live)
             && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))) {
             currentWireId = live
         } else if (args.cliModelSkus?.some(row => row.modelId === currentWireId)) {

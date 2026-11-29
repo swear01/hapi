@@ -414,7 +414,7 @@ describe('applyCursorAcpModel', () => {
             requestedWireId: 'composer-2.5'
         });
         expect(setConfigOption).toHaveBeenNthCalledWith(1, 's1', 'model', 'composer-2.5');
-        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'fast', 'false');
+        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'fast', 'false', true);
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s1', 'composer-2.5[fast=false]');
     });
 
@@ -443,7 +443,7 @@ describe('applyCursorAcpModel', () => {
             requestedWireId: 'composer-2.5-fast'
         });
         expect(setConfigOption).toHaveBeenNthCalledWith(1, 's1', 'model', 'composer-2.5');
-        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'fast', 'true');
+        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'fast', 'true', true);
     });
 
     it('applies the requested effort over config options for variant sku requests (#1818)', async () => {
@@ -481,8 +481,8 @@ describe('applyCursorAcpModel', () => {
             requestedWireId: 'claude-opus-4-8-low'
         });
         expect(setConfigOption).toHaveBeenNthCalledWith(1, 's1', 'model', 'claude-opus-4-8');
-        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'fast', 'false');
-        expect(setConfigOption).toHaveBeenNthCalledWith(3, 's1', 'effort', 'low');
+        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'fast', 'false', true);
+        expect(setConfigOption).toHaveBeenNthCalledWith(3, 's1', 'effort', 'low', true);
     });
 
     it('skips parameter axes the selected model does not expose (#1818)', async () => {
@@ -544,10 +544,10 @@ describe('applyCursorAcpModel', () => {
 
         await expect(applyCursorAcpModel(backend, 's1', 'gpt-5.5-xhigh')).resolves.toMatchObject({
             applied: true,
-            resolvedWireId: 'gpt-5.5[reasoning=extra-high]'
+            resolvedWireId: 'gpt-5.5[effort=extra-high]'
         });
         expect(backend.setConfigOption).toHaveBeenNthCalledWith(1, 's1', 'model', 'gpt-5.5');
-        expect(backend.setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'reasoning', 'extra-high');
+        expect(backend.setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'reasoning', 'extra-high', true);
     });
 
     it('leaves Claude thinking untouched while switching effort (#1818)', async () => {
@@ -576,7 +576,7 @@ describe('applyCursorAcpModel', () => {
             resolvedWireId: 'claude-opus-4-8[effort=xhigh]'
         });
         expect(setConfigOption).toHaveBeenCalledTimes(2);
-        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'effort', 'xhigh');
+        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'effort', 'xhigh', true);
     });
 
     it('applies effort on gemini models through the reasoning_effort option id (#1818)', async () => {
@@ -596,9 +596,9 @@ describe('applyCursorAcpModel', () => {
 
         await expect(applyCursorAcpModel(backend, 's1', 'gemini-3.8-flash-high')).resolves.toMatchObject({
             applied: true,
-            resolvedWireId: 'gemini-3.8-flash[reasoning_effort=high]'
+            resolvedWireId: 'gemini-3.8-flash[effort=high]'
         });
-        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'reasoning_effort', 'high');
+        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'reasoning_effort', 'high', true);
     });
 
     it('resolves the advertised base for a legacy cursor- prefixed sku (#1818)', async () => {
@@ -623,7 +623,7 @@ describe('applyCursorAcpModel', () => {
         });
         // The `cursor-` family prefix must map onto the advertised `grok-4.6` base.
         expect(setConfigOption).toHaveBeenNthCalledWith(1, 's1', 'model', 'grok-4.6');
-        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'effort', 'high');
+        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'effort', 'high', true);
     });
 
     it('reads the new model effort option after the base switch (#1818)', async () => {
@@ -657,7 +657,7 @@ describe('applyCursorAcpModel', () => {
             resolvedWireId: 'claude-opus-4-8[effort=xhigh]'
         });
         expect(setConfigOption).toHaveBeenNthCalledWith(1, 's1', 'model', 'claude-opus-4-8');
-        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'effort', 'xhigh');
+        expect(setConfigOption).toHaveBeenNthCalledWith(2, 's1', 'effort', 'xhigh', true);
         expect(setConfigOption).not.toHaveBeenCalledWith('s1', 'reasoning', expect.anything());
     });
 

@@ -1,6 +1,6 @@
 import type { CursorSeparateParameterEdit, CursorVariantEdit } from '@hapi/protocol/apiTypes';
 import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
-import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase } from '@hapi/protocol';
+import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase, sameCursorVariant } from '@hapi/protocol';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
 import { logger } from '@/ui/logger';
 import { findCursorConfigOption as findConfigOption, findCursorEffortOption } from './cursorAcpModelsSnapshot';
@@ -168,13 +168,13 @@ const EFFORT_OPTION_VALUES: Readonly<Record<string, readonly string[]>> = {
 };
 
 /** Cursor exposes the effort axis under different ids per model family. */
-const EFFORT_OPTION_IDS = ['effort', 'reasoning', 'reasoning_effort'] as const;
+const EFFORT_OPTION_IDS = ['effort', 'reasoning', 'reasoning_effort', 'thought_level'] as const;
 
 function effortHintForCursorSkuOrWire(modelId: string): string | null {
     const params = modelId.includes('[')
         ? parseCursorWireParams(modelId)
         : parseCursorSkuParamHints(modelId);
-    const hint = params.effort ?? params.reasoning ?? params.reasoning_effort;
+    const hint = params.effort ?? params.reasoning ?? params.reasoning_effort ?? params.thought_level;
     return hint?.trim() || null;
 }
 
@@ -207,9 +207,7 @@ function findEffortConfigOption(
             return { option, value };
         }
     }
-    const thoughtLevel = backend.getConfigOptionByCategory?.(sessionId, 'thought_level');
-    const value = resolveOptionValue(thoughtLevel, candidates);
-    return thoughtLevel && value ? { option: thoughtLevel, value } : null;
+    return null;
 }
 
 async function applyParameterizedCursorModel(
@@ -246,7 +244,7 @@ async function applyParameterizedCursorModel(
 
         // Each write can replace the live option list. Resolve the next setting
         // on the active model, and require all explicit settings in saved wires.
-        const applied = new Map<string, { key: string; value: string }>();
+        const applied = new Map<string, string>();
         const dimensions = [
             ['thinking', saved.thinking],
             ['context', saved.context],
@@ -254,7 +252,7 @@ async function applyParameterizedCursorModel(
             ['effort', effortHintForCursorSkuOrWire(requested)]
         ] as const;
         const wire = () => applied.size
-            ? `${baseModel}[${[...applied].map(([id, setting]) => `${id}=${setting.value}`).join(',')}]`
+            ? `${baseModel}[${[...applied].map(([axis, value]) => `${axis}=${value}`).join(',')}]`
             : baseModel;
         for (const [key, wanted] of dimensions) {
             if (!wanted) continue;
@@ -269,7 +267,7 @@ async function applyParameterizedCursorModel(
                 continue;
             }
 
-            const receipt = await backend.setConfigOption(sessionId, option.id, value);
+            const receipt = await backend.setConfigOption(sessionId, option.id, value, true);
             const actualModel = receipt?.currentModelId
                 ?? receipt?.options?.find(entry => entry.id === modelOption.id)?.currentValue;
             if (actualModel && !cursorModelBaseMatches(cursorModelBaseId(actualModel), baseModel)) {
@@ -281,18 +279,18 @@ async function applyParameterizedCursorModel(
             const reportedValue = cursorParameterReadbackValue(reported, key);
             const expectedValue = cursorParameterReadbackValue({ [key]: value }, key);
             let confirmed = !receipt || reportedValue === expectedValue;
-            for (const [id, setting] of applied) {
-                const current = cursorParameterReadbackValue(reported, setting.key);
-                const expected = cursorParameterReadbackValue({ [setting.key]: setting.value }, setting.key);
+            for (const [axis, setting] of applied) {
+                const current = cursorParameterReadbackValue(reported, axis);
+                const expected = cursorParameterReadbackValue({ [axis]: setting }, axis);
                 if (current !== undefined && current !== expected) {
-                    applied.set(id, { key: setting.key, value: current });
+                    applied.set(axis, current);
                     confirmed = false;
                 }
             }
             if (!receipt || reportedValue === expectedValue) {
-                applied.set(option.id, { key, value });
+                applied.set(key, value);
             } else if (reportedValue !== undefined) {
-                applied.set(option.id, { key, value: reportedValue });
+                applied.set(key, reportedValue);
             }
             partiallyAppliedWireId = wire();
             if (!confirmed) throw new Error(`Cursor did not confirm ${key}=${wanted}`);
@@ -308,15 +306,6 @@ async function applyParameterizedCursorModel(
         }
         return 'failed';
     }
-}
-
-function sameCursorVariant(actual: string, expected: string): boolean {
-    if (!cursorModelBaseMatches(cursorModelBaseId(actual), cursorModelBaseId(expected))) return false;
-    const actualParams = parseCursorWireParams(actual);
-    const expectedParams = parseCursorWireParams(expected);
-    const axes = new Set([...Object.keys(actualParams), ...Object.keys(expectedParams)].map(cursorParameterAxis));
-    return [...axes].every(axis =>
-        cursorParameterReadbackValue(actualParams, axis) === cursorParameterReadbackValue(expectedParams, axis));
 }
 
 /** Select an advertised complete wire only while its original settings are still active. */
@@ -404,7 +393,7 @@ function cursorParameterAxis(axis: string): string {
 
 function cursorParameterReadbackValue(parameters: Record<string, string>, axis: string): string | undefined {
     if (cursorParameterAxis(axis) !== 'effort') return parameters[axis];
-    const effort = parameters.effort ?? parameters.reasoning ?? parameters.reasoning_effort;
+    const effort = parameters.effort ?? parameters.reasoning ?? parameters.reasoning_effort ?? parameters.thought_level;
     return effort === 'extra-high' ? 'xhigh' : effort;
 }
 

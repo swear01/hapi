@@ -2029,7 +2029,7 @@ export class AcpSdkBackend implements AgentBackend {
         // Some Cursor replies report just models.currentModelId. Keep the
         // existing picker choices, and fill their values from that fresh wire.
         const params = parseCursorWireParams(wireId);
-        const effort = params.effort ?? params.reasoning ?? params.reasoning_effort;
+        const effort = params.effort ?? params.reasoning ?? params.reasoning_effort ?? params.thought_level;
         this.sessionConfigOptions.set(sessionId, options.map(option => {
             if (fresh && option.currentValue !== undefined) return option;
             const keys = [option.id, option.category];
