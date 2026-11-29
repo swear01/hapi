@@ -720,6 +720,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     await restoreQueuedReservation();
                     return { steered: false, error: 'Active turn changed' };
                 }
+                if (isCursorSlashCommand(taken.item.message, session.availableSlashCommands)) {
+                    await restoreQueuedReservation();
+                    return { steered: false, error: 'Control commands cannot be steered' };
+                }
                 let steer: { dispatched: Promise<void>; completed: Promise<string | null> };
                 try {
                     // Mark before dispatch so a 429 that settles after steer
@@ -1082,23 +1086,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         continue;
                     }
 
-                    // Mode or model setup can finish after a fresh catalog arrives.
-                    if (batch.items.length > 1 && batch.items.some(item =>
-                        isCursorSlashCommand(item.message, session.availableSlashCommands)
-                    )) {
-                        if (!session.queue.isClosed()) {
-                            session.queue.unshiftBatch(batch);
-                            batchSettled = true;
-                        }
-                        continue;
-                    }
-
-                    // Dispatch commit point — reached only after every
-                    // pre-dispatch bail-out has passed. The hub ack, the
-                    // durable Bridge-gate mutations and the user-turn echo all
-                    // land here, so an aborted batch is never stamped
-                    // `invoked` nor re-dispatched after its operator canceled.
-
                     if (this.bridgingForEventId !== null) {
                         // Consume the Bridge replay gate durably BEFORE
                         // session/prompt. SIGTERM / runnerLifecycle archive
@@ -1130,37 +1117,25 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                             }
                             continue;
                         }
-                    } else if (
-                        this.lastRecordedModelError
-                        && !this.lastRecordedModelError.supersededByUserTurn
-                        // Only a user-authored item supersedes. HAPI-enqueued control
-                        // commands (e.g. the `/auto-review` toggle slash) carry queue-owned
-                        // `internal` provenance and are not a newer task instruction —
-                        // treating them as one durably kills Bridge & retry for an error
-                        // the operator never replaced. Mirrors hasPendingNonBridgeTurn().
-                        && batch.items.some((item) => item.internal === undefined)
-                    ) {
-                        // A newer normal turn owns the conversation — stale
-                        // Bridge must not replay the failed prompt. Deferred
-                        // from the dequeue path so an aborted batch never
-                        // durably revokes Bridge recovery.
-                        this.markModelErrorSupersededByUserTurn();
                     }
 
-                    // Hub ack: every pre-dispatch bail-out above requeued the
-                    // never-ACKed batch instead of losing it.
-                    batchSettled = true;
-                    this.session.queue.commitBatch(batch);
-                    this.lastUserMessage = batch.message;
-
-                    const specialCommand = parseCursorSpecialCommand(batch.message);
-                    this.lastUserMessageWasSlashCommand = isCursorSlashCommand(
-                        batch.message, session.availableSlashCommands, batch.isolate
-                    );
-                    if (specialCommand.type === 'pass-through') {
-                        messageBuffer.addMessage(cursorPassThroughStatusMessage(specialCommand.command), 'status');
-                    }
-                    messageBuffer.addMessage(batch.message, 'user');
+                    const commitPrompt = () => {
+                        // A user turn supersedes a pending Bridge only once it can dispatch.
+                        if (this.bridgingForEventId === null && batch.items.some(item => item.internal === undefined)) {
+                            this.markModelErrorSupersededByUserTurn();
+                        }
+                        session.queue.commitBatch(batch);
+                        batchSettled = true;
+                        this.lastUserMessage = batch.message;
+                        this.lastUserMessageWasSlashCommand = isCursorSlashCommand(
+                            batch.message, session.availableSlashCommands, batch.isolate
+                        );
+                        const specialCommand = parseCursorSpecialCommand(batch.message);
+                        if (specialCommand.type === 'pass-through') {
+                            messageBuffer.addMessage(cursorPassThroughStatusMessage(specialCommand.command), 'status');
+                        }
+                        messageBuffer.addMessage(batch.message, 'user');
+                    };
 
                     // skill_lookup discovery lives on the MCP tool description — do not
                     // prepend instructions onto user turns (prompt-injection false positive).
@@ -1206,17 +1181,31 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                                 if (message.type === 'turn_complete') turnCompleted = true;
                                 this.handleAgentMessage(message);
                             }, {
-                                shouldSend: () => !this.userAbortRequested
-                                    && !this.shouldExit
-                                    && !(this.bridgingForEventId !== null
-                                        && this.session.queue.hasPendingNonBridgeTurn())
+                                shouldSend: () => {
+                                    if (waitSignal.aborted || this.userAbortRequested || this.shouldExit) {
+                                        requeueBatch = !batchSettled && !this.shouldExit;
+                                        return false;
+                                    }
+                                    if (this.bridgingForEventId !== null && session.queue.hasPendingNonBridgeTurn()) {
+                                        this.bridgingForEventId = null;
+                                        this.bridgingSource = null;
+                                        this.markModelErrorSupersededByUserTurn();
+                                        return false;
+                                    }
+                                    if (!batchSettled) {
+                                        // The ACP drain can deliver a new catalog after the batch was collected.
+                                        if (batch.items.length > 1 && batch.items.some(item =>
+                                            isCursorSlashCommand(item.message, session.availableSlashCommands)
+                                        )) {
+                                            requeueBatch = true;
+                                            return false;
+                                        }
+                                        commitPrompt();
+                                    }
+                                    return true;
+                                }
                             });
-                            if (sent === false) {
-                                this.bridgingForEventId = null;
-                                this.bridgingSource = null;
-                                this.markModelErrorSupersededByUserTurn();
-                                break;
-                            }
+                            if (sent === false) break;
                             if (this.userAbortRequested) break;
                             if (turnCompleted && this.pendingRetryableFromStderr && !this.pendingInlineRetryableError) {
                                 this.pendingRetryableError = null;

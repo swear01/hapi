@@ -272,9 +272,9 @@ vi.mock('./utils/cursorAcpBackend', () => ({
                 harness.activeOnMessage = onMessage ?? null;
                 if (harness.deferBeforeSend) {
                     await harness.deferBeforeSend;
-                    if (options?.shouldSend && !options.shouldSend()) {
-                        return false;
-                    }
+                }
+                if (options?.shouldSend && !options.shouldSend()) {
+                    return false;
                 }
                 harness.promptSends++;
                 harness.prompts.push(content);
@@ -6429,6 +6429,68 @@ describe('cursorAcpRemoteLauncher', () => {
         } finally {
             harness.deferModeConfigOption = false;
             harness.releaseSetConfigOption?.();
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it('isolates a command advertised during the ACP pre-send drain before acknowledging input', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const drain = Promise.withResolvers<void>();
+        harness.deferBeforeSend = drain.promise;
+        const mode: EnhancedMode = { permissionMode: 'default' };
+        enqueueCursorUserMessage(session.queue, '/rename-chat New title', mode, 'command');
+        enqueueCursorUserMessage(session.queue, 'next task', mode, 'next');
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
+            harness.availableCommands = [{ name: 'rename-chat' }];
+            harness.availableCommandsListener?.('new-acp-session');
+            drain.resolve();
+            await vi.waitFor(() => expect(harness.prompts).toEqual(['/rename-chat New title', 'next task']
+                .map(text => [{ type: 'text', text }])));
+            expect(vi.mocked(session.client.emitMessagesConsumed).mock.calls).toEqual([[['command']], [['next']]]);
+        } finally {
+            drain.resolve();
+            session.queue.close();
+            await running;
+        }
+    });
+
+    it('restores a steer reservation if its slash command is advertised during the delivery-state write', async () => {
+        const session = makeSession(null, { keepQueueOpen: true });
+        const active = Promise.withResolvers<void>();
+        const dispatch = Promise.withResolvers<boolean>();
+        harness.deferPrompt = active.promise;
+        const mode: EnhancedMode = { permissionMode: 'default' };
+        const command = '/rename-chat New title';
+        enqueueCursorUserMessage(session.queue, 'first turn', mode, 'first');
+        vi.mocked(session.client.setSteerDeliveryState).mockImplementation(async (_ids, state) =>
+            state === 'dispatching' ? dispatch.promise : true
+        );
+        const running = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(harness.promptSends).toBe(1));
+            enqueueCursorUserMessage(session.queue, command, mode, 'command');
+            enqueueCursorUserMessage(session.queue, 'next task', mode, 'next');
+            const handlers = (session.client as unknown as {
+                rpcHandlerManager: { handlers: Map<string, (payload: unknown) => Promise<unknown>> };
+            }).rpcHandlerManager.handlers;
+            const steering = handlers.get(RPC_METHODS.SteerQueuedMessage)!({ localId: 'command' });
+            await vi.waitFor(() => expect(session.client.setSteerDeliveryState).toHaveBeenCalledWith(['command'], 'dispatching'));
+            harness.availableCommands = [{ name: 'rename-chat' }];
+            harness.availableCommandsListener?.('new-acp-session');
+            dispatch.resolve(true);
+            await expect(steering).resolves.toEqual({ steered: false, error: 'Control commands cannot be steered' });
+            expect(session.client.setSteerDeliveryState).toHaveBeenCalledWith(['command'], 'queued');
+            expect(vi.mocked(session.client.emitMessagesConsumed).mock.calls).toEqual([[['first']]]);
+            active.resolve();
+            await vi.waitFor(() => expect(harness.prompts).toEqual(['first turn', command, 'next task']
+                .map(text => [{ type: 'text', text }])));
+        } finally {
+            dispatch.resolve(true);
+            active.resolve();
             session.queue.close();
             await running;
         }
