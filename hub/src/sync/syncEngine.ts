@@ -7,7 +7,7 @@
  * - No E2E encryption; data is stored as JSON in SQLite
  */
 
-import { type SessionReadStateRequest, isObject, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, type SessionReadStateRequest, isObject, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
 import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
@@ -187,13 +187,21 @@ function normalizeUserMessageText(value: string): string | undefined {
     return text.length > 0 ? text : undefined
 }
 
-function isCursorBranchStartupDiagnostic(row: StoredMessage): boolean {
-    if (row.localId != null) return false
+const CURSOR_STARTUP_FAILURE_PREFIX = 'Cursor Agent failed: '
+
+function readCursorBranchDiagnostic(row: StoredMessage): { kind: 'startup' | 'error'; message: string } | undefined {
+    if (row.localId != null) return
     const record = unwrapRoleWrappedRecordEnvelope(row.content)
-    if (record?.role !== 'agent' || !isObject(record.content) || record.content.type !== 'event') return false
+    if (record?.role !== 'agent' || !isObject(record.content)) return
     const event = record.content.data
-    return isObject(event) && event.type === 'message'
-        && typeof event.message === 'string' && event.message.startsWith('Cursor Agent failed: ')
+    if (!isObject(event) || typeof event.message !== 'string') return
+    if (record.content.type === 'event' && event.type === 'message' && event.message.startsWith(CURSOR_STARTUP_FAILURE_PREFIX)) {
+        return { kind: 'startup', message: event.message.slice(CURSOR_STARTUP_FAILURE_PREFIX.length) }
+    }
+    if (record.content.type === AGENT_MESSAGE_PAYLOAD_TYPE && event.type === 'error') {
+        return { kind: 'error', message: event.message }
+    }
+    return undefined
 }
 
 function extractUserMessageText(content: unknown): string | undefined {
@@ -2642,7 +2650,7 @@ export class SyncEngine {
                 let models: string[] | undefined
                 if (request.agent === 'cursor') {
                     const catalog = await this.listCursorModelsForMachine(machineId)
-                    if (catalog.success) models = catalog.availableModels?.map(model => model.modelId)
+                    if (catalog.success) models = [...(catalog.availableModels ?? []), ...(catalog.cliModelSkus ?? [])].map(model => model.modelId)
                 } else if (request.agent === 'claude') {
                     const catalog = await this.listClaudeModelsForMachine(machineId)
                     if (catalog.success) models = catalog.availableModels?.map(model => model.value)
@@ -2689,10 +2697,14 @@ export class SyncEngine {
             const hasUntouchedBranchInput = (allowStartupDiagnostics = false): boolean => {
                 const rows = this.store.messages.getAllMessages(childId)
                 const row = rows.find(message => message.id === branchInput.id)
-                return row !== undefined && row.contentRevision === branchInput.contentRevision
-                    && row.invokedAt == null && !row.deliveryPending && row.deliveryState == null
-                    && rows.every(message => message.id === branchInput.id
-                        || (allowStartupDiagnostics && isCursorBranchStartupDiagnostic(message)))
+                if (!row || row.contentRevision !== branchInput.contentRevision
+                    || row.invokedAt != null || row.deliveryPending || row.deliveryState != null) return false
+                if (!allowStartupDiagnostics) return rows.length === 1
+
+                const diagnostics = rows.filter(message => message.id !== branchInput.id).map(readCursorBranchDiagnostic)
+                const startup = new Set(diagnostics.flatMap(diagnostic => diagnostic?.kind === 'startup' ? [diagnostic.message] : []))
+                return diagnostics.every(diagnostic => diagnostic !== undefined
+                    && (diagnostic.kind === 'startup' || startup.has(diagnostic.message)))
             }
             // Hold scheduled replay during launch. An unacknowledged prompt can
             // still have run if it was already sent to the child.
@@ -2719,7 +2731,7 @@ export class SyncEngine {
                     const active = await this.waitForSessionActive(childId, 5_000)
                     const ready = active ? await this.waitForSessionReady(childId, 20_000) : 'timeout'
                     const reportedStartupFailure = !active
-                        && this.store.messages.getAllMessages(childId).some(isCursorBranchStartupDiagnostic)
+                        && this.store.messages.getAllMessages(childId).some(row => readCursorBranchDiagnostic(row)?.kind === 'startup')
                     if ((ready === 'ended' || reportedStartupFailure) && hasUntouchedBranchInput(true)) {
                         const stopped = await this.rpcGateway.stopRunnerSession(machineId, childId, { timeoutMs: 5_000 })
                         if ((stopped === 'stopped' || stopped === 'already_gone') && hasUntouchedBranchInput(true)) {

@@ -15,8 +15,9 @@ function mount(
         getMachineCodexModels: vi.fn().mockResolvedValue({ success: true, models: [{ id: 'codex-test', displayName: 'Codex test' }] }),
         getMachineCursorModels: vi.fn().mockResolvedValue({ success: true, availableModels: [
             { modelId: 'cursor-test[fast=false]', name: 'Cursor test' },
-            { modelId: 'cursor-test[fast=true]', name: 'Cursor test' }
-        ] })
+            { modelId: 'cursor-test[fast=true]', name: 'Cursor test' },
+            { modelId: 'composer-2.5' }
+        ], cliModelSkus: [{ modelId: 'composer-2.5-fast' }] })
     } as unknown as ApiClient
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <I18nProvider><BranchConversationDialog api={api} machineId="machine" sourceAgent={cursorDirectory ? 'cursor' : 'claude'}
@@ -69,6 +70,16 @@ describe('BranchConversationDialog', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Create branch' }))
         await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
         expect(onSubmit.mock.calls[0][0]).toMatchObject({ agent: 'cursor', model: 'cursor-test[fast=true]', workspace: 'current' })
+    })
+    it('offers a CLI model variant paired with its bare Cursor ACP model', async () => {
+        const { onSubmit } = mount(undefined, undefined, '/tmp/cursor-worktree')
+        const variant = await screen.findByRole('option', { name: /composer-2.5-fast/ })
+        expect(variant).toHaveValue('composer-2.5-fast')
+        fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'composer-2.5-fast' } })
+        fireEvent.click(screen.getByRole('checkbox', { name: /Use this source directory/ }))
+        fireEvent.change(screen.getByLabelText('First instruction in the new branch'), { target: { value: 'Continue' } })
+        fireEvent.click(screen.getByRole('button', { name: 'Create branch' }))
+        await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ model: 'composer-2.5-fast' })))
     })
     it('requires confirmation of the exact Cursor source directory', async () => {
         const directory = '/tmp/cursor-worktree'

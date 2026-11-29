@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { SelectControl } from '@/components/ui/select-control'
 import { randomId } from '@/lib/randomId'
 import { formatCursorModelPickerLabel } from '@/lib/cursorModelOptions'
+import { buildCursorCatalogFromSources } from '@/lib/cursorPickerState'
 import { useTranslation } from '@/lib/use-translation'
 
 export function BranchConversationDialog(props: {
@@ -42,9 +43,11 @@ export function BranchConversationDialog(props: {
             if (agent === 'cursor') {
                 const result = await props.api.getMachineCursorModels(props.machineId)
                 if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
-                return (result.availableModels ?? []).map(item => ({
-                    value: item.modelId, label: formatCursorModelPickerLabel(item.modelId)
-                }))
+                const catalog = buildCursorCatalogFromSources({
+                    sessionModels: result.availableModels ?? [],
+                    cliModelSkus: result.cliModelSkus
+                })
+                return Array.from(catalog.wireToBase.keys(), value => ({ value, label: formatCursorModelPickerLabel(value) }))
             }
             const result = await props.api.getMachineCodexModels(props.machineId)
             if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))

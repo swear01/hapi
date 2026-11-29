@@ -1,4 +1,4 @@
-import { mergeClaudeSessionIdHistory, mergeReadState } from '@hapi/protocol'
+import { isObject, mergeClaudeSessionIdHistory, mergeReadState } from '@hapi/protocol'
 import { SESSION_LIFECYCLE_IDLE, SESSION_LIFECYCLE_RUNNING } from '@hapi/protocol'
 import { AgentStateSchema, ExternalRefsSchema, MetadataSchema, SessionPatchSchema, TeamStateSchema } from '@hapi/protocol/schemas'
 import type { BackgroundTask, CodexCollaborationMode, CopilotAgentMode, ExternalRef, PermissionMode, Session, SessionPatch } from '@hapi/protocol/types'
@@ -83,6 +83,23 @@ export function mergeSessionMetadataForSessionMerge(
     if (oldObj.worktree && !newObj.worktree) {
         merged.worktree = oldObj.worktree
         changed = true
+    }
+
+    if (oldObj.flavor === 'cursor' && newObj.flavor === 'cursor'
+        && typeof oldObj.cursorSessionId === 'string' && oldObj.cursorSessionId === newObj.cursorSessionId
+        && typeof oldObj.host === 'string' && oldObj.host === newObj.host
+        && (!oldObj.machineId || !newObj.machineId || oldObj.machineId === newObj.machineId)
+        && newObj.cursorWorkspaceKind === undefined) {
+        const worktreePath = isObject(oldObj.worktree) ? oldObj.worktree.worktreePath : undefined
+        const sameCheckout = oldObj.cursorWorkspaceKind === 'checkout'
+            && typeof oldObj.path === 'string' && oldObj.path === newObj.path
+        const sameNativeWorktree = oldObj.cursorWorkspaceKind === 'nativeWorktree' && typeof worktreePath === 'string'
+            && (newObj.path === oldObj.path || newObj.path === worktreePath)
+            && (!newObj.worktree || (isObject(newObj.worktree) && newObj.worktree.worktreePath === worktreePath))
+        if (sameCheckout || sameNativeWorktree) {
+            merged.cursorWorkspaceKind = oldObj.cursorWorkspaceKind
+            changed = true
+        }
     }
 
     if (typeof oldObj.path === 'string' && typeof newObj.path !== 'string') {

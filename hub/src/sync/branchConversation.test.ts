@@ -4,6 +4,7 @@ import { Store } from '../store'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { SyncEngine } from './syncEngine'
 import type { RpcGateway } from './rpcGateway'
+import type { SessionCache } from './sessionCache'
 import { mergeSessionMetadata } from '../store/sessions'
 
 const request: BranchConversationRequest = {
@@ -55,6 +56,42 @@ describe('portable branch lifecycle', () => {
         expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'nativeWorktree' })).toBeUndefined()
         expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'checkout' })).toBe('/tmp/repo')
         expect(resolveBranchSourceDirectory({ ...base, cursorWorkspaceKind: 'nativeWorktree', worktree })).toBe('/tmp/native')
+    })
+    it.each(['/tmp/cursor-worktree', '/tmp/other-checkout'])('deduplicates a terminal resume in %s', async (path) => {
+        const { engine, source } = fixture('cursor')
+        try {
+            engine.handleSessionEnd({ sid: source.id, time: Date.now(), reason: 'completed' })
+            const resumed = engine.getOrCreateSession('terminal-resume', {
+                path, host: 'test', machineId: 'machine', flavor: 'cursor',
+                cursorSessionId: 'private-cursor-id', cursorSessionProtocol: 'acp',
+                startedBy: 'terminal'
+            }, { controlledByUser: true }, 'default')
+            engine.handleSessionAlive({ sid: resumed.id, time: Date.now(), thinking: false, mode: 'local' })
+            const cache = (engine as unknown as { sessionCache: SessionCache }).sessionCache
+            await cache.deduplicateByAgentSessionId(resumed.id)
+
+            expect(engine.getSession(source.id)).toBeUndefined()
+            const expected = path === '/tmp/cursor-worktree' ? path : undefined
+            expect(resolveBranchSourceDirectory(engine.getSession(resumed.id)?.metadata ?? null)).toBe(expected)
+        } finally { engine.stop() }
+    })
+
+    it('accepts a Cursor CLI variant from the source machine catalog', async () => {
+        const { engine, source, rpc } = fixture()
+        rpc.listCursorModelsForMachine = async () => ({
+            success: true, availableModels: [{ modelId: 'composer-2.5' }],
+            cliModelSkus: [{ modelId: 'composer-2.5-fast' }]
+        })
+        rpc.spawnSession = async (...args) => {
+            expect(args[3]).toBe('composer-2.5-fast')
+            return { type: 'success', sessionId: args[17]! }
+        }
+        try {
+            const result = await engine.branchConversation(source.id, 'default', {
+                ...request, agent: 'cursor', model: 'composer-2.5-fast', workspace: 'current'
+            })
+            expect(result.type).toBe('success')
+        } finally { engine.stop() }
     })
     it('branches from a stored terminal message and retains its boundary provenance', async () => {
         const { store, engine, source, rpc } = fixture()
@@ -222,7 +259,7 @@ describe('portable branch lifecycle', () => {
         } finally { engine.stop() }
     })
 
-    it.each(['ended', 'inactive', 'extra-user-input'] as const)(
+    it.each(['ended', 'inactive', 'both-diagnostics', 'extra-user-input', 'unrelated-error'] as const)(
         'reconciles a stored Cursor startup diagnostic with %s',
         async (state) => {
             const { engine, source, rpc, store } = fixture()
@@ -238,24 +275,32 @@ describe('portable branch lifecycle', () => {
                 if (state === 'extra-user-input') {
                     store.messages.addMessage(sessionId, { role: 'user', content: { type: 'text', text: 'keep this' } }, 'other-input')
                 }
+                if (state === 'both-diagnostics' || state === 'unrelated-error') {
+                    store.messages.addMessage(sessionId, {
+                        role: 'agent',
+                        content: { type: 'codex', data: { type: 'error',
+                            message: state === 'both-diagnostics' ? 'startup refused' : 'distinct error' } }
+                    })
+                }
                 return { type: 'success', sessionId }
             }
             engine.waitForSessionActive = async () => state !== 'inactive'
             engine.waitForSessionReady = async () => 'ended'
             rpc.stopRunnerSession = async () => { stops++; return 'already_gone' }
             const options = { ...request, agent: 'cursor', model: undefined, workspace: 'current' } as const
+            const retainChild = state === 'extra-user-input' || state === 'unrelated-error'
             try {
                 for (let attempt = 0; attempt < 2; attempt++) {
                     const result = await engine.branchConversation(source.id, 'default', options)
-                    if (state === 'extra-user-input') {
+                    if (retainChild) {
                         expect(result).toMatchObject({ type: 'success', warning: expect.stringContaining('uncertain') })
                         if (result.type === 'success') expect(store.messages.getAllMessages(result.sessionId)).toHaveLength(3)
                     } else {
                         expect(result).toEqual({ type: 'error', message: 'Cursor exited before it was ready' })
                     }
                 }
-                expect(spawns).toBe(state === 'extra-user-input' ? 1 : 2)
-                expect(stops).toBe(state === 'extra-user-input' ? 0 : 2)
+                expect(spawns).toBe(retainChild ? 1 : 2)
+                expect(stops).toBe(retainChild ? 0 : 2)
             } finally { engine.stop() }
         }
     )
