@@ -30,7 +30,7 @@ import { join, isAbsolute, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBunCompiled, projectPath } from '@/projectPath';
 import { logger } from '@/ui/logger';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { DISCLAIM_RESPONSIBILITY_ENV, shouldDisclaimResponsibility } from '@/runtime/disclaimExec';
 import { canDisclaimForChildren } from '@/runtime/responsibility';
 
@@ -187,6 +187,16 @@ export function resolveHappyCliExecutable(): string {
   }
 
   return process.execPath;
+}
+
+/** Source runners may confirm Cursor model readiness only for their own CLI build. */
+export function canSpawnCurrentHappyCli(): boolean {
+  if (!isBunCompiled()) return true;
+  try {
+    return realpathSync(resolveHappyCliExecutable()) === realpathSync(process.execPath);
+  } catch {
+    return false;
+  }
 }
 
 export function getHappyCliCommand(args: string[]): HappyCliCommand {

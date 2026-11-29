@@ -34,6 +34,7 @@ import { RunnerStateSchema, MachineMetadataSchema } from './types'
 import { getInstalledCliMtimeMs } from '@/runner/controlClient'
 import { backoff } from '@/utils/time'
 import { getInvokedCwd } from '@/utils/invokedCwd'
+import { canSpawnCurrentHappyCli } from '@/utils/spawnHappyCLI'
 import { RpcHandlerManager } from './rpc/RpcHandlerManager'
 import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
 import { registerWorkspaceFileHandlers } from '../modules/common/workspaceFileHandlers'
@@ -717,6 +718,9 @@ export class ApiMachineClient {
             if (request?.agent !== 'cursor' || typeof request.model !== 'string' || !request.model.trim()
                 || typeof request.reservedSessionId !== 'string' || !request.reservedSessionId) {
                 return { type: 'error', errorMessage: 'Cursor branch model verification requires a reserved Cursor session and model', childStarted: false }
+            }
+            if (!canSpawnCurrentHappyCli()) {
+                return { type: 'error', errorMessage: 'The source runner must launch its own CLI to verify the selected Cursor branch model', childStarted: false }
             }
             return await spawnWithCursorBranchChecks({ ...request, approvedNewDirectoryCreation: false }, false)
         })

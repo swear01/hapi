@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as spawnHappyCli from '@/utils/spawnHappyCLI'
 
 const ioMock = vi.hoisted(() => vi.fn())
 const listOpencodeModelsForCwdMock = vi.hoisted(() => vi.fn())
@@ -844,19 +845,25 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
             stopSession: vi.fn(async () => 'stopped' as const),
             requestShutdown: vi.fn()
         })
+        const executableCheck = vi.spyOn(spawnHappyCli, 'canSpawnCurrentHappyCli')
         try {
             const params = { directory: workspaceRoot, agent: 'cursor', reservedSessionId: 'child-id' }
             expect(await callSpawnHappySession(client, machine.id, params, 'spawn-cursor-model-branch'))
                 .toMatchObject({ type: 'error', childStarted: false })
             expect(spawnSession).not.toHaveBeenCalled()
-            expect(await callSpawnHappySession(client, machine.id, {
-                ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: true
-            }, 'spawn-cursor-model-branch')).toEqual({ type: 'success', sessionId: 'child-id' })
+            const selected = { ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: true }
+            executableCheck.mockReturnValueOnce(false)
+            expect(await callSpawnHappySession(client, machine.id, selected, 'spawn-cursor-model-branch'))
+                .toMatchObject({ type: 'error', errorMessage: expect.stringContaining('launch its own CLI'), childStarted: false })
+            expect(spawnSession).not.toHaveBeenCalled()
+            expect(await callSpawnHappySession(client, machine.id, selected, 'spawn-cursor-model-branch'))
+                .toEqual({ type: 'success', sessionId: 'child-id' })
             expect(spawnSession).toHaveBeenCalledOnce()
             expect(spawnSession).toHaveBeenCalledWith(expect.objectContaining({
                 ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: false
             }))
         } finally {
+            executableCheck.mockRestore()
             client.shutdown()
         }
     })

@@ -243,6 +243,22 @@ describe('spawnHappyCLI windowsHide behavior', () => {
     expect(command.command).toBe(process.env.HAPI_CLI_EXECUTABLE);
   });
 
+  it('requires the running binary for a verified compiled child without changing ordinary overrides', async () => {
+    isBunCompiledMock.mockReturnValue(true);
+    const { canSpawnCurrentHappyCli, getHappyCliCommand } = await import('./spawnHappyCLI');
+
+    process.env.HAPI_CLI_EXECUTABLE = process.cwd();
+    expect(canSpawnCurrentHappyCli()).toBe(false);
+    expect(getHappyCliCommand(['cursor']).command).toBe(process.cwd());
+
+    process.env.HAPI_CLI_EXECUTABLE = process.execPath;
+    expect(canSpawnCurrentHappyCli()).toBe(true);
+
+    isBunCompiledMock.mockReturnValue(false);
+    process.env.HAPI_CLI_EXECUTABLE = process.cwd();
+    expect(canSpawnCurrentHappyCli()).toBe(true);
+  });
+
   it('falls back to a real argv0 executable before process.execPath in compiled mode', async () => {
     isBunCompiledMock.mockReturnValue(true);
     const previousCliExecutable = process.env.HAPI_CLI_EXECUTABLE;
