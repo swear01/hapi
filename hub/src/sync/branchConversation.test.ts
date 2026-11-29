@@ -403,6 +403,51 @@ describe('portable branch lifecycle', () => {
             } finally { engine.stop() }
         }
     )
+    it.each(['verified exit', 'uncertain exit', 'already released', 'acknowledged reservation'] as const)(
+        'retries a Cursor spawn error only with a verified exit and untouched reservation (%s)',
+        async (outcome) => {
+            const { engine, source, rpc, store } = fixture()
+            let attempts = 0
+            let childId = ''
+            rpc.stopRunnerSession = async () => { throw new Error('A spawn error must not stop a possibly live child') }
+            rpc.spawnSession = async (...args) => {
+                attempts++
+                childId = args[17]!
+                if (outcome === 'already released') {
+                    const child = engine.getSession(childId)!
+                    const branch = child.metadata!.conversationBranch!
+                    store.sessions.updateSessionMetadata(childId, {
+                        ...child.metadata, conversationBranch: { ...branch, cursorPromptReleased: true }
+                    }, child.metadataVersion, 'default')
+                } else if (outcome === 'acknowledged reservation') {
+                    const row = store.messages.getAllMessages(childId)[0]
+                    store.messages.markMessagesInvoked(childId, [row.localId!], Date.now())
+                }
+                return {
+                    type: 'error', message: 'Cursor exited before startup report',
+                    ...(outcome !== 'uncertain exit' && { childExited: true })
+                }
+            }
+            const options = { ...request, agent: 'cursor', model: undefined, workspace: 'current' } as const
+            try {
+                const first = await engine.branchConversation(source.id, 'default', options)
+                const second = await engine.branchConversation(source.id, 'default', options)
+                if (outcome === 'verified exit') {
+                    expect(first).toEqual({ type: 'error', message: 'Cursor exited before startup report' })
+                    expect(second).toEqual(first)
+                    expect(attempts).toBe(2)
+                    expect(store.sessions.getSession(childId)).toBeNull()
+                    expect(store.messages.getAllMessages(childId)).toEqual([])
+                } else {
+                    expect(first).toMatchObject({ type: 'success', sessionId: childId, warning: expect.stringContaining('uncertain') })
+                    expect(second).toMatchObject({ type: 'success', sessionId: childId })
+                    expect(attempts).toBe(1)
+                    expect(store.messages.getAllMessages(childId)).toHaveLength(1)
+                }
+            } finally { engine.stop() }
+        }
+    )
+
     it.each([
         ['ended', 'already_gone', false],
         ['ended', 'unknown', false],

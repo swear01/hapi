@@ -49,4 +49,6 @@ export type SpawnSessionResult =
          * until StopSession confirms gone (#1911 B3).
          */
         childStarted?: boolean
+        /** The runner verified that the process for this reservation exited. */
+        childExited?: true
     }

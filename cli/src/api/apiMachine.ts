@@ -697,6 +697,7 @@ export class ApiMachineClient {
                         code: result.code,
                         agent: result.agent,
                         ...(result.childStarted === false ? { childStarted: false } : {}),
+                        ...(result.childExited === true ? { childExited: true } : {}),
                     }
             }
         }

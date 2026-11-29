@@ -1182,6 +1182,10 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
             }
           });
           await maybeCleanupWorktree('spawn-error');
+          if (agent === 'cursor' && options.reservedSessionId
+              && hasVerifiedExit(options.reservedSessionId) && hasVerifiedExit(`PID-${pid}`)) {
+            return { ...spawnResult, childExited: true };
+          }
         } else {
           reportSpawnOutcomeToHub?.({ type: 'success' });
         }

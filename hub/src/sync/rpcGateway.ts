@@ -343,6 +343,7 @@ export class RpcGateway {
             agent?: AgentFlavor
             /** Explicit false = no OS child; stub safe to delete (#1911 B3). */
             childStarted?: boolean
+            childExited?: true
         }
     > {
         const method = verifyCursorBranchReadiness ? RPC_METHODS.SpawnCursorModelBranch
@@ -403,6 +404,7 @@ export class RpcGateway {
                         ...(code ? { code } : {}),
                         ...(unavailableAgent ? { agent: unavailableAgent } : {}),
                         ...(childStarted === false ? { childStarted: false } : {}),
+                        ...(obj.childExited === true ? { childExited: true as const } : {}),
                     }
                 }
                 if (obj.type === 'requestToApproveDirectoryCreation' && typeof obj.directory === 'string') {

@@ -2806,6 +2806,8 @@ export class SyncEngine {
                 meta: { sentFrom: 'webapp', deliveryMode: 'queue' }
             }, localId, scheduledAt)
             const hasUntouchedBranchInput = (allowStartupDiagnostics = false): boolean => {
+                const child = this.sessionCache.refreshSession(childId)
+                if (child?.metadata?.conversationBranch?.cursorPromptReleased) return false
                 const rows = this.store.messages.getAllMessages(childId)
                 const row = rows.find(message => message.id === branchInput.id)
                 if (!row || row.contentRevision !== branchInput.contentRevision
@@ -2833,7 +2835,8 @@ export class SyncEngine {
                     request.agent === 'cursor'
                 )
                 if (spawn.type !== 'success') {
-                    if (spawn.childStarted === false && hasUntouchedBranchInput()) {
+                    if ((spawn.childStarted === false && hasUntouchedBranchInput())
+                        || (request.agent === 'cursor' && spawn.childExited === true && hasUntouchedBranchInput(true))) {
                         await this.deleteSession(childId)
                         return { type: 'error', message: spawn.message }
                     }
