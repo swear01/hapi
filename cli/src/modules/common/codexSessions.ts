@@ -301,16 +301,53 @@ function findCodexRolloutFile(rolloutId: string): { file: string; threadId: stri
     return null
 }
 
-function readCodexRolloutLines(filePath: string, endByteOffset: number): string[] {
+function isCodexMessageContentItem(value: unknown): boolean {
+    const item = asRecord(value)
+    switch (item?.type) {
+        case 'input_text':
+        case 'output_text':
+            return typeof item.text === 'string'
+        case 'input_image':
+            return (typeof item.image_url === 'string' || typeof item.file_id === 'string')
+                && (item.detail == null || (typeof item.detail === 'string'
+                    && ['auto', 'low', 'high', 'original'].includes(item.detail)))
+        case 'input_audio':
+            return typeof item.audio_url === 'string'
+        default:
+            return false
+    }
+}
+
+function getCodexRolloutOrdinal(record: Record<string, unknown> | undefined): number | undefined {
+    const ordinal = record?.ordinal
+    if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 0) return undefined
+    const type = record?.type
+    const payload = asRecord(record?.payload)
+    if (typeof type !== 'string' || !CODEX_ROLLOUT_RECORD_TYPES.has(type) || !payload) return undefined
+    // Codex reuses the ordinal when a known envelope has undecodable content.
+    if (type === 'response_item' && payload.type === 'message'
+        && (typeof payload.role !== 'string' || !Array.isArray(payload.content)
+            || !payload.content.every(isCodexMessageContentItem))) return undefined
+    return ordinal
+}
+
+type CodexRolloutPrefix = { records: Record<string, unknown>[]; boundaryOrdinal?: number }
+
+function readCodexRolloutPrefix(filePath: string, endByteOffset: number): CodexRolloutPrefix {
     const raw = readFileSync(filePath)
     const decoded = filePath.toLowerCase().endsWith('.zst') ? zstdDecompressSync(raw) : raw
     if (endByteOffset > decoded.length) {
         throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
     }
-    return decoded.subarray(0, endByteOffset).toString('utf-8').split(/\r?\n/).filter(Boolean)
+    const records = parseCodexRecords(decoded.subarray(0, endByteOffset).toString('utf-8').split(/\r?\n/).filter(Boolean))
+    if (endByteOffset === decoded.length || decoded[endByteOffset - 1] !== 0x0a) return { records }
+    // A before-turn fork points to the start of the first excluded record.
+    const boundaryLineEnd = decoded.indexOf(0x0a, endByteOffset)
+    const boundaryLine = decoded.toString('utf-8', endByteOffset, boundaryLineEnd === -1 ? decoded.length : boundaryLineEnd)
+    return { records, boundaryOrdinal: getCodexRolloutOrdinal(parseCodexRecords([boundaryLine])[0]) }
 }
 
-function readCodexAncestor(rolloutId: string, endByteOffset: number): { threadId: string; records: Record<string, unknown>[] } {
+function readCodexAncestor(rolloutId: string, endByteOffset: number): CodexRolloutPrefix & { threadId: string } {
     for (let attempt = 0; attempt < 2; attempt++) {
         const parent = findCodexRolloutFile(rolloutId)
         if (!parent) break
@@ -318,7 +355,7 @@ function readCodexAncestor(rolloutId: string, endByteOffset: number): { threadId
         // Codex can switch between these representations during an import.
         for (const path of [plain, plain === parent.file ? `${plain}.zst` : parent.file]) {
             try {
-                return { threadId: parent.threadId, records: parseCodexRecords(readCodexRolloutLines(path, endByteOffset)) }
+                return { threadId: parent.threadId, ...readCodexRolloutPrefix(path, endByteOffset) }
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
             }
@@ -348,7 +385,7 @@ function resolveCodexForkRecords(
         throw new Error(`Codex fork history is incomplete: cycle at rollout ${rolloutId}`)
     }
     seen.add(rolloutId)
-    const { threadId, records: parentRecords } = readCodexAncestor(rolloutId, endByteOffset)
+    const { threadId, records: parentRecords, boundaryOrdinal } = readCodexAncestor(rolloutId, endByteOffset)
     const parentMeta = parentRecords[0]?.type === 'session_meta' ? asRecord(parentRecords[0].payload) : null
     if (parentMeta?.id !== threadId) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
@@ -357,19 +394,14 @@ function resolveCodexForkRecords(
     const inherited: Record<string, unknown>[] = []
     let nextOrdinal = 0
     for (const record of resolveCodexForkRecords(parentRecords, ancestorCwds, seen)) {
-        const ordinal = record.ordinal
+        const ordinal = getCodexRolloutOrdinal(record)
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
-        if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < nextOrdinal) continue
-        const payload = asRecord(record.payload)
-        if (typeof record.type !== 'string' || !CODEX_ROLLOUT_RECORD_TYPES.has(record.type) || !payload) continue
-        // An undecodable message does not claim its ordinal; the writer may retry it.
-        if (record.type === 'response_item' && payload.type === 'message'
-            && (typeof payload.role !== 'string' || !Array.isArray(payload.content))) continue
+        if (ordinal === undefined || ordinal < nextOrdinal) continue
         if (ordinal >= end) break
         inherited.push(record)
         nextOrdinal = ordinal + 1
     }
-    if (nextOrdinal !== end) {
+    if (nextOrdinal !== end && boundaryOrdinal !== end) {
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} is missing records before the fork point`)
     }
     return [...inherited, ...records]
