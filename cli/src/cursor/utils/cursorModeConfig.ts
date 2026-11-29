@@ -153,7 +153,7 @@ function optionHasValue(option: ConfigOption | undefined, value: string): boolea
     return Boolean(option?.options?.some((entry) => entry.value === value));
 }
 
-type CursorModelReadback = { wireId?: string; conflicted?: boolean };
+type CursorModelReadback = { wireId?: string; conflicted?: boolean; synthesizedParameters?: boolean };
 
 /** ACP acknowledgements may be empty. Only use values explicitly refreshed by this request. */
 export async function setCursorModelOption(
@@ -161,7 +161,17 @@ export async function setCursorModelOption(
     options?: { requireReadback: boolean }
 ): Promise<CursorModelReadback> {
     const receipt = await backend.setConfigOption(sessionId, option.id, value);
-    if (receipt) return modelReadback(receipt, option, options?.requireReadback);
+    if (receipt) {
+        const readback = modelReadback(receipt, option, options?.requireReadback);
+        if (options?.requireReadback && readback.wireId && receipt.options?.length) {
+            const params = reportedModelParameters(readback.wireId, receipt.options);
+            const wire = modelWireWithParameters(readback.wireId, params);
+            if (!includesWireParameters(readback.wireId, wire)) {
+                return { ...readback, wireId: wire, synthesizedParameters: true };
+            }
+        }
+        return readback;
+    }
     return { wireId: options?.requireReadback ? undefined : value };
 }
 

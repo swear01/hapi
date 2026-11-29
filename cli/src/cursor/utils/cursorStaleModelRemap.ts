@@ -61,9 +61,15 @@ export function isCursorAccountDefaultModel(model: string | null | undefined): b
     return normalized === 'default' || normalized === 'default[]';
 }
 
+function cursorParameterDimensions(params: Record<string, string>): Set<string> {
+    return new Set(Object.keys(params).map(key =>
+        ['reasoning', 'reasoning_effort', 'thought_level'].includes(key) ? 'effort' : key));
+}
+
 export function resolveCursorResumeSpawnModel(
     model: string | null | undefined,
-    transport: 'terminal' | 'acp'
+    transport: 'terminal' | 'acp',
+    partialModelId?: string
 ): string | undefined {
     if (!model?.trim() || isCursorAccountDefaultModel(model)) {
         return undefined;
@@ -81,14 +87,21 @@ export function resolveCursorResumeSpawnModel(
     const hasEffort = Boolean(params.effort ?? params.reasoning ?? params.reasoning_effort);
     const grokRequiresEffort = cursorModelBaseMatches(base, 'grok-4.6')
         || cursorModelBaseMatches(base, 'grok-4.5');
-    const knownIncomplete = Object.keys(params).length === 0 || (grokRequiresEffort && !(hasEffort && hasSpeed));
+    const advertisedWires = snapshot?.availableModels?.filter(entry => isCursorAcpWireModelId(entry.modelId)
+        && cursorModelBaseMatches(cursorModelBaseId(entry.modelId), base)) ?? [];
+    const dimensions = cursorParameterDimensions(params);
+    const matchingCoverage = advertisedWires
+        .map(({ modelId }) => cursorParameterDimensions(parseCursorWireParams(modelId)))
+        .filter(coverage => [...dimensions].every(key => coverage.has(key)));
+    const lacksAdvertisedCoverage = matchingCoverage.length > 0
+        && matchingCoverage.every(coverage => coverage.size > dimensions.size);
+    const knownIncomplete = model === partialModelId || dimensions.size === 0 || lacksAdvertisedCoverage
+        || (grokRequiresEffort && !(hasEffort && hasSpeed));
     const knownComplete = (grokRequiresEffort && hasEffort && hasSpeed)
         || (base === 'composer-2.5' && hasSpeed);
-    const advertisedWire = snapshot?.parameterized !== true
-        && snapshot?.availableModels?.some(entry => entry.modelId === model);
-    if (!knownIncomplete && (transport === 'terminal' || knownComplete || advertisedWire)) {
-        return model;
-    }
+    const advertisedWire = dimensions.size > 0 && snapshot?.parameterized !== true
+        && advertisedWires.some(entry => entry.modelId === model);
+    if (advertisedWire || (!knownIncomplete && (transport === 'terminal' || knownComplete))) return model;
 
     // Partial ACP readbacks are suitable for display and replay, but may not spawn.
     const catalog = catalogEntriesFromCursorModelsResponse(snapshot)

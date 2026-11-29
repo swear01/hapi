@@ -2359,9 +2359,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             )?.value;
             let appliedLive = false;
             let contradictedModel: string | null = null;
+            let contradictedModelIsPartial = false;
             if (modelOption && autoWire) {
                 try {
-                    const { wireId: actual, conflicted } = await setCursorModelOption(
+                    const { wireId: actual, conflicted, synthesizedParameters } = await setCursorModelOption(
                         backend, acpSessionId, modelOption, autoWire, { requireReadback: true }
                     );
                     appliedLive = !conflicted && actual === CURSOR_AUTO_MODEL_ID;
@@ -2370,6 +2371,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     } else if (actual) {
                         this.spawnedWithCliAuto = false;
                         contradictedModel = actual;
+                        contradictedModelIsPartial = synthesizedParameters === true;
                     }
                 } catch (error) {
                     logger.debug('[cursor-acp] Failed to set auto model via ACP', error);
@@ -2397,7 +2399,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                         const restoredSessionId = this.acpSessionId;
                         if (!restoredBackend || !restoredSessionId) return;
                         const restored = previousModel && !isCursorAutoModelId(previousModel)
-                            ? await applyCursorAcpModel(restoredBackend, restoredSessionId, previousModel)
+                            ? await applyCursorAcpModel(restoredBackend, restoredSessionId, previousModel, {
+                                restoreStoredModel: true
+                            })
                             : null;
                         const confirmedModel = restored?.resolvedWireId ?? restored?.partiallyAppliedWireId;
                         const reportedModel = restoredBackend.getSessionModelsMetadata(restoredSessionId)?.currentModelId;
@@ -2417,8 +2421,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     // report its last confirmed model after the attempt ends.
                     if (contradictedModel && (!this.backend || this.backend === backend)) {
                         this.currentBackendModel = contradictedModel;
+                        if (contradictedModelIsPartial) this.markPartialModelReadback(contradictedModel);
                         previousSetModel(contradictedModel);
                         this.session.pushKeepAlive();
+                        if (this.backend === backend) {
+                            backend.pinSessionModelWireId(acpSessionId, contradictedModel);
+                            syncCursorModelsFromAcp(backend, acpSessionId);
+                        }
                     }
                     if (options.throwOnFailure) {
                         const detail = error instanceof Error ? error.message : String(error);
@@ -2451,6 +2460,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             logger.warn(`[cursor-acp] ${message}`);
 
             if (result.partiallyAppliedWireId) {
+                this.markPartialModelReadback(result.partiallyAppliedWireId);
                 this.currentBackendModel = result.partiallyAppliedWireId;
                 previousSetModel(result.partiallyAppliedWireId);
                 this.pushModelStatusLine(result.partiallyAppliedWireId);
@@ -2477,6 +2487,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             result.resolvedWireId
         );
 
+        if (options.restoreStoredModel && (sessionWire !== requested
+            || this.session.partialModelId === requested)) {
+            this.markPartialModelReadback(sessionWire);
+        }
         const changed = sessionWire !== this.currentBackendModel || this.session.model !== sessionWire;
         this.currentBackendModel = sessionWire;
         previousSetModel(sessionWire);
@@ -2486,6 +2500,14 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         this.session.pushKeepAlive();
         syncCursorModelsFromAcp(backend, acpSessionId);
         return sessionWire;
+    }
+
+    private markPartialModelReadback(model: string): void {
+        if (!isCursorAcpWireModelId(model) || isCursorAutoModelId(model)) return;
+        this.session.partialModelId = model;
+        this.session.client.updateMetadata(metadata => metadata.cursorPartialModelId === model
+            ? metadata
+            : { ...metadata, cursorPartialModelId: model });
     }
 
     /**

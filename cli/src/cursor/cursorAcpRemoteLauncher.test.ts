@@ -3452,6 +3452,7 @@ describe('cursorAcpRemoteLauncher', () => {
             await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
             expect(harness.backendArgs?.args).toEqual(['--model', 'grok-4.6', 'acp']);
             expect(session.model).toBe(restored);
+            expect(session.partialModelId).toBe(restored);
             expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('loaded-acp-session', restored);
             const activeWrites = setConfig.mock.calls.filter(([, option]) => option !== 'mode-opt');
             expect(activeWrites).toEqual([
@@ -4335,6 +4336,41 @@ describe('cursorAcpRemoteLauncher', () => {
         await runPromise;
     });
 
+    it('restores fast from prior reported quota model after a failed Auto spawn', async () => {
+        const prior = 'grok-4.6[fast=false,quota=standard]';
+        const session = makeSession('grok-thread', { keepQueueOpen: true });
+        session.setModel(prior);
+        harness.modelOptionValues = ['grok-4.6'];
+        const factory = vi.mocked(createCursorAcpBackend);
+        const create = factory.getMockImplementation()!;
+        factory.mockImplementation((opts) => {
+            const backend = create(opts);
+            vi.mocked(backend.getSessionModelsMetadata).mockReturnValue({
+                availableModels: [{ modelId: 'grok-4.6' }],
+                currentModelId: 'grok-4.6[fast=true,quota=standard]'
+            });
+            return backend;
+        });
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            expect(session.model).toBe(prior);
+            harness.failNextInitialize = new Error('auto spawn refused');
+            await expect(session.applyModelConfig('auto')).rejects.toThrow(/auto spawn refused/);
+            const recoveryBackend = factory.mock.results.at(-1)!.value!;
+            expect(recoveryBackend.setConfigOption).toHaveBeenCalledWith('loaded-acp-session', 'fast', 'false');
+            expect(recoveryBackend.pinSessionModelWireId).toHaveBeenCalledWith('loaded-acp-session', prior);
+            expect(session.model).toBe(prior);
+
+            session.queue.push('queued after rollback', { permissionMode: 'default', modelIsInherited: true });
+            await vi.waitFor(() => expect(recoveryBackend.prompt).toHaveBeenCalledOnce());
+        } finally {
+            factory.mockImplementation(create);
+            session.queue.close();
+            await run;
+        }
+    });
+
     it('holds queued work through concrete restore and retries CLI Auto after rollback', async () => {
         const concrete = 'composer-2.5[fast=false]';
         const session = makeSession(null, { keepQueueOpen: true });
@@ -5032,6 +5068,33 @@ describe('cursorAcpRemoteLauncher', () => {
             expect(backend.setConfigOption).toHaveBeenCalledWith(expect.any(String), 'model-opt', 'auto');
             expect(harness.loadSessionCalled).toBe(!confirmed);
             if (!confirmed) expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'auto', 'acp'] });
+        } finally {
+            session.queue.close();
+            await run;
+        }
+    });
+
+    it('publishes fresh separate parameters when rejected Auto cannot use session/load', async () => {
+        const base = 'grok-4.6';
+        harness.modelOptionValues = ['auto', base];
+        harness.supportsLoadSession = false;
+        const session = makeSession(null, { keepQueueOpen: true });
+        const run = cursorAcpRemoteLauncher(session);
+        try {
+            await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+            const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
+            vi.mocked(backend.setConfigOption).mockResolvedValueOnce({
+                options: [
+                    { id: 'model-opt', currentValue: base, options: [] },
+                    { id: 'speed', category: 'fast', currentValue: 'true', options: [] }
+                ]
+            });
+
+            await expect(session.applyModelConfig('auto')).rejects.toThrow(/does not support session\/load/);
+            const actual = `${base}[fast=true]`;
+            expect(session.model).toBe(actual);
+            expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('new-acp-session', actual);
+            expect(backend.disconnect).not.toHaveBeenCalled();
         } finally {
             session.queue.close();
             await run;

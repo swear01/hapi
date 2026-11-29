@@ -55,6 +55,7 @@ export async function loop(opts: LoopOptions): Promise<void> {
         cursorWorktree: opts.cursorWorktree,
         cursorAddDirs: opts.cursorAddDirs,
         model: opts.model,
+        partialModelId: opts.sessionMetadata?.cursorPartialModelId,
         permissionMode: opts.permissionMode ?? 'default',
         onPermissionModeChanged: opts.onPermissionModeChanged
     });

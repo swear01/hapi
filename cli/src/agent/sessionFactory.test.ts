@@ -276,6 +276,7 @@ describe('bootstrapExistingSession', () => {
             grokSessionId: 'grok-thread-1',
             cursorSessionId: 'cursor-thread-1',
             cursorSessionProtocol: 'acp',
+            cursorPartialModelId: 'claude-opus-4-8[effort=high,fast=false]',
             piSessionId: 'pi-thread-1',
             dshSessionId: 'dsh-thread-1',
             piResumeAttempt: {
@@ -328,6 +329,7 @@ describe('bootstrapExistingSession', () => {
             grokSessionId: 'grok-thread-1',
             cursorSessionId: 'cursor-thread-1',
             cursorSessionProtocol: 'acp',
+            cursorPartialModelId: 'claude-opus-4-8[effort=high,fast=false]',
             piSessionId: 'pi-thread-1',
             dshSessionId: 'dsh-thread-1',
             piResumeAttempt: {

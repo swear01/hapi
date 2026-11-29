@@ -26,6 +26,7 @@ export async function cursorLocal(opts: {
     chatId: string | null;
     path: string;
     model?: string;
+    partialModelId?: string;
     mode?: 'plan' | 'ask' | 'debug';
     yolo?: boolean;
     autoReview?: boolean;
@@ -41,7 +42,7 @@ export async function cursorLocal(opts: {
         opts.onChatFound?.(opts.chatId);
     }
 
-    const model = opts.chatId ? resolveCursorResumeSpawnModel(opts.model, 'terminal') : opts.model;
+    const model = opts.chatId ? resolveCursorResumeSpawnModel(opts.model, 'terminal', opts.partialModelId) : opts.model;
     if (model) {
         args.push('--model', model);
     }

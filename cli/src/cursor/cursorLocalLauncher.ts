@@ -48,6 +48,7 @@ export async function cursorLocalLauncher(session: CursorSession): Promise<'swit
                 abort: abortSignal,
                 cursorArgs: session.cursorArgs,
                 model: session.model,
+                partialModelId: session.partialModelId,
                 mode,
                 yolo,
                 autoReview,

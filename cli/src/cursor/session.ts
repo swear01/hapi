@@ -20,6 +20,7 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
     /** Extra `--add-dir` roots for Cursor ACP spawn. */
     readonly cursorAddDirs?: readonly string[];
     model?: string;
+    partialModelId?: string;
     readonly startedBy: 'runner' | 'terminal';
     readonly startingMode: 'local' | 'remote';
     localLaunchFailure: LocalLaunchFailure | null = null;
@@ -41,6 +42,7 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
         cursorWorktree?: boolean | string;
         cursorAddDirs?: readonly string[];
         model?: string;
+        partialModelId?: string;
         permissionMode?: PermissionMode;
         onPermissionModeChanged?: CursorPermissionModeChangedHandler;
     }) {
@@ -67,6 +69,7 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
         this.cursorWorktree = opts.cursorWorktree;
         this.cursorAddDirs = opts.cursorAddDirs;
         this.model = opts.model;
+        this.partialModelId = opts.partialModelId;
         this.startedBy = opts.startedBy;
         this.startingMode = opts.startingMode;
         this.permissionMode = opts.permissionMode;
