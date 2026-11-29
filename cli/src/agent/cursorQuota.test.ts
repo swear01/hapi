@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { cursorQuotaBuckets, probeCursorQuota } from './cursorQuota'
 import * as availability from './agentAvailability'
 
@@ -11,6 +14,51 @@ it('keeps an explicitly unused pool and omits pools that were not reported', () 
             { id: 'auto', label: 'Auto', usedPercent: 0, remainingPercent: 100, resetsAt: 1795800000000 },
         ])
     expect(cursorQuotaBuckets({ planUsage: {} })).toEqual([])
+})
+
+it('omits the duplicate Auto pool only when reported usage has the unified shape', () => {
+    const planUsage = { totalPercentUsed: 12, autoPercentUsed: 12 }
+    expect(cursorQuotaBuckets({ planUsage }).map(bucket => bucket.id)).toEqual(['included'])
+    expect(cursorQuotaBuckets({ planUsage: { ...planUsage, apiPercentUsed: 0 } }).map(bucket => bucket.id))
+        .toEqual(['included', 'auto', 'api'])
+})
+
+it('shows zero usage when a positive included allowance is reported without usage values', () => {
+    expect(cursorQuotaBuckets({ planUsage: { limit: 20 } })).toEqual([
+        { id: 'included', label: 'Included plan usage', usedPercent: 0, remainingPercent: 100, resetsAt: null }
+    ])
+})
+
+it.skipIf(process.platform !== 'linux')('uses the configured Linux store and reports when it is unavailable', async () => {
+    vi.spyOn(availability, 'getAgentAvailability').mockReturnValue({ agent: 'cursor', available: true })
+    const fetcher = vi.fn().mockImplementation(async () => Response.json({ planUsage: { totalPercentUsed: 18 } }))
+    vi.stubGlobal('fetch', fetcher)
+    const root = await mkdtemp(join(tmpdir(), 'hapi-cursor-quota-'))
+    try {
+        const config = join(root, 'cursor')
+        await mkdir(config)
+        const auth = join(config, 'auth.json')
+        const env = { XDG_CONFIG_HOME: root, PATH: root }
+        await writeFile(auth, JSON.stringify({ accessToken: 'file-test-login' }))
+        expect((await probeCursorQuota(env, 500)).status).toBe('ok')
+        expect(fetcher.mock.calls[0][1].headers.authorization).toBe('Bearer file-test-login')
+
+        await writeFile(auth, JSON.stringify({ storedIn: 'os-secret-store' }))
+        expect(await probeCursorQuota(env, 500)).toMatchObject({ status: 'unavailable', note: expect.stringContaining('keyring') })
+        expect(fetcher).toHaveBeenCalledTimes(1)
+
+        await writeFile(join(root, 'secret-tool'), [
+            '#!/bin/sh',
+            '[ "$#" = 5 ] && [ "$1" = search ] || exit 1',
+            'printf \'%s\\n\' \'secret = {"accessToken":"keyring-test-login"}\'',
+        ].join('\n'), { mode: 0o700 })
+        const quota = await probeCursorQuota(env, 500)
+        expect(quota.status).toBe('ok')
+        expect(fetcher.mock.calls[1][1].headers.authorization).toBe('Bearer keyring-test-login')
+        expect(JSON.stringify(quota)).not.toContain('keyring-test-login')
+    } finally {
+        await rm(root, { recursive: true, force: true })
+    }
 })
 
 it('queries the fixed first-party service and keeps authentication out of returned records', async () => {
