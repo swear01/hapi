@@ -265,12 +265,13 @@ describe('CursorExtensionAdapter', () => {
         expect(resumed.getAgentState().cursorTodoSnapshot).toEqual([]);
     });
 
-    it('requires a replacement todo list after the local Cursor launcher hands back control', async () => {
+    it('retires the old todo list and shows deltas after a local Cursor handoff', async () => {
         const { handlers, session, rpcHandlers, getAgentState, getMessages } = createHarness();
         const update = handlers.get('cursor/update_todos')!;
         const write = vi.spyOn(session, 'updateAgentState');
         await update({ todos: [{ id: 'discarded', content: 'discarded' }] }, null);
         const oldWrite = write.mock.calls[0][0];
+        const sendAgentMessage = vi.fn();
 
         vi.mocked(cursorLocal).mockImplementationOnce(async () => {
             void rpcHandlers.get(RPC_METHODS.Switch)!();
@@ -281,6 +282,7 @@ describe('CursorExtensionAdapter', () => {
             getPermissionMode: () => 'default',
             queue: { size: () => 0, setOnMessage: () => {} },
             onSessionFound: () => {},
+            sendAgentMessage,
             startingMode: 'remote',
             startedBy: 'terminal'
         } as unknown as CursorSession);
@@ -289,15 +291,17 @@ describe('CursorExtensionAdapter', () => {
         expect(cleared.cursorTodoRevision).toBeTypeOf('string');
         expect(cleared.cursorTodoSnapshot).toBeUndefined();
         expect(oldWrite(cleared)).toBe(cleared);
+        expect(sendAgentMessage).toHaveBeenCalledWith({ type: 'plan', entries: [] });
 
         await update({ merge: true, todos: [{ id: 'keep', content: 'keep' }] }, null);
-        expect(getMessages()).toHaveLength(1);
-        await update({ merge: false, todos: [{ id: 'keep', content: 'keep' }] }, null);
+        expect(getMessages().at(-1)).toMatchObject({ type: 'plan', items: [{ id: 'keep' }] });
         await update({ merge: true, todos: [{ id: 'new', content: 'new' }] }, null);
         expect(getMessages().at(-1)).toMatchObject({ type: 'plan', items: [
             { id: 'keep' }, { id: 'new' }
         ] });
         expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual(['keep', 'new']);
+        await update({ merge: false, todos: [{ id: 'current', content: 'current' }] }, null);
+        expect(getAgentState().cursorTodoSnapshot?.map(item => item.id)).toEqual(['current']);
     });
 
     it('maps cursor/update_todos to plan agent messages', async () => {
@@ -531,6 +535,35 @@ describe('CursorExtensionAdapter with the ACP backend', () => {
         const calls = messages.filter(message => message.type === 'tool_call');
         expect(calls.map(call => call.name)).toEqual(['Other tool', 'CursorTask']);
         expect(calls[1].id).toBe(calls[0].id);
+    }, 20_000);
+
+    it('publishes buffered assistant text before a standalone task from the same batch', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent', flavor: 'cursor' });
+        const internal = backend as unknown as {
+            handleNotification: (method: string, params: unknown) => void;
+            transport: unknown;
+        };
+        internal.transport = {
+            registerRequestHandler: () => {},
+            sendRequest: async () => {
+                internal.handleNotification('session/update', {
+                    sessionId: 'session-1',
+                    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Before the task' } }
+                });
+                internal.handleNotification('cursor/task', { sessionId: 'session-1', title: 'Standalone task', status: 'running' });
+                return { stopReason: 'end_turn' };
+            },
+            sendNotification: () => {},
+            close: async () => {}
+        };
+        const messages: AgentMessage[] = [];
+        const emit = (message: AgentMessage) => { messages.push(message); };
+        new CursorExtensionAdapter({} as ApiSessionClient, backend, emit);
+        await backend.prompt('session-1', [{ type: 'text', text: 'run this task' }], emit);
+
+        expect(messages.filter(message => message.type === 'text' || message.type === 'tool_call')).toMatchObject([
+            { type: 'text', text: 'Before the task' }, { type: 'tool_call', name: 'CursorTask' }
+        ]);
     }, 20_000);
 
     it('keys extension requests and task cards by the lifetime id of the ACP tool call', async () => {

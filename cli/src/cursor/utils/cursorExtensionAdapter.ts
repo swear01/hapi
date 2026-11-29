@@ -190,8 +190,8 @@ export class CursorExtensionAdapter {
         const cached = cursorTodosBySession.get(this.session);
         const revision = cached ? cached.revision : saved?.cursorTodoRevision;
         const baseline = cached ? cached.items : saved?.cursorTodoSnapshot;
-        // After local ownership, only a full native replacement can establish a baseline.
-        if (params.merge === true && revision && !baseline) return;
+        // After local control, a delta starts from an empty partial list. Only
+        // a full replacement can repopulate entries we have not observed.
         const items = params.merge === true ? [...(baseline ?? [])] : [];
         for (const entry of params.todos) {
             if (!isObject(entry)) continue;

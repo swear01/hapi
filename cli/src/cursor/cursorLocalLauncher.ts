@@ -45,6 +45,10 @@ export async function cursorLocalLauncher(session: CursorSession): Promise<'swit
         launch: async (abortSignal) => {
             // Cursor's local UI can rewind without sending ACP todo updates.
             invalidateCursorTodoSnapshot(session.client);
+            if (resumeChatId) {
+                const clearTodos = convertAgentMessage({ type: 'plan', items: [] });
+                if (clearTodos) session.sendAgentMessage(clearTodos);
+            }
             await cursorLocal({
                 path: session.path,
                 chatId: resumeChatId,

@@ -489,7 +489,11 @@ export class AcpSdkBackend implements AgentBackend {
 
     // Extensions resolve ACP tool lifetimes on arrival and queue only their publication.
     enqueueExtensionPublication(publish: () => void | Promise<void>): Promise<void> {
-        const result = this.sessionUpdateQueue.then(publish);
+        const handler = this.messageHandler;
+        const result = this.sessionUpdateQueue.then(() => {
+            handler?.drainBuffers();
+            return publish();
+        });
         // The extension caller handles the error. Keep the next update runnable.
         this.sessionUpdateQueue = result.catch(() => {});
         return result;
