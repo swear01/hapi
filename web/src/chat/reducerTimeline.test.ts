@@ -72,6 +72,21 @@ describe('reduceTimeline', () => {
         } else throw new Error('Expected a Cursor plan card')
     })
 
+    it.each([false, true])('ignores a standalone Cursor task completion as a Concise boundary (already started: %s)', (started) => {
+        const reply = makeAgentMessage('Finished')
+        const task = (status: 'in_progress' | 'completed') => normalizeAgentRecord(status, null, reply.createdAt + 1, {
+            type: 'codex', data: { type: 'tool-call', name: 'CursorTask', callId: 'cursor-task', input: {}, status }
+        }) as TracedMessage
+        const done = normalizeAgentRecord('done', null, reply.createdAt + 2, {
+            type: 'codex', data: { type: 'tool-call-result', callId: 'cursor-task', output: {} }
+        }) as TracedMessage
+        const messages = [reply, ...(started ? [task('in_progress')] : []), task('completed'), done]
+        const { blocks } = reduceTimeline(messages, makeContext())
+
+        expect(blocks.map(block => block.kind)).toEqual(['agent-text', 'tool-call'])
+        expect(filterConciseChatBlocks(blocks).map(block => block.kind)).toEqual(started ? [] : ['agent-text'])
+    })
+
     it('clears an existing Cursor plan card in place', () => {
         const plan = normalizeAgentRecord('plan', null, 1_700_000_000_000, {
             type: 'codex', data: { type: 'plan', entries: [{ content: 'Previous task' }] }

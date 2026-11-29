@@ -1341,6 +1341,8 @@ export function normalizeAgentRecord(
         }
 
         if (data.type === 'tool-call' && typeof data.callId === 'string') {
+            const name = asString(data.name) ?? 'unknown'
+            const cursorTaskCompletion = name === 'CursorTask' && (data.status === 'completed' || data.status === 'failed')
             const uuid = asString(data.id) ?? messageId
             return {
                 id: messageId,
@@ -1351,8 +1353,9 @@ export function normalizeAgentRecord(
                 content: [{
                     type: 'tool-call',
                     id: data.callId,
-                    name: asString(data.name) ?? 'unknown',
+                    name,
                     input: data.input,
+                    ...(cursorTaskCompletion && { cursorTaskCompletion: true }),
                     description: asString(data.description),
                     nativeTitle: asString(data.nativeTitle ?? data.title),
                     nativeKind: asString(data.nativeKind ?? data.kind),

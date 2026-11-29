@@ -72,8 +72,8 @@ function filterRound(round: readonly ChatBlock[], output: ChatBlock[]): void {
     // text before it is narration of the work in progress.
     let lastWorkIndex = -1
     for (let index = round.length - 1; index >= 0; index -= 1) {
-        const kind = round[index].kind
-        if (kind === 'tool-call' || kind === 'agent-reasoning') {
+        const block = round[index]
+        if (block.kind === 'agent-reasoning' || (block.kind === 'tool-call' && !block.cursorTaskCompletionNotice)) {
             lastWorkIndex = index
             break
         }

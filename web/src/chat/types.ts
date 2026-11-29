@@ -78,6 +78,7 @@ export type ToolUse = {
     nativeTitle?: string | null
     nativeKind?: string | null
     progress?: unknown
+    cursorTaskCompletion?: true
     uuid: string
     parentUUID: string | null
 }
@@ -341,6 +342,7 @@ export type ToolCallBlock = {
     roundSummary?: RoundSummary
     tool: ChatToolCall
     children: ChatBlock[]
+    cursorTaskCompletionNotice?: true
     meta?: unknown
 }
 

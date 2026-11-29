@@ -1064,6 +1064,7 @@ export function reduceTimeline(
 
                     const permissionEntry = context.permissionsById.get(c.id)
                     const permission = permissionEntry?.permission
+                    const standaloneCursorCompletion = c.cursorTaskCompletion && !toolBlocksById.has(c.id)
 
                     const block = ensureToolBlock(blocks, toolBlocksById, c.id, {
                         createdAt: msg.createdAt,
@@ -1086,6 +1087,9 @@ export function reduceTimeline(
                         if (!isObject(block.meta) || block.meta.codexTurnId !== msg.meta.codexTurnId) block.roundSummary = undefined
                         block.meta = msg.meta
                     }
+
+                    if (standaloneCursorCompletion) block.cursorTaskCompletionNotice = true
+                    if (!c.cursorTaskCompletion) delete block.cursorTaskCompletionNotice
 
                     if (block.tool.state === 'pending') {
                         block.tool = { ...block.tool, state: 'running' }
