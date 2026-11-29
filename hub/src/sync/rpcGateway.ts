@@ -71,7 +71,7 @@ import type {
     WorkspaceGitDiffFileRequest,
     WorkspaceRipgrepRequest
 } from '@hapi/protocol/apiTypes'
-import type { Server } from 'socket.io'
+import type { Server, Socket } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
@@ -687,17 +687,19 @@ export class RpcGateway {
         machineId: string,
         uuid: string,
         workspacePath?: string | null,
-        legacyResume?: { knownMessageCount: number }
+        legacyResume?: { namespace: string; knownMessageCount: number }
     ): Promise<PrepareCursorImportRpcResponse> {
         // ACP verify can take tens of seconds; reuse the long list timeout.
-        const result = await this.machineRpc(
-            machineId,
-            RPC_METHODS.PrepareCursorImport,
-            legacyResume
-                ? { legacyResume: { uuid, workspacePath, knownMessageCount: legacyResume.knownMessageCount } }
-                : { uuid, workspacePath: workspacePath ?? null },
-            MODEL_LIST_RPC_TIMEOUT_MS
-        )
+        const result = legacyResume
+            ? await this.owningRunnerRpc(
+                machineId, legacyResume.namespace, RPC_METHODS.PrepareCursorImport,
+                { legacyResume: { uuid, workspacePath, knownMessageCount: legacyResume.knownMessageCount } },
+                MODEL_LIST_RPC_TIMEOUT_MS
+            )
+            : await this.machineRpc(
+                machineId, RPC_METHODS.PrepareCursorImport, { uuid, workspacePath: workspacePath ?? null },
+                MODEL_LIST_RPC_TIMEOUT_MS
+            )
         return PrepareCursorImportRpcResponseSchema.parse(result)
     }
 
@@ -902,6 +904,27 @@ export class RpcGateway {
         return await this.rpcCall(`${machineId}:${method}`, params, timeoutMs)
     }
 
+    private async owningRunnerRpc(
+        machineId: string,
+        namespace: string,
+        method: string,
+        params: unknown,
+        timeoutMs: number
+    ): Promise<unknown> {
+        const qualifiedMethod = `${machineId}:${method}`
+        const cli = this.io.of('/cli')
+        // CLI connections join this room only after machine access is verified.
+        const members = cli.adapter.rooms.get(`machine:${machineId}`)
+        for (const socketId of Array.from(members ?? []).reverse()) {
+            const socket = cli.sockets.get(socketId)
+            if (socket?.connected && socket.data.namespace === namespace
+                && this.rpcRegistry.hasRegisteredMethod(socketId, qualifiedMethod)) {
+                return await this.emitRpc(socket, qualifiedMethod, params, timeoutMs)
+            }
+        }
+        throw new RpcTargetMissingError(qualifiedMethod, 'handler-not-registered')
+    }
+
     private async rpcCall(method: string, params: unknown, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS): Promise<unknown> {
         const socketId = this.rpcRegistry.getSocketIdForMethod(method)
         if (!socketId) {
@@ -913,6 +936,10 @@ export class RpcGateway {
             throw new RpcTargetMissingError(method, 'socket-disconnected')
         }
 
+        return await this.emitRpc(socket, method, params, timeoutMs)
+    }
+
+    private async emitRpc(socket: Socket, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
         const response = await socket.timeout(timeoutMs).emitWithAck('rpc-request', {
             method,
             params: JSON.stringify(params)

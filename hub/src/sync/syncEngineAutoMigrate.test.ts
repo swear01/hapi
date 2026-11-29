@@ -222,7 +222,7 @@ describe('SyncEngine.maybeAutoMigrateLegacyCursorSession', () => {
         it('resumes the same native thread on its owner with ACP after verifying the copy', async () => {
             const f = setup()
             expect(await f.resume()).toEqual({ type: 'success', sessionId: f.session.id })
-            expect(f.prepare.mock.calls).toEqual([[machineId, uuid, workspacePath, { knownMessageCount: 1 }]])
+            expect(f.prepare.mock.calls).toEqual([[machineId, uuid, workspacePath, { namespace: 'default', knownMessageCount: 1 }]])
             expect(f.protocolAtSpawn()).toBe('acp')
             const [args] = f.spawn.mock.calls
             expect([args?.[0], args?.[1], args?.[8], args?.[12]]).toEqual([machineId, workspacePath, uuid, f.session.id])

@@ -5129,7 +5129,7 @@ export class SyncEngine {
 
         const knownMessageCount = this.store.messages.countMessages(session.id)
         const copy = await this.rpcGateway.prepareCursorImportForMachine(
-            owner.id, md.cursorSessionId, md.path, { knownMessageCount }
+            owner.id, md.cursorSessionId, md.path, { namespace, knownMessageCount }
         )
         if (!copy.success || copy.sourceFormat !== 'legacy' || copy.verifiedLegacyCopy !== true
             || copy.uuid !== md.cursorSessionId || copy.workspacePath !== md.path || copy.hostName !== md.host) {

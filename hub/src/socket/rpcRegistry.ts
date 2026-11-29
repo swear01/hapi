@@ -51,5 +51,9 @@ export class RpcRegistry {
     getSocketIdForMethod(method: string): string | null {
         return this.methodToSocketId.get(method) ?? null
     }
+
+    hasRegisteredMethod(socketId: string, method: string): boolean {
+        return this.socketIdToMethods.get(socketId)?.has(method) ?? false
+    }
 }
 
