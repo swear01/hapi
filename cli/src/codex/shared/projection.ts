@@ -56,7 +56,7 @@ function metadataHasDisplayTitle(metadata: { name?: string; summary?: { text: st
     return Boolean(metadata?.name?.trim() || metadata?.summary?.text?.trim());
 }
 
-/** `before` (unix seconds) bounds matching to history predating the bind. */
+/** `before` (Unix seconds, with fractions on new captures) bounds legacy matching. */
 export type HistoryBaseline = {
     turns: Set<string>;
     messageIds: Set<string>;
@@ -427,7 +427,7 @@ export class SharedCodexProjection {
                 if (!Array.isArray(turn.items)) continue;
                 const turnId = string(turn.id);
                 const eligible = !(turnId && baseline?.turns.has(turnId))
-                    && !(baseline && typeof turn.startedAt === 'number' && turn.startedAt >= baseline.before);
+                    && !(baseline && typeof turn.startedAt === 'number' && turn.startedAt > baseline.before);
                 let evidence: HistoryPromptEvidence | undefined;
                 for (const value of turn.items) {
                     const item = record(value);
@@ -487,10 +487,14 @@ export class SharedCodexProjection {
             const suppress: SuppressHistoryMessage | undefined = baseline && ((id, role, body, clientId, nativeInput) => {
                 const previous = storedHistoryMatch(baseline, id);
                 if (previous) return previous;
-                if (!matchStored || (startedAt !== undefined && startedAt >= baseline.before)) return false;
+                if (!matchStored || (startedAt !== undefined && startedAt > baseline.before)) return false;
                 const item = record(items[itemIndex]);
+                // Native turn times are in seconds. At the boundary, only
+                // an identified Hub row already present at the cutoff counts.
+                const storedBefore = startedAt !== undefined && Math.floor(startedAt) === Math.floor(baseline.before)
+                    ? Math.round(baseline.before * 1_000) : undefined;
                 const stored = matchStored(this.threadId, turnId, role, body, {
-                    clientId, nativeClientIds, followingReply: followingReplies[itemIndex],
+                    clientId, nativeClientIds, storedBefore, followingReply: followingReplies[itemIndex],
                     legacyAssistantText: legacyReplies[itemIndex]?.legacyText,
                     repeatedPrompt: role === 'user' && typeof body.text === 'string' && repeatedPrompts.has(body.text),
                     promptEvidence: promptEvidence.get(items[itemIndex]), nativeInput, nativePrompts,

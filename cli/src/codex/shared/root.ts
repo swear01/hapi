@@ -53,7 +53,7 @@ const SettingsSchema = z.object({
  */
 export function legacyHistoryCapture(current: Metadata | null | undefined): Partial<Metadata> {
     if (current?.codexHistoryBaseline || !current?.codexSessionId) return {};
-    return { codexHistoryBaseline: { turns: [], before: Math.floor(Date.now() / 1000), pending: [], capture: true } };
+    return { codexHistoryBaseline: { turns: [], before: Date.now() / 1_000, pending: [], capture: true } };
 }
 
 /** One immutable HAPI identity + independent subscription for one root. */
@@ -335,7 +335,7 @@ export class SharedCodexRoot {
         for (const id of prior?.pending ?? []) this.uncapturedChildren.add(id);
         this.capturingHistory = capturing;
         // Durable cutoff: a delayed capture never absorbs a turn HAPI has not stored.
-        this.historyBaseline.before = prior?.before ?? Math.floor(Date.now() / 1000);
+        this.historyBaseline.before = prior?.before ?? Date.now() / 1_000;
         // A fresh binding records its empty baseline atomically with the
         // thread id, so an interrupted import is never mistaken for legacy.
         this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId,

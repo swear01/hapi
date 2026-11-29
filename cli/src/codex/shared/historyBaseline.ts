@@ -27,6 +27,7 @@ type HistoryMatchContext = {
     nativeAssistantItems?: NativeAssistantItems;
     clientId?: string;
     nativeClientIds: ReadonlySet<string>;
+    storedBefore?: number;
 };
 
 export type MatchStoredHistory = (
@@ -35,7 +36,7 @@ export type MatchStoredHistory = (
 ) => boolean | string;
 
 type StoredItem = {
-    key: string; order: number; turnId?: string; used: boolean;
+    key: string; order: number; storedAt: number; turnId?: string; used: boolean;
     precedingReasoning?: StoredReasoning[]; compactionId?: string; assistantItemId?: string; importedIndex?: number;
 };
 type StoredPrompt = StoredItem & {
@@ -322,6 +323,14 @@ function verifiedAssistantItem(item: StoredItem, nativeItems: NativeAssistantIte
     return Boolean(reply && matchesAssistantKey(item.key, reply));
 }
 
+function matchesStoredReply(
+    stored: StoredItem, reply: HistoryAssistantText, turnId: string | undefined, nativeItems: NativeAssistantItems | undefined
+): boolean {
+    return (stored.turnId === undefined || stored.turnId === turnId)
+        && (stored.assistantItemId === reply.id || !verifiedAssistantItem(stored, nativeItems))
+        && matchesAssistantKey(stored.key, reply);
+}
+
 function matchesAssistantSegment(
     storedReplies: readonly StoredItem[], evidence: HistoryPromptEvidence | undefined,
     nativeItems: NativeAssistantItems | undefined, allowMissing = false
@@ -331,9 +340,7 @@ function matchesAssistantSegment(
     let matchedText = false;
     for (const reply of evidence.replies) {
         const stored = storedReplies[index];
-        if (stored && (stored.turnId === undefined || stored.turnId === evidence.turnId)
-            && (stored.assistantItemId === reply.id || !verifiedAssistantItem(stored, nativeItems))
-            && matchesAssistantKey(stored.key, reply)) {
+        if (stored && matchesStoredReply(stored, reply, evidence.turnId, nativeItems)) {
             index++;
             matchedText ||= Boolean(reply.text);
         } else if (reply.text && !allowMissing) return false;
@@ -364,7 +371,7 @@ function afterFailedSubmission(sequence: StoredSequence, index: number, nativeCl
 
 function consumeStoredPrompt(
     sequence: StoredSequence, index: number, turnId: string | undefined, text: string,
-    { clientId, nativeClientIds, repeatedPrompt, promptEvidence, nativePrompts, nativeInput, nativeAssistantItems }: HistoryMatchContext,
+    { clientId, nativeClientIds, repeatedPrompt, promptEvidence, nativePrompts, nativeInput, nativeAssistantItems, storedBefore }: HistoryMatchContext,
     requireComplete = false
 ): { end: number; storedLocalId?: string } | undefined {
     const identity = clientId !== undefined ? sequence.promptPositions.get(clientId)
@@ -373,6 +380,7 @@ function consumeStoredPrompt(
     const position = identifiedPosition ?? index;
     const first = sequence.items[position];
     if (!first || !('text' in first) || first.used || (first.turnId !== undefined && first.turnId !== turnId)) return;
+    if (storedBefore !== undefined && (identifiedPosition === undefined || first.storedAt >= storedBefore)) return;
     let end = position + 1;
     const displayText = text;
     const mention = mentionInput(nativeInput);
@@ -402,6 +410,7 @@ function consumeStoredPrompt(
             const candidate = sequence.items[candidateIndex];
             if (!candidate || !('text' in candidate) || candidate.used || !candidate.localId || candidate.expansion
                 || nativeClientIds.has(candidate.localId) || candidate.invokedAt !== first.invokedAt
+                || (storedBefore !== undefined && candidate.storedAt >= storedBefore)
                 || (candidate.turnId !== undefined && (identifiedPosition === undefined || candidate.turnId !== turnId))
                 || !text.startsWith(candidate.text, offset + 1)) break;
             offset += candidate.text.length + 1;
@@ -465,16 +474,21 @@ export function matchStoredHistory(
 ): MatchStoredHistory {
     const sequences = new Map<string, StoredSequence>();
     const exactItems = new Map<string, StoredItem[]>();
-    const images = new Map<string, string | null>();
+    const images = new Map<string, { id: string; storedAt: number } | null>();
     const imageOwners = new Map<string, string | null>();
     for (const [order, { row, threadId, role, turnId, body, key, status, expansionArgument }] of nativeTranscript(rootId, rows, storedTurns).entries()) {
+        const storedAt = Math.max(row.createdAt, row.invokedAt ?? row.createdAt);
         if (body.type === 'generated-image') {
             const imageId = string(body.imageId);
             if (imageId && legacyImageIdPattern.test(imageId)) {
                 const identity = JSON.stringify([threadId, key]);
                 const image = images.get(identity);
                 const owner = imageOwners.get(imageId);
-                images.set(identity, image === undefined || image === imageId ? imageId : null);
+                if (image === undefined || (image?.id === imageId && image.storedAt > storedAt)) {
+                    images.set(identity, { id: imageId, storedAt });
+                } else if (image?.id !== imageId) {
+                    images.set(identity, null);
+                }
                 imageOwners.set(imageId, owner === undefined || owner === identity ? identity : null);
             }
             continue;
@@ -482,7 +496,7 @@ export function matchStoredHistory(
         const importPrefix = `codex-desktop:${threadId}:`;
         const importedIndex = row.localId?.startsWith(importPrefix) ? row.localId.slice(importPrefix.length) : undefined;
         const item: StoredItem = {
-            key: status ? legacyStartFailure : key, order, turnId, used: status === true,
+            key: status ? legacyStartFailure : key, order, storedAt, turnId, used: status === true,
             ...(body.type === 'context_compacted' ? { compactionId: string(body.id) } : {}),
             ...(role === 'agent' && body.type === 'message' && row.localId == null
                 ? { assistantItemId: string(body.id) } : {}),
@@ -543,24 +557,25 @@ export function matchStoredHistory(
         }
     }
     return (threadId, turnId, role, body, context) => {
-        const { followingReply, legacyAssistantText, nativeAssistantItemId, nativeAssistantItemIds, nativeAssistantItems } = context;
+        const { followingReply, legacyAssistantText, nativeAssistantItemId, nativeAssistantItemIds, nativeAssistantItems, storedBefore } = context;
         const key = messageKey(role, body);
         if (!key) return false;
         if (body.type === 'generated-image') {
             const identity = JSON.stringify([threadId, key]);
-            const imageId = images.get(identity);
-            if (!imageId || imageOwners.get(imageId) !== identity) return false;
+            const image = images.get(identity);
+            if (!image || imageOwners.get(image.id) !== identity || (storedBefore !== undefined && image.storedAt >= storedBefore)) return false;
             images.delete(identity);
-            return imageId;
+            return image.id;
         }
         const compaction = key === 'context_compacted';
         const legacyKey = role === 'agent' && body.type === 'message' && legacyAssistantText !== undefined
             ? `message:${normalizeStoredAgentString(legacyAssistantText)}` : undefined;
+        const available = (item: StoredItem) => !item.used && (storedBefore === undefined || item.storedAt < storedBefore);
         const firstUnused = (scope: string | undefined, eligible: (item: StoredItem) => boolean) => {
             const exact = exactItems.get(JSON.stringify([threadId, scope, key]));
             const legacy = legacyKey ? exactItems.get(JSON.stringify([threadId, scope, legacyKey])) : undefined;
-            const currentText = exact?.find(item => !item.used && eligible(item));
-            const legacyText = legacy?.find(item => !item.used && eligible(item));
+            const currentText = exact?.find(item => available(item) && eligible(item));
+            const legacyText = legacy?.find(item => available(item) && eligible(item));
             return legacyText && (!currentText || legacyText.order < currentText.order) ? legacyText : currentText;
         };
         // Older notifications also used random display IDs. With no turn
@@ -572,7 +587,7 @@ export function matchStoredHistory(
         const matched = identified
             ?? firstUnused(turnId, item => !item.assistantItemId || (turnId !== undefined && !nativeAssistantItemIds?.has(item.assistantItemId)))
             ?? (typeof body.callId === 'string'
-                ? exactItems.get(JSON.stringify([threadId, undefined, key]))?.find(item => !item.used) : undefined);
+                ? exactItems.get(JSON.stringify([threadId, undefined, key]))?.find(available) : undefined);
         if (matched && !compaction) {
             matched.used = true;
             return true;
@@ -584,7 +599,7 @@ export function matchStoredHistory(
         while (sequence.items[turn.index]?.used) turn.index++;
         if (compaction) {
             const next = sequence.items[turn.index];
-            const ordered = next?.key === key && (next.turnId === undefined
+            const ordered = storedBefore === undefined && next?.key === key && (next.turnId === undefined
                 ? turn.promptMatched === true : next.turnId === turnId);
             const boundary = ordered ? next : matched;
             if (!boundary) return false;
@@ -601,7 +616,7 @@ export function matchStoredHistory(
         if (role === 'user' && typeof body.text === 'string') {
             let recoveryIndex = index;
             let afterFailure: number | undefined;
-            while ((afterFailure = afterFailedSubmission(sequence, recoveryIndex, context.nativeClientIds)) !== undefined) {
+            while (storedBefore === undefined && (afterFailure = afterFailedSubmission(sequence, recoveryIndex, context.nativeClientIds)) !== undefined) {
                 recoveryIndex = afterFailure;
             }
             // A transport failure can also follow native acceptance. Only
@@ -612,7 +627,7 @@ export function matchStoredHistory(
             // Leave ambiguous rows unclaimed. An independently proven
             // later prompt can still resume the ordered comparison.
             let nextPrompt = sequence.ambiguousPrompts.get(index);
-            while (!matched && nextPrompt !== undefined) {
+            while (storedBefore === undefined && !matched && nextPrompt !== undefined) {
                 matched = consumeStoredPrompt(sequence, nextPrompt, turnId, body.text, context, true);
                 nextPrompt = sequence.ambiguousPrompts.get(nextPrompt);
             }
@@ -627,19 +642,19 @@ export function matchStoredHistory(
         if (turn.promptMatched === false) return false;
         const next = sequence.items[index];
         if (body.type === 'reasoning' && typeof body.message === 'string' && followingReply && next
-            && matchesAssistantKey(next.key, followingReply)
-            && (next.turnId === undefined || next.turnId === turnId) && next.precedingReasoning) {
+            && matchesStoredReply(next, followingReply, turnId, nativeAssistantItems) && next.precedingReasoning
+            && (storedBefore === undefined || (available(next) && (next.turnId !== undefined || verifiedAssistantItem(next, nativeAssistantItems))))) {
             const reasoningKey = legacyReasoningKey(body.message);
             // A plain row stores one string. CodexReasoning stores the
             // title and trimmed body in separate fields.
             const plainKey = legacyReasoningKey(normalizeStoredAgentString(body.message));
             const matched = next.precedingReasoning.find(candidate =>
-                (candidate.key === reasoningKey || candidate.key === plainKey) && candidate.items.every(item => !item.used));
+                (candidate.key === reasoningKey || candidate.key === plainKey) && candidate.items.every(available));
             if (!matched) return false;
             for (const item of matched.items) item.used = true;
             return true;
         }
-        if (!next || (next.key !== key && next.key !== legacyKey) || next.turnId !== undefined
+        if (storedBefore !== undefined || !next || (next.key !== key && next.key !== legacyKey) || next.turnId !== undefined
             || verifiedAssistantItem(next, nativeAssistantItems)) return false;
         next.used = true;
         turn.index = index + 1;

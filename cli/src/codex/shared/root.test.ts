@@ -237,6 +237,44 @@ describe('legacy history baseline (#2086)', () => {
         expect(f.send.mock.calls.map(([body]) => body.message)).toEqual([text, text]);
     });
 
+    it.each([true, false])('requires pre-cutoff native identity in the bootstrap second (precise=%s)', async precise => {
+        const startedAt = 1_700_000_000;
+        const captureAt = startedAt * 1_000 + 500;
+        const now = vi.spyOn(Date, 'now').mockReturnValue(captureAt);
+        const metadata = legacy();
+        now.mockRestore();
+        const baseline = metadata.codexHistoryBaseline!;
+        if (!precise) baseline.before = startedAt;
+        const beforeAt = precise ? captureAt - 100 : startedAt * 1_000 - 100;
+        const afterAt = captureAt + 100;
+        const turns = ['pre-bind', 'unscoped', 'post-bind'].map(id => ({
+            id, startedAt, status: 'completed', items: [
+                { id: `${id}-u`, type: 'userMessage', clientId: id === 'unscoped' ? undefined : `${id}-input`,
+                    content: [{ type: 'text', text: `${id} prompt` }] },
+                { id: `${id}-a`, type: 'agentMessage', text: `${id} reply` },
+            ],
+        }));
+        const f = await fixture({ metadata, native: { turns }, storedMessages: [
+            { ...storedUser(1, 'pre-bind prompt', 'pre-bind-input'), createdAt: beforeAt, invokedAt: beforeAt },
+            { ...storedAgent(2, 'pre-bind reply', { itemId: 'pre-bind-a' }), createdAt: beforeAt + 1, invokedAt: null },
+            { ...storedUser(3, 'unscoped prompt'), createdAt: beforeAt + 2, invokedAt: beforeAt + 2 },
+            { ...storedAgent(4, 'unscoped reply'), createdAt: beforeAt + 3, invokedAt: null },
+            { ...storedUser(5, 'post-bind prompt', 'post-bind-input'), createdAt: beforeAt + 4, invokedAt: afterAt },
+            { ...storedAgent(6, 'post-bind reply', { turnId: 'post-bind', itemId: 'post-bind-a' }), createdAt: afterAt + 1, invokedAt: null },
+        ] });
+
+        expect(f.metadata().codexHistoryBaseline).toMatchObject({
+            before: precise ? captureAt / 1_000 : startedAt,
+            messageIds: ['pre-bind-input', 'codex:thread:pre-bind:pre-bind-a:agent_message'],
+        });
+        expect(new Set(f.sendUser.mock.calls.map(([, , id]) => id))).toEqual(new Set([
+            'codex:thread:user:unscoped-u', 'post-bind-input',
+        ]));
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            'codex:thread:unscoped:unscoped-a:agent_message', 'codex:thread:post-bind:post-bind-a:agent_message',
+        ]);
+    });
+
     it.each([
         { storedId: 'second', turnId: 'turn', missing: 'first', preserved: 'second' },
         { storedId: 'second', turnId: undefined, missing: 'first', preserved: 'second' },
@@ -1018,6 +1056,32 @@ describe('legacy history baseline (#2086)', () => {
         ]);
         expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
             'codex:thread:stored:stored-r:agent_reasoning', 'codex:thread:stored:a:agent_message',
+        ]);
+    });
+
+    it('keeps child reasoning with the assistant item that owns its stored reply', async () => {
+        const reasoning = 'Check the plan';
+        const storedReasoning: StoredMessages[number] = {
+            ...storedAgent(1, ''),
+            content: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: {
+                type: 'agent-run-trace', agentId: 'child', message: { type: 'reasoning', message: reasoning },
+            } } },
+        };
+        const turns = ['offline', 'stored'].map(id => ({
+            id, status: 'completed', items: [
+                { id: `${id}-r`, type: 'reasoning', text: reasoning },
+                { id: `${id}-a`, type: 'agentMessage', text: 'same reply' },
+            ],
+        }));
+        const f = await fixture({ metadata: legacy(), native: { children: { child: turns } }, storedMessages: [
+            storedReasoning, storedAgent(2, 'same reply', { childId: 'child', itemId: 'stored-a' }),
+        ] });
+
+        expect(f.send.mock.calls.map(([, id]) => id)).toEqual([
+            'codex:child:offline:offline-r:agent_reasoning', 'codex:child:offline:offline-a:agent_message',
+        ]);
+        expect(f.metadata().codexHistoryBaseline?.messageIds).toEqual([
+            'codex:child:stored:stored-r:agent_reasoning', 'codex:child:stored:stored-a:agent_message',
         ]);
     });
 
