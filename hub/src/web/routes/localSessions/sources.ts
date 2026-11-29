@@ -1,4 +1,4 @@
-import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject } from '@hapi/protocol'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol/runnerCapabilities'
 import type {
     OpencodeLocalSessionSummary,
@@ -17,6 +17,7 @@ import {
 import type {
     CodexLocalSessionSummary,
     CodexLocalSessionWithMessages,
+    LocalImportedMessageContent,
     LocalSessionFlavor,
     LocalTranscript,
     LocalTranscriptSummary
@@ -54,7 +55,12 @@ export type HubLocalSessionSource = {
         /** Maps stored and transcript content to the fields that must stay equal. */
         canonicalContent?: (content: unknown) => unknown
     }
-        | { strategy: 'contentPrefix'; compareKey?: (content: unknown) => string | null }
+        | {
+            strategy: 'contentPrefix'
+            compareKey?: (content: unknown) => string | null
+            /** Filters the delta appended to an existing session. */
+            shouldAppend?: (content: LocalImportedMessageContent) => boolean
+        }
     /** Lifecycle stamped on create. */
     lifecycleOnCreate: 'archived' | 'imported'
     /** Multi-import loop policy. */
@@ -100,11 +106,16 @@ export function machineSupportsLocalSessionImport(source: HubLocalSessionSource,
     return machine?.metadata?.capabilities?.includes(capability) === true
 }
 
+function isCodexUsagePayload(data: unknown): boolean {
+    return isObject(data) && data.type === 'token_count'
+}
+
 /**
  * Codex assistant replies compare by type and text because the
  * imported reply omits live metadata such as the turn id. Other agent payloads
  * ignore the generated id, and user text is trailing-whitespace insensitive.
- * Skip compaction and turn-duration markers because history imports can omit them.
+ * Skip usage, reasoning, compaction, and turn-duration rows because history
+ * imports may represent them differently or omit them entirely.
  * Stored rows are truncated at ingest (contentCodec) while transcripts arrive
  * in full. Truncating both sides keeps the comparison consistent. The
  * matcher handles duplicate rows.
@@ -132,7 +143,9 @@ export function codexCompareKey(content: unknown): string | null {
             : body.data
         if (data && typeof data === 'object' && !Array.isArray(data)) {
             const payload = data as Record<string, unknown>
-            if (payload.type === 'compact-summary' || payload.type === 'context_compacted' || payload.type === 'turn_duration') return null
+            if (isCodexUsagePayload(payload) || payload.type === 'reasoning'
+                || payload.type === 'compact-summary' || payload.type === 'context_compacted'
+                || payload.type === 'turn_duration') return null
             if (payload.type === 'message' && typeof payload.message === 'string') {
                 return stableSerializeContent({ role: 'agent', data: { type: payload.type, message: payload.message } })
             }
@@ -241,7 +254,12 @@ export const CODEX_LOCAL_SESSION_SOURCE: HubLocalSessionSource = {
     displayName: 'Codex',
     routeBase: 'codex',
     nativeIdKeys: ['codexSessionId', 'codexSourceSessionId'],
-    match: { strategy: 'contentPrefix', compareKey: codexCompareKey },
+    match: {
+        strategy: 'contentPrefix',
+        compareKey: codexCompareKey,
+        shouldAppend: (content) => content.role !== 'agent' || content.content.type !== AGENT_MESSAGE_PAYLOAD_TYPE
+            || !isCodexUsagePayload(content.content.data)
+    },
     lifecycleOnCreate: 'imported',
     batch: 'stopOnFirstError',
     importLimit: 200,

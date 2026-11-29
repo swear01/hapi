@@ -327,8 +327,10 @@ export function runLocalImportSync(options: {
                 } else {
                     target = null
                 }
+                const rows = transcript.messages.slice(result.deltaStartIndex)
+                const shouldAppend = target ? source.match.shouldAppend : undefined
                 delta = withFreshPositionalIds(
-                    transcript.messages.slice(result.deltaStartIndex),
+                    shouldAppend ? rows.filter((row) => shouldAppend(row.content)) : rows,
                     target ? store.messages.getAllMessages(target.id) : []
                 )
             } else {

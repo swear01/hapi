@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import type { LocalTranscript } from '@hapi/protocol/localTranscript'
+import { INCLUSIVE_INPUT_TOKEN_USAGE_MARKER } from '@hapi/protocol/usage'
 import type { Machine, SyncEngine } from '../../../sync/syncEngine'
 import { Store } from '../../../store'
 import { OPENCODE_LOCAL_SESSION_SOURCE, PI_LOCAL_SESSION_SOURCE, CODEX_LOCAL_SESSION_SOURCE, CLAUDE_LOCAL_SESSION_SOURCE } from './sources'
@@ -26,12 +27,16 @@ function userContent(text: string) {
     return { role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'cli' } } as const
 }
 
-function agentContent(id: string, message: string) {
+function codexAgentContent(data: unknown) {
     return {
         role: 'agent',
-        content: { type: 'codex', data: { type: 'message', message, id } },
+        content: { type: 'codex', data },
         meta: { sentFrom: 'cli' }
     } as const
+}
+
+function agentContent(id: string, message: string) {
+    return codexAgentContent({ type: 'message', message, id })
 }
 
 function opencodeTranscript(id: string, texts: string[]): LocalTranscript {
@@ -278,30 +283,40 @@ describe('generic local import', () => {
         stores.push(store)
         const threadId = 'thread-live-reply'
         const prompt = userContent('check the tests')
-        const reply = agentContent('live-reply', 'all tests passed')
-        const liveReply = {
-            ...reply,
-            content: { ...reply.content, data: { ...reply.content.data, turn_id: 'turn-1' } }
-        }
-        const duration = {
-            role: 'agent',
-            content: { type: 'codex', data: { type: 'turn_duration', flavor: 'codex', turn_id: 'turn-1', durationMs: 1000 } }
-        }
+        const info = { total: { inputTokens: 100, outputTokens: 20 }, last: { inputTokens: 100, outputTokens: 20 } }
+        const importedUsage = codexAgentContent({ type: 'token_count', info, id: 'imported-usage' })
+        const liveUsage = codexAgentContent({
+            type: 'token_count', info, id: 'live-usage', ...INCLUSIVE_INPUT_TOKEN_USAGE_MARKER,
+            flavor: 'codex', turn_id: 'turn-1', model: 'gpt-5', thread_id: threadId, scope_role: 'parent',
+            scope: { role: 'parent', threadId },
+        })
+        const reasoning = codexAgentContent({ type: 'reasoning', message: 'Inspecting test results', turn_id: 'turn-1' })
+        const liveReply = codexAgentContent({ type: 'message', message: 'all tests passed', id: 'live-reply', turn_id: 'turn-1' })
+        const duration = codexAgentContent({ type: 'turn_duration', flavor: 'codex', turn_id: 'turn-1', durationMs: 1000 })
         const next = userContent('check the logs')
+        const trailingUsage = codexAgentContent({
+            type: 'token_count', info: { total: { inputTokens: 200, outputTokens: 30 } }, id: 'trailing-usage'
+        })
         const options = { store, engine, namespace: 'default', source: CODEX_LOCAL_SESSION_SOURCE, machine: machine() }
-        const first = await importLocalTranscript({ ...options, transcript: codexTranscript(threadId, [prompt]) })
+        const first = await importLocalTranscript({ ...options, transcript: codexTranscript(threadId, [prompt, importedUsage]) })
+        expect(first).toMatchObject({ action: 'created', appended: 2 })
         const sessionId = first.hapiSessionId!
+        store.messages.addMessage(sessionId, liveUsage)
+        store.messages.addMessage(sessionId, reasoning)
         store.messages.addMessage(sessionId, liveReply)
         store.messages.addMessage(sessionId, duration)
 
-        const transcript = codexTranscript(threadId, [prompt, agentContent('imported-reply', 'all tests passed'), next])
+        const transcript = codexTranscript(threadId, [
+            prompt, importedUsage, agentContent('imported-reply', 'all tests passed'), next, trailingUsage
+        ])
         const synced = await importLocalTranscript({ ...options, transcript })
         const syncedAgain = await importLocalTranscript({ ...options, transcript })
 
         expect(synced).toMatchObject({ hapiSessionId: sessionId, action: 'updated', appended: 1 })
         expect(syncedAgain).toMatchObject({ hapiSessionId: sessionId, action: 'unchanged', appended: 0 })
         expect(store.sessions.getSessionsByNamespace('default')).toHaveLength(1)
-        expect(store.messages.getAllMessages(sessionId).map((row) => row.content)).toEqual([prompt, liveReply, duration, next])
+        expect(store.messages.getAllMessages(sessionId).map((row) => row.content))
+            .toEqual([prompt, importedUsage, liveUsage, reasoning, liveReply, duration, next])
     })
 
     it('stamps the codex lifecycle as imported and writes both id keys', async () => {
