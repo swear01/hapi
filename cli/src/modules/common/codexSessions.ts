@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { basename, dirname, join, relative } from 'node:path'
 import { homedir } from 'node:os'
 import { pipeline } from 'node:stream/promises'
-import { createZstdDecompress } from 'node:zlib'
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib'
 import { z } from 'zod'
 import {
     AGENT_MESSAGE_PAYLOAD_TYPE,
@@ -17,6 +17,7 @@ import {
 import { isCodexSubagentSource } from '@/codex/utils/codexSessionMetadata'
 
 const DEFAULT_CODEX_SESSION_SCAN_LIMIT = 200
+const CODEX_ROLLOUT_HEAD_BYTES = 1024 * 1024
 const CODEX_UUID_PATTERN = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 const CODEX_ROLLOUT_FILENAME = new RegExp(
     `^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${CODEX_UUID_PATTERN})(?:_(${CODEX_UUID_PATTERN}))?\\.jsonl(?:\\.zst)?$`,
@@ -170,10 +171,18 @@ function truncateText(value: string, maxLength: number): string {
 }
 
 function inferSessionIdFromFileName(filePath: string): string | null {
-    return /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/.exec(filePath)?.[1] ?? null
+    return /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/.exec(basename(filePath))?.[1] ?? null
 }
 
-function collectJsonlFiles(root: string, files: string[], pattern = /\.jsonl$/i): void {
+function isCompressedCodexRollout(file: string): boolean {
+    return /\.zst$/i.test(file)
+}
+
+function codexRolloutSibling(file: string): string {
+    return isCompressedCodexRollout(file) ? file.slice(0, -4) : `${file}.zst`
+}
+
+function collectJsonlFiles(root: string, files: string[]): void {
     let entries: import('node:fs').Dirent[]
     try {
         entries = readdirSync(root, { withFileTypes: true })
@@ -182,8 +191,8 @@ function collectJsonlFiles(root: string, files: string[], pattern = /\.jsonl$/i)
     }
     for (const entry of entries) {
         const fullPath = join(root, entry.name)
-        if (entry.isDirectory()) collectJsonlFiles(fullPath, files, pattern)
-        else if (entry.isFile() && pattern.test(entry.name)) files.push(fullPath)
+        if (entry.isDirectory()) collectJsonlFiles(fullPath, files)
+        else if (entry.isFile() && /\.jsonl(?:\.zst)?$/i.test(entry.name)) files.push(fullPath)
     }
 }
 
@@ -310,13 +319,35 @@ function buildImportedAgentMessage(data: unknown): CodexImportedMessageContent {
     return { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data }, meta: { sentFrom: 'cli' } }
 }
 
-function readCodexCompletedCommand(record: Record<string, unknown>): { id: string; processId: string | null } | null {
+function readCodexCompletedItem(record: Record<string, unknown>): Record<string, unknown> | null {
     if (record.type !== 'event_msg') return null
     const payload = asRecord(record.payload)
     if (payload?.type !== 'item_completed') return null
-    const item = asRecord(payload.item)
+    return asRecord(payload.item)
+}
+
+function readCodexCompletedCommand(record: Record<string, unknown>) {
+    const item = readCodexCompletedItem(record)
     const id = item?.type === 'CommandExecution' ? asString(item.id) : null
-    return id ? { id, processId: asString(item?.process_id) } : null
+    if (!id) return null
+    const exitCode = item?.exit_code
+    return {
+        id,
+        processId: asString(item?.process_id),
+        exitCode: typeof exitCode === 'number' && Number.isSafeInteger(exitCode) ? exitCode : undefined
+    }
+}
+
+function readCodexCompletedMcpTool(record: Record<string, unknown>) {
+    const item = readCodexCompletedItem(record)
+    if (item?.type !== 'McpToolCall') return null
+    const id = asString(item.id)
+    const server = asString(item.server)
+    const tool = asString(item.tool)
+    const error = asRecord(item.error)
+    const result = error ?? asRecord(item.result)
+    if (!id || !server || !tool || !result) return null
+    return { id, name: `mcp__${server}__${tool}`, output: result, isError: error !== null }
 }
 
 function convertCodexRecordToImportedMessage(record: Record<string, unknown>): CodexImportedMessageEntry | null {
@@ -402,7 +433,7 @@ function findCodexSessionMetadata(records: Iterable<Record<string, unknown>>): C
 function findCodexRolloutFile(rolloutId: string): { file: string; threadId: string } | null {
     const files: string[] = []
     for (const root of [join(getCodexHome(), 'sessions'), join(getCodexHome(), 'archived_sessions')]) {
-        collectJsonlFiles(root, files, /\.jsonl(\.zst)?$/i)
+        collectJsonlFiles(root, files)
     }
     for (const file of files) {
         const name = basename(file)
@@ -530,21 +561,25 @@ async function readCodexRolloutChunks(
     return { records, boundaryOrdinal: boundaryRecord?.ordinal }
 }
 
-async function readCodexRolloutPrefix(filePath: string, endByteOffset: number, endOrdinal: number): Promise<CodexRolloutPrefix> {
-    if (!filePath.toLowerCase().endsWith('.zst')) {
-        return readCodexRolloutChunks(readPlainRolloutChunks(filePath, endByteOffset), endByteOffset, endOrdinal)
-    }
-    let prefix: CodexRolloutPrefix | undefined
+async function readCompressedCodexRollout<T>(filePath: string, read: (source: AsyncIterable<Buffer>) => Promise<T>): Promise<T> {
+    let result: { value: T } | undefined
     try {
         await pipeline(createReadStream(filePath), createZstdDecompress(), async (source) => {
-            prefix = await readCodexRolloutChunks(source, endByteOffset, endOrdinal)
+            result = { value: await read(source) }
         })
     } catch (error) {
         // Reading the requested range closes the decoder without consuming its remaining input.
-        if (!prefix || (error as NodeJS.ErrnoException).code !== 'ABORT_ERR') throw error
+        if (!result || (error as NodeJS.ErrnoException).code !== 'ABORT_ERR') throw error
     }
-    if (!prefix) throw new Error('Codex fork history is incomplete: parent rollout ends before the saved byte boundary')
-    return prefix
+    if (!result) throw new Error('Codex rollout decompression did not complete')
+    return result.value
+}
+
+async function readCodexRolloutPrefix(filePath: string, endByteOffset: number, endOrdinal: number): Promise<CodexRolloutPrefix> {
+    if (!isCompressedCodexRollout(filePath)) {
+        return readCodexRolloutChunks(readPlainRolloutChunks(filePath, endByteOffset), endByteOffset, endOrdinal)
+    }
+    return readCompressedCodexRollout(filePath, (source) => readCodexRolloutChunks(source, endByteOffset, endOrdinal))
 }
 
 async function readCodexAncestor(rolloutId: string, endByteOffset: number, endOrdinal: number): Promise<CodexRolloutPrefix & { threadId: string }> {
@@ -585,7 +620,8 @@ function projectCodexRolloutRecords(
         }
         const mayBeSuppressed = (unvalidatedCutoffStart !== undefined && ordinal >= unvalidatedCutoffStart)
             || (ordinal < nextOrdinal && unvalidatedRanges.some((range) => range.start <= ordinal && ordinal < range.end))
-        if (mayBeSuppressed && (readCodexCompletedCommand(record) || convertCodexRecordToImportedMessage(record))) {
+        if (mayBeSuppressed && (readCodexCompletedCommand(record) || readCodexCompletedMcpTool(record)
+            || convertCodexRecordToImportedMessage(record))) {
             throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in rollout ${rolloutId}`)
         }
         // Codex ignores repeated and regressed ordinals while projecting a saved prefix.
@@ -652,8 +688,19 @@ function readCodexLocalSession(
     filePath: string,
     sessionIndexTitles: Map<string, CodexSessionIndexTitle>
 ): { summary: LocalCodexSessionSummary; lines: string[]; paginated: boolean } | null {
-    let content: string
-    try { content = readFileSync(filePath, 'utf-8') } catch { return null }
+    let content: string | undefined
+    for (const candidate of [filePath, codexRolloutSibling(filePath)]) {
+        try {
+            content = isCompressedCodexRollout(candidate)
+                ? zstdDecompressSync(readFileSync(candidate)).toString('utf-8')
+                : readFileSync(candidate, 'utf-8')
+            filePath = candidate
+            break
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null
+        }
+    }
+    if (content === undefined) return null
     const lines = content.split(/\r?\n/).filter(Boolean)
     const sessionMetadata = findCodexSessionMetadata(parseCodexRecords(lines))
     const metadata = sessionMetadata?.payload
@@ -705,6 +752,7 @@ async function loadCodexLocalMessages(
         return { ...summary, loadError: error instanceof Error ? error.message : String(error) }
     }
     const executionIds = new Set<string>()
+    const mcpResultIds = new Set<string>()
     const messages = segments.flatMap((records) => {
         const entries: CodexImportedMessageEntry[] = []
         for (const record of records) {
@@ -721,9 +769,27 @@ async function loadCodexLocalMessages(
                         output: {
                             type: 'exec_command_end',
                             call_id: command.id,
-                            ...(command.processId ? { process_id: command.processId } : {})
+                            ...(command.processId ? { process_id: command.processId } : {}),
+                            ...(command.exitCode !== undefined ? { exit_code: command.exitCode } : {})
                         },
                         codexImportedComparisonOnly: true
+                    })
+                })
+                continue
+            }
+            const mcpTool = paginated ? readCodexCompletedMcpTool(record) : null
+            if (mcpTool) {
+                if (mcpResultIds.has(mcpTool.id)) continue
+                mcpResultIds.add(mcpTool.id)
+                entries.push({
+                    source: 'event_msg',
+                    message: buildImportedAgentMessage({
+                        type: 'tool-call-result',
+                        callId: mcpTool.id,
+                        output: mcpTool.output,
+                        is_error: mcpTool.isError,
+                        codexImportedComparisonOnly: true,
+                        codexImportedMcpTool: mcpTool.name
                     })
                 })
                 continue
@@ -736,12 +802,59 @@ async function loadCodexLocalMessages(
     return { ...summary, messages, ...(paginated ? { historyMode: 'paginated' } : {}) }
 }
 
+type CodexRolloutFile = { file: string; modifiedAt: number }
+
+function compareCodexRolloutFiles(a: CodexRolloutFile, b: CodexRolloutFile): number {
+    return b.modifiedAt - a.modifiedAt || Number(isCompressedCodexRollout(a.file)) - Number(isCompressedCodexRollout(b.file))
+}
+
+function codexRolloutModifiedAt(file: string): number | undefined {
+    for (const candidate of [file, codexRolloutSibling(file)]) {
+        try { return statSync(candidate).mtimeMs }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined }
+    }
+    return undefined
+}
+
+async function readCodexRolloutHead(filePath: string): Promise<{ file: string; bytes: Buffer } | null> {
+    for (const file of [filePath, codexRolloutSibling(filePath)]) {
+        try {
+            if (isCompressedCodexRollout(file)) {
+                const bytes = await readCompressedCodexRollout(file, async (source) => {
+                    const buffer = Buffer.allocUnsafe(CODEX_ROLLOUT_HEAD_BYTES)
+                    let size = 0
+                    for await (const chunk of source) {
+                        size += chunk.copy(buffer, size)
+                        if (size === buffer.length) break
+                    }
+                    return buffer.subarray(0, size)
+                })
+                return { file, bytes }
+            }
+            const fd = openSync(file, 'r')
+            try {
+                const buffer = Buffer.allocUnsafe(CODEX_ROLLOUT_HEAD_BYTES)
+                const size = readSync(fd, buffer, 0, buffer.length, 0)
+                return { file, bytes: buffer.subarray(0, size) }
+            } finally { closeSync(fd) }
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null
+        }
+    }
+    return null
+}
+
 export function listLocalCodexSessionSummaries(limit = DEFAULT_CODEX_SESSION_SCAN_LIMIT): LocalCodexSessionSummary[] {
     const files: string[] = []
     for (const root of getCodexSessionRoots()) collectJsonlFiles(root, files)
+    const candidates = files.flatMap((file) => {
+        const modifiedAt = codexRolloutModifiedAt(file)
+        return modifiedAt === undefined ? [] : [{ file, modifiedAt }]
+    }).sort(compareCodexRolloutFiles)
     const sessionIndexTitles = readCodexSessionIndexTitles()
     const deduped = new Map<string, LocalCodexSessionSummary>()
-    for (const file of files) {
+    for (const { file } of candidates) {
+        if (limit >= 0 && deduped.size >= limit) break
         const session = readCodexLocalSession(file, sessionIndexTitles)?.summary
         if (!session) continue
         const previous = deduped.get(session.id)
@@ -758,35 +871,34 @@ export async function listLocalCodexSessionsWithMessagesByIds(
     const sessionIndexTitles = readCodexSessionIndexTitles()
     const files: string[] = []
     for (const root of getCodexSessionRoots()) collectJsonlFiles(root, files)
-    const candidates = new Map<string, Array<{ file: string; modifiedAt: number }>>()
+    const candidates = new Map<string, CodexRolloutFile[]>()
     for (const file of files) {
-        let fd: number | undefined
-        try {
-            // 先读取有限的元数据，再完整加载被选中的会话记录。
-            fd = openSync(file, 'r')
-            const buffer = Buffer.alloc(1024 * 1024)
-            const size = readSync(fd, buffer, 0, buffer.length, 0)
-            const prefix = buffer.subarray(0, size).toString('utf8')
-            const lines = prefix.split(/\r?\n/)
-            if (size === buffer.length && !prefix.endsWith('\n')) lines.pop()
-            const metadata = findCodexSessionMetadata(parseCodexRecords(lines.filter(Boolean).slice(0, 200)))?.payload
-            if (isCodexSubagentSource(metadata?.source)) continue
-            let identity = asString(metadata?.id)
-            if (!identity) {
-                // 对异常或过大的文件头保留原有解析行为。
-                const fallback = readCodexLocalSession(file, sessionIndexTitles)
-                identity = fallback?.summary.id ?? null
-            }
-            if (!identity || !ids.has(identity)) continue
-            const entries = candidates.get(identity) ?? []
-            entries.push({ file, modifiedAt: statSync(file).mtimeMs })
-            candidates.set(identity, entries)
-        } catch { continue }
-        finally { if (fd !== undefined) closeSync(fd) }
+        // Probe decoded metadata before loading the selected transcript.
+        const head = await readCodexRolloutHead(file)
+        if (!head) continue
+        const prefix = head.bytes.toString('utf8')
+        const lines = prefix.split(/\r?\n/)
+        if (head.bytes.length === CODEX_ROLLOUT_HEAD_BYTES && !prefix.endsWith('\n')) lines.pop()
+        const metadata = findCodexSessionMetadata(parseCodexRecords(lines.filter(Boolean).slice(0, 200)))?.payload
+        if (isCodexSubagentSource(metadata?.source)) continue
+        let identity = asString(metadata?.id)
+        if (!identity) {
+            // Native filenames identify compressed files even when the
+            // metadata probe ends before the first complete record.
+            const inferred = isCompressedCodexRollout(head.file) ? CODEX_ROLLOUT_FILENAME.exec(basename(head.file))?.[1] : undefined
+            if (inferred && !ids.has(inferred)) continue
+            identity = readCodexLocalSession(head.file, sessionIndexTitles)?.summary.id ?? null
+        }
+        if (!identity || !ids.has(identity)) continue
+        const modifiedAt = codexRolloutModifiedAt(head.file)
+        if (modifiedAt === undefined) continue
+        const entries = candidates.get(identity) ?? []
+        entries.push({ file: head.file, modifiedAt })
+        candidates.set(identity, entries)
     }
     const result: Array<LocalCodexSessionWithMessages | LocalCodexSessionSummary> = []
     for (const [id, entries] of candidates) {
-        entries.sort((a, b) => b.modifiedAt - a.modifiedAt)
+        entries.sort(compareCodexRolloutFiles)
         for (const entry of entries) {
             const local = readCodexLocalSession(entry.file, sessionIndexTitles)
             if (!local || local.summary.id !== id) continue
@@ -829,7 +941,7 @@ export async function archiveLocalCodexSession(sessionId: string, options: Archi
     const archivedPath = join(archivedRoot, relativePath)
     try {
         mkdirSync(dirname(archivedPath), { recursive: true })
-        if (existsSync(archivedPath)) {
+        if (existsSync(archivedPath) || existsSync(codexRolloutSibling(archivedPath))) {
             return { success: false, error: 'Archived Codex session already exists' }
         }
         renameSync(target.file, archivedPath)

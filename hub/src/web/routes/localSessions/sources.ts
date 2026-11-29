@@ -25,7 +25,7 @@ import type { MachineCapability } from '@hapi/protocol/runnerCapabilities'
 import type { SyncEngine } from '../../../sync/syncEngine'
 import { truncateOversizedMessageContent } from '../../../store/contentCodec'
 import { normalizeComparableText, stableSerializeContent } from './compare'
-import type { FindRedundantTranscriptRows } from './matchContentPrefix'
+import type { CompareCandidateRows } from './matchContentPrefix'
 
 /**
  * Declarative hub-side source descriptors. Sources only describe
@@ -60,8 +60,8 @@ export type HubLocalSessionSource = {
             compareKey?: (content: unknown) => string | null
             /** Incoming markers can match stored rows without being persisted themselves. */
             isComparisonOnly?: (content: unknown) => boolean
-            /** Optional transcript rows already represented by a particular candidate. */
-            findRedundantRows?: FindRedundantTranscriptRows
+            /** Reconciles alternate projections of rows for one candidate. */
+            compareCandidateRows?: CompareCandidateRows
             /** Identifies rows deduplicated separately from the prefix during an append. */
             appendKey?: (content: unknown) => string | null
         }
@@ -123,7 +123,7 @@ function codexAgentPayload(content: unknown): unknown {
 function isCodexComparisonOnly(content: unknown): boolean {
     const data = codexAgentPayload(content)
     return isObject(data) && data.codexImportedComparisonOnly === true
-        && codexShellEvent(data) === 'exec_command_end'
+        && (codexShellEvent(data) === 'exec_command_end' || codexMcpCompletionTool(data) !== null)
 }
 
 function codexUsageCounts(value: unknown) {
@@ -167,7 +167,18 @@ function codexShellEvent(payload: Record<string, unknown>): 'exec_command_begin'
     return null
 }
 
-const findRedundantCodexShellRows: FindRedundantTranscriptRows = (transcript, stored) => {
+function terminalCodexPollExitCode(output: unknown): number | null {
+    if (typeof output !== 'string') return null
+    // Codex writes the exit status in its response header, before raw command output.
+    const header = /^(?:Chunk ID: [0-9a-f]+\r?\n)?Wall time: \d+(?:\.\d+)? seconds\r?\nProcess exited with code (-?\d+)\r?\n(?:Original token count: \d+\r?\n)?Output:(?:\r?\n|$)/u
+    const match = header.exec(output)
+    return match ? Number(match[1]) : null
+}
+
+function findRedundantCodexShellRows(
+    transcript: Parameters<CompareCandidateRows>[0],
+    stored: Parameters<CompareCandidateRows>[1]
+): Set<number> {
     const completedIds = new Set<string>()
     for (const row of stored) {
         const data = codexAgentPayload(row.content)
@@ -179,17 +190,22 @@ const findRedundantCodexShellRows: FindRedundantTranscriptRows = (transcript, st
     const redundant = new Set<number>()
     if (completedIds.size === 0) return redundant
 
-    const markerPositions = new Map<string, number>()
+    const markers = new Map<string, { index: number; userIndex: number; exitCode?: number }>()
     const executionByProcess = new Map<string, string | null>()
     const shellCallPositions = new Map<string, number>()
     const rawRows = new Map<number, string>()
+    let userIndex = -1
     transcript.forEach((row, index) => {
+        if (row.content.role === 'user') userIndex = index
         const data = codexAgentPayload(row.content)
         if (!isObject(data) || typeof data.callId !== 'string') return
         if (data.codexImportedComparisonOnly === true && codexShellEvent(data) === 'exec_command_end') {
-            markerPositions.set(data.callId, index)
-            const processId = isObject(data.output) ? data.output.process_id : undefined
-            if (typeof processId === 'string') {
+            const output = data.output as Record<string, unknown>
+            const exitCode = typeof output.exit_code === 'number' && Number.isSafeInteger(output.exit_code)
+                ? output.exit_code : undefined
+            markers.set(data.callId, { index, userIndex, exitCode })
+            if (typeof output.process_id === 'string') {
+                const processId = output.process_id
                 executionByProcess.set(processId, executionByProcess.has(processId) ? null : data.callId)
             }
             return
@@ -204,32 +220,135 @@ const findRedundantCodexShellRows: FindRedundantTranscriptRows = (transcript, st
     })
     // Require both views of the same native id before skipping a raw shell row.
     for (const [index, callId] of rawRows) {
-        if (shellCallPositions.has(callId) && markerPositions.has(callId)) redundant.add(index)
+        if (shellCallPositions.has(callId) && markers.has(callId)) redundant.add(index)
     }
     if (executionByProcess.size === 0) return redundant
 
     const polls = new Set<string>()
+    const terminalPolls = new Map<string, { index: number; userIndex: number; exitCode: number }>()
+    userIndex = -1
     transcript.forEach((row, index) => {
+        if (row.content.role === 'user') userIndex = index
         const data = codexAgentPayload(row.content)
         if (!isObject(data) || typeof data.callId !== 'string') return
         if (data.type === 'tool-call' && data.name === 'write_stdin' && isObject(data.input)) {
             const { session_id, chars } = data.input
             if (!Number.isSafeInteger(session_id) || (chars !== undefined && chars !== '')) return
             const execution = executionByProcess.get(String(session_id))
-            if (!execution) return
+            if (!execution || !completedIds.has(execution)) return
             const start = shellCallPositions.get(execution)
-            const end = markerPositions.get(execution)
+            const marker = markers.get(execution)
             // Ignore a read-only poll only inside the exact execution it queried.
-            if (start !== undefined && end !== undefined && start < index && index < end) {
+            if (start !== undefined && marker && start < index && index < marker.index) {
                 polls.add(data.callId)
                 redundant.add(index)
+            } else if (marker && marker.index < index && marker.userIndex === userIndex && marker.exitCode !== undefined) {
+                terminalPolls.set(data.callId, { index, userIndex, exitCode: marker.exitCode })
             }
-        } else if (data.type === 'tool-call-result' && polls.has(data.callId)
-            && codexShellEvent(data) !== 'exec_command_end') {
-            redundant.add(index)
+        } else if (data.type === 'tool-call-result' && codexShellEvent(data) !== 'exec_command_end') {
+            if (polls.has(data.callId)) {
+                redundant.add(index)
+                return
+            }
+            const terminal = terminalPolls.get(data.callId)
+            if (terminal?.userIndex === userIndex && terminalCodexPollExitCode(data.output) === terminal.exitCode) {
+                redundant.add(terminal.index)
+                redundant.add(index)
+            }
         }
     })
     return redundant
+}
+
+function isCodexMcpTool(name: unknown): name is string {
+    return typeof name === 'string' && /^mcp__.+__.+$/u.test(name)
+}
+
+function codexMcpCompletionTool(data: Record<string, unknown>): string | null {
+    const tool = data.codexImportedMcpTool
+    return data.codexImportedComparisonOnly === true && data.type === 'tool-call-result'
+        && typeof data.callId === 'string' && data.callId.length > 0 && typeof data.is_error === 'boolean'
+        && isCodexMcpTool(tool) ? tool : null
+}
+
+function codexMcpCompletionKey(data: Record<string, unknown>, tool: string): string | null {
+    if (typeof data.is_error !== 'boolean') return null
+    const result = data.output
+    let output: unknown
+    if (data.is_error) {
+        output = typeof result === 'string' ? result : isObject(result) ? result.message : undefined
+        if (typeof output !== 'string') return null
+    } else {
+        if (!isObject(result) || !Array.isArray(result.content)) return null
+        // The app-server uses camelCase for the Rust result's structured content.
+        output = {
+            content: result.content,
+            structuredContent: result.structuredContent ?? result.structured_content ?? null,
+            _meta: result._meta ?? null
+        }
+    }
+    return stableSerializeContent({
+        role: 'agent',
+        data: { type: 'tool-call-result', callId: data.callId, name: tool, output, is_error: data.is_error }
+    })
+}
+
+const compareCodexCandidateRows: CompareCandidateRows = (transcript, stored) => {
+    const redundantRows = findRedundantCodexShellRows(transcript, stored)
+    const storedKeys = new Map<number, string | null>()
+    const markers = new Map<string, { index: number; name: string; key: string } | null>()
+    transcript.forEach((row, index) => {
+        const data = codexAgentPayload(row.content)
+        if (!isObject(data) || typeof data.callId !== 'string') return
+        const name = codexMcpCompletionTool(data)
+        if (!name) return
+        const key = codexCompareKey(row.content)
+        if (key === null) return
+        if (!markers.has(data.callId)) {
+            markers.set(data.callId, { index, name, key })
+        } else if (markers.get(data.callId)?.key !== key) {
+            markers.set(data.callId, null)
+        }
+    })
+    if (markers.size === 0) return { redundantRows }
+
+    const starts = new Map<string, { index: number; turnId: string; input: unknown }>()
+    const completed = new Set<string>()
+    stored.forEach((row, index) => {
+        const data = codexAgentPayload(row.content)
+        if (!isObject(data) || typeof data.callId !== 'string' || typeof data.turn_id !== 'string') return
+        const marker = markers.get(data.callId)
+        if (!marker) return
+        if (data.type === 'tool-call' && data.name === marker.name) {
+            starts.set(data.callId, { index, turnId: data.turn_id, input: data.input })
+        } else if (data.type === 'tool-call-result') {
+            const start = starts.get(data.callId)
+            if (start?.turnId !== data.turn_id || codexMcpCompletionKey(data, marker.name) !== marker.key) return
+            // Keep completion order even when MCP calls started in a different order.
+            storedKeys.set(start.index, null)
+            storedKeys.set(index, marker.key)
+            completed.add(data.callId)
+        }
+    })
+    if (completed.size === 0) return { redundantRows }
+
+    const rawCalls = new Set<string>()
+    transcript.forEach((row, index) => {
+        const data = codexAgentPayload(row.content)
+        if (!isObject(data) || typeof data.callId !== 'string' || !completed.has(data.callId)) return
+        const marker = markers.get(data.callId)!
+        if (data.type === 'tool-call' && data.name === marker.name && index < marker.index) {
+            const canonical = codexAgentPayload(truncateOversizedMessageContent(row.content))
+            const input = isObject(canonical) ? canonical.input : undefined
+            if (stableSerializeContent(input ?? {}) !== stableSerializeContent(starts.get(data.callId)!.input ?? {})) return
+            rawCalls.add(data.callId)
+            redundantRows.add(index)
+        } else if (data.type === 'tool-call-result' && rawCalls.has(data.callId)
+            && data.codexImportedComparisonOnly !== true) {
+            redundantRows.add(index)
+        }
+    })
+    return { redundantRows, storedKeys }
 }
 
 /**
@@ -275,6 +394,8 @@ export function codexCompareKey(content: unknown): string | null {
             if (shellEvent === 'exec_command_end') {
                 return stableSerializeContent({ role: 'agent', data: { type: shellEvent, callId: payload.callId } })
             }
+            const mcpTool = codexMcpCompletionTool(payload)
+            if (mcpTool) return codexMcpCompletionKey(payload, mcpTool)
             if (payload.type === 'message' && typeof payload.message === 'string') {
                 return stableSerializeContent({ role: 'agent', data: { type: payload.type, message: payload.message } })
             }
@@ -387,7 +508,7 @@ export const CODEX_LOCAL_SESSION_SOURCE: HubLocalSessionSource = {
         strategy: 'contentPrefix',
         compareKey: codexCompareKey,
         isComparisonOnly: isCodexComparisonOnly,
-        findRedundantRows: findRedundantCodexShellRows,
+        compareCandidateRows: compareCodexCandidateRows,
         appendKey: codexUsageAppendKey
     },
     lifecycleOnCreate: 'imported',

@@ -312,7 +312,7 @@ export function runLocalImportSync(options: {
                     sourceMachineId: machine.id,
                     compareKey: source.match.compareKey,
                     isComparisonOnly: source.match.isComparisonOnly,
-                    findRedundantRows: source.match.findRedundantRows,
+                    compareCandidateRows: source.match.compareCandidateRows,
                     rejectDivergence: source.flavor === 'codex' && transcript.historyMode === 'paginated',
                     getAllMessages: (sessionId) => store.messages.getAllMessages(sessionId)
                 })

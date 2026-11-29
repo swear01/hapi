@@ -86,10 +86,13 @@ export type ContentPrefixMatchResult =
     }
     | { status: 'session_active' | 'transcript_diverged'; message: string; targetSessionId?: string }
 
-export type FindRedundantTranscriptRows = (
+export type CompareCandidateRows = (
     transcript: LocalTranscript['messages'],
     stored: StoredMessage[]
-) => ReadonlySet<number>
+) => {
+    redundantRows: ReadonlySet<number>
+    storedKeys?: ReadonlyMap<number, string | null>
+}
 
 function defaultCompareKey(content: unknown): string | null {
     return stableSerializeContent(truncateOversizedMessageContent(content))
@@ -99,12 +102,12 @@ type KeyEntry = { key: string; messageIndex: number; comparisonOnly: boolean }
 
 function comparableKeys(
     messages: Array<{ content: unknown }>,
-    compareKey: (content: unknown) => string | null,
+    compareKey: (content: unknown, index: number) => string | null,
     isComparisonOnly?: (content: unknown) => boolean
 ): KeyEntry[] {
     const entries: KeyEntry[] = []
     messages.forEach((message, index) => {
-        const key = compareKey(message.content)
+        const key = compareKey(message.content, index)
         if (key !== null) entries.push({ key, messageIndex: index, comparisonOnly: isComparisonOnly?.(message.content) ?? false })
     })
     return entries
@@ -157,7 +160,7 @@ export function matchContentPrefix(options: {
     sourceMachineId?: string | null
     compareKey?: (content: unknown) => string | null
     isComparisonOnly?: (content: unknown) => boolean
-    findRedundantRows?: FindRedundantTranscriptRows
+    compareCandidateRows?: CompareCandidateRows
     rejectDivergence?: boolean
     getAllMessages: (sessionId: string) => StoredMessage[]
 }): ContentPrefixMatchResult {
@@ -195,8 +198,11 @@ export function matchContentPrefix(options: {
     const ordered = [...related].sort((a, b) => b.updatedAt - a.updatedAt)
     for (const candidate of ordered) {
         const storedMessages = options.getAllMessages(candidate.sessionId)
-        const storedKeys = comparableKeys(storedMessages, compareKey)
-        const redundantRows = options.findRedundantRows?.(transcript.messages, storedMessages)
+        const comparison = options.compareCandidateRows?.(transcript.messages, storedMessages)
+        const overrides = comparison?.storedKeys
+        const storedKeys = comparableKeys(storedMessages, (content, index) =>
+            overrides?.has(index) ? overrides.get(index) ?? null : compareKey(content))
+        const redundantRows = comparison?.redundantRows
         const lastConsumed = alignStoredPrefix(storedKeys, transcriptKeys, redundantRows)
         if (lastConsumed === null) continue
         const deltaStart = lastConsumed === -1 ? 0 : transcriptKeys[lastConsumed]!.messageIndex + 1

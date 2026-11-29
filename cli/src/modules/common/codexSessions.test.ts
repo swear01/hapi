@@ -28,15 +28,17 @@ describe('archiveLocalCodexSession', () => {
         else process.env.CODEX_HOME = originalCodexHome
     })
 
-    it('moves a local codex transcript into archived_sessions preserving relative path', async () => {
+    it.each([false, true])('archives a transcript without changing its relative path or format (compressed: %s)', async (compressed) => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
-        const sessionFile = join(root, 'sessions', '2026', '06', '27', 'rollout-2026-06-27T12-00-00-12345678-1234-1234-1234-123456789abc.jsonl')
+        const sessionFile = join(root, 'sessions', '2026', '06', '27', `rollout-2026-06-27T12-00-00-12345678-1234-1234-1234-123456789abc.jsonl${compressed ? '.zst' : ''}`)
         mkdirSync(join(root, 'sessions', '2026', '06', '27'), { recursive: true })
-        writeFileSync(sessionFile, [
+        const transcript = [
             JSON.stringify({ type: 'session_meta', payload: { id: '12345678-1234-1234-1234-123456789abc', cwd: '/tmp/project' } }),
             JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] } })
-        ].join('\n'))
+        ].join('\n')
+        const bytes = compressed ? zstdCompressSync(transcript) : Buffer.from(transcript)
+        writeFileSync(sessionFile, bytes)
 
         const sessions = listLocalCodexSessionSummaries()
         expect(sessions).toHaveLength(1)
@@ -47,7 +49,7 @@ describe('archiveLocalCodexSession', () => {
         if (!result.success) return
         expect(existsSync(sessionFile)).toBe(false)
         expect(existsSync(result.archivedPath)).toBe(true)
-        expect(readFileSync(result.archivedPath, 'utf-8')).toContain('session_meta')
+        expect(readFileSync(result.archivedPath)).toEqual(bytes)
 
         rmSync(root, { recursive: true, force: true })
     })
@@ -220,27 +222,70 @@ describe('listLocalCodexSessionSummaries', () => {
         rmSync(root, { recursive: true, force: true })
     })
 
-    it('does not fully read unrelated large session files', async () => {
+    it.each([false, true])('does not fully read unrelated large session files (compressed: %s)', async (compressed) => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const dir = join(root, 'sessions')
         mkdirSync(dir, { recursive: true })
         const wanted = join(dir, 'wanted.jsonl')
-        const unrelated = join(dir, 'unrelated.jsonl')
+        const unrelated = join(dir, `unrelated.jsonl${compressed ? '.zst' : ''}`)
         writeFileSync(wanted, JSON.stringify({ type: 'session_meta', payload: { id: 'wanted' } }) + '\n')
-        writeFileSync(unrelated, JSON.stringify({ type: 'session_meta', payload: { id: 'unrelated' } }) + '\n' + 'x'.repeat(2 * 1024 * 1024))
+        const header = JSON.stringify({ type: 'session_meta', payload: { id: 'unrelated' } }) + '\n'
+        const bytes = compressed ? zstdCompressSync(header + randomBytes(2 * 1024 * 1024).toString('base64')) : header + 'x'.repeat(2 * 1024 * 1024)
+        writeFileSync(unrelated, bytes)
         const spy = vi.mocked(readFileSync)
+        const stream = vi.mocked(createReadStream)
         spy.mockClear()
+        stream.mockClear()
         try {
             expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['wanted']))).map(session => session.id)).toEqual(['wanted'])
             expect(spy.mock.calls.some(call => call[0] === unrelated)).toBe(false)
+            if (compressed) {
+                const index = stream.mock.calls.findIndex(([path]) => path === unrelated)
+                expect(stream.mock.results[index]?.value.bytesRead).toBeLessThan(bytes.length)
+            }
         } finally {
             spy.mockClear()
+            stream.mockClear()
             rmSync(root, { recursive: true, force: true })
         }
     })
 
-    it.each([false, true])('includes inherited history from nested paginated forks (replacement rollout: %s)', async (replaced) => {
+    it('loads the compressed sibling if the selected plain rollout changes after discovery', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
+        process.env.CODEX_HOME = root
+        const read = vi.mocked(readFileSync)
+        const originalRead = read.getMockImplementation()!
+        try {
+            const sessions = join(root, 'sessions')
+            mkdirSync(sessions)
+            const selected = join(sessions, 'selected.jsonl')
+            const text = [
+                JSON.stringify({ type: 'session_meta', payload: { id: 'selected' } }),
+                JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'wanted' }] } }),
+            ].join('\n')
+            writeFileSync(selected, text)
+            read.mockImplementation((path, options) => {
+                if (path === selected) {
+                    writeFileSync(`${selected}.zst`, zstdCompressSync(text))
+                    unlinkSync(selected)
+                }
+                return originalRead(path, options)
+            })
+
+            expect(await listLocalCodexSessionsWithMessagesByIds(new Set(['selected']))).toMatchObject([
+                { id: 'selected', file: `${selected}.zst`, messages: [{ content: { text: 'wanted' } }] },
+            ])
+        } finally {
+            read.mockImplementation(originalRead)
+            rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it.each([
+        { replaced: false, compressed: false }, { replaced: true, compressed: false },
+        { replaced: false, compressed: true }, { replaced: true, compressed: true },
+    ])('loads a nested fork with archived ancestors (replacement: $replaced, compressed: $compressed)', async ({ replaced, compressed }) => {
         const root = mkdtempSync(join(tmpdir(), 'codex-home-'))
         process.env.CODEX_HOME = root
         const sessionsDir = join(root, 'sessions', '2026', '06', '27')
@@ -295,16 +340,26 @@ describe('listLocalCodexSessionSummaries', () => {
             JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 7, type: 'event_msg', payload: { type: 'user_message', message: 'same text across fork' } }), ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(8, 'parent after fork'))
-        writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl`), [
+        const selectedPath = join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl${compressed ? '.zst' : ''}`)
+        const selected = [
             '{}',
             JSON.stringify({ ordinal: 8, type: 'session_meta', payload: { id: childId } }),
             meta(8, childId, { thread_id: parentId, end_ordinal_exclusive: 8, end_byte_offset: Buffer.byteLength(parentPrefix) }),
             user(9, 'same text across fork'), user(9, 'duplicate in selected fork'), user(7, 'regressed behind child cutoff')
-        ].join('\n'))
+        ].join('\n')
+        writeFileSync(selectedPath, compressed ? zstdCompressSync(selected) : selected)
+        if (compressed) {
+            const stale = join(sessionsDir, `rollout-2026-06-27T10-00-00-${childId}_55555555-5555-5555-5555-555555555555.jsonl`)
+            writeFileSync(stale, [meta(0, childId), user(1, 'older replacement')].join('\n'))
+            utimesSync(stale, 100, 100)
+        }
+
+        expect(listLocalCodexSessionSummaries()).toMatchObject([{ id: childId, file: selectedPath, cwd: '/tmp/project' }])
 
         const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set([childId]))
 
         expect(sessions[0]).toMatchObject({
+            file: selectedPath,
             messages: ['root 一', 'root two', 'same text across fork', 'same text across fork'].map((text) => ({ content: { text } }))
         })
         rmSync(root, { recursive: true, force: true })
@@ -469,15 +524,18 @@ describe('listLocalCodexSessionSummaries', () => {
             row(2, 'response_item', { type: 'function_call_output', call_id: 'malformed', output: { content: 'invalid' } }),
             row(3, 'response_item', { type: 'function_call', name: 'exec_command', call_id: 'call-native', arguments: '{"cmd":"pwd"}' }),
             row(4, 'response_item', { type: 'function_call_output', call_id: 'call-native', output: 'Process running with session ID 34712' }),
-            row(5, 'response_item', { type: 'function_call', name: 'write_stdin', call_id: 'call-poll', arguments: '{"session_id":34712,"chars":""}' }),
-            row(6, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'call-native', process_id: '34712', command: ['private command'], aggregated_output: 'private output' } }),
-            row(7, 'response_item', { type: 'function_call_output', call_id: 'call-poll', output: [{ type: 'input_text', text: '/tmp' }] }),
+            row(5, 'event_msg', { type: 'item_completed', item: { type: 'CommandExecution', id: 'call-native', process_id: '34712', exit_code: 0, command: ['private command'], aggregated_output: 'private output' } }),
+            row(6, 'response_item', { type: 'function_call', name: 'write_stdin', call_id: 'call-poll', arguments: '{"session_id":34712,"chars":""}' }),
+            row(7, 'response_item', { type: 'function_call_output', call_id: 'call-poll', output: 'Wall time: 0.0001 seconds\nProcess exited with code 0\nOutput:\n/tmp' }),
+            row(8, 'response_item', { type: 'function_call', name: 'mcp__example__lookup', call_id: 'call-mcp', arguments: '{}' }),
+            row(9, 'event_msg', { type: 'item_completed', item: { type: 'McpToolCall', id: 'call-mcp', server: 'example', tool: 'lookup', status: 'completed', result: { content: [{ type: 'text', text: 'native result' }] } } }),
+            row(10, 'response_item', { type: 'function_call_output', call_id: 'call-mcp', output: 'model result' }),
             ''
         ].join('\n')
         writeFileSync(join(sessionsDir, 'parent.jsonl'), prefix)
         writeFileSync(join(sessionsDir, 'fork.jsonl'), [
-            row(8, 'session_meta', { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 8, end_byte_offset: Buffer.byteLength(prefix) } }),
-            row(9, 'event_msg', { type: 'user_message', message: 'after the fork' })
+            row(11, 'session_meta', { id: 'fork', history_base: { thread_id: 'parent', end_ordinal_exclusive: 11, end_byte_offset: Buffer.byteLength(prefix) } }),
+            row(12, 'event_msg', { type: 'user_message', message: 'after the fork' })
         ].join('\n'))
 
         try {
@@ -485,14 +543,24 @@ describe('listLocalCodexSessionSummaries', () => {
             expect(session).toMatchObject({ historyMode: 'paginated', messages: [
                 { content: { data: { type: 'tool-call', name: 'exec_command', callId: 'call-native', input: { cmd: 'pwd' } } } },
                 { content: { data: { type: 'tool-call-result', callId: 'call-native', output: 'Process running with session ID 34712' } } },
-                { content: { data: { type: 'tool-call', name: 'write_stdin', callId: 'call-poll', input: { session_id: 34712, chars: '' } } } },
                 { content: { data: {
                     type: 'tool-call-result',
                     callId: 'call-native',
-                    output: { type: 'exec_command_end', call_id: 'call-native', process_id: '34712' },
+                    output: { type: 'exec_command_end', call_id: 'call-native', process_id: '34712', exit_code: 0 },
                     codexImportedComparisonOnly: true
                 } } },
-                { content: { data: { type: 'tool-call-result', callId: 'call-poll', output: [{ type: 'input_text', text: '/tmp' }] } } },
+                { content: { data: { type: 'tool-call', name: 'write_stdin', callId: 'call-poll', input: { session_id: 34712, chars: '' } } } },
+                { content: { data: { type: 'tool-call-result', callId: 'call-poll', output: 'Wall time: 0.0001 seconds\nProcess exited with code 0\nOutput:\n/tmp' } } },
+                { content: { data: { type: 'tool-call', name: 'mcp__example__lookup', callId: 'call-mcp', input: {} } } },
+                { content: { data: {
+                    type: 'tool-call-result',
+                    callId: 'call-mcp',
+                    output: { content: [{ type: 'text', text: 'native result' }] },
+                    is_error: false,
+                    codexImportedComparisonOnly: true,
+                    codexImportedMcpTool: 'mcp__example__lookup'
+                } } },
+                { content: { data: { type: 'tool-call-result', callId: 'call-mcp', output: 'model result' } } },
                 { content: { text: 'after the fork' } }
             ] })
             expect(JSON.stringify(session)).not.toMatch(/private command|private output/)
