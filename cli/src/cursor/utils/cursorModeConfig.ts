@@ -1,8 +1,15 @@
 import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
 import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase } from '@hapi/protocol';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
-import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
+import { isAcpIndeterminateError, markAcpIndeterminate } from '@/agent/backends/acp/AcpStdioTransport';
 import { logger } from '@/ui/logger';
+import { CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE } from '@hapi/protocol/rpcMethods';
+
+export class CursorPermissionChangeUnconfirmedError extends Error {
+    constructor(readonly cursorPendingPermissionMode: PermissionModeOf<typeof Flavors.cursor>, options?: ErrorOptions) {
+        super(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, options);
+    }
+}
 
 export type CursorAcpMode = 'agent' | 'plan' | 'ask' | 'debug' | 'auto-review';
 
@@ -63,7 +70,7 @@ export async function applyCursorAcpMode(
     }
     const reported = receipt?.find((entry) => option ? entry.id === option.id : entry.category === 'mode')?.currentValue;
     if ((needsReadback || receipt !== undefined) && reported !== value) {
-        throw new Error(`Cursor ACP did not confirm ${value} mode (reported: ${reported ?? 'unknown'})`);
+        throw markAcpIndeterminate(new Error(`Cursor ACP did not confirm ${value} mode (reported: ${reported ?? 'unknown'})`));
     }
 }
 

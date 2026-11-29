@@ -17,6 +17,7 @@ import { FORK_PREVIEW_TAIL_ROWS, type ForkBoundary, type ForkBoundaryErrorCode, 
 import type { UsageQueryAgent, UsageQueryAgentSettings, UsageQueryResult, UsageQuerySettingsResponse, UsageQueryTemplate } from '@hapi/protocol/usageQuery'
 import type { SteerQueuedMessageResponse } from '@hapi/protocol/schemas'
 import { CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
+import { Flavors } from '@hapi/protocol/modes'
 import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
 import type { CopilotReasoningEffortResponse, ImplementCodexPlanResult, KimiReasoningEffortResponse } from '@hapi/protocol/apiTypes'
 import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SyncEvent } from '@hapi/protocol/types'
@@ -371,7 +372,8 @@ export class SyncEngine {
                 if (!dataDir) return false
                 const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
                 return settings.translateInputByDefault === true
-            }
+            },
+            (sessionId) => this.cursorPermissionChangesInFlight.has(sessionId)
         )
         this.titleSuggestionService = createTitleSuggestionService(store)
         this.automaticTitleSuggestionService = new AutomaticTitleSuggestionService(
@@ -866,7 +868,7 @@ export class SyncEngine {
         if (!wasThinking && payload.thinking === true) {
             this.automaticTitleSuggestionService.onTurnStarted(payload.sid)
         }
-        this.sessionCache.handleSessionAlive(payload)
+        this.sessionCache.handleSessionAlive(payload, this.cursorPermissionChangesInFlight.has(payload.sid))
         if (wasThinking && !this.sessionCache.getSession(payload.sid)?.thinking) {
             this.titleTurnCompletedIds.add(payload.sid)
             void this.automaticTitleSuggestionService.onTurnCompleted(payload.sid)
@@ -4322,8 +4324,7 @@ export class SyncEngine {
             && session.metadata.cursorSessionProtocol === 'acp' ? config.permissionMode : undefined
         const pendingCursorPermissionChange = this.messageService.isCursorPermissionTransitionPending(sessionId)
         if (requestedCursorPermissionMode !== undefined && (this.cursorPermissionChangesInFlight.has(sessionId)
-            || (pendingCursorPermissionChange && (!session?.active
-                || session.metadata?.cursorPendingPermissionMode !== requestedCursorPermissionMode)))) {
+            || (pendingCursorPermissionChange && !session?.active))) {
             throw new CursorPermissionTransitionPendingError()
         }
         if (!session?.active) {
@@ -4334,11 +4335,13 @@ export class SyncEngine {
             return
         }
 
-        const confirmedMode = session.metadata?.preferredPermissionMode ?? session.permissionMode ?? 'default'
         const gateCursorPermissionChange = requestedCursorPermissionMode !== undefined
-            && requestedCursorPermissionMode !== confirmedMode
         if (gateCursorPermissionChange) {
-            this.sessionCache.setCursorPendingPermissionMode(sessionId, requestedCursorPermissionMode)
+            // Keep the original gate until the runner either confirms the new
+            // choice or identifies the mode its own uncertain write requires.
+            if (!pendingCursorPermissionChange) {
+                this.sessionCache.setCursorPendingPermissionMode(sessionId, requestedCursorPermissionMode)
+            }
             this.cursorPermissionChangesInFlight.add(sessionId)
         }
         let result: Record<string, unknown>
@@ -4361,6 +4364,7 @@ export class SyncEngine {
         }
         const obj = result as {
             error?: string
+            cursorPendingPermissionMode?: unknown
             applied?: {
                 permissionMode?: Session['permissionMode']
                 model?: Session['model']
@@ -4372,7 +4376,11 @@ export class SyncEngine {
             }
         }
         if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
-            if (gateCursorPermissionChange && !pendingCursorPermissionChange
+            if (gateCursorPermissionChange && obj.error === CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE
+                && typeof obj.cursorPendingPermissionMode === 'string'
+                && Flavors.cursor.allowsPermissionMode(obj.cursorPendingPermissionMode)) {
+                this.sessionCache.setCursorPendingPermissionMode(sessionId, obj.cursorPendingPermissionMode)
+            } else if (gateCursorPermissionChange && !pendingCursorPermissionChange
                 && obj.error !== CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE) {
                 this.sessionCache.setCursorPendingPermissionMode(sessionId, undefined)
             }

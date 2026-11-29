@@ -4654,7 +4654,8 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('holds queued prompts after an uncertain live mode change until the same mode is confirmed', async () => {
+    it.each(['transport timeout', 'missing readback', 'mismatched readback'] as const)(
+        'holds queued prompts after %s until the same mode is confirmed', async uncertainty => {
         const session = makeSession(null, { keepQueueOpen: true, permissionMode: 'yolo' });
         const failure = new Error('ACP mode write timed out');
         Object.defineProperty(failure, ACP_INDETERMINATE_SYMBOL, { value: true });
@@ -4662,8 +4663,17 @@ describe('cursorAcpRemoteLauncher', () => {
         try {
             await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
             const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
-            vi.mocked(backend.setConfigOption).mockRejectedValueOnce(failure);
-            await expect(session.applyPermissionModeConfig('ask')).rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+            const nativeWrite = vi.mocked(backend.setConfigOption);
+            if (uncertainty === 'transport timeout') {
+                nativeWrite.mockRejectedValueOnce(failure);
+            } else {
+                const receipt = uncertainty === 'missing readback' ? [] : [{ id: 'mode-opt', currentValue: 'plan' }];
+                nativeWrite.mockResolvedValueOnce(receipt);
+            }
+            await expect(session.applyPermissionModeConfig('ask')).rejects.toMatchObject({
+                message: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE,
+                cursorPendingPermissionMode: 'ask'
+            });
             expect(backend.setMode).not.toHaveBeenCalled();
             expect(session.getPermissionMode()).toBe('yolo');
             await expect(session.applyModelConfig('auto')).rejects.toThrow('restarts ACP');
@@ -4671,7 +4681,10 @@ describe('cursorAcpRemoteLauncher', () => {
 
             session.queue.push('queued during recovery', { permissionMode: 'ask' }, 'queued');
             await vi.waitFor(() => expect(session.queue.onPendingRemoval).toBeTypeOf('function'));
-            await expect(session.applyPermissionModeConfig('debug')).rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+            await expect(session.applyPermissionModeConfig('debug')).rejects.toMatchObject({
+                message: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE,
+                cursorPendingPermissionMode: 'ask'
+            });
             harness.rejectedModes.add('ask');
             await expect(session.applyPermissionModeConfig('ask')).rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
             expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled();
@@ -4732,26 +4745,37 @@ describe('cursorAcpRemoteLauncher', () => {
         }
     });
 
-    it('publishes the confirmed Smart Auto selection before acknowledging the command', async () => {
+    it('keeps a concurrent picker transition pending while publishing a confirmed Smart Auto command', async () => {
         harness.advertisesSmartAuto = true;
         const session = makeSession(null, { keepQueueOpen: true });
         let metadata = { path: session.path, host: 'test', preferredPermissionMode: 'autoReview' } as Metadata;
         vi.mocked(session.client.getMetadata).mockImplementation(() => metadata);
         vi.mocked(session.client.updateMetadata).mockImplementation(update => { metadata = update(metadata); });
+        const native = Promise.withResolvers<void>();
         const durable = Promise.withResolvers<boolean>();
         const running = cursorAcpRemoteLauncher(session);
         try {
             await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalled());
             await session.applyPermissionModeConfig('autoReview');
             vi.mocked(session.client.flushMetadata).mockReturnValueOnce(durable.promise);
+            harness.deferModeConfigOption = true;
+            harness.deferSetConfigOption = native.promise;
             session.queue.pushIsolated('/auto-review off', { permissionMode: 'autoReview' }, 'off');
+            await vi.waitFor(() => expect(harness.setConfigOptionWaiting).toBe(1));
+            metadata = { ...metadata, cursorPendingPermissionMode: 'ask' };
+            const picker = session.applyPermissionModeConfig('ask');
+            harness.deferModeConfigOption = false;
+            native.resolve();
+
             await vi.waitFor(() => expect(metadata.preferredPermissionMode).toBe('default'));
+            expect(metadata.cursorPendingPermissionMode).toBe('ask');
+            expect(harness.setConfigOptionCalls.map(call => call.value)).not.toContain('ask');
             expect(session.client.emitMessagesConsumed).not.toHaveBeenCalledWith(['off']);
             durable.resolve(true);
+            await expect(picker).resolves.toBe('ask');
             await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['off']));
-            session.queue.push('next prompt', { permissionMode: 'default' }, 'next');
-            await vi.waitFor(() => expect(harness.promptNativeModes).toEqual(['agent']));
         } finally {
+            native.resolve();
             durable.resolve(true);
             session.queue.close();
             await running;

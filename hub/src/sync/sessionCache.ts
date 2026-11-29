@@ -632,7 +632,7 @@ export class SessionCache {
         serviceTier?: string | null
         collaborationMode?: CodexCollaborationMode
         copilotAgentMode?: CopilotAgentMode
-    }): void {
+    }, holdCursorPendingMode = false): void {
         const t = clampAliveTime(payload.time)
         if (!t) return
 
@@ -673,7 +673,7 @@ export class SessionCache {
         this.recordTurn(session, wasThinking, hubNow, 'agent', 'idle')
         if (payload.permissionMode !== undefined && !this.isStaleRuntimeKeepAlive(session.id, 'permissionMode', t)) {
             session.permissionMode = payload.permissionMode
-            this.persistPreferredPermissionMode(session, payload.permissionMode)
+            if (!holdCursorPendingMode) this.persistPreferredPermissionMode(session, payload.permissionMode)
         }
         if (payload.model !== undefined && !this.isStaleRuntimeKeepAlive(session.id, 'model', t)) {
             if (payload.model !== session.model) {
@@ -1238,7 +1238,7 @@ export class SessionCache {
         const appliedAt = Date.now()
         if (config.permissionMode !== undefined) {
             session.permissionMode = config.permissionMode
-            this.persistPreferredPermissionMode(session, config.permissionMode)
+            this.persistPreferredPermissionMode(session, config.permissionMode, true)
             this.markRuntimeConfigUpdated(sessionId, 'permissionMode', appliedAt)
         }
         if (config.model !== undefined) {
@@ -2822,13 +2822,14 @@ export class SessionCache {
         return mergeSessionMetadataForSessionMerge(oldMetadata, newMetadata)
     }
 
-    private persistPreferredPermissionMode(session: Session, permissionMode: PermissionMode): void {
+    private persistPreferredPermissionMode(session: Session, permissionMode: PermissionMode, confirmedByConfig = false): void {
         const currentMetadata = session.metadata
         if (!currentMetadata) return
         const clearCursorPendingMode = currentMetadata.flavor === 'cursor'
             && currentMetadata.cursorPendingPermissionMode !== undefined
-        if (clearCursorPendingMode && currentMetadata.preferredPermissionMode !== undefined
-            && permissionMode !== currentMetadata.cursorPendingPermissionMode) return
+        if (clearCursorPendingMode && currentMetadata.preferredPermissionMode !== undefined && !confirmedByConfig
+            && (permissionMode !== currentMetadata.cursorPendingPermissionMode
+                || permissionMode === currentMetadata.preferredPermissionMode)) return
         if (!clearCursorPendingMode && currentMetadata.preferredPermissionMode === permissionMode) return
 
         const nextMetadata = {

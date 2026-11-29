@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CursorPermissionChangeUnconfirmedError } from './utils/cursorModeConfig';
 
 const mockCursorSession = vi.hoisted(() => ({
     setPermissionMode: vi.fn(),
@@ -96,7 +97,7 @@ vi.mock('./cursorUserMessageQueue', () => ({
 import { runCursor } from './runCursor';
 import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
 import type { PermissionMode } from './loop';
-import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+import { CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, RPC_METHODS } from '@hapi/protocol/rpcMethods';
 
 describe('runCursor', () => {
     beforeEach(() => {
@@ -219,5 +220,12 @@ describe('runCursor', () => {
         expect(mockCursorSession.pushKeepAlive).toHaveBeenCalledOnce();
         onUserMessage({ content: { text: 'After failure' } }, 'failed');
         expect(vi.mocked(enqueueCursorUserMessage).mock.lastCall?.[2].permissionMode).toBe('plan');
+
+        mockCursorSession.applyPermissionModeConfig.mockRejectedValueOnce(new CursorPermissionChangeUnconfirmedError('ask'));
+        await expect(updateConfig({ permissionMode: 'debug' })).resolves.toEqual({
+            error: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE,
+            cursorPendingPermissionMode: 'ask'
+        });
+        expect(mockCursorSession.pushKeepAlive).toHaveBeenCalledOnce();
     });
 });

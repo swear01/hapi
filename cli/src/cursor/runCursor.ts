@@ -18,6 +18,7 @@ import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
 import { Flavors } from '@hapi/protocol/modes';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
+import { CursorPermissionChangeUnconfirmedError } from './utils/cursorModeConfig';
 
 const formatFailureReason = (message: string): string => {
     const maxLength = 200;
@@ -184,7 +185,12 @@ export async function runCursor(opts: {
             if (!sessionInstance) {
                 throw new Error('Cursor session is not ready to apply permission mode changes');
             }
-            applied.permissionMode = await sessionInstance.applyPermissionModeConfig(nextPermissionMode);
+            try {
+                applied.permissionMode = await sessionInstance.applyPermissionModeConfig(nextPermissionMode);
+            } catch (error) {
+                if (!(error instanceof CursorPermissionChangeUnconfirmedError)) throw error;
+                return { error: error.message, cursorPendingPermissionMode: error.cursorPendingPermissionMode };
+            }
             sessionInstance.pushKeepAlive();
         }
 

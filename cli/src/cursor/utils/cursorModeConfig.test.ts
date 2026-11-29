@@ -143,7 +143,10 @@ describe('applyCursorAcpMode', () => {
             setMode: vi.fn()
         } as unknown as AcpSdkBackend;
 
-        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toThrow('did not confirm ask mode (reported: unknown)');
+        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toMatchObject({
+            message: expect.stringContaining('did not confirm ask mode (reported: unknown)'),
+            [ACP_INDETERMINATE_SYMBOL]: true
+        });
         expect(backend.setMode).not.toHaveBeenCalled();
     });
 
@@ -154,7 +157,10 @@ describe('applyCursorAcpMode', () => {
             setMode: vi.fn().mockResolvedValue([])
         } as unknown as AcpSdkBackend;
 
-        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toThrow('did not confirm ask mode (reported: unknown)');
+        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toMatchObject({
+            message: expect.stringContaining('did not confirm ask mode (reported: unknown)'),
+            [ACP_INDETERMINATE_SYMBOL]: true
+        });
     });
 
     it('requires affirmative native readback when entering or leaving Smart Auto', async () => {
@@ -176,7 +182,10 @@ describe('applyCursorAcpMode', () => {
             setMode: vi.fn()
         } as unknown as AcpSdkBackend;
 
-        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toThrow('did not confirm ask mode (reported: plan)');
+        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).rejects.toMatchObject({
+            message: expect.stringContaining('did not confirm ask mode (reported: plan)'),
+            [ACP_INDETERMINATE_SYMBOL]: true
+        });
         expect(backend.setMode).not.toHaveBeenCalled();
     });
 

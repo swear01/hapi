@@ -223,12 +223,12 @@ function contentForDeferredDelivery(content: unknown): unknown {
 
 export class MessageService {
     isCursorPermissionTransitionPending(sessionId: string): boolean {
+        if (this.hasActiveCursorPermissionRequest?.(sessionId)) return true
         const metadata = this.store.sessions.getSession(sessionId)?.metadata
         return isObject(metadata) && metadata.flavor === 'cursor'
             && metadata.cursorSessionProtocol === 'acp'
             && typeof metadata.preferredPermissionMode === 'string'
             && typeof metadata.cursorPendingPermissionMode === 'string'
-            && metadata.cursorPendingPermissionMode !== metadata.preferredPermissionMode
     }
 
     /** One scheduled-matured SSE per localId per hub process (cleared on cancel/consume paths here). */
@@ -247,7 +247,8 @@ export class MessageService {
         private readonly onSessionActivity?: (sessionId: string, updatedAt: number) => void,
         private readonly inputTranslation?: InputTranslationService,
         /** Hub-wide `translateInputByDefault`, used when a session has no explicit choice. */
-        private readonly readTranslateInputDefault?: () => Promise<boolean>
+        private readonly readTranslateInputDefault?: () => Promise<boolean>,
+        private readonly hasActiveCursorPermissionRequest?: (sessionId: string) => boolean
     ) {
     }
 

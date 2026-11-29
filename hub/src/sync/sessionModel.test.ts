@@ -2657,23 +2657,60 @@ describe('session model', () => {
                 cursorSessionProtocol: 'acp', preferredPermissionMode: 'yolo'
             }, null, 'default')
             engine.handleSessionAlive({ sid: session.id, time: Date.now(), permissionMode: 'yolo' })
-            const rpc = mock(async () => ({} as Record<string, unknown>))
+            const permissionRpc = mock(async (_permissionMode: unknown) => ({} as Record<string, unknown>))
                 .mockResolvedValueOnce({ error: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE })
+                .mockResolvedValueOnce({ error: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, cursorPendingPermissionMode: 'ask' })
                 .mockResolvedValueOnce({ error: 'The retry was rejected' })
                 .mockResolvedValueOnce({ applied: { permissionMode: 'ask' } })
-            ;(engine as any).rpcGateway.requestSessionConfig = rpc
+            ;(engine as any).rpcGateway.requestSessionConfig = async (_sessionId: string, config: Record<string, unknown>) => {
+                if (config.permissionMode === undefined) return { applied: config }
+                return permissionRpc(config.permissionMode)
+            }
 
             await expect(engine.applySessionConfig(session.id, { permissionMode: 'ask' }))
                 .rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE)
             await expect(engine.sendMessage(session.id, { text: 'held', localId: 'held' })).rejects.toThrow('confirm the permission mode')
             expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBe('ask')
-            await expect(engine.applySessionConfig(session.id, { permissionMode: 'yolo' })).rejects.toThrow('confirm the permission mode')
-            expect(rpc).toHaveBeenCalledTimes(1)
+            await expect(engine.applySessionConfig(session.id, { permissionMode: 'yolo' }))
+                .rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE)
+            expect(permissionRpc.mock.calls).toEqual([['ask'], ['yolo']])
 
             await expect(engine.applySessionConfig(session.id, { permissionMode: 'ask' })).rejects.toThrow('retry was rejected')
             expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBe('ask')
             await engine.applySessionConfig(session.id, { permissionMode: 'ask' })
-            expect(rpc).toHaveBeenCalledTimes(3)
+            expect(permissionRpc.mock.calls).toEqual([['ask'], ['yolo'], ['ask'], ['ask']])
+            expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBeUndefined()
+            expect(engine.getSession(session.id)?.metadata?.preferredPermissionMode).toBe('ask')
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it.each(['startup', 'runner-recovery'] as const)('confirms a supported replacement for a Cursor %s gate', async (kind) => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('cursor-replacement-mode', {
+                path: '/tmp/project', host: 'localhost', flavor: 'cursor',
+                cursorSessionProtocol: 'acp', preferredPermissionMode: 'default',
+                ...(kind === 'startup' && { cursorPendingPermissionMode: 'autoReview' })
+            }, null, 'default')
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), permissionMode: 'default' })
+            const rpc = mock(async (mode: unknown) => ({ applied: { permissionMode: mode } }) as Record<string, unknown>)
+            if (kind === 'runner-recovery') {
+                rpc.mockResolvedValueOnce({ error: CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, cursorPendingPermissionMode: 'ask' })
+            }
+            ;(engine as any).rpcGateway.requestSessionConfig = async (_sessionId: string, config: Record<string, unknown>) => {
+                if (config.permissionMode === undefined) return { applied: config }
+                return rpc(config.permissionMode)
+            }
+            if (kind === 'runner-recovery') {
+                await expect(engine.applySessionConfig(session.id, { permissionMode: 'plan' }))
+                    .rejects.toThrow(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE)
+                expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBe('ask')
+            }
+            await expect(engine.sendMessage(session.id, { text: 'held', localId: 'held' })).rejects.toThrow('confirm the permission mode')
+            await engine.applySessionConfig(session.id, { permissionMode: 'ask' })
             expect(engine.getSession(session.id)?.metadata?.cursorPendingPermissionMode).toBeUndefined()
             expect(engine.getSession(session.id)?.metadata?.preferredPermissionMode).toBe('ask')
         } finally {

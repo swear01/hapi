@@ -16,11 +16,11 @@ import {
 } from './agentCliGuard';
 import { matchesAcpHttp2Cancel, matchesAcpRetryBackoff } from './acpStderrErrors';
 
-/** Marks transport-level failures whose request outcome is unknown (unlike an
+/** Marks ACP operations whose outcome is unknown (unlike an
  * explicit JSON-RPC error response). */
 export const ACP_INDETERMINATE_SYMBOL = Symbol('acp-indeterminate');
 
-function markAcpIndeterminate(error: Error): Error {
+export function markAcpIndeterminate(error: Error): Error {
     Object.defineProperty(error, ACP_INDETERMINATE_SYMBOL, { value: true });
     return error;
 }

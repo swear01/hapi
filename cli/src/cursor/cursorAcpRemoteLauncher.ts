@@ -29,6 +29,7 @@ import { CursorExtensionAdapter } from './utils/cursorExtensionAdapter';
 import {
     applyCursorAcpMode,
     cursorSmartAutoOption,
+    CursorPermissionChangeUnconfirmedError,
     applyCursorAcpModel,
     resolveCursorModeAfterPlanApproval,
     wireIdForCursorSessionState
@@ -2385,26 +2386,24 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             return await this.sessionConfigLock.inLock(async () => {
                 const pendingMode = this.unconfirmedPermissionMode;
                 if (pendingMode !== null && pendingMode !== mode) {
-                    throw new Error(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+                    throw new CursorPermissionChangeUnconfirmedError(pendingMode);
                 }
                 const backend = this.backend;
                 const acpSessionId = this.acpSessionId;
                 if (!backend || !acpSessionId || this.shouldExit || this.sessionTeardownStarted) {
-                    throw new Error(pendingMode === null
-                        ? 'Cursor ACP session is not ready to apply permission mode'
-                        : CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+                    if (pendingMode !== null) throw new CursorPermissionChangeUnconfirmedError(pendingMode);
+                    throw new Error('Cursor ACP session is not ready to apply permission mode');
                 }
                 if (this.promptInFlight || this.softSteerOutstanding()) {
-                    throw new Error(pendingMode === null
-                        ? 'Wait for the current Cursor turn to finish before changing the permission mode'
-                        : CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE);
+                    if (pendingMode !== null) throw new CursorPermissionChangeUnconfirmedError(pendingMode);
+                    throw new Error('Wait for the current Cursor turn to finish before changing the permission mode');
                 }
                 try {
                     await applyCursorAcpMode(backend, acpSessionId, mode, this.backendPermissionMode ?? undefined);
                 } catch (error) {
                     if (pendingMode === null && !isAcpIndeterminateError(error)) throw error;
                     this.holdUnconfirmedPermissionMode(mode);
-                    throw new Error(CURSOR_PERMISSION_CHANGE_UNCONFIRMED_MESSAGE, { cause: error });
+                    throw new CursorPermissionChangeUnconfirmedError(mode, { cause: error });
                 }
                 if (this.shouldExit || this.sessionTeardownStarted) {
                     throw new Error('Cursor ACP session ended while applying permission mode');
@@ -2417,8 +2416,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                     // Stop this versioned write from retrying after the mode lock
                     // releases. A later selection may already be durable then.
                     const publication = new AbortController();
+                    // The Hub settles its picker transition after the picker's own RPC.
                     session.client.updateMetadata(metadata => ({
-                        ...metadata, preferredPermissionMode: mode, cursorPendingPermissionMode: undefined
+                        ...metadata, preferredPermissionMode: mode
                     }), { signal: publication.signal });
                     try {
                         if (!await session.client.flushMetadata()
