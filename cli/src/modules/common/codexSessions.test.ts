@@ -285,20 +285,20 @@ describe('listLocalCodexSessionSummaries', () => {
         const parentPrefix = [
             '{}',
             meta(4, parentId, { thread_id: rootRolloutId, end_ordinal_exclusive: 4, end_byte_offset: Buffer.byteLength(rootPrefix) }),
-            user(5, 'parent one'), ''
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 5, type: 'event_msg', payload: { type: 'user_message', message: 'same text across fork' } }), ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(6, 'parent after fork'))
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl`), [
             '{}',
             JSON.stringify({ ordinal: 6, type: 'session_meta', payload: { id: childId } }),
             meta(6, childId, { thread_id: parentId, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(parentPrefix) }),
-            user(7, 'child one'), user(7, 'duplicate in selected fork'), user(5, 'regressed behind child cutoff')
+            user(7, 'same text across fork'), user(7, 'duplicate in selected fork'), user(5, 'regressed behind child cutoff')
         ].join('\n'))
 
         const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set([childId]))
 
         expect(sessions[0]).toMatchObject({
-            messages: ['root 一', 'root two', 'parent one', 'child one'].map((text) => ({ content: { text } }))
+            messages: ['root 一', 'root two', 'same text across fork', 'same text across fork'].map((text) => ({ content: { text } }))
         })
         rmSync(root, { recursive: true, force: true })
     })
@@ -488,15 +488,17 @@ describe('listLocalCodexSessionSummaries', () => {
             messages: ['inherited', 'later'].map((text) => ({ content: { text } }))
         })
 
-        const ambiguousPrefix = [
-            parentMeta, JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 1, type: 'event_msg', payload: { type: 'new_native_event' } }),
-            parentMessage(1, 'possible retry'), parentMessage(2, 'second inherited message'), ''
-        ].join('\n')
-        writeFileSync(parentFile, ambiguousPrefix)
-        writeFork(ambiguousPrefix)
-        expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
-            loadError: expect.stringContaining('ambiguous ordinal 1')
-        })
+        for (const ordinal of [1, 2]) {
+            const ambiguousPrefix = [
+                parentMeta, JSON.stringify({ timestamp: rolloutTimestamp, ordinal, type: 'event_msg', payload: { type: 'new_native_event' } }),
+                parentMessage(1, 'possible retry'), parentMessage(2, 'second inherited message'), ''
+            ].join('\n')
+            writeFileSync(parentFile, ambiguousPrefix)
+            writeFork(ambiguousPrefix)
+            expect((await listLocalCodexSessionsWithMessagesByIds(new Set(['fork-session-id'])))[0]).toMatchObject({
+                loadError: expect.stringContaining('ambiguous ordinal 1')
+            })
+        }
         rmSync(root, { recursive: true, force: true })
     })
 })

@@ -491,7 +491,7 @@ function projectCodexRolloutRecords(
     records: Record<string, unknown>[], rolloutId: string, start: number, cutoff?: CodexRolloutCutoff
 ): Record<string, unknown>[] {
     const projected: Record<string, unknown>[] = []
-    const unvalidatedOrdinals = new Set<number>()
+    const unvalidatedRanges: Array<{ start: number; end: number }> = []
     let nextOrdinal = start
     for (const record of records) {
         const decoded = decodeCodexRolloutOrdinal(record)
@@ -501,13 +501,14 @@ function projectCodexRolloutRecords(
         if (ordinal < nextOrdinal) {
             // The remaining native payload shapes vary by Codex version. A collision
             // with a transcript record can otherwise silently remove imported text.
-            if (unvalidatedOrdinals.has(ordinal) && convertCodexRecordToImportedMessage(record)) {
+            if (unvalidatedRanges.some((range) => range.start <= ordinal && ordinal < range.end)
+                && convertCodexRecordToImportedMessage(record)) {
                 throw new Error(`Codex fork history is incomplete: ambiguous ordinal ${ordinal} in rollout ${rolloutId}`)
             }
             continue
         }
         if (cutoff && ordinal >= cutoff.end) break
-        if (!validatedMessage) unvalidatedOrdinals.add(ordinal)
+        if (!validatedMessage) unvalidatedRanges.push({ start: nextOrdinal, end: ordinal + 1 })
         projected.push(record)
         nextOrdinal = ordinal + 1
     }
@@ -519,16 +520,16 @@ function projectCodexRolloutRecords(
 
 // Paginated Codex forks persist only their own records; inherited history stays in the
 // history_base rollout, bounded by its saved byte position and exclusive ordinal.
-async function resolveCodexForkRecords(
+async function resolveCodexRolloutSegments(
     records: Record<string, unknown>[],
     ancestorCwds: Array<string | null> | undefined,
     seen = new Set<string>(),
     cutoff?: CodexRolloutCutoff
-): Promise<Record<string, unknown>[]> {
+): Promise<Record<string, unknown>[][]> {
     const meta = findCodexSessionMetadata(records)
     const currentRollout = cutoff?.rolloutId ?? asString(meta?.id) ?? 'selected fork'
     if (meta?.history_base == null) {
-        return cutoff || meta?.history_mode === 'paginated' ? projectCodexRolloutRecords(records, currentRollout, 0, cutoff) : records
+        return [cutoff || meta?.history_mode === 'paginated' ? projectCodexRolloutRecords(records, currentRollout, 0, cutoff) : records]
     }
     const base = asRecord(meta.history_base)
     const rolloutId = asString(base?.thread_id)
@@ -548,8 +549,9 @@ async function resolveCodexForkRecords(
         throw new Error(`Codex fork history is incomplete: parent rollout ${rolloutId} has invalid session metadata`)
     }
     ancestorCwds?.push(asString(parentMeta.cwd))
-    const inherited = await resolveCodexForkRecords(parentRecords, ancestorCwds, seen, { rolloutId, end, boundaryOrdinal })
-    return [...inherited, ...projectCodexRolloutRecords(records, currentRollout, end, cutoff)]
+    const segments = await resolveCodexRolloutSegments(parentRecords, ancestorCwds, seen, { rolloutId, end, boundaryOrdinal })
+    segments.push(projectCodexRolloutRecords(records, currentRollout, end, cutoff))
+    return segments
 }
 
 function readCodexLocalSession(
@@ -600,18 +602,21 @@ function readCodexLocalSession(
 async function loadCodexLocalMessages(
     summary: LocalCodexSessionSummary, lines: string[], ancestorCwds: Array<string | null>
 ): Promise<LocalCodexSessionWithMessages | LocalCodexSessionSummary> {
-    let records: Record<string, unknown>[]
+    let segments: Record<string, unknown>[][]
     try {
-        records = await resolveCodexForkRecords([...parseCodexRecords(lines)], ancestorCwds)
+        segments = await resolveCodexRolloutSegments([...parseCodexRecords(lines)], ancestorCwds)
     } catch (error) {
         return { ...summary, loadError: error instanceof Error ? error.message : String(error) }
     }
-    const entries: CodexImportedMessageEntry[] = []
-    for (const record of records) {
-        const entry = convertCodexRecordToImportedMessage(record)
-        if (entry) entries.push(entry)
-    }
-    return { ...summary, messages: deduplicateCodexTranscriptMessages(entries) }
+    const messages = segments.flatMap((records) => {
+        const entries: CodexImportedMessageEntry[] = []
+        for (const record of records) {
+            const entry = convertCodexRecordToImportedMessage(record)
+            if (entry) entries.push(entry)
+        }
+        return deduplicateCodexTranscriptMessages(entries)
+    })
+    return { ...summary, messages }
 }
 
 export function listLocalCodexSessionSummaries(limit = DEFAULT_CODEX_SESSION_SCAN_LIMIT): LocalCodexSessionSummary[] {
