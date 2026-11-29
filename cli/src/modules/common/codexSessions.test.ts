@@ -253,12 +253,12 @@ describe('listLocalCodexSessionSummaries', () => {
         const replacementId = '44444444-4444-4444-4444-444444444444'
         const rootRolloutId = replaced ? replacementId : rootId
         const rootFileId = replaced ? `${rootId}_${replacementId}` : rootId
-        const user = (ordinal: number, text: string, metadata?: unknown) => JSON.stringify({
+        const user = (ordinal: number, text: string, metadata?: unknown, fields?: Record<string, unknown>) => JSON.stringify({
             timestamp: rolloutTimestamp,
             ordinal,
             type: 'response_item',
             metadata,
-            payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
+            payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }], ...fields }
         })
         const meta = (ordinal: number, id: string, base?: { thread_id: string; end_ordinal_exclusive: number; end_byte_offset: number }) => JSON.stringify({
             timestamp: rolloutTimestamp,
@@ -282,22 +282,24 @@ describe('listLocalCodexSessionSummaries', () => {
             user(1, 'duplicate inside fork'),
             JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 2, type: 'future_item', payload: {} }),
             user(2, 'response with invalid metadata field', { client_authored: 'invalid' }),
-            user(3, 'root two', { client_authored: false, user_input_order: 2 }),
+            user(3, 'response with invalid item ID', undefined, { id: 42 }),
+            user(4, 'response with invalid message metadata', undefined, { internal_chat_message_metadata_passthrough: { turn_id: 42 } }),
+            user(5, 'root two', { client_authored: false, user_input_order: 2 }, { id: 'msg-root-two' }),
             ''
         ].join('\n')
         writeFileSync(join(archivedDir, `rollout-2026-06-26T10-00-00-${rootFileId}.jsonl.zst`),
-            zstdCompressSync(rootPrefix + user(3, 'regressed ordinal after fork')))
+            zstdCompressSync(rootPrefix + user(5, 'regressed ordinal after fork')))
         const parentPrefix = [
             '{}',
-            meta(4, parentId, { thread_id: rootRolloutId, end_ordinal_exclusive: 4, end_byte_offset: Buffer.byteLength(rootPrefix) }),
-            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 5, type: 'event_msg', payload: { type: 'user_message', message: 'same text across fork' } }), ''
+            meta(6, parentId, { thread_id: rootRolloutId, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(rootPrefix) }),
+            JSON.stringify({ timestamp: rolloutTimestamp, ordinal: 7, type: 'event_msg', payload: { type: 'user_message', message: 'same text across fork' } }), ''
         ].join('\n')
-        writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(6, 'parent after fork'))
+        writeFileSync(join(archivedDir, `rollout-2026-06-26T11-00-00-${parentId}.jsonl`), parentPrefix + user(8, 'parent after fork'))
         writeFileSync(join(sessionsDir, `rollout-2026-06-27T12-00-00-${childId}.jsonl`), [
             '{}',
-            JSON.stringify({ ordinal: 6, type: 'session_meta', payload: { id: childId } }),
-            meta(6, childId, { thread_id: parentId, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(parentPrefix) }),
-            user(7, 'same text across fork'), user(7, 'duplicate in selected fork'), user(5, 'regressed behind child cutoff')
+            JSON.stringify({ ordinal: 8, type: 'session_meta', payload: { id: childId } }),
+            meta(8, childId, { thread_id: parentId, end_ordinal_exclusive: 8, end_byte_offset: Buffer.byteLength(parentPrefix) }),
+            user(9, 'same text across fork'), user(9, 'duplicate in selected fork'), user(7, 'regressed behind child cutoff')
         ].join('\n'))
 
         const sessions = await listLocalCodexSessionsWithMessagesByIds(new Set([childId]))

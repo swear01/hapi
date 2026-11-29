@@ -34,6 +34,11 @@ const CODEX_EVENT_REQUIRED_TEXT = new Map([
 ])
 const CodexImageDetailSchema = z.enum(['auto', 'low', 'high', 'original'])
 const CodexMessagePhaseSchema = z.enum(['commentary', 'partial_answer', 'final_answer'])
+const CodexMessageMetadataPassthroughSchema = z.object({
+    turn_id: z.string().nullish(),
+    create_time: z.number().nullish(),
+    tool_calls_complete: z.boolean().nullish()
+}).nullish()
 const CodexRetainedSourceSchema = z.object({
     id: z.object({ message_id: z.string(), turn_id: z.string(), role: z.enum(['user', 'assistant']) }),
     revision: z.string(),
@@ -413,10 +418,12 @@ function decodeCodexRolloutOrdinal(
         if (payload.type === 'message') {
             if (typeof payload.role !== 'string' || !Array.isArray(payload.content)
                 || !payload.content.every(isCodexMessageContentItem)) return undefined
+            if (payload.id != null && typeof payload.id !== 'string') return undefined
+            if (!CodexMessageMetadataPassthroughSchema.safeParse(payload.internal_chat_message_metadata_passthrough).success) return undefined
             if (payload.phase != null && !CodexMessagePhaseSchema.safeParse(payload.phase).success) return undefined
             // Fields in the harness metadata may carry version-specific nested data.
             const validatedMessage = (!metadata.data || Object.keys(metadata.data).length === 0)
-                && Object.keys(payload).every((key) => ['type', 'role', 'content', 'phase'].includes(key))
+                && Object.keys(payload).every((key) => ['type', 'id', 'role', 'content', 'phase'].includes(key))
             return { ordinal, validatedMessage }
         }
     }

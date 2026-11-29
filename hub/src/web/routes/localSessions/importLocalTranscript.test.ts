@@ -236,6 +236,43 @@ describe('generic local import', () => {
         expect(new Set(rows.map((row) => row.localId)).size).toBe(5)
     })
 
+    it('reuses a Codex session when the synced history omits inherited compaction rows', async () => {
+        const { store, engine } = harness()
+        stores.push(store)
+        const threadId = 'thread-fork'
+        const question = userContent('check the tests')
+        const answer = agentContent('a', 'running')
+        const boundary = {
+            role: 'agent',
+            content: { type: 'codex', data: { type: 'context_compacted', flavor: 'codex' } }
+        }
+        const summary = {
+            role: 'agent',
+            content: { type: 'codex', data: { type: 'compact-summary', summary: 'The tests are running' } }
+        }
+        const afterCompaction = agentContent('b', 'all tests passed')
+        const next = userContent('check the logs')
+        const first = await importLocalTranscript({
+            store, engine, namespace: 'default', source: CODEX_LOCAL_SESSION_SOURCE,
+            transcript: codexTranscript(threadId, [question, answer]), machine: machine()
+        })
+        expect(first).toMatchObject({ action: 'created', appended: 2 })
+        const sessionId = first.hapiSessionId!
+        store.messages.addMessage(sessionId, boundary)
+        store.messages.addMessage(sessionId, summary)
+        store.messages.addMessage(sessionId, afterCompaction)
+
+        const outcome = await importLocalTranscript({
+            store, engine, namespace: 'default', source: CODEX_LOCAL_SESSION_SOURCE,
+            transcript: codexTranscript(threadId, [question, answer, afterCompaction, next]), machine: machine()
+        })
+
+        expect(outcome).toMatchObject({ hapiSessionId: sessionId, action: 'updated', appended: 1 })
+        expect(store.sessions.getSessionsByNamespace('default')).toHaveLength(1)
+        expect(store.messages.getAllMessages(sessionId).map((row) => row.content))
+            .toEqual([question, answer, boundary, summary, afterCompaction, next])
+    })
+
     it('stamps the codex lifecycle as imported and writes both id keys', async () => {
         const { store, engine } = harness()
         stores.push(store)

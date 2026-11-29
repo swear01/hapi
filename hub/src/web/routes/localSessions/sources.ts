@@ -103,7 +103,8 @@ export function machineSupportsLocalSessionImport(source: HubLocalSessionSource,
 /**
  * Codex compare key: agent payload `id` fields are ignored so
  * re-converted transcripts compare equal against stored rows; user text is
- * trailing-whitespace insensitive. Stored rows are truncated at ingest
+ * trailing-whitespace insensitive. Skip compaction markers because Codex
+ * history imports can omit them. Stored rows are truncated at ingest
  * (contentCodec) while transcripts arrive in full; truncation is idempotent,
  * so applying it here keeps both sides canonical. Duplicate handling
  * happens in the matcher, not here.
@@ -130,7 +131,9 @@ export function codexCompareKey(content: unknown): string | null {
             ? { ...(body.data as Record<string, unknown>) }
             : body.data
         if (data && typeof data === 'object' && !Array.isArray(data)) {
-            delete (data as Record<string, unknown>).id
+            const payload = data as Record<string, unknown>
+            if (payload.type === 'compact-summary' || payload.type === 'context_compacted') return null
+            delete payload.id
         }
         return stableSerializeContent({ role: 'agent', data })
     }
