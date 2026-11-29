@@ -106,6 +106,12 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
                 if (category === 'thought_level') {
                     return { id: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high'].map(value => ({ value })) };
                 }
+                if (category === 'thinking') {
+                    return { id: 'thinking', currentValue: 'false', options: [{ value: 'false' }, { value: 'true' }] };
+                }
+                if (category === 'context') {
+                    return { id: 'context', currentValue: '272k', options: [{ value: '272k' }, { value: '1m' }] };
+                }
                 return undefined;
             }
         };
@@ -113,7 +119,10 @@ describe('buildCursorModelsSnapshotFromAcp', () => {
         const snapshot = buildCursorModelsSnapshotFromAcp(backend, 's1');
         expect(snapshot?.availableModels.map(row => row.modelId)).toEqual(['default[]', modelId]);
         expect(snapshot?.activeModelParameters).toEqual({
-            modelId, effort: { currentValue: 'medium', choices: ['low', 'medium', 'high'] }
+            modelId,
+            effort: { currentValue: 'medium', choices: ['low', 'medium', 'high'] },
+            thinking: { currentValue: 'false', choices: ['false', 'true'] },
+            context: { currentValue: '272k', choices: ['272k', '1m'] }
         });
     });
 });

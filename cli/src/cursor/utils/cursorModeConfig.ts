@@ -1,3 +1,4 @@
+import type { CursorParameterEdit } from '@hapi/protocol/apiTypes';
 import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
 import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAutoModelId, matchCliSkuToAcpWireId, parseCursorSkuParamHints, parseCursorWireParams, resolveCursorLegacyModelBase } from '@hapi/protocol';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
@@ -111,13 +112,6 @@ export function wireIdForCursorSessionState(requested: string, resolved: string)
     }
 
     if (trimmedRequested.includes('[')) {
-        const params = parseCursorWireParams(trimmedRequested);
-        const confirmedParams = parseCursorWireParams(trimmedResolved);
-        const key = params.fast ? 'fast' : params.effort ? 'effort' : null;
-        if (key && Object.keys(params).length === 1 && confirmedParams[key] === params[key]
-            && Object.keys(confirmedParams).length > 1) {
-            return trimmedResolved;
-        }
         const legacyBase = resolveCursorLegacyModelBase(cursorModelBaseId(trimmedRequested));
         if (legacyBase !== cursorModelBaseId(trimmedRequested)) {
             return trimmedResolved || trimmedRequested;
@@ -248,40 +242,6 @@ async function applyParameterizedCursorModel(
 
     let partiallyAppliedWireId: string | undefined;
     try {
-        const requestedParams = requested.includes('[') ? parseCursorWireParams(requested) : {};
-        const parameter = requestedParams.fast === 'true' || requestedParams.fast === 'false'
-            ? 'fast' : requestedParams.effort ? 'effort' : null;
-        if (parameter && modelOption.currentValue === baseModel && Object.keys(requestedParams).length === 1) {
-            // Apply only the selected option so the current model's other settings stay in effect.
-            const option = parameter === 'fast'
-                ? findConfigOption(backend, sessionId, 'fast') : findCursorEffortOption(backend, sessionId);
-            const value = requestedParams[parameter];
-            if (!option || !optionHasValue(option, value)) return { applied: false };
-            const previous = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
-            const confirmedParams = previous && cursorModelBaseMatches(cursorModelBaseId(previous), baseModel)
-                ? parseCursorWireParams(previous)
-                : {};
-            const before = readCurrentCursorParameters(backend, sessionId);
-            await backend.setConfigOption(sessionId, option.id, value);
-            const after = readCurrentCursorParameters(backend, sessionId);
-            const unchanged = Object.entries(before).every(([key, oldValue]) =>
-                key === parameter || after[key] === oldValue);
-
-            delete confirmedParams[parameter];
-            for (const key of Object.keys(before)) delete confirmedParams[key];
-            if (before.effort || after.effort || parameter === 'effort') {
-                delete confirmedParams.reasoning;
-                delete confirmedParams.reasoning_effort;
-            }
-            Object.assign(confirmedParams, after);
-            const settings = Object.entries(confirmedParams).map(([key, value]) => `${key}=${value}`);
-            const resolved = settings.length > 0 ? `${baseModel}[${settings.join(',')}]` : baseModel;
-            backend.pinSessionModelWireId(sessionId, resolved);
-            return unchanged && after[parameter] === value
-                ? { applied: true, resolvedWireId: resolved, requestedWireId: requested }
-                : { applied: false, partiallyAppliedWireId: resolved };
-        }
-
         await backend.setConfigOption(sessionId, modelOption.id, baseModel);
         partiallyAppliedWireId = baseModel;
 
@@ -319,6 +279,52 @@ async function applyParameterizedCursorModel(
         }
         return 'failed';
     }
+}
+
+/** Apply a single live option without selecting a model or changing other options. */
+export async function applyCursorAcpParameterEdit(
+    backend: AcpSdkBackend,
+    sessionId: string,
+    { expectedModelId, key, value }: CursorParameterEdit
+): Promise<ApplyCursorAcpModelResult> {
+    const modelOption = findConfigOption(backend, sessionId, 'model');
+    const base = modelOption?.currentValue;
+    const previous = backend.getSessionModelsMetadata(sessionId)?.currentModelId;
+    if (!modelOption || !base || base !== expectedModelId || base.includes('[') || isCursorAutoModelId(base)
+        || (previous && !cursorModelBaseMatches(cursorCliSkuBaseId(previous), base))) {
+        throw new Error('Cursor model changed before the parameter edit');
+    }
+    const option = key === 'effort'
+        ? findCursorEffortOption(backend, sessionId)
+        : findConfigOption(backend, sessionId, key);
+    if (!option || !optionHasValue(option, value)) return { applied: false };
+
+    const parameters = previous ? parseCursorWireParams(previous) : {};
+    const before = readCurrentCursorParameters(backend, sessionId);
+    const receipt = await backend.setConfigOption(sessionId, option.id, value, true);
+    const actualModel = receipt?.currentModelId
+        ?? receipt?.options?.find(candidate => candidate.id === modelOption.id || candidate.category === 'model')?.currentValue;
+    if (actualModel && !cursorModelBaseMatches(cursorModelBaseId(actualModel), base)) {
+        backend.pinSessionModelWireId(sessionId, actualModel);
+        return { applied: false, partiallyAppliedWireId: actualModel };
+    }
+    const after = receipt
+        ? receipt.options ? readCurrentCursorParameters(backend, sessionId) : before
+        : { ...before, [key]: value };
+    const unchanged = Object.entries(before).every(([axis, current]) => axis === key || after[axis] === current);
+    delete parameters[key];
+    for (const axis of Object.keys(before)) delete parameters[axis];
+    if (before.effort || after.effort || key === 'effort') {
+        delete parameters.reasoning;
+        delete parameters.reasoning_effort;
+    }
+    Object.assign(parameters, after);
+    const settings = Object.entries(parameters).map(([axis, current]) => `${axis}=${current}`);
+    const resolved = settings.length ? `${base}[${settings.join(',')}]` : base;
+    backend.pinSessionModelWireId(sessionId, resolved);
+    return unchanged && after[key] === value && (!receipt || receipt.options)
+        ? { applied: true, resolvedWireId: resolved }
+        : { applied: false, partiallyAppliedWireId: resolved };
 }
 
 function readCurrentCursorParameters(backend: AcpSdkBackend, sessionId: string): Record<string, string> {

@@ -7,6 +7,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { PRESERVE_SESSION_SIDEBAR_SCROLL } from '@/lib/sessionNavigation'
 import { AssistantRuntimeProvider, useAui, useAuiState } from '@assistant-ui/react'
 import { DragDropZone } from '@/components/AssistantChat/DragDropZone'
+import type { CursorParameterEdit } from '@hapi/protocol/apiTypes'
 import { ApiError, type ApiClient } from '@/api/client'
 import type {
     AgyModelSummary,
@@ -120,6 +121,7 @@ import {
     buildSessionCursorPickerState,
     resolveSessionCursorBaseSelectValue,
     resolveSessionCursorModelChange,
+    resolveSessionCursorParameterEdit,
     resolveSessionCursorVariantSelectValue
 } from '@/lib/sessionChatCursorModel'
 import { useOpencodeModels } from '@/hooks/queries/useOpencodeModels'
@@ -1299,6 +1301,15 @@ function SessionChatInner(props: SessionChatProps) {
         sessionId: props.session.id,
         enabled: agentFlavor === 'cursor' && props.session.active
     })
+    const cursorModelSelection = useRef({ sessionId: props.session.id, model: props.session.model })
+    useEffect(() => {
+        const previous = cursorModelSelection.current
+        const { id: sessionId, model, active } = props.session
+        cursorModelSelection.current = { sessionId, model }
+        if (agentFlavor === 'cursor' && active && previous.sessionId === sessionId && previous.model !== model) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.sessionCursorModels(sessionId) })
+        }
+    }, [agentFlavor, props.session.active, props.session.id, props.session.model, queryClient])
     const sessionMachineId = props.session.metadata?.machineId ?? null
     const addToast = useOptionalAddToast()
     const inputTranslation = useSessionInputTranslation(props.api, props.session)
@@ -1860,7 +1871,7 @@ function SessionChatInner(props: SessionChatProps) {
     }, [setCopilotAgentMode, props.onRefresh, haptic])
 
     // Model mode change handler
-    const handleModelChange = useCallback(async (model: SessionModelSelection) => {
+    const handleModelChange = useCallback(async (model: SessionModelSelection, cursorParameterEdit?: CursorParameterEdit) => {
         const previousModelReasoningEffort = props.session.modelReasoningEffort
         const shouldClearReasoningEffort = shouldClearReasoningEffortForModelChange({
             agentFlavor,
@@ -1888,7 +1899,7 @@ function SessionChatInner(props: SessionChatProps) {
                 model,
                 previousModelReasoningEffort,
                 shouldClearReasoningEffort,
-                setModel: (nextModel) => setModel(nextModel, effortChange),
+                setModel: (nextModel) => setModel(nextModel, cursorParameterEdit ? { cursorParameterEdit } : effortChange),
                 setModelReasoningEffort
             })
             haptic.notification('success')
@@ -1923,7 +1934,8 @@ function SessionChatInner(props: SessionChatProps) {
         if (!cursorPicker || isSettingModel) return
         const change = resolveSessionCursorModelChange(cursorPicker, kind, value)
         if (change !== null) {
-            await enqueueCursorModelApply(() => handleModelChange(change))
+            const edit = kind === 'parameter' && value ? resolveSessionCursorParameterEdit(cursorPicker, value) : undefined
+            await enqueueCursorModelApply(() => handleModelChange(change, edit))
         }
     }, [cursorPicker, isSettingModel, enqueueCursorModelApply, handleModelChange])
 

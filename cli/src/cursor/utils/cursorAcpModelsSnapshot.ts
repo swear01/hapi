@@ -34,6 +34,16 @@ export function findCursorEffortOption(backend: CursorOptionsBackend, sessionId:
     return undefined;
 }
 
+function selectableParameter(
+    option: ReturnType<typeof findCursorConfigOption>,
+    allowed?: ReadonlySet<string>
+): { currentValue: string; choices: string[] } | undefined {
+    const currentValue = option?.currentValue;
+    const choices = [...new Set(option?.options.map(choice => choice.value).filter(value => !allowed || allowed.has(value)))];
+    return currentValue && choices.length > 1 && choices.includes(currentValue)
+        ? { currentValue, choices } : undefined;
+}
+
 function mergeModelEntries(
     target: Map<string, CursorModelSummary>,
     entries: Iterable<{ modelId: string; name?: string | null }>
@@ -110,14 +120,13 @@ export function buildCursorModelsSnapshotFromAcp(
         && fastOption?.options?.some(option => option.value === 'false')
         && fastOption.options.some(option => option.value === 'true')
         ? fastValue : undefined;
-    const effortOption = bareSelection ? findCursorEffortOption(backend, sessionId) : undefined;
-    const effortValues = [...new Set(effortOption?.options?.map(option => option.value)
-        .filter(value => EFFORT_LEVELS.has(value)))];
-    const effort = effortOption?.currentValue && effortValues.length > 1
-        && effortValues.includes(effortOption.currentValue)
-        ? { currentValue: effortOption.currentValue, choices: effortValues } : undefined;
-    const activeModelParameters: CursorModelsSnapshot['activeModelParameters'] = selectedBase && bareSelection && (fast || effort)
-        ? { modelId: selectedBase, fast, effort } : undefined;
+    const effort = bareSelection ? selectableParameter(findCursorEffortOption(backend, sessionId), EFFORT_LEVELS) : undefined;
+    const thinking = bareSelection ? selectableParameter(findCursorConfigOption(backend, sessionId, 'thinking')) : undefined;
+    const context = bareSelection ? selectableParameter(findCursorConfigOption(backend, sessionId, 'context')) : undefined;
+    const activeModelParameters: CursorModelsSnapshot['activeModelParameters'] =
+        selectedBase && bareSelection && (fast || effort || thinking || context)
+            ? { modelId: selectedBase, fast, effort, ...(thinking && { thinking }), ...(context && { context }) }
+            : undefined;
 
     return {
         availableModels: [...merged.values()],

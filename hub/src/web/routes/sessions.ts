@@ -1537,13 +1537,20 @@ export function createSessionsRoutes(
 
         // Pi commits the model before setting its thinking level, so a failure
         // in between would leave half of the request applied.
-        const { model, effort } = parsed.data
+        const { model, effort, cursorParameterEdit } = parsed.data
         if (effort !== undefined && !usesEffortWithModelChange(flavor)) {
             return c.json({ error: 'Effort can only be sent with a model change for Claude and Antigravity sessions' }, 400)
         }
 
+        if (cursorParameterEdit && (flavor !== 'cursor' || effort !== undefined)) {
+            return c.json({ error: 'Cursor parameter edits require a Cursor session' }, 400)
+        }
+
         try {
-            await engine.applySessionConfig(sessionResult.sessionId, effort === undefined ? { model } : { model, effort })
+            // An older runner ignores the edit instead of applying a stale model ID.
+            await engine.applySessionConfig(sessionResult.sessionId, cursorParameterEdit
+                ? { cursorParameterEdit }
+                : effort === undefined ? { model } : { model, effort })
             return c.json({ ok: true })
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Failed to apply model'

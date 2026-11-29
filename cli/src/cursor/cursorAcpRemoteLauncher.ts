@@ -1,4 +1,5 @@
 import React from 'react';
+import type { CursorParameterEdit } from '@hapi/protocol/apiTypes';
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
@@ -29,6 +30,7 @@ import { CursorExtensionAdapter } from './utils/cursorExtensionAdapter';
 import {
     applyCursorAcpMode,
     applyCursorAcpModel,
+    applyCursorAcpParameterEdit,
     isCursorAutoReviewMode,
     resolveCursorModeAfterPlanApproval,
     wireIdForCursorSessionState
@@ -2288,10 +2290,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.maybeQueueAutoReviewSlash(mode);
         };
 
-        this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) => (
+        this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model, cursorParameterEdit) => (
             await this.applyLiveModel(model, previousSetModel, {
                 optimistic: false,
-                throwOnFailure: true
+                throwOnFailure: true,
+                cursorParameterEdit
             })
         ));
 
@@ -2308,7 +2311,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModel(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean }
+        options: { optimistic: boolean; throwOnFailure: boolean; cursorParameterEdit?: CursorParameterEdit }
     ): Promise<string | null> {
         return this.modelApplyLock.inLock(() =>
             this.applyLiveModelLocked(model, previousSetModel, options));
@@ -2317,7 +2320,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private async applyLiveModelLocked(
         model: string | null | undefined,
         previousSetModel: CursorSession['setModel'],
-        options: { optimistic: boolean; throwOnFailure: boolean }
+        options: { optimistic: boolean; throwOnFailure: boolean; cursorParameterEdit?: CursorParameterEdit }
     ): Promise<string | null> {
         const backend = this.backend;
         const acpSessionId = this.acpSessionId;
@@ -2328,10 +2331,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             return this.currentBackendModel ?? this.session.model ?? null;
         }
 
-        const requested = model?.trim();
+        const requested = options.cursorParameterEdit?.expectedModelId ?? model?.trim();
         const previousModel = this.currentBackendModel ?? this.session.model ?? null;
 
-        if (!requested || isCursorAutoModelId(requested)) {
+        if (!requested || (!options.cursorParameterEdit && isCursorAutoModelId(requested))) {
             const modelOption = backend.getConfigOptionByCategory?.(acpSessionId, 'model');
             const autoWire = modelOption?.options?.find(
                 (option) => option.value.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID
@@ -2383,7 +2386,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.session.pushKeepAlive();
         }
 
-        const result = await applyCursorAcpModel(backend, acpSessionId, requested);
+        const result = options.cursorParameterEdit
+            ? await applyCursorAcpParameterEdit(backend, acpSessionId, options.cursorParameterEdit)
+            : await applyCursorAcpModel(backend, acpSessionId, requested);
         if (result.applied || result.partiallyAppliedWireId) {
             this.spawnedWithCliAuto = false;
         }
@@ -2413,10 +2418,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             return result.partiallyAppliedWireId ?? previousModel;
         }
 
-        const sessionWire = wireIdForCursorSessionState(
-            result.requestedWireId ?? requested,
-            result.resolvedWireId
-        );
+        const sessionWire = options.cursorParameterEdit
+            ? result.resolvedWireId
+            : wireIdForCursorSessionState(result.requestedWireId ?? requested, result.resolvedWireId);
 
         const changed = sessionWire !== this.currentBackendModel || this.session.model !== sessionWire;
         this.currentBackendModel = sessionWire;

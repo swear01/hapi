@@ -81,13 +81,21 @@ describe('resolveSessionCursorModelChange', () => {
         }
     })
 
-    it.each([null, 'auto'])('keeps startup or pinned Auto when only the catalog reports a default alias (%s)', (model) => {
+    it('keeps explicitly selected Auto when only the catalog reports a default alias', () => {
         const auto = buildSessionCursorPickerState({
-            sessionModels, sessionModel: model, sessionCurrentModelId: 'default[]'
+            sessionModels, sessionModel: 'auto', sessionCurrentModelId: 'default[]'
         })
         expect(resolveSessionCursorBaseSelectValue(auto)).toBe('auto')
         expect(auto.modelOptions.some(option => option.value === 'default[]')).toBe(false)
         expect(resolveSessionCursorModelChange(auto, 'model', 'auto')).toBeNull()
+    })
+
+    it('offers CLI Auto when an unset session reports an account default', () => {
+        const picker = buildSessionCursorPickerState({
+            sessionModels, sessionModel: null, sessionCurrentModelId: 'default[]'
+        })
+        expect(resolveSessionCursorBaseSelectValue(picker)).toBe('default[]')
+        expect(resolveSessionCursorModelChange(picker, 'model', 'auto')).toBe('auto')
     })
 
     it('highlights Default when session has no model even if local base is auto', () => {

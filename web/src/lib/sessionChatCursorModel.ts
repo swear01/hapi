@@ -1,4 +1,5 @@
 import { cursorCliSkuBaseId, cursorModelBaseId, cursorModelBaseMatches, isCursorAcpWireModelId, parseCursorSkuParamHints, parseCursorWireParams } from '@hapi/protocol'
+import type { CursorParameterEdit } from '@hapi/protocol/apiTypes'
 import { buildCursorModelCatalog, resolveDefaultCursorVariantWire } from '@/lib/cursorModelOptions'
 import type { CursorModelsResponse, CursorModelSummary } from '@/types/api'
 import {
@@ -24,15 +25,25 @@ export function resolveSessionCursorModelChange(
     }
     if (!value || value === picker.wireId || !picker.catalog.wireToBase.has(value)) return null
     if (kind === 'parameter' && picker.catalog.wireToBase.get(value) !== picker.baseKey) return null
-    if (kind === 'parameter' && picker.liveParameterBase && picker.wireId) {
-        const previous = parseCursorWireParams(picker.wireId)
-        const changed = Object.entries(parseCursorWireParams(value))
-            .filter(([key, next]) => previous[key] !== next)
-        if (changed.length !== 1) return null
-        const [[key, next]] = changed
-        return `${picker.liveParameterBase}[${key}=${next}]`
+    if (kind === 'parameter' && picker.liveParameterBase) {
+        const edit = resolveSessionCursorParameterEdit(picker, value)
+        return edit ? `${edit.expectedModelId}[${edit.key}=${edit.value}]` : null
     }
     return value
+}
+
+export function resolveSessionCursorParameterEdit(picker: CursorPickerState, value: string): CursorParameterEdit | undefined {
+    const expectedModelId = picker.liveParameterBase
+    if (!expectedModelId || !picker.wireId || picker.catalog.wireToBase.get(value) !== picker.baseKey) return
+    const previous = parseCursorWireParams(picker.wireId)
+    const changed = Object.entries(parseCursorWireParams(value))
+        .filter(([key, next]) => previous[key] !== next)
+    if (changed.length !== 1) return
+    const [[key, next]] = changed
+    if (key === 'fast' || key === 'effort' || key === 'thinking' || key === 'context') {
+        return { expectedModelId, key, value: next }
+    }
+    return undefined
 }
 
 export function resolveSessionCursorVariantSelectValue(
@@ -93,24 +104,33 @@ export function buildSessionCursorPickerState(args: {
         && cursorModelBaseMatches(cursorCliSkuBaseId(requested), editable.modelId)) {
         const bare = liveRows.findIndex(row => row.modelId === editable.modelId)
         if (bare >= 0) {
-            const wire = (effort?: string, fast?: string) => {
-                const params = [effort && `effort=${effort}`, fast && `fast=${fast}`].filter(Boolean)
-                return `${editable.modelId}[${params.join(',')}]`
+            const confirmed = parseCursorWireParams(requested)
+            const axes = [
+                ['effort', editable.effort, confirmed.effort ?? confirmed.reasoning ?? confirmed.reasoning_effort],
+                ['fast', editable.fast ? { currentValue: editable.fast, choices: ['false', 'true'] } : undefined, confirmed.fast],
+                ['thinking', editable.thinking, confirmed.thinking],
+                ['context', editable.context, confirmed.context]
+            ] as const
+            const current = Object.fromEntries(axes.flatMap(([key, axis, confirmedValue]) => {
+                const value = confirmedValue ?? axis?.currentValue
+                return value === undefined ? [] : [[key, value] as const]
+            }))
+            const wire = (params: Record<string, string>) => {
+                const values = Object.entries(params).map(([key, value]) => `${key}=${value}`)
+                return values.length ? `${editable.modelId}[${values.join(',')}]` : editable.modelId
             }
-            // Display combinations, but send only the changed option to the
-            // live model. These are not spawn IDs.
-            const efforts = editable.effort?.choices ?? [undefined]
-            const speeds = editable.fast ? ['false', 'true'] : [undefined]
-            const variants = efforts.flatMap(effort => speeds.map(fast => ({ modelId: wire(effort, fast) })))
-            liveRows.splice(bare, 1, ...variants)
-            currentWireId = wire(editable.effort?.currentValue, editable.fast)
+            currentWireId = wire(current)
+            const neighbors = axes.flatMap(([key, axis]) => axis?.choices
+                .filter(value => value !== current[key])
+                .map(value => ({ modelId: wire({ ...current, [key]: value }) })) ?? [])
+            liveRows.splice(bare, 1, { ...liveRows[bare], modelId: currentWireId }, ...neighbors)
             liveParameterBase = editable.modelId
         }
     }
     const catalog = buildCursorModelCatalog(liveRows)
     if (currentWireId && !catalog.wireToBase.has(currentWireId) && currentWireId !== 'auto') {
         const live = args.sessionCurrentModelId
-        if (live && catalog.wireToBase.has(live)
+        if (live && !isCursorAcpWireModelId(currentWireId) && catalog.wireToBase.has(live)
             && cursorModelBaseMatches(cursorCliSkuBaseId(currentWireId), cursorCliSkuBaseId(live))) {
             currentWireId = live
         } else if (args.cliModelSkus?.some(row => row.modelId === currentWireId)) {
@@ -121,10 +141,9 @@ export function buildSessionCursorPickerState(args: {
     }
     const picker = buildCursorPickerState({ catalog, currentWireId })
     picker.liveParameterBase = liveParameterBase
-    // A default catalog hint is common on startup, including when launched with
-    // --model auto. An explicit default reported in the session state is distinct:
-    // show it as the current model and keep the Auto action available to retry.
-    const reported = args.sessionModel?.trim()
+    // Prefer the hub selection, including explicit CLI Auto. Otherwise the
+    // running session's reported account default keeps CLI Auto available.
+    const reported = requested?.trim()
     if (reported === 'default' || reported === 'default[]') {
         picker.wireId = reported
         picker.baseKey = reported

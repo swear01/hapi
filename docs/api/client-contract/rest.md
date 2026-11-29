@@ -151,7 +151,7 @@ Source: `hub/src/web/routes/sessions.ts`; flavor gates in `shared/src/modes.ts` 
 | Method & path | Request | Applies to |
 |---|---|---|
 | `POST /api/sessions/:id/permission-mode` | `{mode: PermissionMode}` | All flavors except `pi` and `dsh` (per-flavor allowed sets in `modes.ts`) |
-| `POST /api/sessions/:id/model` | `{model: string \| {provider, modelId} \| null, effort?: string \| null}` | Flavors with `supportsModelChange` (not `dsh`); remote-only for codex/cursor/grok. Only claude and agy accept `effort` with a model change. |
+| `POST /api/sessions/:id/model` | `{model: string \| {provider, modelId} \| null, effort?: string \| null}` | Flavors with `supportsModelChange` (not `dsh`); remote-only for codex/cursor/grok. Only claude and agy accept `effort` with a model change. Cursor also accepts `cursorParameterEdit: {expectedModelId, key, value}` to change one live option. |
 | `POST /api/sessions/:id/effort` | `{effort: string \| null}` | agy, claude, copilot, grok, kimi, pi (`supportsEffort`) |
 | `POST /api/sessions/:id/model-reasoning-effort` | `{modelReasoningEffort: string \| null}` | codex, opencode (remote-only) |
 | `POST /api/sessions/:id/service-tier` | `{serviceTier: 'fast' \| 'standard'}` | codex (remote-only) |
@@ -160,6 +160,8 @@ Source: `hub/src/web/routes/sessions.ts`; flavor gates in `shared/src/modes.ts` 
 | `POST /api/sessions/:id/model-error/acknowledge` | `{eventId}` | Any flavor; dismisses a model-error notice (`409` on a concurrent change) |
 | `POST /api/sessions/:id/model-error/bridge` | `{eventId}` | cursor, active session; retries a transient model error inline (`409 {ok: false, reason}` when not bridgeable) |
 | `POST /api/sessions/:id/model-error/auto-bridge-setting` | `{enabled: boolean}` | cursor, active session; owner-only (`403` for other namespaces) |
+
+Cursor parameter edits use the active base model ID as `expectedModelId`. The `key` is `fast`, `effort`, `thinking` or `context`, and `value` is an advertised option value. The runner checks the expected model before writing to Cursor. A stale edit returns HTTP 409 without switching models.
 
 `metadata.capabilities.concurrentClients === true`: ignore the legacy
 `agentState.controlledByUser` input/settings gate. Shared keepalives have no

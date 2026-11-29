@@ -1,3 +1,4 @@
+import type { CursorParameterEdit } from '@hapi/protocol/apiTypes'
 import type { AgentFlavor, CodexCollaborationMode, CopilotAgentMode, PermissionMode } from '@hapi/protocol/types'
 import { DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import {
@@ -217,6 +218,7 @@ export class RpcGateway {
         config: {
             permissionMode?: PermissionMode
             model?: { provider: string; modelId: string } | string | null
+            cursorParameterEdit?: CursorParameterEdit
             modelReasoningEffort?: string | null
             effort?: string | null
             collaborationMode?: CodexCollaborationMode

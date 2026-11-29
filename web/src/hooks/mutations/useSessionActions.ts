@@ -8,6 +8,8 @@ import { queryKeys } from '@/lib/query-keys'
 import { clearMessageWindow } from '@/lib/message-window-store'
 import { isKnownFlavor } from '@hapi/protocol'
 
+type SetModelOptions = Parameters<ApiClient['setModel']>[2]
+
 export const sessionModelMutationKey = (sessionId: string) => ['session-model', sessionId] as const
 export const sessionArchiveMutationKey = (sessionId: string | null) => ['session-archive', sessionId] as const
 export const sessionPinMutationKey = (sessionId: string | null) => ['session-pin', sessionId] as const
@@ -27,7 +29,7 @@ export function useSessionActions(
     setCollaborationMode: (mode: CodexCollaborationMode) => Promise<void>
     setCopilotAgentMode: (mode: CopilotAgentMode) => Promise<void>
     isSettingModel: boolean
-    setModel: (model: { provider: string; modelId: string } | string | null, options?: { effort: string | null }) => Promise<void>
+    setModel: (model: { provider: string; modelId: string } | string | null, options?: SetModelOptions) => Promise<void>
     setModelReasoningEffort: (modelReasoningEffort: string | null) => Promise<void>
     setEffort: (effort: string | null) => Promise<void>
     setServiceTier: (serviceTier: string | null) => Promise<void>
@@ -184,7 +186,7 @@ export function useSessionActions(
         mutationKey: sessionModelMutationKey(sessionId ?? ''),
         mutationFn: async (args: {
             model: { provider: string; modelId: string } | string | null
-            options?: { effort: string | null }
+            options?: SetModelOptions
         }) => {
             if (!api || !sessionId) {
                 throw new Error('Session unavailable')
@@ -200,7 +202,7 @@ export function useSessionActions(
     })
 
     const setModel = useCallback(
-        (model: { provider: string; modelId: string } | string | null, options?: { effort: string | null }) =>
+        (model: { provider: string; modelId: string } | string | null, options?: SetModelOptions) =>
             modelMutation.mutateAsync({ model, options }),
         [modelMutation.mutateAsync]
     )

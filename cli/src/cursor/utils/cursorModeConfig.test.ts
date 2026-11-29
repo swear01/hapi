@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AcpSdkBackend } from '@/agent/backends/acp';
 import {
     applyCursorAcpModel,
+    applyCursorAcpParameterEdit,
     applyCursorAcpMode,
     isCursorAutoReviewMode,
     resolveCursorAcpWireId,
@@ -263,13 +264,14 @@ describe('applyCursorAcpModel', () => {
         expect(setConfigOption).toHaveBeenCalledWith('s1', 'model-opt', 'composer-2.5[fast=false]');
     });
 
-    it.each([true, false])('applies only the advertised speed on the current model (confirmed=%s)', async (confirmed) => {
+    it.each(['confirmed', 'contradicted', 'empty'] as const)('applies only the advertised speed on the current model (reply=%s)', async (reply) => {
         const base = 'composer-2.5';
         const current = `${base}[context=64k,reasoning=high,fast=false]`;
-        const requested = `${base}[fast=true]`;
         let fast = 'false';
         const setConfigOption = vi.fn(async () => {
-            if (confirmed) fast = 'true';
+            if (reply === 'empty') return undefined;
+            if (reply === 'confirmed') fast = 'true';
+            return { options: [{ id: 'fast', currentValue: fast, options: [] }] };
         });
         const backend = mockModelBackend({
             setConfigOption,
@@ -285,17 +287,16 @@ describe('applyCursorAcpModel', () => {
             })
         });
 
-        const result = await applyCursorAcpModel(backend, 's1', requested);
-        const actual = `${base}[context=64k,reasoning=high,fast=${fast}]`;
-        expect(result.applied).toBe(confirmed);
+        const result = await applyCursorAcpParameterEdit(backend, 's1', { expectedModelId: base, key: 'fast', value: 'true' });
+        const actual = `${base}[context=64k,reasoning=high,fast=${reply !== 'contradicted'}]`;
+        expect(result.applied).toBe(reply !== 'contradicted');
         expect(result.resolvedWireId ?? result.partiallyAppliedWireId).toBe(actual);
-        expect(setConfigOption.mock.calls).toEqual([['s1', 'fast', 'true']]);
+        expect(setConfigOption.mock.calls).toEqual([['s1', 'fast', 'true', true]]);
         expect(backend.pinSessionModelWireId).toHaveBeenCalledWith('s1', actual);
     });
 
     it.each([false, true])('changes a live effort setting without selecting the model again (context changed=%s)', async (contextChanged) => {
         const base = 'grok-4.6';
-        const requested = `${base}[effort=high]`;
         const options = [
             { id: 'model', currentValue: base, options: [{ value: base }] },
             { id: 'context', currentValue: '272k', options: [{ value: '272k' }, { value: '1m' }] },
@@ -305,6 +306,7 @@ describe('applyCursorAcpModel', () => {
         const setConfigOption = vi.fn(async (_session: string, id: string, value: string) => {
             options.find(option => option.id === id)!.currentValue = value;
             if (contextChanged) options[1].currentValue = '1m';
+            return { options };
         });
         const backend = mockModelBackend({
             setConfigOption,
@@ -312,12 +314,24 @@ describe('applyCursorAcpModel', () => {
             getConfigOptionByCategory: (_session: string, id: string) => options.find(option => option.id === id)
         });
 
-        const result = await applyCursorAcpModel(backend, 's1', requested);
+        const result = await applyCursorAcpParameterEdit(backend, 's1', { expectedModelId: base, key: 'effort', value: 'high' });
         const reported = `${base}[context=${contextChanged ? '1m' : '272k'},fast=false,effort=high]`;
-        expect(setConfigOption.mock.calls).toEqual([['s1', 'thought_level', 'high']]);
+        expect(setConfigOption.mock.calls).toEqual([['s1', 'thought_level', 'high', true]]);
         expect(result.applied).toBe(!contextChanged);
         expect(result.resolvedWireId ?? result.partiallyAppliedWireId).toBe(reported);
-        expect(wireIdForCursorSessionState(requested, reported)).toBe(reported);
+    });
+
+    it.each(['grok-4.6', 'composer-2.5'])('rejects stale parameter edits with cached model %s', async (currentValue) => {
+        const setConfigOption = vi.fn();
+        const backend = mockModelBackend({
+            setConfigOption,
+            getSessionModelsMetadata: () => ({ currentModelId: 'composer-2.5', availableModels: [] }),
+            getConfigOptionByCategory: () => ({ id: 'model', currentValue, options: [] })
+        });
+        await expect(applyCursorAcpParameterEdit(backend, 's1', {
+            expectedModelId: 'grok-4.6', key: 'effort', value: 'high'
+        })).rejects.toThrow('Cursor model changed');
+        expect(setConfigOption).not.toHaveBeenCalled();
     });
 
     it('applies parameterized Cursor Composer fast=false for base CLI sku requests', async () => {

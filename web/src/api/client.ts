@@ -59,6 +59,7 @@ import type {
     CursorMigrateToAcpRequest,
     CursorChatStoreStatus,
     CursorModelsResponse,
+    CursorParameterEdit,
     DeleteUploadResponse,
     DshModelsResponse,
     FileReadResponse,
@@ -1147,11 +1148,11 @@ export class ApiClient {
     async setModel(
         sessionId: string,
         model: { provider: string; modelId: string } | string | null,
-        options?: { effort: string | null }
+        options?: { effort?: string | null; cursorParameterEdit?: CursorParameterEdit }
     ): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model`, {
             method: 'POST',
-            body: JSON.stringify(options ? { model, effort: options.effort } : { model })
+            body: JSON.stringify({ model, effort: options?.effort, cursorParameterEdit: options?.cursorParameterEdit })
         })
     }
 

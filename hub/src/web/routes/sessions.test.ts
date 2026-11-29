@@ -1188,6 +1188,22 @@ describe('sessions routes', () => {
         ])
     })
 
+    it('forwards a Cursor parameter edit without a model switch to the runner', async () => {
+        const cursorParameterEdit = { expectedModelId: 'composer-2.5', key: 'fast', value: 'true' }
+        const session = createSession({
+            metadata: { path: '/tmp/project', host: 'localhost', flavor: 'cursor' }
+        })
+        const { app, applySessionConfigCalls } = createApp(session)
+        const response = await app.request('/api/sessions/session-1/model', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'composer-2.5[fast=true]', cursorParameterEdit })
+        })
+
+        expect(response.status).toBe(200)
+        expect(applySessionConfigCalls).toEqual([['session-1', { cursorParameterEdit }]])
+    })
+
     it('applies model changes for Gemini sessions (regression: opencode addition does not break Gemini)', async () => {
         const session = createSession({
             metadata: {

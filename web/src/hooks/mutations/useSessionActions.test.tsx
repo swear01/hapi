@@ -195,9 +195,11 @@ describe('useSessionActions - setModel', () => {
         const { result } = renderHook(() => useSessionActions(api, 'cursor-A', 'cursor'), {
             wrapper: createWrapper(queryClient),
         })
+        const edit = { expectedModelId: 'model', key: 'fast', value: 'true' } as const
         await act(async () => {
-            await expect(result.current.setModel('model[fast=true]')).rejects.toBe(error)
+            await expect(result.current.setModel('model[fast=true]', { cursorParameterEdit: edit })).rejects.toBe(error)
         })
+        expect(api.setModel).toHaveBeenCalledWith('cursor-A', 'model[fast=true]', { cursorParameterEdit: edit })
         expect(invalidate).toHaveBeenCalledWith({ queryKey: ['session', 'cursor-A'] })
         expect(invalidate).toHaveBeenCalledWith({ queryKey: ['session-cursor-models', 'cursor-A'] })
     })

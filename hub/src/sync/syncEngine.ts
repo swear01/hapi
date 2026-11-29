@@ -12,7 +12,7 @@ import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
 } from '@hapi/protocol/runnerCapabilities'
-import type { AbortChunkedUploadResponse, CursorChatStoreStatus, CursorMigrateOutcome, CursorMigrateToAcpRequest, InitChunkedUploadRequest, InitChunkedUploadResponse, MessageContextResponse, MessageDeliveryMode, MessagesResponse, QueuedStateResponse, RewindConversationErrorCode, SlashCommandsResponse, UploadChunkResponse } from '@hapi/protocol/apiTypes'
+import type { AbortChunkedUploadResponse, CursorParameterEdit, CursorChatStoreStatus, CursorMigrateOutcome, CursorMigrateToAcpRequest, InitChunkedUploadRequest, InitChunkedUploadResponse, MessageContextResponse, MessageDeliveryMode, MessagesResponse, QueuedStateResponse, RewindConversationErrorCode, SlashCommandsResponse, UploadChunkResponse } from '@hapi/protocol/apiTypes'
 import { FORK_PREVIEW_TAIL_ROWS, type ForkBoundary, type ForkBoundaryErrorCode, type ForkPreviewRequest, type ForkPreviewResponse, type ForkPreviewRow } from '@hapi/protocol/forkBoundary'
 import type { UsageQueryAgent, UsageQueryAgentSettings, UsageQueryResult, UsageQuerySettingsResponse, UsageQueryTemplate } from '@hapi/protocol/usageQuery'
 import type { SteerQueuedMessageResponse } from '@hapi/protocol/schemas'
@@ -4301,6 +4301,7 @@ export class SyncEngine {
         config: {
             permissionMode?: PermissionMode
             model?: { provider: string; modelId: string } | string | null
+            cursorParameterEdit?: CursorParameterEdit
             modelReasoningEffort?: string | null
             effort?: string | null
             serviceTier?: string | null
@@ -4312,6 +4313,7 @@ export class SyncEngine {
         const session = this.sessionCache.getSession(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
         if (!session?.active) {
+            if (config.cursorParameterEdit) throw new Error('Cursor parameter edits require an active session')
             // For inactive sessions, update the in-memory cache directly without
             // an RPC call — the CLI is not running yet. The updated value will be
             // passed to the spawned process when the session is resumed.
@@ -4345,7 +4347,8 @@ export class SyncEngine {
 
         const requestedKeys = Object.keys(config) as Array<keyof typeof config>
         for (const key of requestedKeys) {
-            if (!(key in applied)) {
+            const appliedKey = key === 'cursorParameterEdit' ? 'model' : key
+            if (!(appliedKey in applied)) {
                 throw new Error(`Session did not apply ${key}`)
             }
         }

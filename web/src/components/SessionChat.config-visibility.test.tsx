@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, render, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { ApiClient } from '@/api/client'
@@ -76,8 +76,10 @@ function makeSession(flavor: string | null, local: boolean, shared = false): Ses
     } as unknown as Session
 }
 
-function shell(session: Session): ReactNode {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
+function shell(
+    session: Session,
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
+): ReactNode {
     return (
         <QueryClientProvider client={queryClient}>
             <I18nProvider>
@@ -185,4 +187,15 @@ describe('SessionChat config control visibility', () => {
             }
         })
     }
+})
+
+it('refreshes the live Cursor catalog when another client changes the session model', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const getModels = vi.mocked(api.getSessionCursorModels)
+    getModels.mockClear()
+    const session = { ...makeSession('cursor', false), model: 'grok-4.6[effort=medium]' }
+    const { rerender } = render(shell(session, queryClient))
+    await waitFor(() => expect(getModels).toHaveBeenCalledTimes(1))
+    rerender(shell({ ...session, model: 'grok-4.6[effort=high]' }, queryClient))
+    await waitFor(() => expect(getModels).toHaveBeenCalledTimes(2))
 })

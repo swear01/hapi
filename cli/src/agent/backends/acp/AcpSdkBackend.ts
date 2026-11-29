@@ -706,8 +706,9 @@ export class AcpSdkBackend implements AgentBackend {
     async setConfigOption(
         sessionId: string,
         configId: string,
-        value: string
-    ): Promise<void> {
+        value: string,
+        assumeValueOnEmpty = false
+    ): Promise<{ options?: AcpConfigOptionDescriptor[]; currentModelId?: string } | undefined> {
         if (!this.transport) {
             throw new Error('ACP transport not initialized');
         }
@@ -719,7 +720,23 @@ export class AcpSdkBackend implements AgentBackend {
             configId,
             value
         });
+        const previousOptions = this.sessionConfigOptions.get(sessionId);
         this.captureSessionMetadata(sessionId, response);
+        if (!isObject(response) || Object.keys(response).length === 0) {
+            if (assumeValueOnEmpty && previousOptions) {
+                this.sessionConfigOptions.set(sessionId, previousOptions.map(option => option.id === configId
+                    ? { ...option, currentValue: value }
+                    : option));
+            }
+            return undefined;
+        }
+
+        const options = this.sessionConfigOptions.get(sessionId);
+        const models = isObject(response.models) ? response.models : null;
+        return {
+            options: options !== previousOptions ? options : undefined,
+            currentModelId: asString(response.currentModelId) ?? asString(models?.currentModelId) ?? undefined
+        };
     }
 
     /**

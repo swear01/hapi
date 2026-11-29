@@ -339,6 +339,19 @@ describe('AcpSdkBackend', () => {
         ]);
     });
 
+    it('updates only the requested option after a legacy empty config acknowledgement', async () => {
+        const backend = new AcpSdkBackend({ command: 'cursor-agent' });
+        const fast = { id: 'fast', currentValue: 'false', options: [] };
+        const thinking = { id: 'thinking', currentValue: 'true', options: [] };
+        const sendRequest = vi.fn()
+            .mockResolvedValueOnce({ configOptions: [fast, thinking] })
+            .mockResolvedValueOnce({});
+        Object.assign(backend, { transport: { sendRequest } });
+        await expect(backend.setConfigOption('s1', 'fast', 'false')).resolves.toMatchObject({ options: [fast, thinking] });
+        await expect(backend.setConfigOption('s1', 'fast', 'true', true)).resolves.toBeUndefined();
+        expect(backend.getSessionConfigOptions('s1')).toMatchObject([{ ...fast, currentValue: 'true' }, thinking]);
+    });
+
     it('uses session/set_config_option when flavor is opencode and captures thought_level', async () => {
         const backend = new AcpSdkBackend({ command: 'opencode' });
         const calls: Array<{ method: string; params: unknown }> = [];

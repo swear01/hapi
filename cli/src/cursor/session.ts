@@ -1,3 +1,4 @@
+import type { CursorParameterEdit } from '@hapi/protocol/apiTypes';
 import { ApiClient, ApiSessionClient } from '@/lib';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { AgentSessionBase } from '@/agent/sessionBase';
@@ -10,7 +11,7 @@ type LocalLaunchFailure = {
     exitReason: LocalLaunchExitReason;
 };
 
-type CursorModelApplyHandler = (model: string | null | undefined) => Promise<string | null>;
+type CursorModelApplyHandler = (model: string | null | undefined, cursorParameterEdit?: CursorParameterEdit) => Promise<string | null>;
 type CursorPermissionModeChangedHandler = (mode: PermissionMode) => void;
 
 export class CursorSession extends AgentSessionBase<EnhancedMode> {
@@ -94,11 +95,11 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
 
     canApplyModelConfig = (): boolean => this.modelApplyHandler !== null;
 
-    applyModelConfig = async (model: string | null | undefined): Promise<string | null> => {
+    applyModelConfig = async (model: string | null | undefined, cursorParameterEdit?: CursorParameterEdit): Promise<string | null> => {
         if (!this.modelApplyHandler) {
             throw new Error('Cursor ACP session is not ready to apply model changes');
         }
-        return await this.modelApplyHandler(model);
+        return await this.modelApplyHandler(model, cursorParameterEdit);
     };
 
     recordLocalLaunchFailure = (message: string, exitReason: LocalLaunchExitReason): void => {

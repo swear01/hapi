@@ -15,6 +15,7 @@ import {
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { getInvokedCwd } from '@/utils/invokedCwd';
 import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
+import { CursorParameterEditSchema } from '@hapi/protocol/apiTypes';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
 
@@ -131,6 +132,7 @@ export async function runCursor(opts: {
         const config = payload as {
             permissionMode?: unknown;
             model?: unknown;
+            cursorParameterEdit?: unknown;
             modelReasoningEffort?: unknown;
             autoBridgeTransientModelErrors?: unknown;
         };
@@ -154,14 +156,17 @@ export async function runCursor(opts: {
             ? resolveSessionConfigPermissionMode<PermissionMode>(config.permissionMode, 'cursor')
             : undefined;
 
-        if (config.model !== undefined) {
-            const requestedModel = resolveNullableSessionModel(config.model);
+        if (config.model !== undefined || config.cursorParameterEdit !== undefined) {
+            const cursorParameterEdit = config.cursorParameterEdit === undefined
+                ? undefined
+                : CursorParameterEditSchema.parse(config.cursorParameterEdit);
+            const requestedModel = cursorParameterEdit?.expectedModelId ?? resolveNullableSessionModel(config.model);
             const sessionInstance = sessionWrapperRef.current;
             if (!sessionInstance?.canApplyModelConfig()) {
                 throw new Error('Cursor ACP session is not ready to apply model changes');
             }
 
-            const appliedModel = await sessionInstance.applyModelConfig(requestedModel);
+            const appliedModel = await sessionInstance.applyModelConfig(requestedModel, cursorParameterEdit);
             currentModel = appliedModel ?? undefined;
             applied.model = appliedModel;
         }

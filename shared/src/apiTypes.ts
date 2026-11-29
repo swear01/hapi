@@ -472,6 +472,14 @@ export const SessionCopilotAgentModeRequestSchema = z.object({
 
 export type SessionCopilotAgentModeRequest = z.infer<typeof SessionCopilotAgentModeRequestSchema>
 
+export const CursorParameterEditSchema = z.object({
+    expectedModelId: z.string().trim().min(1),
+    key: z.enum(['fast', 'effort', 'thinking', 'context']),
+    value: z.string().trim().min(1)
+})
+
+export type CursorParameterEdit = z.infer<typeof CursorParameterEditSchema>
+
 export const SessionModelRequestSchema = z.object({
     model: z.union([
         z.string().trim().min(1),
@@ -481,7 +489,8 @@ export const SessionModelRequestSchema = z.object({
         }),
     ]).nullable(),
     /** Effort to apply together with the model, e.g. cleared when the new model does not offer it. */
-    effort: z.string().trim().min(1).nullable().optional()
+    effort: z.string().trim().min(1).nullable().optional(),
+    cursorParameterEdit: CursorParameterEditSchema.optional()
 })
 
 export type SessionModelRequest = z.infer<typeof SessionModelRequestSchema>
@@ -1464,6 +1473,8 @@ export type CursorModelsResponse = OpencodeModelsResponse & {
         modelId: string
         fast?: 'false' | 'true'
         effort?: { currentValue: string; choices: string[] }
+        thinking?: { currentValue: string; choices: string[] }
+        context?: { currentValue: string; choices: string[] }
     }
 }
 

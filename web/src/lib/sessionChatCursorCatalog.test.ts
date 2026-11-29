@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
     buildSessionCursorPickerState,
     resolveSessionCursorModelChange,
+    resolveSessionCursorParameterEdit,
     resolveSessionCursorVariantSelectValue
 } from '@/lib/sessionChatCursorModel'
 
@@ -74,6 +75,31 @@ describe('in-session cursor catalog with CLI skus', () => {
             .toBe('grok-4.6[fast=true]')
         expect(resolveSessionCursorModelChange(picker, 'parameter', 'grok-4.6[effort=high,fast=true]')).toBeNull()
         expect(resolveSessionCursorModelChange(picker, 'parameter', 'cursor-grok-4.6-high')).toBeNull()
+    })
+
+    it('keeps newer confirmed settings and edits one advertised setting against the active base', () => {
+        const modelId = 'grok-4.6'
+        const picker = buildSessionCursorPickerState({
+            sessionModels: [{ modelId }],
+            activeModelParameters: {
+                modelId,
+                fast: 'false',
+                effort: { currentValue: 'medium', choices: ['medium', 'high'] },
+                thinking: { currentValue: 'false', choices: ['false', 'true'] },
+                context: { currentValue: '64k', choices: ['64k', '128k'] }
+            },
+            sessionModel: 'grok-4.6[reasoning=high,fast=true,thinking=true,context=128k]',
+            sessionCurrentModelId: modelId
+        })
+        expect(picker.wireId).toBe('grok-4.6[effort=high,fast=true,thinking=true,context=128k]')
+        const thinking = picker.wireId!.replace('thinking=true', 'thinking=false')
+        const context = picker.wireId!.replace('context=128k', 'context=64k')
+        expect(picker.effortOptions.map(option => option.value)).toEqual(expect.arrayContaining([thinking, context]))
+        expect(resolveSessionCursorModelChange(picker, 'parameter', thinking)).toBe('grok-4.6[thinking=false]')
+        expect(resolveSessionCursorParameterEdit(picker, thinking))
+            .toEqual({ expectedModelId: modelId, key: 'thinking', value: 'false' })
+        expect(resolveSessionCursorParameterEdit(picker, context))
+            .toEqual({ expectedModelId: modelId, key: 'context', value: '64k' })
     })
 
     it('does not highlight a nearby SKU when its speed or effort differs from the confirmed wire', () => {
