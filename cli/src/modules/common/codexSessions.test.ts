@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { zstdCompressSync } from 'node:zlib'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 import { archiveLocalCodexSession, listLocalCodexSessionSummaries, listLocalCodexSessionsWithMessagesByIds } from './codexSessions'
 
@@ -521,6 +522,64 @@ describe('Codex transcript import parity', () => {
         expect(messages[0]).toMatchObject({
             role: 'user',
             content: { type: 'text', text: expect.stringContaining('<environment_context>') }
+        })
+    })
+
+    describe('fork history (session_meta.history_base)', () => {
+        const ROOT = '11111111-1111-4111-8111-111111111111'
+        const PARENT = '22222222-2222-4222-8222-222222222222'
+        const CHILD = '33333333-3333-4333-8333-333333333333'
+
+        function rollout(id: string, start: number, texts: string[], historyBase?: { thread_id: string; end_ordinal_exclusive: number }): string {
+            return [
+                { ordinal: start, type: 'session_meta', payload: { id, cwd: '/tmp/project', history_mode: 'paginated', history_base: historyBase } },
+                ...texts.map((text, index) => ({
+                    ordinal: start + 1 + index,
+                    type: 'response_item',
+                    payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
+                }))
+            ].map((line) => JSON.stringify(line)).join('\n') + '\n'
+        }
+
+        function writeChild(historyBase: { thread_id: string; end_ordinal_exclusive: number }): void {
+            const dir = join(codexHome || useCodexHome(), 'sessions', '2026', '06', '04')
+            mkdirSync(dir, { recursive: true })
+            writeFileSync(join(dir, `rollout-2026-06-04T12-00-00-${CHILD}.jsonl`), rollout(CHILD, historyBase.end_ordinal_exclusive, ['child 1'], historyBase))
+        }
+
+        function userTexts(sessionId: string): string[] {
+            return importMessages(sessionId).map((message) => (message.content as { text: string }).text)
+        }
+
+        it('prepends inherited history from nested, archived and compressed ancestors up to each fork point', () => {
+            writeChild({ thread_id: PARENT, end_ordinal_exclusive: 5 })
+            const archived = join(codexHome, 'archived_sessions')
+            mkdirSync(archived)
+            // Root: ordinals 1-3; the parent forked at 3, so "root 3" came after the fork.
+            writeFileSync(join(archived, `rollout-2026-06-01T12-00-00-${ROOT}.jsonl.zst`), zstdCompressSync(rollout(ROOT, 0, ['root 1', 'root 2', 'root 3'])))
+            // Parent: ordinals 4-5; the child forked at 5, so "parent 2" came after the fork.
+            writeFileSync(join(archived, `rollout-2026-06-02T12-00-00-${PARENT}.jsonl`), rollout(PARENT, 3, ['parent 1', 'parent 2'], { thread_id: ROOT, end_ordinal_exclusive: 3 }))
+
+            expect(userTexts(CHILD)).toEqual(['root 1', 'root 2', 'parent 1', 'child 1'])
+        })
+
+        it('skips only the fork, instead of importing a partial history, when an ancestor is missing, cyclic or has an invalid fork point', () => {
+            const other = '44444444-4444-4444-8444-444444444444'
+            const imported = () => listLocalCodexSessionsWithMessagesByIds(new Set([CHILD, other])).map((session) => session.id).sort()
+
+            writeChild({ thread_id: PARENT, end_ordinal_exclusive: 5 })
+            writeTranscript(`rollout-2026-06-04T13-00-00-${other}.jsonl`, other, [sessionMetaLine(other), responseUserLine('other')])
+            expect(imported()).toEqual([other])
+
+            const parentFile = join(codexHome, 'sessions', `rollout-2026-06-02T12-00-00-${PARENT}.jsonl`)
+            writeFileSync(parentFile, rollout(PARENT, 3, ['parent 1'], { thread_id: PARENT, end_ordinal_exclusive: 3 }))
+            expect(imported()).toEqual([other])
+
+            writeFileSync(parentFile, rollout(PARENT, 3, ['parent 1']))
+            writeChild({ thread_id: PARENT, end_ordinal_exclusive: -1 })
+            expect(imported()).toEqual([other])
+            writeChild({ thread_id: PARENT, end_ordinal_exclusive: 5 })
+            expect(imported()).toEqual([CHILD, other])
         })
     })
 })
