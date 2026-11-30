@@ -563,6 +563,16 @@ describe('Codex transcript import parity', () => {
             expect(userTexts(CHILD)).toEqual(['root 1', 'root 2', 'parent 1', 'child 1'])
         })
 
+        it('applies a fork point that falls inside the parent\'s inherited history', () => {
+            writeChild({ thread_id: PARENT, end_ordinal_exclusive: 2 })
+            const archived = join(codexHome, 'archived_sessions')
+            mkdirSync(archived)
+            writeFileSync(join(archived, `rollout-2026-06-01T12-00-00-${ROOT}.jsonl`), rollout(ROOT, 0, ['root 1', 'root 2', 'root 3']))
+            writeFileSync(join(archived, `rollout-2026-06-02T12-00-00-${PARENT}.jsonl`), rollout(PARENT, 3, ['parent 1'], { thread_id: ROOT, end_ordinal_exclusive: 3 }))
+
+            expect(userTexts(CHILD)).toEqual(['root 1', 'child 1'])
+        })
+
         it('skips only the fork, instead of importing a partial history, when an ancestor is missing, cyclic or has an invalid fork point', () => {
             const other = '44444444-4444-4444-8444-444444444444'
             const imported = () => listLocalCodexSessionsWithMessagesByIds(new Set([CHILD, other])).map((session) => session.id).sort()
