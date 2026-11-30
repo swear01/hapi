@@ -265,6 +265,7 @@ export class SyncEngine {
     /** Serialize fork/rewind per session so concurrent native rollbacks cannot stack. */
     private readonly historyActionsInFlight = new Set<string>()
     private readonly followUpSteerChains = new Map<string, Promise<void>>()
+    private readonly sendAdmissionTails = new Map<string, Promise<unknown>>()
     /** Track Claude rewind RPCs in flight on this hub process so live metadata writes wait for the RPC outcome. */
     private readonly claudeRewindRpcsInFlight = new Map<string, string>()
     /** Pending #1489 wake retries after recoverable pre-delivery failures. */
@@ -1721,21 +1722,24 @@ export class SyncEngine {
         sessionId: string,
         fn: () => Promise<T>
     ): Promise<T> {
-        const key = `${namespace}:${sessionId}`
-        const previous = this.scratchlistUploadTails.get(key) ?? Promise.resolve()
+        return await this.withTailLock(this.scratchlistUploadTails, `${namespace}:${sessionId}`, fn)
+    }
+
+    private async withTailLock<T>(tails: Map<string, Promise<unknown>>, key: string, fn: () => Promise<T>): Promise<T> {
+        const previous = tails.get(key) ?? Promise.resolve()
         let release!: () => void
         const gate = new Promise<void>((resolve) => {
             release = resolve
         })
         const tail = previous.catch(() => undefined).then(() => gate)
-        this.scratchlistUploadTails.set(key, tail)
+        tails.set(key, tail)
         await previous.catch(() => undefined)
         try {
             return await fn()
         } finally {
             release()
-            if (this.scratchlistUploadTails.get(key) === tail) {
-                this.scratchlistUploadTails.delete(key)
+            if (tails.get(key) === tail) {
+                tails.delete(key)
             }
         }
     }
@@ -2072,10 +2076,15 @@ export class SyncEngine {
         if (!this.sessionCache.getSession(sessionId)?.thinking) {
             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
         }
-        const steer = await this.followUpSteers(sessionId, payload)
-        const { actualSessionId, createdAt: activeTurnStartedAt } = await this.messageService.sendMessage(sessionId, {
-            ...payload,
-            deliveryMode: steer || payload.deliveryMode === 'default' ? 'queue' : payload.deliveryMode
+        // Resolve the follow-up default and admit the message in one per-session chain,
+        // so a later explicit send cannot overtake one still reading the setting.
+        const { steer, actualSessionId, createdAt: activeTurnStartedAt } = await this.withTailLock(this.sendAdmissionTails, sessionId, async () => {
+            const steer = await this.followUpSteers(sessionId, payload)
+            const sent = await this.messageService.sendMessage(sessionId, {
+                ...payload,
+                deliveryMode: steer || payload.deliveryMode === 'default' ? 'queue' : payload.deliveryMode
+            })
+            return { steer, ...sent }
         })
         if (steer) this.steerFollowUp(actualSessionId, payload.localId!)
         const current = this.store.sessions.getSession(actualSessionId)
