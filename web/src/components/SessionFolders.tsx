@@ -199,7 +199,7 @@ function FolderDialog(props: {
                 <DialogHeader>
                     <DialogTitle>{props.title}</DialogTitle>
                 </DialogHeader>
-                <form className="flex flex-col gap-3" onSubmit={submit}>
+                <form className="mt-3 flex flex-col gap-3" onSubmit={submit}>
                     {props.children(value, setValue)}
                     {error ? <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p> : null}
                     <div className="flex justify-end gap-2">
