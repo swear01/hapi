@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
 import type { ApiSessionClient } from '@/api/apiSession';
+import { emitReadyIfIdle } from '@/agent/readyPolicy';
 import { SESSION_KEEP_ALIVE_INTERVAL_MS } from '@/api/keepAlive';
 import { logger } from '@/ui/logger';
 import { listSlashCommands } from '@/modules/common/slashCommands';
@@ -60,8 +61,20 @@ export class SharedCodexRoot {
     private work: Promise<unknown> = Promise.resolve();
     private notifications = Promise.resolve();
     private currentTurn: string | undefined;
+    // Recently completed root turn ids, bounded: a duplicate or late completion
+    // notification must not announce ready twice.
+    private readonly completedTurns = new Set<string>();
+    // A successful completion held back by queued input is released by a
+    // confirmed cancellation, not by the next unrelated notification.
+    private deferredCompletion = false;
     // Ephemeral observations only: dequeue/compaction never prove acceptance.
+    // A dequeue of confirmed queued input still means the drainer may be
+    // running it next, so readiness counts it until its outcome resolves.
     private readonly dequeuedInputs = new Set<string>();
+    // The same observation taken by a refresh snapshot: it proves the take
+    // happened at some point, so readiness counts it, while the live
+    // compaction wait list keeps counting only queue-change observations.
+    private readonly refreshedDequeues = new Set<string>();
     private deliveryTurn?: string;
     private compactingTurn?: string;
     private publishedCompactionIds?: string;
@@ -100,6 +113,7 @@ export class SharedCodexRoot {
             if (record(params).threadId === this.threadId) {
                 if (method === 'turn/started') {
                     this.turnRevision++; this.currentTurn = string(record(record(params).turn).id); this.interrupted = false;
+                    this.deferredCompletion = false;
                     if (this.currentTurn) this.latestTurn = { id: this.currentTurn, status: 'inProgress' };
                     this.publishSteering();
                 }
@@ -165,7 +179,13 @@ export class SharedCodexRoot {
                     text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
         });
-        this.session.onCancelQueuedMessage(async id => { await this.bound; return this.stopping ? 'indeterminate' : this.queue.cancel(id); });
+        this.session.onCancelQueuedMessage(async id => {
+            await this.bound;
+            if (this.stopping) return 'indeterminate';
+            const result = await this.queue.cancel(id);
+            if (result === true) this.emitDeferredCompletion();
+            return result;
+        });
         // Absence from history is NOT proof an uncertain mutation failed.
         this.session.onRetryQueuedMessage(async id => {
             await this.bound;
@@ -284,7 +304,7 @@ export class SharedCodexRoot {
         this.queue = new SharedCodexQueue(this.client, threadId, join(this.host.directory, `${this.session.sessionId}.queue.json`),
             (ids, steered) => {
                 this.session.emitMessagesConsumed(ids, { steered });
-                for (const id of ids) this.dequeuedInputs.delete(id);
+                for (const id of ids) { this.dequeuedInputs.delete(id); this.refreshedDequeues.delete(id); }
                 this.publishCompaction();
             }, ids => this.session.emitSteerIndeterminate(ids),
             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
@@ -369,6 +389,22 @@ export class SharedCodexRoot {
         for (const listener of this.settingsListeners) listener();
         this.publishPlan();
     }
+    /** Queued ledger entries plus confirmed input a reconciliation observed the
+     * drainer taking: both may be about to run, so readiness waits until their
+     * outcomes resolve. */
+    private hasUnsettledInput(): boolean {
+        return this.queue.hasPendingInput()
+            || [...this.dequeuedInputs].some(id => this.queue.state(id) === 'unknown')
+            || [...this.refreshedDequeues].some(id => this.queue.state(id) === 'unknown');
+    }
+
+    private emitDeferredCompletion(): void {
+        if (!this.deferredCompletion || this.currentTurn || this.stopping || this.closed || !this.client.isInitialized()
+            || this.hasUnsettledInput()) return;
+        this.deferredCompletion = false;
+        emitReadyIfIdle(this.session, () => this.hasUnsettledInput());
+    }
+
     private async notification(method: string, params: unknown, modelAtReceipt?: string, receivedAt = Date.now()): Promise<void> {
         // Native broadcasts can arrive while bind() is loading the local
         // ledger, before a projection exists. bind's full read reconciles them.
@@ -395,7 +431,26 @@ export class SharedCodexRoot {
             }
             await projection.notification(method, params); return;
         }
-        if (method === 'turn/completed') this.session.sendSessionEvent({ type: 'ready' });
+        // Decide once per completed turn: hold ready only when this turn completed
+        // successfully while input may still run next: the native queue holds an
+        // entry, or a reconciliation saw the drainer take a confirmed queued
+        // entry whose outcome is not yet known. Failed and interrupted turns
+        // tell the user now, whether or not the engine pauses its queue, and a
+        // duplicate or late completion never announces twice.
+        if (method === 'turn/completed') {
+            const turnId = string(record(p.turn).id);
+            // An id-less completion cannot be deduplicated and announces as before.
+            if (!turnId || !this.completedTurns.has(turnId)) {
+                if (turnId) {
+                    this.completedTurns.add(turnId);
+                    if (this.completedTurns.size > 64) this.completedTurns.delete(this.completedTurns.keys().next().value!);
+                }
+                const completed = string(record(p.turn).status) === 'completed';
+                const held = Boolean(turnId) && completed && this.hasUnsettledInput();
+                this.deferredCompletion = held;
+                emitReadyIfIdle(this.session, () => held);
+            }
+        }
         if (method === 'thread/name/updated' && (typeof p.threadName === 'string' || p.threadName === null)) {
             const name = p.threadName ?? undefined; this.session.updateMetadata(metadata => ({ ...metadata, name }));
         }
@@ -407,16 +462,16 @@ export class SharedCodexRoot {
         // Older unknown input must not acquire a later turn's compaction status.
         if (method === 'turn/started') {
             const id = string(record(p.turn).id);
-            if (this.deliveryTurn && this.deliveryTurn !== id) this.dequeuedInputs.clear();
+            if (this.deliveryTurn && this.deliveryTurn !== id) { this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); }
             this.deliveryTurn = id;
             this.compactingTurn = undefined;
         }
         if (method === 'turn/completed' && record(p.turn).id === this.deliveryTurn) {
-            this.dequeuedInputs.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
+            this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
         }
         if (p.turnId === this.currentTurn && record(p.item).type === 'contextCompaction') {
             if (method === 'item/started') this.compactingTurn = string(p.turnId);
-            if (method === 'item/completed') { this.compactingTurn = undefined; this.dequeuedInputs.clear(); }
+            if (method === 'item/completed') { this.compactingTurn = undefined; this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); }
         }
         if (method === 'thread/queue/changed') {
             for (const id of await this.queue.reconcile()) this.dequeuedInputs.add(id);
@@ -492,7 +547,11 @@ export class SharedCodexRoot {
                     conversationHistory: { ...metadata.capabilities?.conversationHistory, forkLatestCompleted: canForkLatest } }
             }));
         }
-        await this.projectHistory(this.projection, thread); await this.queue.reconcile(); this.alive();
+        await this.projectHistory(this.projection, thread);
+        // A refresh snapshot also observes the drainer taking confirmed input;
+        // readiness must see it even when no queue-change notification repeats it.
+        for (const id of await this.queue.reconcile()) this.refreshedDequeues.add(id);
+        this.alive();
     }
     private async refreshChildren(subscribe: boolean): Promise<void> {
         // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
@@ -547,7 +606,7 @@ export class SharedCodexRoot {
     private async reconnect(): Promise<void> {
         if (this.closed || this.stopping || this.reconnecting || !this.threadId) return;
         this.reconnecting = true;
-        this.dequeuedInputs.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
+        this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
         this.publishSteering(); this.publishPlan(); this.permissions.close();
         try {
             while (!this.closed && !this.stopping) {
