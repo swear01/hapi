@@ -538,7 +538,7 @@ function SessionPage() {
         message: string
         code: string | null
         scheduledAt: number | null
-        deliveryMode: MessageDeliveryMode
+        deliveryMode?: MessageDeliveryMode
         mutationStarted: boolean
         restoreSuppressed: boolean
     }
