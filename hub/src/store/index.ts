@@ -1414,8 +1414,36 @@ export class Store {
     /** v37→v38: chat-folder table. Idempotent; also re-runs the v37 index, which
      *  maintained-fork databases skipped because their v37 step created session_folders. */
     private migrateFromV37ToV38(): void {
-        this.db.exec(SESSION_FOLDERS_TABLE_SQL)
+        const columns = this.db.prepare('PRAGMA table_info(session_folders)').all() as Array<{ name: string }>
+        if (columns.length > 0 && !columns.some((column) => column.name === 'data')) {
+            this.convertRowSessionFolders()
+        } else {
+            this.db.exec(SESSION_FOLDERS_TABLE_SQL)
+        }
         this.migrateFromV36ToV37()
+    }
+
+    /** Maintained 0.36.7.2 stored folders as rows; fold each namespace into one JSON document. */
+    private convertRowSessionFolders(): void {
+        this.db.transaction(() => {
+            const docs = new Map<string, { folders: Array<{ id: string; name: string; parentId: string | null }>; assignments: Record<string, string> }>()
+            const doc = (namespace: string) => {
+                let entry = docs.get(namespace)
+                if (!entry) docs.set(namespace, entry = { folders: [], assignments: {} })
+                return entry
+            }
+            const folders = this.db.prepare('SELECT namespace, id, name, parent_id FROM session_folders ORDER BY rowid').all() as Array<{ namespace: string; id: string; name: string; parent_id: string | null }>
+            for (const row of folders) doc(row.namespace).folders.push({ id: row.id, name: row.name, parentId: row.parent_id })
+            const hasAssignments = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_folder_assignments'").get()
+            if (hasAssignments) {
+                const assignments = this.db.prepare('SELECT session_id, namespace, folder_id FROM session_folder_assignments').all() as Array<{ session_id: string; namespace: string; folder_id: string }>
+                for (const row of assignments) doc(row.namespace).assignments[row.session_id] = row.folder_id
+            }
+            this.db.exec('DROP TABLE IF EXISTS session_folder_assignments; DROP TABLE session_folders;')
+            this.db.exec(SESSION_FOLDERS_TABLE_SQL)
+            const insert = this.db.prepare('INSERT INTO session_folders (namespace, data) VALUES (?, ?)')
+            for (const [namespace, data] of docs) insert.run(namespace, JSON.stringify(data))
+        })()
     }
 
     /** Web chat-folder tree for a namespace, stored as one JSON document. */
