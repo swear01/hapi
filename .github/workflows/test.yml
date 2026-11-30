@@ -35,6 +35,7 @@ jobs:
                   image-preview-back.spec.ts
                   opencode-fork-buttons.spec.ts
                   session-sidebar-toggle.spec.ts
+                  project-expansion.spec.ts
                   auth-network-recovery.spec.ts
                   lightbox-state.spec.ts
             # playwright.config.ts already sets `trace: 'retain-on-failure'` and
