@@ -1,13 +1,14 @@
 import { isObject } from '@hapi/protocol'
+import { getInputString } from '@/lib/toolInputUtils'
 
 function patchDiff(change: unknown): string | null {
     if (!isObject(change)) return null
     // Legacy patch events carry unified_diff. App-server "diff" is a hunk
     // for updates, but the literal file contents for additions and deletions.
-    const kind = isObject(change.kind) ? change.kind.type : change.type
+    const kind = getInputString(change.kind, 'type') ?? getInputString(change, 'type')
     if (kind !== 'update') return null
-    const diff = change.unified_diff ?? change.diff
-    return typeof diff === 'string' && diff.trim() ? diff : null
+    const diff = getInputString(change, 'unified_diff') ?? getInputString(change, 'diff')
+    return diff?.trim() ? diff : null
 }
 
 export function codexPatchFiles(input: unknown): { path: string; diff: string | null }[] {
