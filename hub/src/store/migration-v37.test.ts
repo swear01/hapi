@@ -17,7 +17,7 @@ function planUsesUninvokedLocalIndex(db: Database): boolean {
     return plan.some((row) => row.detail.includes('idx_messages_uninvoked_local'))
 }
 
-it.each([26, 36])('indexes the uninvoked-local-message lookup on a fresh database and when upgrading from v%i', (version) => {
+it.each([26, 36, 37])('indexes the uninvoked-local-message lookup on a fresh database and when upgrading from v%i', (version) => {
     const dir = mkdtempSync(join(tmpdir(), 'hapi-migration-v37-'))
     try {
         const path = join(dir, 'hapi.db')
@@ -34,7 +34,7 @@ it.each([26, 36])('indexes the uninvoked-local-message lookup on a fresh databas
         const migrated = new Store(path)
         try {
             const db = (migrated as unknown as { db: Database }).db
-            expect((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
+            expect((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(38)
             expect(planUsesUninvokedLocalIndex(db)).toBe(true)
         } finally { migrated.close() }
     } finally { Bun.gc(true); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
