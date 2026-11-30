@@ -48,7 +48,7 @@ To choose for one message, right-click **Send** (long-press on a touchscreen) wh
 
 ### On iOS and Android
 
-The queued-message bar works the same way, with **Steer**, **Edit**, and **Cancel** per row. The native apps also let you steer at send time: while a steerable turn is running, **long-press Send** and choose **Send & steer into current turn**. A normal tap queues, except on iOS connected to a hub that has the follow-up default: there a tap follows that default, long-press also offers **Send & queue until the turn ends**, and the owner can change the default in iOS Settings.
+The queued-message bar works the same way, with **Steer**, **Edit**, and **Cancel** per row. The native apps also let you steer at send time: while a steerable turn is running, **long-press Send** and choose **Send & steer into current turn**. On a hub that has the follow-up default, a normal tap follows that default and long-press also offers a queue option (**Send & queue until the turn ends** on iOS, **Send & queue after current turn** on Android); on a hub without it, a tap queues. On iOS the owner can change the default in Settings.
 
 ## Scheduled send
 
