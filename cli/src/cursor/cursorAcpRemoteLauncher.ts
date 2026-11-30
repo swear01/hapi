@@ -2763,7 +2763,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         // Also covers a rewind, which reloads a different native session.
         if (acpSessionId !== this.acpSessionId) {
             session.onSessionFound(acpSessionId, { cursorSessionProtocol: 'acp', ...this.rewindMetadata });
-            await session.client.flushMetadata();
+            const flushed = await session.client.flushMetadata();
+            // The hub truncates on rewind success, so the new native ID must be durable first.
+            if (!flushed && this.rewindMetadata) {
+                await this.disconnectBackend(backend).catch(() => {});
+                throw new Error('Cursor rewind was not saved; try again');
+            }
         }
 
         if (this.sessionTeardownStarted || this.shouldExit) {

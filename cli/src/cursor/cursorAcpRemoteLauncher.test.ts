@@ -487,7 +487,7 @@ function makeClient() {
 }
 
 describe('cursorAcpRemoteLauncher', () => {
-    it('records a checkpoint when the native root moves and rewinds onto a copy', async () => {
+    it.each([true, false])('records a checkpoint and rewinds onto a copy (metadata saved: %s)', async (saved) => {
         (process.versions as Record<string, string>).bun = 'test';
         historyStore.root = 'root-1';
         const session = makeSession('resume-me', { keepQueueOpen: true });
@@ -514,6 +514,12 @@ describe('cursorAcpRemoteLauncher', () => {
                 return next;
             });
             const handlers = (session.client.rpcHandlerManager as unknown as { handlers: Map<string, (p: unknown) => Promise<unknown>> }).handlers;
+            if (!saved) {
+                vi.mocked(session.client.flushMetadata).mockResolvedValue(false);
+                await expect(handlers.get(RPC_METHODS.RewindConversation)!({ messageLocalId: 'msg-1', discardedThroughSeq: 7 }))
+                    .rejects.toThrow('Cursor rewind was not saved');
+                return;
+            }
             await expect(handlers.get(RPC_METHODS.RewindConversation)!({ messageLocalId: 'msg-1', discardedThroughSeq: 7 }))
                 .resolves.toEqual({ success: true, truncateFromLocalId: 'msg-1' });
             expect(historyStore.forkCursorHistoryStore).toHaveBeenCalledWith('/tmp/project', 'loaded-acp-session', 'root-1');
