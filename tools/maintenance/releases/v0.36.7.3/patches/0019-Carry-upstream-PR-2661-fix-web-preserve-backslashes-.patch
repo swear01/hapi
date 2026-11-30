@@ -1,0 +1,668 @@
+From 772780ba975f2d70628c712f42688f25aa6d5454 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:32 +0800
+Subject: [PATCH 19/72] Carry upstream PR #2661: fix(web): preserve backslashes
+ before dots in Windows paths in user messages
+
+Upstream head: ec519fe51731e5efebfb1566e123d7d21a1fc22d
+---
+ .github/workflows/test.yml                    |   1 +
+ e2e/user-message-windows-path.spec.ts         |  65 ++++++++
+ .../user-message-windows-path-fixture.html    |  12 ++
+ .../user-message-windows-path-fixture.tsx     |  71 +++++++++
+ .../assistant-ui/markdown-text.test.ts        | 105 +++++++++++-
+ .../components/assistant-ui/markdown-text.tsx |   6 +-
+ web/src/lib/remark-file-path-links.ts         |  63 +++++---
+ web/src/lib/remark-non-https-autolink.ts      |  13 +-
+ web/src/lib/remark-preserve-windows-paths.ts  | 149 ++++++++++++++++++
+ 9 files changed, 452 insertions(+), 33 deletions(-)
+ create mode 100644 e2e/user-message-windows-path.spec.ts
+ create mode 100644 web/e2e-fixtures/user-message-windows-path-fixture.html
+ create mode 100644 web/e2e-fixtures/user-message-windows-path-fixture.tsx
+ create mode 100644 web/src/lib/remark-preserve-windows-paths.ts
+
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 3032b2ab2..731edb220 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -18,6 +18,7 @@ jobs:
+               run: >-
+                   bun run test:e2e --
+                   terminal-wrap-fidelity.spec.ts
++                  user-message-windows-path.spec.ts
+                   session-list-fork-menu.spec.ts
+                   composer-copy.spec.ts
+                   session-list-scroll.spec.ts
+diff --git a/e2e/user-message-windows-path.spec.ts b/e2e/user-message-windows-path.spec.ts
+new file mode 100644
+index 000000000..5d78d84ed
+--- /dev/null
++++ b/e2e/user-message-windows-path.spec.ts
+@@ -0,0 +1,65 @@
++import { expect, test } from '@playwright/test'
++
++const paths = [
++    String.raw`Please check D:\Projects\demo\.front`,
++    String.raw`--path=D:\_work\.config`,
++    String.raw`路径：D:\项目\.配置`,
++    String.raw`D:\_work\.env.local`,
++    String.raw`C:\PROGRA~1\.config`,
++]
++const file = String.raw`D:\repo\README.md`
++
++for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
++    test(`recovers simple Windows paths without disturbing links and Markdown at ${viewport.width}px`, async ({ page }) => {
++        const pageErrors: string[] = []
++        page.on('pageerror', (error) => pageErrors.push(error.message))
++        await page.setViewportSize(viewport)
++        await page.goto('/e2e-fixtures/user-message-windows-path-fixture.html')
++
++        const bubble = page.getByTestId('user-message')
++        await expect(bubble).toHaveText(paths.join('\n'), { useInnerText: true })
++        await expect(bubble.locator('br')).toHaveCount(paths.length - 1)
++        await expect(bubble.getByRole('link')).toHaveCount(0)
++        const selection = await bubble.evaluate((element) => {
++            const range = document.createRange()
++            range.selectNodeContents(element)
++            const selection = window.getSelection()!
++            selection.removeAllRanges()
++            selection.addRange(range)
++            return selection.toString()
++        })
++        for (const path of paths) expect(selection).toContain(path)
++
++        const withLink = page.getByTestId('user-message-with-link')
++        await expect(withLink).toHaveText(String.raw`D:\repo.front–${file}`)
++        const link = withLink.getByRole('link', { name: file, exact: true })
++        await expect(link).toBeVisible()
++        const envBubble = page.getByTestId('user-message-with-env')
++        await expect(envBubble).toHaveText(String.raw`Did you check D:\C++\..cache\.env\..? See ${file}`)
++        await expect(envBubble.getByRole('link')).toHaveCount(1)
++        const sameLineLink = envBubble.getByRole('link', { name: file, exact: true })
++        await expect(sameLineLink).toBeVisible()
++        const envSelection = await envBubble.evaluate((element) => {
++            const range = document.createRange()
++            range.selectNodeContents(element)
++            const selection = window.getSelection()!
++            selection.removeAllRanges()
++            selection.addRange(range)
++            return selection.toString()
++        })
++        expect(envSelection).toContain(String.raw`D:\C++\..cache\.env\..`)
++        const withMath = page.getByTestId('user-message-with-math')
++        await expect(withMath.locator('.katex')).toHaveCount(1)
++        await expect(withMath).toContainText(String.raw`D:\repo.front`)
++        await expect(page.getByTestId('user-message-with-prose')).toHaveText(String.raw`Open (config D:\repo.front).`)
++        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
++
++        const screenshotDirectory = process.env.HAPI_WINDOWS_PATH_SCREENSHOTS
++        if (screenshotDirectory) {
++            await page.locator('main').screenshot({ path: `${screenshotDirectory}/user-bubble-${viewport.width}.png` })
++        }
++        await sameLineLink.click()
++        await expect(page.getByTestId('file-target')).toHaveText(file)
++        expect(pageErrors).toEqual([])
++    })
++}
+diff --git a/web/e2e-fixtures/user-message-windows-path-fixture.html b/web/e2e-fixtures/user-message-windows-path-fixture.html
+new file mode 100644
+index 000000000..da3d8ad2f
+--- /dev/null
++++ b/web/e2e-fixtures/user-message-windows-path-fixture.html
+@@ -0,0 +1,12 @@
++<!doctype html>
++<html lang="en" data-theme="dark">
++<head>
++    <meta charset="UTF-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
++    <title>HAPI user message Windows path fixture</title>
++</head>
++<body>
++    <div id="root"></div>
++    <script type="module" src="./user-message-windows-path-fixture.tsx"></script>
++</body>
++</html>
+diff --git a/web/e2e-fixtures/user-message-windows-path-fixture.tsx b/web/e2e-fixtures/user-message-windows-path-fixture.tsx
+new file mode 100644
+index 000000000..4edfd4089
+--- /dev/null
++++ b/web/e2e-fixtures/user-message-windows-path-fixture.tsx
+@@ -0,0 +1,71 @@
++import { createRoot } from 'react-dom/client'
++import { Outlet, createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
++import type { ApiClient } from '../src/api/client'
++import { HappyChatProvider, type HappyChatContextValue } from '../src/components/AssistantChat/context'
++import { getUserBubbleClassName, UserBubbleContent } from '../src/components/AssistantChat/messages/user-bubble'
++import { I18nProvider } from '../src/lib/i18n-context'
++import { decodeBase64 } from '../src/lib/utils'
++import '../src/index.css'
++
++const prompt = [
++    String.raw`Please check D:\Projects\demo\.front`,
++    String.raw`--path=D:\_work\.config`,
++    String.raw`路径：D:\项目\.配置`,
++    String.raw`D:\_work\.env.local`,
++    String.raw`C:\PROGRA~1\.config`,
++].join('\n')
++
++const chat: HappyChatContextValue = {
++    api: {} as ApiClient,
++    sessionId: 'fixture-session',
++    metadata: { path: 'D:\\repo', host: 'fixture' },
++    terminalToolDisplayMode: 'compact',
++    showSessionSummaryInChat: false,
++    disabled: false,
++    onRefresh: () => {},
++    hasMoreMessages: false,
++    isSyncingTail: false,
++    isLoadingMoreMessages: false,
++    loadOlderMessagesPreservingScroll: async () => 'loaded',
++}
++
++function Bubble({ name, text }: { name: string; text: string }) {
++    return <div className={getUserBubbleClassName()} data-testid={name}><UserBubbleContent text={text} /></div>
++}
++
++function UserBubbleFixture() {
++    return (
++        <main className="mx-auto max-w-3xl space-y-5 px-4 py-8">
++            <h1 className="text-lg font-semibold">Sent user messages</h1>
++            <HappyChatProvider value={chat}>
++                <Bubble name="user-message" text={prompt} />
++                <Bubble name="user-message-with-env" text={String.raw`Did you check D:\C++\..cache\.env\..? See D:\repo\README.md`} />
++                <Bubble name="user-message-with-link" text={String.raw`D:\repo\.front–D:\repo\README.md`} />
++                <Bubble name="user-message-with-math" text={String.raw`\(x+1\)D:\repo\.front`} />
++                <Bubble name="user-message-with-prose" text={String.raw`Open (config D:\repo\.front)\.`} />
++            </HappyChatProvider>
++        </main>
++    )
++}
++
++const rootRoute = createRootRoute({ component: Outlet })
++const bubbleRoute = createRoute({ getParentRoute: () => rootRoute, path: '/', component: UserBubbleFixture })
++const fileRoute = createRoute({
++    getParentRoute: () => rootRoute,
++    path: '/sessions/$sessionId/file',
++    validateSearch: (search: Record<string, unknown>) => ({ path: typeof search.path === 'string' ? search.path : '' }),
++    component: function FileTarget() {
++        const { path } = fileRoute.useSearch()
++        return <div data-testid="file-target">{decodeBase64(path).text}</div>
++    },
++})
++const router = createRouter({
++    routeTree: rootRoute.addChildren([bubbleRoute, fileRoute]),
++    history: createMemoryHistory({ initialEntries: ['/'] }),
++})
++
++createRoot(document.getElementById('root')!).render(
++    <I18nProvider>
++        <RouterProvider router={router} />
++    </I18nProvider>
++)
+diff --git a/web/src/components/assistant-ui/markdown-text.test.ts b/web/src/components/assistant-ui/markdown-text.test.ts
+index b6ab1ad33..296b93426 100644
+--- a/web/src/components/assistant-ui/markdown-text.test.ts
++++ b/web/src/components/assistant-ui/markdown-text.test.ts
+@@ -104,7 +104,7 @@ function render(markdown: string, plugins: PluggableList = MARKDOWN_PLUGINS): st
+         .use(plugins)
+         .use(remarkRehype)
+         .use(MARKDOWN_REHYPE_PLUGINS)
+-    const tree = processor.runSync(processor.parse(markdown))
++    const tree = processor.runSync(processor.parse(markdown), { value: markdown })
+     return toHtml(tree as never)
+ }
+ 
+@@ -195,3 +195,106 @@ describe('isExternalHttpHref', () => {
+         expect(isExternalHttpHref(undefined)).toBe(false)
+     })
+ })
++
++describe('user message Markdown — Windows paths', () => {
++    it.each([
++        String.raw`D:\Project\ai-analyse\.front。我在测试样式`,
++        String.raw`C:\.config`,
++        String.raw`D:\C++\.vscode`,
++        String.raw`C:\PROGRA~1\.config`,
++        String.raw`D:\repo\~tools\.config`,
++        String.raw`D:\repo\.git\..`,
++        String.raw`D:\repo\..`,
++        String.raw`c:/work\.config\.local`,
++        String.raw`--path=D:\_work\.front`,
++        String.raw`路径：D:\项目\.配置`,
++        String.raw`Notes: D:\repo\_cache\.front`,
++        String.raw`D:\repo\.front and E:\work\.cache`,
++    ])('restores a simple space-free drive path: %s', (text) => {
++        expect(render(text, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(`<p>${text}</p>`)
++    })
++
++    it('restores paths on both sides of a normal user-message line break', () => {
++        const first = String.raw`D:\repo\.front`
++        const second = String.raw`E:\work\.cache`
++        for (const newline of ['\n', '\r\n']) {
++            expect(render(`${first}${newline}${second}`, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(`<p>${first}<br>\n${second}</p>`)
++        }
++    })
++
++    it.each([
++        String.raw`See D:\repo\README.md:12:3\.`,
++        String.raw`D:\repo\.front–D:\repo\README.md`,
++        String.raw`D:\repo\.front(docs/README.md)`,
++        String.raw`D:\repo\.front(/sessions/abc-def)`,
++        String.raw`obsidian://open?path=D:\repo\.front`,
++        String.raw`Check D:\repo\config\.env and obsidian://open?vault=Notes`,
++        String.raw`Check D:\repo\config\.env and /sessions/abc-def`,
++        String.raw`\(x+1\)D:\repo\.front`,
++        String.raw`Open (config D:\repo\.front)\.`,
++        String.raw`Open "D:\repo\.env files\README.md"`,
++        String.raw`D:_work\.front and \. and \*`,
++        String.raw`[D:\repo\.front](https://example.com/)`,
++        '`D:\\repo\\.front`',
++        String.raw`\\server\share\.front`,
++    ])('preserves original rendering when the boundary or markup is ambiguous: %s', (markdown) => {
++        expect(render(markdown, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(render(markdown))
++    })
++
++    it('restores an unambiguous dotted file without losing an untouched link on the same line', () => {
++        const path = String.raw`D:\repo\config\.env`
++        const file = String.raw`D:\repo\README.md`
++        expect(render(`Check ${path} and ${file}`, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(
++            `<p>Check ${path} and <a href="hapi-file-candidate:${encodeURIComponent(file)}">${file}</a></p>`
++        )
++    })
++
++    it.each(["I'm checking", 'I’m checking'])('does not mistake a prose contraction for a quoted path (%s)', (prefix) => {
++        const path = String.raw`D:\repo\config\.env`
++        expect(render(`${prefix} ${path}`, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(`<p>${prefix} ${path}</p>`)
++    })
++
++    it.each([String.raw`D:\repo\..\config\.env`, String.raw`D:\repo\.\config\.env`])(
++        'keeps dot-directory separators when recovering a path: %s',
++        (path) => expect(render(path, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(`<p>${path}</p>`),
++    )
++
++    it('recovers a clear path before a sentence-ending question mark', () => {
++        const path = String.raw`D:\repo\config\.env`
++        expect(render(`Did you check ${path}?`, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(`<p>Did you check ${path}?</p>`)
++    })
++
++    it('does not partially restore a path containing a multi-dot directory', () => {
++        const path = String.raw`D:\repo\..cache\.env`
++        expect(render(path, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(`<p>${path}</p>`)
++    })
++
++    it('retains normal rendering when the text has a separate parenthetical', () => {
++        const markdown = String.raw`Check D:\repo\config\.env (staging only).`
++        expect(render(markdown, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(render(markdown))
++    })
++
++    it('keeps plain-text recovery separate from linking on other lines', () => {
++        const path = String.raw`D:\repo\.front`
++        const file = String.raw`D:\repo\README.md`
++        expect(render(`${path}\n${file}`, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(
++            `<p>${path}<br>\n<a href="hapi-file-candidate:${encodeURIComponent(file)}">${file}</a></p>`
++        )
++    })
++
++    it('keeps an ordinary escaped sentence period outside a recovered path', () => {
++        const path = String.raw`D:\repo\.front`
++        expect(render(`${path}\\.`, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(`<p>${path}.</p>`)
++    })
++
++    it('does not change a long ambiguous single-quote run', () => {
++        const markdown = String.raw`Open 'D:\repo\.front' ` + "'".repeat(8192)
++        expect(render(markdown, MARKDOWN_PLUGINS_WITH_BREAKS)).toBe(render(markdown))
++    })
++
++    it('does not change assistant or standalone Markdown', () => {
++        const markdown = String.raw`D:\work\.front`
++        expect(render(markdown)).toBe(String.raw`<p>D:\work.front</p>`)
++        expect(render(markdown, MARKDOWN_PLUGINS_STANDALONE_WITH_BREAKS)).toBe(render(markdown))
++    })
++})
+diff --git a/web/src/components/assistant-ui/markdown-text.tsx b/web/src/components/assistant-ui/markdown-text.tsx
+index d7a3984f9..3aacf43a5 100644
+--- a/web/src/components/assistant-ui/markdown-text.tsx
++++ b/web/src/components/assistant-ui/markdown-text.tsx
+@@ -10,6 +10,7 @@ import {
+ } from '@assistant-ui/react-markdown'
+ import remarkGfm from 'remark-gfm'
+ import remarkBreaks from 'remark-breaks'
++import remarkPreserveWindowsPaths, { remarkTrackWindowsPathBreaks } from '@/lib/remark-preserve-windows-paths'
+ import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly'
+ import remarkMath from 'remark-math'
+ import rehypeKatex from 'rehype-katex'
+@@ -140,8 +141,11 @@ export const MARKDOWN_PLUGINS_WITH_BREAKS = [
+     remarkRepairTables,
+     remarkCjkFriendly,
+     remarkLatexBracketMath,
++    remarkTrackWindowsPathBreaks,
+     remarkBreaks,
+-    ...MARKDOWN_PLUGIN_TAIL,
++    ...MARKDOWN_PLUGIN_TAIL_HEAD,
++    remarkSessionPathLinks,
++    remarkPreserveWindowsPaths, // user-message file-link pass with path recovery
+ ] satisfies NonNullable<MarkdownTextPrimitiveProps['remarkPlugins']>
+ 
+ export const MARKDOWN_PLUGINS_STANDALONE_WITH_BREAKS = [
+diff --git a/web/src/lib/remark-file-path-links.ts b/web/src/lib/remark-file-path-links.ts
+index 4f353457d..fe3676ccb 100644
+--- a/web/src/lib/remark-file-path-links.ts
++++ b/web/src/lib/remark-file-path-links.ts
+@@ -153,45 +153,58 @@ function createAutolinkHref(filePath: string): string {
+     return createFileHref(filePath)
+ }
+ 
+-function linkTextNode(node: MarkdownNode): MarkdownNode[] {
++export type PlainTextRecovery = { start: number; end: number; value: string }
++type RecoverPlainText = (node: MarkdownNode) => readonly PlainTextRecovery[] | undefined
++
++function linkTextNode(node: MarkdownNode, recoverPlainText?: RecoverPlainText): MarkdownNode[] {
+     const value = node.value ?? ''
++    const recoveries = recoverPlainText?.(node) ?? []
+     const parts: MarkdownNode[] = []
+     let lastIndex = 0
++    let nextRecovery = 0
++
++    const appendText = (end: number) => {
++        if (end > lastIndex) parts.push({ type: 'text', value: value.slice(lastIndex, end) })
++    }
++    const appendRecoveriesBefore = (end: number) => {
++        while (nextRecovery < recoveries.length && recoveries[nextRecovery].end <= end) {
++            const recovery = recoveries[nextRecovery++]
++            appendText(recovery.start)
++            parts.push({ type: 'text', value: recovery.value })
++            lastIndex = recovery.end
++        }
++    }
+ 
+     PATH_PATTERN.lastIndex = 0
+     let match: RegExpExecArray | null
+     while ((match = PATH_PATTERN.exec(value)) !== null) {
+         const rawMatch = match[0]
+         const previousChar = match.index > 0 ? value[match.index - 1] : ''
+-        if (previousChar === ':' || previousChar === '/' || previousChar === '\\' || previousChar === '.') {
+-            continue
+-        }
++        if (previousChar === ':' || previousChar === '/' || previousChar === '\\' || previousChar === '.') continue
+         const { path: displayPath, trailing } = splitTrailingPunctuation(rawMatch)
+         const filePath = stripLineSuffix(displayPath)
+-
+-        if (!shouldLinkPath(filePath)) {
+-            continue
+-        }
+-
+-        if (match.index > lastIndex) {
+-            parts.push({ type: 'text', value: value.slice(lastIndex, match.index) })
+-        }
++        if (!shouldLinkPath(filePath)) continue
++
++        appendRecoveriesBefore(match.index)
++        const end = match.index + rawMatch.length
++        const recovery = recoveries[nextRecovery]
++        // Match against the original text exactly once. Suppress only links
++        // wholly inside a recovered span; preserve any ambiguous overlap.
++        if (recovery && recovery.start <= match.index && end <= recovery.end) continue
++        while (nextRecovery < recoveries.length && recoveries[nextRecovery].start < end) nextRecovery++
++        appendText(match.index)
+         parts.push({
+             type: 'link',
+             url: createAutolinkHref(filePath),
+             title: null,
+             children: [{ type: 'text', value: displayPath }]
+         })
+-        if (trailing) {
+-            parts.push({ type: 'text', value: trailing })
+-        }
+-        lastIndex = match.index + rawMatch.length
++        if (trailing) parts.push({ type: 'text', value: trailing })
++        lastIndex = end
+     }
+-
++    appendRecoveriesBefore(value.length)
+     if (parts.length === 0) return [node]
+-    if (lastIndex < value.length) {
+-        parts.push({ type: 'text', value: value.slice(lastIndex) })
+-    }
++    appendText(value.length)
+     return parts
+ }
+ 
+@@ -297,12 +310,14 @@ export type RemarkFilePathLinksOptions = {
+     // `!chat`). Bare-path / inlineCode autolinks are unaffected — they were already
+     // plain text on those surfaces. Default: true (chat surface).
+     rewriteExplicitLinks?: boolean
++    recoverPlainText?: RecoverPlainText
+ }
+ 
+ function visit(
+     node: MarkdownNode,
+     parentType: string | null,
+-    rewriteExplicitLinks: boolean
++    rewriteExplicitLinks: boolean,
++    recoverPlainText?: RecoverPlainText
+ ): void {
+     if (!node.children) return
+     if (parentType === 'link' || parentType === 'linkReference') return
+@@ -310,7 +325,7 @@ function visit(
+     const nextChildren: MarkdownNode[] = []
+     for (const child of node.children) {
+         if (child.type === 'text') {
+-            nextChildren.push(...linkTextNode(child))
++            nextChildren.push(...linkTextNode(child, recoverPlainText))
+             continue
+         }
+         if (child.type === 'inlineCode') {
+@@ -322,7 +337,7 @@ function visit(
+             nextChildren.push(child)
+             continue
+         }
+-        visit(child, child.type ?? null, rewriteExplicitLinks)
++        visit(child, child.type ?? null, rewriteExplicitLinks, recoverPlainText)
+         nextChildren.push(child)
+     }
+     node.children = nextChildren
+@@ -330,5 +345,5 @@ function visit(
+ 
+ export function remarkFilePathLinks(options: RemarkFilePathLinksOptions = {}) {
+     const rewriteExplicitLinks = options.rewriteExplicitLinks !== false
+-    return (tree: MarkdownNode) => visit(tree, null, rewriteExplicitLinks)
++    return (tree: MarkdownNode) => visit(tree, null, rewriteExplicitLinks, options.recoverPlainText)
+ }
+diff --git a/web/src/lib/remark-non-https-autolink.ts b/web/src/lib/remark-non-https-autolink.ts
+index d2172f630..c24f146d5 100644
+--- a/web/src/lib/remark-non-https-autolink.ts
++++ b/web/src/lib/remark-non-https-autolink.ts
+@@ -100,7 +100,7 @@ function visitAndLinkify(node: MdastNode): void {
+         }
+ 
+         if (child.type === 'text' && typeof child.value === 'string') {
+-            const segments = linkifyText(child.value)
++            const segments = linkifyText(child)
+             newChildren.push(...segments)
+             continue
+         }
+@@ -117,7 +117,8 @@ function visitAndLinkify(node: MdastNode): void {
+  * Split a raw text string around any `scheme://...` matches and return a
+  * mixed array of text nodes and link nodes.
+  */
+-function linkifyText(text: string): MdastNode[] {
++function linkifyText(node: MdastNode): MdastNode[] {
++    const text = node.value ?? ''
+     const result: MdastNode[] = []
+     let lastIndex = 0
+ 
+@@ -153,16 +154,14 @@ function linkifyText(text: string): MdastNode[] {
+         lastIndex = matchStart + rawUri.length
+     }
+ 
++    // Preserve identity (and source provenance) when no URI was linked.
++    if (lastIndex === 0) return [node]
++
+     // Remaining text after the last match.
+     if (lastIndex < text.length) {
+         result.push({ type: 'text', value: text.slice(lastIndex) })
+     }
+ 
+-    // If no matches were found, return the original text node unchanged.
+-    if (result.length === 0) {
+-        result.push({ type: 'text', value: text })
+-    }
+-
+     return result
+ }
+ 
+diff --git a/web/src/lib/remark-preserve-windows-paths.ts b/web/src/lib/remark-preserve-windows-paths.ts
+new file mode 100644
+index 000000000..30acb9cc7
+--- /dev/null
++++ b/web/src/lib/remark-preserve-windows-paths.ts
+@@ -0,0 +1,149 @@
++import type { Root, RootContent, Text } from 'mdast'
++import remarkBreaks from 'remark-breaks'
++import type { Processor } from 'unified'
++import { remarkFilePathLinks, type PlainTextRecovery } from './remark-file-path-links'
++
++// Only recognize simple space-free drive paths. Do not guess where a path
++// ends inside quotes, wrappers, or compact expressions.
++const DRIVE_PATH = /(?:^|[\s=:：。，、；！？])([A-Za-z]:[\p{L}\p{N}_+~./\\-]+)(?=$|[\s。，、；！？]|[,;!?](?=\s|$))/gu
++// An apostrophe between word characters is a contraction, not a wrapper.
++const AMBIGUOUS_MARKUP = /["`<>\p{Ps}\p{Pe}]|(?<![\p{L}\p{N}])['’]|['’](?![\p{L}\p{N}])|(?!’)\p{Pf}|\p{Pi}/u
++const DOT_PREFIX = /[\p{L}\p{N}_+~-]/u
++
++type Escape = { offset: number; character: string }
++type CapturedText = { value: string; escapes: Escape[] }
++type CaptureStore = WeakMap<object, CapturedText>
++
++declare module 'unified' {
++    interface Data {
++        windowsPathCaptures?: CaptureStore
++    }
++}
++
++function visitText(parent: Root | RootContent, visit: (text: Text, siblings: RootContent[], index: number) => number | void): void {
++    if (!('children' in parent) || parent.type === 'link' || parent.type === 'linkReference') return
++    const children: RootContent[] = parent.children
++    for (let i = 0; i < children.length; i++) {
++        const child = children[i]
++        if (child.type === 'text') i += visit(child, children, i) ?? 0
++        else visitText(child, visit)
++    }
++}
++
++function recover(value: string, escapes: Escape[]): PlainTextRecovery[] {
++    if (AMBIGUOUS_MARKUP.test(value)) return []
++    const recoveries: PlainTextRecovery[] = []
++    let nextEscape = 0
++    for (const match of value.matchAll(DRIVE_PATH)) {
++        const end = match.index + match[0].length
++        const start = end - match[1].length
++        const root = start + 2
++        while (nextEscape < escapes.length && escapes[nextEscape].offset < root) nextEscape++
++        const firstEscape = nextEscape
++        const rooted = value[root] === '\\' || value[root] === '/' || escapes[firstEscape]?.offset === root
++        const parts: string[] = []
++        let copied = start
++        let dotRunEnd = root
++        let dotted = false
++        let ambiguous = false
++        while (nextEscape < escapes.length && escapes[nextEscape].offset < end) {
++            const { offset, character } = escapes[nextEscape++]
++            if (!rooted || ambiguous) continue
++            if (character === '.') {
++                if (offset >= dotRunEnd) {
++                    dotRunEnd = offset + 1
++                    while (dotRunEnd < end && value[dotRunEnd] === '.') dotRunEnd++
++                }
++                // A single trailing dot (or an ellipsis) can be prose; an
++                // explicitly separated terminal `..` is a parent directory.
++                const parentAtEnd = dotRunEnd === end && dotRunEnd - offset === 2 && value[offset - 1] !== '.'
++                if (dotRunEnd === end && !parentAtEnd) continue
++                const next = value[dotRunEnd]
++                const dotDirectory = dotRunEnd - offset <= 2 && (next === '\\' || next === '/')
++                if (!parentAtEnd && !dotDirectory && !DOT_PREFIX.test(next ?? '')) {
++                    ambiguous = true
++                    continue
++                }
++                dotted = true
++            }
++            parts.push(value.slice(copied, offset), '\\')
++            copied = offset
++        }
++        if (!rooted || !dotted || ambiguous) continue
++        parts.push(value.slice(copied, end))
++        recoveries.push({ start, end, value: parts.join('') })
++    }
++    return recoveries
++}
++
++/** Carry provenance across the user message's existing hard-break transform. */
++export function remarkTrackWindowsPathBreaks(this: Processor) {
++    const breakLines = remarkBreaks()
++    const processor = this
++    return (tree: Root) => {
++        const captured = processor.data('windowsPathCaptures')
++        if (!captured) return
++        visitText(tree, (text, siblings, index) => {
++            const original = captured.get(text)
++            if (original?.value !== text.value || !/[\r\n]/.test(text.value)) return
++            const lineTree: Root = { type: 'root', children: [text] }
++            breakLines(lineTree)
++            let offset = 0
++            let next = 0
++            for (const part of lineTree.children) {
++                if (part.type === 'break') {
++                    offset += text.value.startsWith('\r\n', offset) ? 2 : 1
++                } else if (part.type === 'text') {
++                    const end = offset + part.value.length
++                    const escapes: Escape[] = []
++                    while (next < original.escapes.length && original.escapes[next].offset < end) {
++                        const escape = original.escapes[next++]
++                        escapes.push({ ...escape, offset: escape.offset - offset })
++                    }
++                    if (escapes.length) captured.set(part, { value: part.value, escapes })
++                    offset = end
++                }
++            }
++            siblings.splice(index, 1, ...lineTree.children)
++            return lineTree.children.length - 1
++        })
++    }
++}
++
++export default function remarkPreserveWindowsPaths(this: Processor): ReturnType<typeof remarkFilePathLinks> {
++    const pending = new WeakMap<Text, Escape[]>()
++    const captured: CaptureStore = new WeakMap()
++    this.data('windowsPathCaptures', captured)
++    const extensions = this.data('fromMarkdownExtensions') ?? []
++    extensions.push({
++        enter: {
++            characterEscapeValue(token) {
++                const text = this.stack.at(-1)
++                if (text?.type !== 'text' || this.stack.at(-2)?.type === 'fragment') return
++                const character = this.sliceSerialize(token)
++                if (character !== '.' && character !== '_' && character !== '-' && character !== '+' && character !== '~') return
++                let escapes = pending.get(text)
++                if (!escapes) pending.set(text, escapes = [])
++                escapes.push({ offset: text.value.length, character })
++            },
++        },
++        transforms: [function recordText(tree: Root) {
++            visitText(tree, (text) => {
++                const escapes = pending.get(text)
++                if (escapes?.some(({ character }) => character === '.')) {
++                    captured.set(text, { value: text.value, escapes })
++                }
++            })
++        }],
++    })
++    this.data('fromMarkdownExtensions', extensions)
++
++    // Math and non-file links have run. The normal file matcher still sees
++    // the original text; its output merges with only unambiguous recoveries.
++    return remarkFilePathLinks({
++        recoverPlainText(node) {
++            const original = captured.get(node)
++            return original && original.value === node.value ? recover(original.value, original.escapes) : undefined
++        },
++    })
++}
