@@ -1,6 +1,11 @@
 import { join } from 'node:path'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
+// #1592 applies the reasoning-collapse preference to history; these tests open the panels themselves.
+test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('hapi-reasoning-collapsed', 'true'))
+})
+
 async function saveScreenshot(page: Page, name: string) {
     const directory = process.env.HAPI_CODE_WRAP_SCREENSHOT_DIR
     if (directory) await page.screenshot({ path: join(directory, `${name}.png`) })
