@@ -174,7 +174,10 @@ export function HappyUserMessage() {
                     <div className="min-w-0 flex-1">
                         {collapsible ? (
                             <>
-                                <div className={expanded ? undefined : 'max-h-60 overflow-hidden'}>
+                                <div
+                                    className={expanded ? undefined : 'max-h-60 overflow-hidden'}
+                                    data-hapi-collapsed-text={expanded ? undefined : 'true'}
+                                >
                                     <UserBubbleContent text={visibleText} />
                                 </div>
                                 <button

@@ -54,7 +54,11 @@ function nextFrame(): Promise<void> {
     })
 }
 
-function stripCaptureOnlyControls(root: HTMLElement): void {
+export function stripCaptureOnlyControls(root: HTMLElement): void {
+    // The Show more button is removed below, so share the full text of a collapsed message.
+    for (const element of Array.from(root.querySelectorAll('[data-hapi-collapsed-text="true"]'))) {
+        element.classList.remove('max-h-60', 'overflow-hidden')
+    }
     for (const element of Array.from(root.querySelectorAll(SHARE_HIDDEN_CONTENT_SELECTOR))) {
         if (!(element instanceof HTMLElement) || !root.contains(element)) continue
 

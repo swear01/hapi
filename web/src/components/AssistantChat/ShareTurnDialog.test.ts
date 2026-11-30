@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { getKaTeXFontRequests } from './ShareTurnDialog'
+import { getKaTeXFontRequests, stripCaptureOnlyControls } from './ShareTurnDialog'
 
 describe('getKaTeXFontRequests', () => {
     afterEach(() => {
@@ -36,5 +36,15 @@ describe('getKaTeXFontRequests', () => {
         document.body.appendChild(root)
 
         expect(getKaTeXFontRequests(root)).toEqual(['16px "KaTeX_Main"'])
+    })
+})
+
+describe('stripCaptureOnlyControls', () => {
+    it('shares the full text of a collapsed long user message', () => {
+        const root = document.createElement('div')
+        root.innerHTML = '<div class="max-h-60 overflow-hidden" data-hapi-collapsed-text="true">long</div><button type="button" aria-expanded="false">Show more</button>'
+        stripCaptureOnlyControls(root)
+        expect(root.querySelector('[data-hapi-collapsed-text]')?.className).toBe('')
+        expect(root.querySelector('button')).toBeNull()
     })
 })
