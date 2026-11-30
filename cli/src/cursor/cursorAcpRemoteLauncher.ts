@@ -115,6 +115,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private historyStore: typeof import('./cursorHistoryStore') | null = null;
     /** Metadata written atomically with the rebound native ID during a rewind relaunch. */
     private rewindMetadata: Partial<Metadata> | null = null;
+    private rewindMetadataSaved = true;
     private permissionAdapter: PermissionAdapter | null = null;
     private extensionAdapter: CursorExtensionAdapter | null = null;
     private happyServer: { stop: () => void } | null = null;
@@ -2550,6 +2551,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.lastRecordedModelError = null;
             this.historyRoots.clear();
             this.publishConversationHistory();
+            // The copy stays live either way. Without a durable ID the hub must not truncate yet:
+            // the pending cursorRewind intent reconciles the transcript once the write lands.
+            if (!this.rewindMetadataSaved) {
+                this.rewindMetadataSaved = true;
+                throw new Error('Cursor rewind is still being saved; the conversation updates when it is');
+            }
             return { success: true, truncateFromLocalId: payload.messageLocalId };
         });
     }
@@ -2764,11 +2771,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         if (acpSessionId !== this.acpSessionId) {
             session.onSessionFound(acpSessionId, { cursorSessionProtocol: 'acp', ...this.rewindMetadata });
             const flushed = await session.client.flushMetadata();
-            // The hub truncates on rewind success, so the new native ID must be durable first.
-            if (!flushed && this.rewindMetadata) {
-                await this.disconnectBackend(backend).catch(() => {});
-                throw new Error('Cursor rewind was not saved; try again');
-            }
+            if (this.rewindMetadata) this.rewindMetadataSaved = flushed;
         }
 
         if (this.sessionTeardownStarted || this.shouldExit) {

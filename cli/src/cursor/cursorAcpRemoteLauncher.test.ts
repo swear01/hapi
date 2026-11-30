@@ -517,7 +517,12 @@ describe('cursorAcpRemoteLauncher', () => {
             if (!saved) {
                 vi.mocked(session.client.flushMetadata).mockResolvedValue(false);
                 await expect(handlers.get(RPC_METHODS.RewindConversation)!({ messageLocalId: 'msg-1', discardedThroughSeq: 7 }))
-                    .rejects.toThrow('Cursor rewind was not saved');
+                    .rejects.toThrow('Cursor rewind is still being saved');
+                // The copy stays live, matching the pending intent the hub reconciles later.
+                expect(metadata()).toMatchObject({
+                    cursorSessionId: 'copy-acp-session',
+                    cursorRewind: { truncateFromLocalId: 'msg-1', discardedThroughSeq: 7 }
+                });
                 return;
             }
             await expect(handlers.get(RPC_METHODS.RewindConversation)!({ messageLocalId: 'msg-1', discardedThroughSeq: 7 }))
