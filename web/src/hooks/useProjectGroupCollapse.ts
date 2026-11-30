@@ -25,16 +25,16 @@ export function getProjectGroupCollapseStorageKey(baseUrl: string, token: string
     }
 }
 
-function readOverrides(key: string | null): Map<string, boolean> {
+function readOverrides(key: string | null): Map<string, boolean> | undefined {
     try {
-        if (!key) return new Map()
+        if (!key) return
         const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? 'null')
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map()
         return new Map(Object.entries(parsed)
             .filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean')
             .slice(-MAX_SAVED_GROUPS))
     } catch {
-        return new Map()
+        return
     }
 }
 
@@ -54,7 +54,7 @@ function loadState(storageKey: string | null, legacyFoldKey: string | null) {
     // Honor existing main-branch closed projects. Explicit choices (including
     // reopening one of those projects) take precedence without rewriting the old key.
     const legacy = readLegacyFolds(legacyFoldKey)
-    const manual = readOverrides(storageKey)
+    const manual = readOverrides(storageKey) ?? new Map<string, boolean>()
     const overrides = new Map([...legacy, ...manual])
     return { storageKey, legacyFoldKey, manual, overrides }
 }
@@ -68,7 +68,8 @@ export function useProjectGroupCollapse(storageKey: string | null, legacyFoldKey
     }
 
     const setManualCollapse = (groupKey: string, collapsed: boolean) => {
-        const manual = new Map(state.manual)
+        // Another tab may have written choices since this list mounted.
+        const manual = new Map(readOverrides(storageKey) ?? state.manual)
         manual.delete(groupKey)
         manual.set(groupKey, collapsed)
         // Keep absent projects (loading/filtering can hide them), but bound

@@ -129,3 +129,19 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 393, height: 852 
         })
     })
 }
+
+test('keeps unrelated preferences when two open tabs edit separate projects', async ({ page, context }) => {
+    const secondTab = await context.newPage()
+    for (const tab of [page, secondTab]) {
+        await tab.goto(fixture)
+        await expect(tab.locator('[title="/work/project"]')).toBeVisible()
+    }
+    await header(page).click()
+    await expect(panel(page)).toHaveAttribute('data-open', 'true')
+    const other = secondTab.locator('[title="/work/other"]')
+    await other.click()
+    await page.reload()
+    await expect(panel(page)).toHaveAttribute('data-open', 'true')
+    await secondTab.reload()
+    await expect(other.locator('xpath=following-sibling::*[1]')).toHaveAttribute('data-open', 'true')
+})
