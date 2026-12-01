@@ -2337,11 +2337,24 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 (option) => option.value.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID
             )?.value;
             let appliedLive = false;
+            // Fresh readback naming another model outranks the `--model auto` spawn flag.
+            let contradicted = false;
             if (modelOption && autoWire && backend.setConfigOption) {
                 try {
-                    await backend.setConfigOption(acpSessionId, modelOption.id, autoWire);
-                    backend.pinSessionModelWireId(acpSessionId, autoWire);
-                    appliedLive = true;
+                    const reported = await backend.setConfigOption(acpSessionId, modelOption.id, autoWire);
+                    // An empty reply (older agents) is taken at its word; a reply that reports
+                    // state has to show literal auto.
+                    const active = reported?.configOptions?.find((option) => option.id === modelOption.id)?.currentValue
+                        ?? reported?.currentModelId
+                        ?? (reported?.configOptions ? '' : autoWire);
+                    if (active.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID) {
+                        backend.pinSessionModelWireId(acpSessionId, autoWire);
+                        appliedLive = true;
+                    } else {
+                        // Cursor kept another model: fall through to the `--model auto` relaunch.
+                        contradicted = true;
+                        logger.debug(`[cursor-acp] Cursor reports ${active} after requesting Auto`);
+                    }
                 } catch (error) {
                     logger.debug('[cursor-acp] Failed to set auto model via ACP', error);
                     // Fall through to in-place relaunch with CLI `--model auto`.
@@ -2350,7 +2363,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             // Live ACP catalogs usually advertise `default[]`, which is not CLI
             // Auto (#1817). When ACP cannot confirm Auto, relaunch the same hub
             // session under `--model auto` + session/load (#1908).
-            if (!appliedLive && !this.spawnedWithCliAuto) {
+            if (!appliedLive && (contradicted || !this.spawnedWithCliAuto)) {
                 try {
                     await this.relaunchAcpWithSpawnModel(CURSOR_AUTO_MODEL_ID);
                 } catch (error) {
@@ -2388,7 +2401,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             this.spawnedWithCliAuto = false;
         }
         if (!result.applied || !result.resolvedWireId) {
-            const message = `Cursor model is not available via ACP: ${requested}`;
+            const message = `Cursor model is not available via ACP: ${requested}`
+                + (result.partiallyAppliedWireId ? ` (active: ${result.partiallyAppliedWireId})` : '');
             logger.warn(`[cursor-acp] ${message}`);
 
             if (result.partiallyAppliedWireId) {
@@ -2483,6 +2497,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         const autoReview = isCursorAutoReviewMode(session.getPermissionMode() as PermissionMode);
 
         const previousBackend = this.backend;
+        // Without session/load neither the replacement nor the restore could resume:
+        // keep the working process instead of disconnecting it.
+        if (previousBackend && !previousBackend.supportsLoadSession()) {
+            throw new Error(
+                'Cursor ACP session/load is not supported by this agent build; cannot relaunch in place'
+            );
+        }
         if (previousBackend) {
             await this.disconnectBackend(previousBackend).catch((error) => {
                 logger.debug('[cursor-acp] Prior ACP disconnect during relaunch', error);
