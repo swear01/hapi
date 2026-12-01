@@ -190,6 +190,76 @@ struct AgentSessionConfigTests {
             == "b")
     }
 
+    @Test func cursorBasesWithSeveralVariantsBecomeGroupsOfExactIds() {
+        let response = AgentModelsResponse(success: true, availableModels: [
+            AgentModelSummary(modelId: "composer-2.5", name: "Composer 2.5"),
+            AgentModelSummary(modelId: "gpt-5.5", name: "GPT-5.5"),
+            AgentModelSummary(modelId: "opus[fast=true]"),
+            AgentModelSummary(modelId: "opus[]"),
+            AgentModelSummary(modelId: "grok-4.6"),
+            // No CLI SKUs: a bare ACP row must not hide the advertised wire variants.
+            AgentModelSummary(modelId: "sonnet", name: "Sonnet"),
+            AgentModelSummary(modelId: "sonnet[fast=true]"),
+            AgentModelSummary(modelId: "sonnet[fast=false]"),
+            // Only the base SKU in the CLI catalog: the wire variants still stand.
+            AgentModelSummary(modelId: "glm-5", name: "GLM 5"),
+            AgentModelSummary(modelId: "glm-5[fast=true]"),
+            AgentModelSummary(modelId: "glm-5[fast=false]"),
+            // A cached SKU whose params no advertised wire has can't stand in for one.
+            AgentModelSummary(modelId: "gpt-6[reasoning=medium,fast=false]"),
+            // A matching SKU stands in for its wire; the other wire stays.
+            AgentModelSummary(modelId: "kimi[fast=true]"),
+            AgentModelSummary(modelId: "kimi[fast=false]"),
+        ], cliModelSkus: [
+            AgentModelSummary(modelId: "auto", name: "Auto"),
+            AgentModelSummary(modelId: "composer-2.5"),
+            AgentModelSummary(modelId: "gpt-5.5-high-fast", name: "GPT-5.5 High Fast"),
+            AgentModelSummary(modelId: "cursor-grok-4.6-high"),
+            AgentModelSummary(modelId: "unlisted-high"),
+            AgentModelSummary(modelId: "glm-5"),
+            AgentModelSummary(modelId: "gpt-6-high-fast"),
+            AgentModelSummary(modelId: "kimi-fast", name: "Kimi Fast"),
+        ])
+        let options = AgentModelCatalog.sessionModelOptions(flavor: .cursor, response: response, currentModel: "gpt-5.5-high-fast")
+        #expect(options == [
+            CatalogOption(value: "auto", label: "Auto"),
+            // One variant: the row applies that exact id.
+            CatalogOption(value: "composer-2.5", label: "Composer 2.5"),
+            // Several: a group, whose own value is never selectable.
+            CatalogOption(value: "gpt-5.5", label: "GPT-5.5", variants: [
+                CatalogOption(value: "gpt-5.5", label: "GPT-5.5"),
+                CatalogOption(value: "gpt-5.5-high-fast", label: "GPT-5.5 High Fast"),
+            ]),
+            CatalogOption(value: "opus", label: "opus", variants: [
+                CatalogOption(value: "opus[fast=true]", label: "fast=true"),
+                CatalogOption(value: "opus[]", label: "opus[]"),
+            ]),
+            CatalogOption(value: "grok-4.6", label: "grok-4.6", variants: [
+                CatalogOption(value: "grok-4.6", label: "grok-4.6"),
+                CatalogOption(value: "cursor-grok-4.6-high", label: "cursor-grok-4.6-high"),
+            ]),
+            CatalogOption(value: "sonnet", label: "Sonnet", variants: [
+                CatalogOption(value: "sonnet[fast=true]", label: "fast=true"),
+                CatalogOption(value: "sonnet[fast=false]", label: "fast=false"),
+            ]),
+            CatalogOption(value: "glm-5", label: "GLM 5", variants: [
+                CatalogOption(value: "glm-5[fast=true]", label: "fast=true"),
+                CatalogOption(value: "glm-5[fast=false]", label: "fast=false"),
+            ]),
+            CatalogOption(value: "gpt-6[reasoning=medium,fast=false]", label: "gpt-6[reasoning=medium,fast=false]"),
+            CatalogOption(value: "kimi", label: "kimi", variants: [
+                CatalogOption(value: "kimi-fast", label: "Kimi Fast"),
+                CatalogOption(value: "kimi[fast=false]", label: "fast=false"),
+            ]),
+        ])
+        #expect(options.selectable.map(\.value) == [
+            "auto", "composer-2.5", "gpt-5.5", "gpt-5.5-high-fast", "opus[fast=true]", "opus[]",
+            "grok-4.6", "cursor-grok-4.6-high", "sonnet[fast=true]", "sonnet[fast=false]",
+            "glm-5[fast=true]", "glm-5[fast=false]", "gpt-6[reasoning=medium,fast=false]", "kimi-fast",
+            "kimi[fast=false]",
+        ])
+    }
+
     @Test func discoveredFlavorsStayHiddenUntilLoadedAndWhileInactive() {
         let idle = buildSessionConfigState(detail: detail(flavor: "kimi"), summary: nil, codexModels: .idle)
         #expect(idle.modelOptions == nil)
