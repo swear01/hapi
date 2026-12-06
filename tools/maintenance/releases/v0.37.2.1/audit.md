@@ -85,6 +85,33 @@ Upstream main: dc411fd8213c45f6821401858e435ff9a6bb251b
 - 298e4591040089052c2afc8af26061db4df0daed Carry upstream PR #1592: fix(web): apply reasoning collapse preference to history
 - b39d79c0de77b802002ac2d84b8496d9b1837838 Carry upstream PR #1158: fix(web): unify session header display labels
 
+## Fork-only fixes (iOS/Android, found by Codex review of #73)
+
+All five fix bugs in code already merged upstream; none is in a carried PR. Each is replayed by a regenerate/overlay patch (`0029`-`0033`); `0034` adds the release-notes disclosure. Verification below was run on `fab48af0d2cf5add87601e4540d6019776af4295`.
+
+- `acd1c5c95` fix(ios): reset shell terminal emulator before reconnect replay
+  - Origin: upstream `dca17320d` (iOS native remote terminal).
+  - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817305173
+  - Verified: `ios/scripts/test-transcript.sh` full run on iPhone 15 simulator; iPad and Mac Catalyst `-only-testing:HapiTests/TerminalViewTests`.
+- `64c50abcd` fix(android): keep non-BMP surrogate pairs intact when percent-decoding markdown targets
+  - Origin: upstream #2157 (`7baa7175b`, Android inline markdown images).
+  - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817305178 (also Gemini: https://github.com/swear01/hapi/pull/73#discussion_r4816548126)
+  - Verified: `./gradlew :core:protocol:test --tests '*HrefPolicyTest' :app:testDebugUnitTest --tests '*MarkdownImageRoutingTest'` (15 tests, 0 failures).
+- `1268a7d84` fix(ios): keep diff review drafts until delivery succeeds
+  - Origin: upstream `e161ef108` (iOS diff review comments).
+  - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817305181
+  - Verified: `swift test --package-path ios/Packages/HapiKit` (627 tests) and the iPhone 15 full app run above.
+- `7e9459589` fix(ios): serialize message window snapshot persistence across actor reentrancy
+  - Origin: upstream `MessageWindowController` persist (debounced snapshot writes, `66ed3e87f`).
+  - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817476738
+  - Verified: `swift test --package-path ios/Packages/HapiKit` (627 tests, includes 4 new reentrancy tests).
+- `633db2142` fix(ios): resize retained shell when switching back from agent mode
+  - Origin: upstream `TerminalModel` guard that skipped all shell activation on an existing connection.
+  - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817476741
+  - Verified: iPhone 15 full app run; iPad and Mac Catalyst `TerminalViewTests` (7 tests, 0 failures).
+
+Not run on `fab48af0d`: iPad and Mac Catalyst full app suites; Android `assembleDebug` and `lintDebug` (the full Android unit suite, build and lint passed only on an earlier tree; later commits changed iOS files only). These are covered by exact-main android/ios CI before tagging.
+
 ## Open upstream pull requests
 
 - #2808 [draft] fix(cli): let DSH wait for a human answer without a timeout @ b45f398bba483b36374ba26fbb56a54beb5f9178 (https://github.com/tiann/hapi/pull/2808)
