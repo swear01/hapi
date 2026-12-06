@@ -1,6 +1,6 @@
 # upstream_sha=dc411fd8213c45f6821401858e435ff9a6bb251b
 # previous_origin_main=524b2887d207849858e39e18b384f4a7d5908b86
-# expected_source_tree=201266ff8d9bc4e20f44239d8742a222e02d2184
+# expected_source_tree=bad22af559aaaf444b0827a9caec5b0578cf9c09
 # previous_release_records=inherit
 0001-Carry-upstream-PR-1158-fix-web-unify-session-header-.patch	carry	pr-1158	b00e39794e707d3bdbd6ab1029b5a6576b3cf985
 0002-Carry-upstream-PR-1695-feat-web-add-fullscreen-previ.patch	carry	pr-1695	1477c9ae3f06e75caf883cb7b0c76f6cdc893338
@@ -36,6 +36,7 @@
 0032-fix-ios-serialize-message-window-snapshot-persistenc.patch	regenerate	overlay	-
 0033-fix-ios-resize-retained-shell-when-switching-back-fr.patch	regenerate	overlay	-
 0034-docs-disclose-fork-only-fixes-in-the-0.37.2.1-releas.patch	regenerate	overlay	-
+0035-fix-ios-keep-diff-review-drafts-edited-while-their-s.patch	regenerate	overlay	-
 -	drop	rebuilt-pr-1158	b39d79c0de77b802002ac2d84b8496d9b1837838
 -	drop	upstreamed-pr-1592	298e4591040089052c2afc8af26061db4df0daed
 -	drop	deferred-pr-1660	2f096408e49fef71f68faf5aea6d93b070371acc

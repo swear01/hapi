@@ -87,7 +87,7 @@ Upstream main: dc411fd8213c45f6821401858e435ff9a6bb251b
 
 ## Fork-only fixes (iOS/Android, found by Codex review of #73)
 
-All five fix bugs in code already merged upstream; none is in a carried PR. Each is replayed by a regenerate/overlay patch (`0029`-`0033`); `0034` adds the release-notes disclosure. Verification below was run on `fab48af0d2cf5add87601e4540d6019776af4295`.
+All six fix bugs in code already merged upstream; none is in a carried PR. Each is replayed by a regenerate/overlay patch (`0029`-`0033`); `0034` adds the release-notes disclosure; `0035` is a second Codex follow-up on `1268a7d84`. Verification below was run on `fab48af0d2cf5add87601e4540d6019776af4295`, except `8abdbb311` (own entry).
 
 - `acd1c5c95` fix(ios): reset shell terminal emulator before reconnect replay
   - Origin: upstream `dca17320d` (iOS native remote terminal).
@@ -101,6 +101,10 @@ All five fix bugs in code already merged upstream; none is in a carried PR. Each
   - Origin: upstream `e161ef108` (iOS diff review comments).
   - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817305181
   - Verified: `swift test --package-path ios/Packages/HapiKit` (627 tests) and the iPhone 15 full app run above.
+- `8abdbb311` fix(ios): keep diff review drafts edited while their send is in flight
+  - Origin: upstream `e161ef108` (iOS diff review comments); follow-up to `1268a7d84`, found on head `ca0bb7c55`.
+  - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817750930
+  - Verified: `swift test --package-path ios/Packages/HapiKit` (628 tests, includes a new in-flight edit test). Not run on iPhone/iPad/Catalyst app targets (change is in HapiKit only).
 - `7e9459589` fix(ios): serialize message window snapshot persistence across actor reentrancy
   - Origin: upstream `MessageWindowController` persist (debounced snapshot writes, `66ed3e87f`).
   - Review: https://github.com/swear01/hapi/pull/73#discussion_r4817476738
