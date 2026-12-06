@@ -364,6 +364,9 @@ export class Store {
 
         if (currentVersion === SCHEMA_VERSION) {
             this.assertRequiredTablesPresent()
+            // Maintained v0.36.7.3 reached schema v38 using v37/v38 for index/folders instead of upstream run_id backfill / preferences_json.
+            this.migrateFromV36ToV37()
+            this.migrateFromV37ToV38()
             this.ensureUsageScanParserVersion()
             this.ensureUninvokedLocalMessageIndex()
             return
