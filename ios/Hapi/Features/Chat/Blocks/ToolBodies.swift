@@ -121,7 +121,7 @@ private struct ToolInputSection: View {
             ForEach(Array(files.enumerated()), id: \.offset) { _, file in
                 let path = chatDisplayPath(file.path, basePath: basePath)
                 if let diff = file.diff, !diff.isEmpty {
-                    ToolDiffContent(text: diff, patchPath: path).id(path)
+                    ToolDiffContent(text: diff, patchPath: path)
                 } else {
                     Text(verbatim: path)
                 }
@@ -374,8 +374,9 @@ private struct ToolDiffContent: View {
                 ToolTextContent(language: "diff", code: text)
             }
         }
-        .task(id: text) {
+        .task(id: [patchPath, text]) {
             let text = text, patchPath = patchPath
+            files = nil
             let parsed = await Task.detached(priority: .userInitiated) { () -> [DiffFile]? in
                 guard text.count <= toolTextPageSize else { return nil }
                 if let patchPath { return codexPatchDiff(text, path: patchPath).map { [$0] } }
