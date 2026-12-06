@@ -471,7 +471,8 @@ internal fun toolSummaryPresentation(tool: ChatToolCall, basePath: String?, res:
         value is JsonArray -> JsonArray(value.take(8).mapNotNull { bounded(it, depth + 1) })
         else -> value
     }
-    val presentation = toolCardPresentation(tool.copy(input = bounded(tool.input), description = tool.description?.take(240), result = null), basePath, res)
+    val input = if (name == "CodexPatch") tool.input else bounded(tool.input)
+    val presentation = toolCardPresentation(tool.copy(input = input, description = tool.description?.take(240), result = null), basePath, res)
     return presentation.copy(title = presentation.title.take(240),
         subtitle = presentation.subtitle?.take(240)?.split(Regex("\\s+"))?.joinToString(" ")?.takeIf { it != presentation.title })
 }

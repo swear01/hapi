@@ -25,6 +25,7 @@ function renderPatch(changes: unknown) {
 describe('CodexPatch', () => {
     it.each([
         { [path]: { type: 'update', unified_diff: diff } },
+        { [path]: { kind: {}, type: 'update', unified_diff: diff } },
         [{ path, kind: { type: 'update', move_path: null }, diff }],
     ])('shows one attributed hunk inline and in details', (changes) => {
         renderPatch(changes)
@@ -34,6 +35,8 @@ describe('CodexPatch', () => {
             expect(file.getByText('+const retries = 3;').className).toContain('--app-diff-added-bg')
         }
         check(screen)
+        fireEvent.click(screen.getByText('+const retries = 3;'))
+        expect(screen.queryByRole('dialog')).toBeNull()
         fireEvent.click(screen.getByRole('button', { name: /Apply changes/ }))
         check(within(screen.getByRole('dialog')))
     })
