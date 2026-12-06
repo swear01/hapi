@@ -49,6 +49,17 @@ describe('follow-up delivery', () => {
         expect(store.messages.getUninvokedLocalMessages(sessionId).map((m) => m.localId)).toEqual(['m1'])
     })
 
+    it('keeps send order when a later explicit send arrives while the default is resolved', async () => {
+        const sessionId = await createSession()
+        await Promise.all([
+            engine.sendMessage(sessionId, { text: 'first', localId: 'm1', deliveryMode: 'default' }),
+            engine.sendMessage(sessionId, { text: 'second', localId: 'm2', deliveryMode: 'queue' })
+        ])
+        await settle()
+
+        expect(store.messages.getUninvokedLocalMessages(sessionId).map((m) => m.localId)).toEqual(['m1', 'm2'])
+    })
+
     it('leaves the message queued when the steer is refused', async () => {
         const sessionId = await createSession()
         steer.mockResolvedValue({ steered: false, error: 'No active turn' })
