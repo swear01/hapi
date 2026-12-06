@@ -96,6 +96,32 @@ struct DiffReviewStoreTests {
         #expect(r10 < r40)
     }
 
+    @Test func senderKeepsDraftsEditedWhileSendIsInFlight() async {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = DiffReviewStore(scope: "hub-edit", defaults: defaults)
+        let original = DiffReviewComment(
+            id: "c1",
+            path: "Sources/A.swift",
+            staged: false,
+            lineNumber: 12,
+            lineKind: .addition,
+            snippet: "+ let x = 1",
+            comment: "Rename x"
+        )
+        store.upsert(original, sessionId: "s1")
+
+        let sender = DiffReviewSender()
+        let delivered = await sender.send(sessionId: "s1", store: store) { _ in
+            var edited = original
+            edited.comment = "Rename x to count"
+            store.upsert(edited, sessionId: "s1")
+        }
+        #expect(delivered)
+        #expect(store.comments(forSession: "s1").map(\.comment) == ["Rename x to count"])
+    }
+
     @Test func senderPreservesDraftsOnFailureAndClearsSentIdsOnRetrySuccess() async {
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
