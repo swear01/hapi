@@ -7822,6 +7822,29 @@
         }
       }
     },
+    "Failed to send review comments" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "レビューコメントの送信に失敗しました"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось отправить комментарии ревью"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "发送评审评论失败"
+          }
+        }
+      }
+    },
     "Failed to steer message" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -197,7 +197,9 @@ struct ChatView: View {
         }
         .navigationDestination(isPresented: $filesOpen) {
             FilesView(session: session, sessionId: sessionId) { prompt in
-                model.interactor.sendPromptText(prompt)
+                guard model.interactor.sendPromptText(prompt) else {
+                    throw DiffReviewSendError.sendInProgress
+                }
                 filesOpen = false
                 viewerRoute = nil
             }
@@ -229,7 +231,9 @@ struct ChatView: View {
             // A replaced route value must rebuild the screen's @State model
             // (HomeView's chat-push precedent).
             FileViewerView(session: session, route: route) { prompt in
-                model.interactor.sendPromptText(prompt)
+                guard model.interactor.sendPromptText(prompt) else {
+                    throw DiffReviewSendError.sendInProgress
+                }
                 viewerRoute = nil
                 filesOpen = false
             }
