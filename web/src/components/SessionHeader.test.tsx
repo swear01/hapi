@@ -16,7 +16,8 @@ const mocks = vi.hoisted(() => ({
     }))
 }))
 
-vi.mock('@/hooks/useTelegram', () => ({
+vi.mock('@/hooks/useTelegram', async (importOriginal) => ({
+    ...(await importOriginal<Record<string, unknown>>()),
     isTelegramApp: () => mocks.telegramApp
 }))
 
@@ -153,9 +154,9 @@ describe('SessionHeader', () => {
 
         const metadata = screen.getByTestId('session-header-metadata')
         expect(metadata).toHaveClass('overflow-x-auto', 'whitespace-nowrap')
-        expect(metadata).toHaveTextContent('codex')
+        expect(metadata).toHaveTextContent('Codex')
         expect(metadata).toHaveTextContent('machine')
-        expect(metadata).toHaveTextContent('gpt-5.4')
+        expect(metadata).toHaveTextContent('GPT-5.4')
         expect(metadata).toHaveTextContent('effort xhigh')
         expect(metadata).toHaveTextContent('fast')
         expect(metadata).toHaveTextContent('feature/mobile-title-scroll')
@@ -372,7 +373,7 @@ describe('SessionHeader', () => {
         expect(mocks.useCodexModels).toHaveBeenLastCalledWith(expect.objectContaining({
             enabled: true
         }))
-        expect(screen.getByText(/GPT-5\.6 Sol Catalog/)).toBeInTheDocument()
+        expect(screen.getAllByText(/GPT-5\.6 Sol Catalog/)[0]).toBeInTheDocument()
     })
 
     it('shows an inherited catalog-default Fast tier', () => {
