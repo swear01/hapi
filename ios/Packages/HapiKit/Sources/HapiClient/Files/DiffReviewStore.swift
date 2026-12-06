@@ -137,10 +137,12 @@ public final class DiffReviewStore {
         save()
     }
 
-    public func remove(ids: Set<String>, sessionId: String) {
-        guard !ids.isEmpty, var list = bySession[sessionId] else { return }
+    /// Removes drafts that are still identical to the `sent` snapshot; drafts
+    /// edited after the snapshot was taken stay so their newer text is not lost.
+    public func remove(sent: [DiffReviewComment], sessionId: String) {
+        guard !sent.isEmpty, var list = bySession[sessionId] else { return }
         let before = list.count
-        list.removeAll { ids.contains($0.id) }
+        list.removeAll { current in sent.contains(current) }
         guard list.count != before else { return }
         if list.isEmpty {
             bySession.removeValue(forKey: sessionId)
@@ -258,14 +260,13 @@ public final class DiffReviewSender {
         let prompt = DiffReviewStore.formatReviewPrompt(comments)
         guard !prompt.isEmpty else { return false }
 
-        let sentIds = Set(comments.map(\.id))
         sendingSessionIds.insert(sessionId)
         errorsBySession.removeValue(forKey: sessionId)
         defer { sendingSessionIds.remove(sessionId) }
 
         do {
             try await deliver(prompt)
-            store.remove(ids: sentIds, sessionId: sessionId)
+            store.remove(sent: comments, sessionId: sessionId)
             return true
         } catch {
             errorsBySession[sessionId] = (error as? LocalizedError)?.errorDescription ?? Self.fallbackErrorMessage
