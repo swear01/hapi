@@ -4414,6 +4414,9 @@ export class SyncEngine {
         } else if (flavor === 'grok') {
             childMetadata[nativeIdField] = rpcResult.nativeSessionId
             childMetadata.grokCommand = source.metadata?.grokCommand
+        } else if (flavor === 'cursor') {
+            childMetadata[nativeIdField] = rpcResult.nativeSessionId
+            childMetadata.cursorSessionProtocol = 'acp'
         } else if (flavor === 'pi') {
             childMetadata[nativeIdField] = rpcResult.nativeSessionId
         } else if (flavor === 'claude') {
@@ -4518,12 +4521,12 @@ export class SyncEngine {
                 }
             }
 
-            if (flavor === 'pi') {
+            if (flavor === 'pi' || flavor === 'cursor') {
                 const bound = await this.waitForExactNativeForkBound(
                     childId, rpcResult.nativeSessionId, nativeIdField, true
                 )
                 if (!bound) {
-                    throw new Error('Pi fork could not load the exact native session before ready')
+                    throw new Error('Fork could not load the exact native session before ready')
                 }
             }
 
@@ -4613,6 +4616,7 @@ export class SyncEngine {
         if (!session) {
             return
         }
+        this.reconcileCursorRewind(session)
         const stored = this.store.sessions.getSession(session.id)
         const rawMetadata = asRecord(stored?.metadata)
         const hasRawRewind = rawMetadata !== null && rawMetadata.claudeRewind !== undefined
@@ -4675,6 +4679,20 @@ export class SyncEngine {
 
         try {
             this.truncateHubTranscriptFrom(session.id, session.namespace, truncateFromLocalId, intent?.discardedThroughSeq)
+        } catch {
+            this.markConversationHistoryDiverged(session.id, session.namespace)
+        }
+    }
+
+    /** A Cursor rewind persists its cut with the rebound native ID; apply it here if the RPC reply was lost. */
+    private reconcileCursorRewind(session: Session): void {
+        const intent = session.metadata?.cursorRewind
+        if (!intent || this.claudeRewindRpcsInFlight.get(session.id) === intent.truncateFromLocalId
+            || this.store.messages.getLocalMessageStates(session.id, [intent.truncateFromLocalId]).length === 0) {
+            return
+        }
+        try {
+            this.truncateHubTranscriptFrom(session.id, session.namespace, intent.truncateFromLocalId, intent.discardedThroughSeq)
         } catch {
             this.markConversationHistoryDiverged(session.id, session.namespace)
         }
@@ -4845,7 +4863,8 @@ export class SyncEngine {
             // side that will inevitably cut the same turns.
             try {
                 this.sessionCache.refreshSession(sessionId)
-                const intent = this.getSession(sessionId)?.metadata?.claudeRewind as { truncateFromLocalId?: string } | undefined
+                const metadata = this.getSession(sessionId)?.metadata
+                const intent = (metadata?.claudeRewind ?? metadata?.cursorRewind) as { truncateFromLocalId?: string } | undefined
                 if (intent?.truncateFromLocalId === messageLocalId) {
                     try {
                         this.truncateHubTranscriptFrom(sessionId, namespace, messageLocalId, discardedThroughSeq)
