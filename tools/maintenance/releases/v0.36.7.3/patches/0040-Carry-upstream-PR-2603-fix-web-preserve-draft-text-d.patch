@@ -1,0 +1,429 @@
+From a1da5dd7d595ba383652aa9ef74385228426868f Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:33 +0800
+Subject: [PATCH 40/72] Carry upstream PR #2603: fix(web): preserve draft text
+ during skill completion
+
+Upstream head: 16eab6ffed44bd416dea03840418395cf39557f8
+
+Integration repair: resolved: union of tests
+---
+ .github/workflows/test.yml                    |  1 +
+ e2e/composer-skill-completion.spec.ts         | 46 +++++++++++++++
+ .../composer-skill-completion-fixture.html    |  5 ++
+ .../composer-skill-completion-fixture.tsx     | 29 ++++++++++
+ .../AssistantChat/HappyComposer.tsx           |  2 +
+ web/src/lib/composerSegments.test.ts          | 56 +++++++++++++++++++
+ web/src/lib/composerSegments.ts               |  8 +--
+ web/src/utils/applySuggestion.ts              | 28 +++++-----
+ web/src/utils/findActiveWord.test.ts          | 27 +++++++++
+ web/src/utils/findActiveWord.ts               | 39 +++++++++----
+ 10 files changed, 212 insertions(+), 29 deletions(-)
+ create mode 100644 e2e/composer-skill-completion.spec.ts
+ create mode 100644 web/e2e-fixtures/composer-skill-completion-fixture.html
+ create mode 100644 web/e2e-fixtures/composer-skill-completion-fixture.tsx
+
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 731edb220..f8198d493 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -21,6 +21,7 @@ jobs:
+                   user-message-windows-path.spec.ts
+                   session-list-fork-menu.spec.ts
+                   composer-copy.spec.ts
++                  composer-skill-completion.spec.ts
+                   session-list-scroll.spec.ts
+                   session-activity.spec.ts
+                   cold-initial-tail.spec.ts
+diff --git a/e2e/composer-skill-completion.spec.ts b/e2e/composer-skill-completion.spec.ts
+new file mode 100644
+index 000000000..2058070bb
+--- /dev/null
++++ b/e2e/composer-skill-completion.spec.ts
+@@ -0,0 +1,46 @@
++import { expect, test } from '@playwright/test'
++
++for (const rich of [true, false]) {
++    test(`completes two skills without overwriting draft prose (${rich ? 'rich' : 'textarea'})`, async ({ page }) => {
++        await page.addInitScript(enabled => localStorage.setItem('hapi.composer.richMentions', enabled ? '1' : '0'), rich)
++        await page.route('**/api/sessions/fixture/skills', route => route.fulfill({
++            json: { success: true, skills: [{ name: 'review' }, { name: 'list' }] },
++        }))
++        await page.goto('/e2e-fixtures/composer-skill-completion-fixture.html')
++
++        const input = page.getByRole('textbox')
++        const menu = page.locator('[data-suggestion-index]')
++        const skill = (name: string) => page.getByRole('button', { name: `$${name}`, exact: true })
++        const readDraft = () => input.evaluate(editor => (
++            editor instanceof HTMLTextAreaElement ? editor.value : editor.textContent ?? ''
++        ).replaceAll('\u00a0', ' '))
++        const readCaret = () => input.evaluate(editor => (
++            editor instanceof HTMLTextAreaElement ? editor.selectionStart : window.getSelection()?.anchorOffset
++        ))
++        const placeCaret = async (draft: string, caret: number) => {
++            await input.fill(draft)
++            for (let offset = draft.length; offset > caret; offset--) await input.press('ArrowLeft')
++        }
++
++        await placeCaret('Use $rev then keep this text', 'Use $rev'.length)
++        await skill('review').click()
++        await expect.poll(readDraft).toBe('Use $review  then keep this text')
++        await expect.poll(readCaret).toBe('Use $review '.length)
++
++        await page.keyboard.insertText('it')
++        await expect.poll(readDraft).toBe('Use $review it then keep this text')
++        await expect.poll(readCaret).toBe('Use $review it'.length)
++        await expect(menu).toHaveCount(0)
++
++        await page.keyboard.insertText(' $li')
++        await skill('list').click()
++        await expect.poll(readDraft).toBe('Use $review it $list  then keep this text')
++        await expect(menu).toHaveCount(0)
++
++        await placeCaret('$rev，继续修复', '$rev'.length)
++        await expect(skill('review')).toBeVisible()
++        await input.press('Tab')
++        await expect.poll(readDraft).toBe('$review ，继续修复')
++        await expect(menu).toHaveCount(0)
++    })
++}
+diff --git a/web/e2e-fixtures/composer-skill-completion-fixture.html b/web/e2e-fixtures/composer-skill-completion-fixture.html
+new file mode 100644
+index 000000000..efc8dbdc3
+--- /dev/null
++++ b/web/e2e-fixtures/composer-skill-completion-fixture.html
+@@ -0,0 +1,5 @@
++<!doctype html>
++<html lang="en">
++    <head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Skill completion fixture</title></head>
++    <body><div id="root"></div><script type="module" src="./composer-skill-completion-fixture.tsx"></script></body>
++</html>
+diff --git a/web/e2e-fixtures/composer-skill-completion-fixture.tsx b/web/e2e-fixtures/composer-skill-completion-fixture.tsx
+new file mode 100644
+index 000000000..dfefbe357
+--- /dev/null
++++ b/web/e2e-fixtures/composer-skill-completion-fixture.tsx
+@@ -0,0 +1,29 @@
++import { AssistantRuntimeProvider } from '@assistant-ui/react'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { createRoot } from 'react-dom/client'
++import { ApiClient } from '../src/api/client'
++import { HappyComposer } from '../src/components/AssistantChat/HappyComposer'
++import { useSkills } from '../src/hooks/queries/useSkills'
++import { useHappyRuntime } from '../src/lib/assistant-runtime'
++import { I18nProvider } from '../src/lib/i18n-context'
++import type { Session } from '../src/types/api'
++import '../src/index.css'
++
++const api = new ApiClient('fixture')
++const client = new QueryClient()
++const session = { id: 'fixture', active: true, thinking: false } as Session
++
++function Fixture() {
++    const runtime = useHappyRuntime({ session, blocks: [], messagesVersion: 0, historyVersion: 0,
++        isSending: false, isRunning: false, onSendMessage: () => {}, onAbort: async () => {} })
++    const { getSuggestions } = useSkills(api, 'fixture')
++    return <AssistantRuntimeProvider runtime={runtime}>
++        <main className="mx-auto max-w-3xl pt-80">
++            <HappyComposer agentFlavor="codex" active autocompleteSuggestions={getSuggestions} />
++        </main>
++    </AssistantRuntimeProvider>
++}
++
++createRoot(document.getElementById('root')!).render(
++    <QueryClientProvider client={client}><I18nProvider><Fixture /></I18nProvider></QueryClientProvider>
++)
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index 4c2d14411..0656c1a78 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -2630,6 +2630,7 @@ export function HappyComposer(props: {
+                                     <ComposerPrimitive.Input
+                                         asChild
+                                         ref={textareaRef}
++                                        value={inputState.text}
+                                         autoFocus={!controlsDisabled && !isTouch}
+                                         submitOnEnter={false}
+                                         cancelOnEscape={false}
+@@ -2650,6 +2651,7 @@ export function HappyComposer(props: {
+                                 ) : (
+                                     <ComposerPrimitive.Input
+                                         ref={textareaRef}
++                                        value={inputState.text}
+                                         autoFocus={!controlsDisabled && !isTouch}
+                                         placeholder={t(resolveComposerPlaceholderKey({
+                                             richMentionsEnabled: false,
+diff --git a/web/src/lib/composerSegments.test.ts b/web/src/lib/composerSegments.test.ts
+index 5f6185c42..35327a7c4 100644
+--- a/web/src/lib/composerSegments.test.ts
++++ b/web/src/lib/composerSegments.test.ts
+@@ -1,4 +1,5 @@
+ import { afterEach, describe, expect, it } from 'vitest'
++import { applySuggestion } from '@/utils/applySuggestion'
+ import { findActiveWord } from '@/utils/findActiveWord'
+ import {
+     COMPOSER_MENTION_MIRROR_CHAR,
+@@ -198,6 +199,61 @@ describe('insertPlainTextInComposerSegments', () => {
+     })
+ })
+ 
++describe('skill completion in both composers', () => {
++    const prefixes = ['@', '/', '$']
++
++    function complete(draft: string, caret: number, suggestion: string) {
++        const selection = { start: caret, end: caret }
++        const plain = applySuggestion(draft, selection, suggestion, prefixes)
++        const rich = insertPlainTextInComposerSegments(parseComposerSegments(draft), selection, suggestion, prefixes)
++        expect(serializeComposerSegments(rich.segments)).toBe(plain.text)
++        expect(rich.selection).toEqual({ start: plain.cursorPosition, end: plain.cursorPosition })
++        return plain
++    }
++
++    it.each([' ', '\t', '\u00a0'])('keeps prose through two consecutive completions before %j', (separator) => {
++        const suffix = `${separator}then keep this text`
++        const first = complete(`Use $rev${suffix}`, 'Use $re'.length, '$review')
++        const before = first.text.slice(0, first.cursorPosition)
++        const after = first.text.slice(first.cursorPosition)
++        const prose = `${before}it`
++        expect(findActiveWord(prose + after, { start: prose.length, end: prose.length }, prefixes)).toBeUndefined()
++        const secondQuery = `${prose} $li`
++        const second = complete(secondQuery + after, secondQuery.length, '$list')
++        expect(second.text).toBe(`Use $review it $list ${suffix}`)
++        expect(second.cursorPosition).toBe('Use $review it $list '.length)
++    })
++
++    it.each(['，继续修复', '。继续修复', '、继续修复', '！继续修复', '：继续修复'])('preserves a suffix starting with %s', (suffix) => {
++        expect(complete(`$rev${suffix}`, '$rev'.length, '$review')).toEqual({
++            text: `$review ${suffix}`,
++            cursorPosition: '$review '.length,
++        })
++    })
++
++    it.each([' ', '\t', '\u00a0'])('reuses %j at the end without growing the draft', (separator) => {
++        const expected = `$review${separator}`
++        expect(complete(`$rev${separator}`, '$rev'.length, '$review')).toEqual({
++            text: expected,
++            cursorPosition: expected.length,
++        })
++    })
++
++    it('does not keep adding spaces when the suffix is already separated', () => {
++        expect(complete('$rev  keep this text', '$rev'.length, '$review')).toEqual({
++            text: '$review  keep this text',
++            cursorPosition: '$review '.length,
++        })
++    })
++
++    it('leaves the caret on the skill line before a Unicode line break', () => {
++        expect(complete('$rev\u2028next line', '$rev'.length, '$review')).toEqual({
++            text: '$review \u2028next line',
++            cursorPosition: '$review '.length,
++        })
++    })
++})
++
+ describe('findActiveWord with mention mirror atoms', () => {
+     it('treats U+FFFC as a word boundary so @ after a mention still triggers', () => {
+         const mirror = `${COMPOSER_MENTION_MIRROR_CHAR}@pee`
+diff --git a/web/src/lib/composerSegments.ts b/web/src/lib/composerSegments.ts
+index 3fc534bb1..5f1259a82 100644
+--- a/web/src/lib/composerSegments.ts
++++ b/web/src/lib/composerSegments.ts
+@@ -1,5 +1,6 @@
+ import { buildSessionReferencePath, parseSessionPathHref } from '@/lib/sessionReference'
+ import { truncateGraphemes } from '@/lib/graphemes'
++import { getSuggestionSpacing } from '@/utils/applySuggestion'
+ import { findActiveWord } from '@/utils/findActiveWord'
+ import { DEFAULT_AUTOCOMPLETE_PREFIXES } from '@/lib/autocomplete'
+ 
+@@ -237,12 +238,11 @@ export function insertPlainTextInComposerSegments(
+     const { before } = splitMirrorAt(segments, replaceStart)
+     const { after } = splitMirrorAt(segments, replaceEnd)
+     const afterMirror = mirrorComposerSegments(after)
+-    const needsTrailingSpace =
+-        addSpace && (afterMirror.length === 0 || afterMirror[0] !== ' ')
+-    const insert = needsTrailingSpace ? `${text} ` : text
++    const { space, advanceCaret } = getSuggestionSpacing(afterMirror, active?.word.startsWith('$') ?? false, addSpace)
++    const insert = text + space
+     const inserted: ComposerSegment[] = [...before, { type: 'text', text: insert }]
+     const next = coalesceComposerSegments([...inserted, ...after])
+-    const caret = mirrorComposerSegments(coalesceComposerSegments(inserted)).length
++    const caret = mirrorComposerSegments(coalesceComposerSegments(inserted)).length + advanceCaret
+     return {
+         segments: next,
+         selection: { start: caret, end: caret },
+diff --git a/web/src/utils/applySuggestion.ts b/web/src/utils/applySuggestion.ts
+index 08dd60090..4fb2c5306 100644
+--- a/web/src/utils/applySuggestion.ts
++++ b/web/src/utils/applySuggestion.ts
+@@ -6,6 +6,18 @@ interface Selection {
+     end: number
+ }
+ 
++export function getSuggestionSpacing(after: string, isSkill: boolean, addSpace: boolean): {
++    space: string
++    advanceCaret: number
++} {
++    if (!addSpace) return { space: '', advanceCaret: 0 }
++    if (isSkill) {
++        const reuseSeparator = /^[\t\p{Zs}\uFEFF](?=\s|$)/u.test(after)
++        return reuseSeparator ? { space: '', advanceCaret: 1 } : { space: ' ', advanceCaret: 0 }
++    }
++    return { space: after[0] === ' ' ? '' : ' ', advanceCaret: 0 }
++}
++
+ /**
+  * Applies a suggestion by replacing the active word with the provided suggestion text
+  * @param content The full text content
+@@ -40,20 +52,10 @@ export function applySuggestion(
+     // Replace the complete word (from offset to endOffset) with the suggestion
+     const beforeWord = content.substring(0, activeWord.offset)
+     const afterWord = content.substring(activeWord.endOffset)
+-
+-    // Add space after suggestion if requested
+-    let suggestionToInsert = suggestion
+-    if (addSpace) {
+-        // Add space if:
+-        // 1. There's no text after (end of string)
+-        // 2. There's text after but no space
+-        if (afterWord.length === 0 || afterWord[0] !== ' ') {
+-            suggestionToInsert += ' '
+-        }
+-    }
+-
++    const { space, advanceCaret } = getSuggestionSpacing(afterWord, activeWord.word.startsWith('$'), addSpace)
++    const suggestionToInsert = suggestion + space
+     const newText = beforeWord + suggestionToInsert + afterWord
+-    const newCursorPosition = activeWord.offset + suggestionToInsert.length
++    const newCursorPosition = activeWord.offset + suggestionToInsert.length + advanceCaret
+ 
+     return {
+         text: newText,
+diff --git a/web/src/utils/findActiveWord.test.ts b/web/src/utils/findActiveWord.test.ts
+index 14854d008..ee5ac2067 100644
+--- a/web/src/utils/findActiveWord.test.ts
++++ b/web/src/utils/findActiveWord.test.ts
+@@ -51,4 +51,31 @@ describe('findActiveWord', () => {
+ 
+         expect(findActiveWord('run\u00A5browser', { start: 11, end: 11 }, ['@', '/', '$', '￥', '\u00A5'])).toBeUndefined()
+     })
++
++    it.each([' ', '\t', '\u00a0'])('does not include prose after a skill and %j', (separator) => {
++        const token = 'Use $review'
++        const draft = `${token}${separator}it`
++        expect(findActiveWord(draft, { start: draft.length, end: draft.length }, ['@', '/', '$'])).toBeUndefined()
++        expect(findActiveWord(draft, { start: token.length, end: token.length }, ['@', '/', '$'])?.word).toBe('$review')
++    })
++
++    it.each([' ', '\t', '\u00a0'])('finds a fresh skill after prose and %j', (separator) => {
++        const draft = `$review it with${separator}$li`
++        expect(findActiveWord(draft, { start: draft.length, end: draft.length }, ['@', '/', '$'])?.activeWord).toBe('$li')
++    })
++
++    it.each(['@Project active', '/review it', '/review\t$ops', '@team\u00a0$ops'])('preserves multiword queries for %s', (query) => {
++        expect(findActiveWord(query, { start: query.length, end: query.length }, ['@', '/', '$'])?.activeWord).toBe(query)
++    })
++
++    it('ends a skill query at Chinese punctuation without changing skill qualifiers', () => {
++        const token = '$plugin:review'
++        const draft = `${token}，继续`
++        expect(findActiveWord(draft, { start: token.length, end: token.length }, ['$'])?.word).toBe(token)
++        expect(findActiveWord(draft, { start: draft.length, end: draft.length }, ['$'])).toBeUndefined()
++    })
++
++    it('does not replace a following explicit skill reference', () => {
++        expect(findActiveWord('$rev$lint', { start: 4, end: 4 }, ['$'])?.word).toBe('$rev')
++    })
+ })
+diff --git a/web/src/utils/findActiveWord.ts b/web/src/utils/findActiveWord.ts
+index e4a3ec5c1..cab856bba 100644
+--- a/web/src/utils/findActiveWord.ts
++++ b/web/src/utils/findActiveWord.ts
+@@ -8,6 +8,7 @@
+ 
+ // Characters that stop the active word search (hard stops — do not cross).
+ const STOP_CHARACTERS = ['\n', ',', '(', ')', '[', ']', '{', '}', '<', '>', ';', '!', '?', '.']
++const SKILL_STOP_CHARACTERS = /[\s、。，；：！？（）【】《》「」『』〈〉“”‘’…—]/
+ 
+ /** Rich-composer mirror uses U+FFFC for session atoms — hard word boundary. */
+ const MENTION_MIRROR_CHAR = '\uFFFC'
+@@ -16,6 +17,10 @@ function isHardStopChar(char: string): boolean {
+     return char === MENTION_MIRROR_CHAR || STOP_CHARACTERS.includes(char)
+ }
+ 
++function isSkillStopChar(char: string): boolean {
++    return isHardStopChar(char) || SKILL_STOP_CHARACTERS.test(char)
++}
++
+ function isPrefixBoundaryBefore(content: string, index: number): boolean {
+     if (index === 0) return true
+     const prev = content.charAt(index - 1)
+@@ -87,29 +92,35 @@ function findActiveWordStart(
+     return (spaceIndex >= 0 ? spaceIndex : startIndex) + 1
+ }
+ 
++function findSkillWordStart(content: string, cursor: number): number {
++    for (let index = cursor - 1; index >= 0; index--) {
++        const char = content.charAt(index)
++        if (char === '$') {
++            return index === 0 || isSkillStopChar(content.charAt(index - 1)) ? index : -1
++        }
++        if (isSkillStopChar(char)) break
++    }
++    return -1
++}
++
+ function findActiveWordEnd(
+     content: string,
+     cursorPos: number,
+-    wordStartPos?: number
++    prefix: string
+ ): number {
+     let endIndex = cursorPos
+ 
+-    // Check if this is a file path (starts with @ and may contain /)
+-    let isFilePath = false
+-    if (wordStartPos !== undefined && wordStartPos >= 0 && wordStartPos < content.length) {
+-        isFilePath = content.charAt(wordStartPos) === '@'
+-    }
+-
+     while (endIndex < content.length) {
+         const char = content.charAt(endIndex)
+ 
+         // For file paths starting with @, don't stop at / or .
+-        if (isFilePath && (char === '/' || char === '.')) {
++        if (prefix === '@' && (char === '/' || char === '.')) {
+             endIndex++
+             continue
+         }
+ 
+-        if (char === ' ' || isHardStopChar(char)) {
++        const isWordEnd = prefix === '$' ? char === '$' || isSkillStopChar(char) : char === ' ' || isHardStopChar(char)
++        if (isWordEnd) {
+             break
+         }
+         endIndex++
+@@ -133,7 +144,12 @@ export function findActiveWord(
+         return undefined
+     }
+ 
+-    const startIndex = findActiveWordStart(content, selection, prefixes)
++    let startIndex = findActiveWordStart(content, selection, prefixes)
++    const legacyPrefix = content.charAt(startIndex)
++    if (prefixes.includes('$') && (legacyPrefix === '$' || !prefixes.includes(legacyPrefix))) {
++        startIndex = findSkillWordStart(content, selection.end)
++        if (startIndex < 0) return undefined
++    }
+     const activeWordPart = content.substring(startIndex, selection.end)
+ 
+     // Check if the active word ends with a space - if so, no active word
+@@ -146,8 +162,7 @@ export function findActiveWord(
+         const firstChar = activeWordPart.charAt(0)
+         if (prefixes.includes(firstChar)) {
+             // Find where the word ends after the cursor
+-            // Pass the start position to help determine if this is a file path
+-            const endIndex = findActiveWordEnd(content, selection.end, startIndex)
++            const endIndex = findActiveWordEnd(content, selection.end, firstChar)
+             const fullWord = content.substring(startIndex, endIndex)
+ 
+             // Don't return just the prefix character alone

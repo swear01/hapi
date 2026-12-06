@@ -1,0 +1,827 @@
+From 61a1533fdb4779b74091158a3b45ce34b600d06e Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:32 +0800
+Subject: [PATCH 24/72] Carry upstream PR #2623: feat: add a Hub-wide Queue or
+ Steer preference
+
+Upstream head: 1986df50e8a0543ffbe2e76512748a44d23ab832
+---
+ docs/api/client-contract/rest.md              |   4 +-
+ docs/guide/composer.md                        |  10 +-
+ docs/guide/configuration.md                   |   1 +
+ docs/public/schemas/settings.schema.json      |   6 +
+ hub/src/config/settings.ts                    |   2 +
+ hub/src/sync/followUpDelivery.test.ts         | 108 ++++++++++++++++++
+ hub/src/sync/syncEngine.ts                    |  64 ++++++++++-
+ hub/src/web/routes/hubSettings.test.ts        |  20 ++++
+ hub/src/web/routes/hubSettings.ts             |   7 +-
+ shared/src/apiTypes.ts                        |  12 +-
+ web/src/api/client.test.ts                    |  10 ++
+ web/src/api/client.ts                         |   3 +-
+ .../HappyComposer.sendError.test.tsx          |   2 +-
+ web/src/components/SessionChat.tsx            |   2 +-
+ web/src/hooks/mutations/useSendMessage.ts     |   6 +-
+ web/src/lib/locales/en.ts                     |   4 +
+ web/src/lib/locales/ja.ts                     |   4 +
+ web/src/lib/locales/ru.ts                     |   4 +
+ web/src/lib/locales/zh-CN.ts                  |   4 +
+ web/src/lib/messageDelivery.test.ts           |  17 +--
+ web/src/lib/messageDelivery.ts                |  25 ++--
+ web/src/router.tsx                            |   2 +-
+ web/src/routes/settings/chat.tsx              |  29 +++++
+ 23 files changed, 306 insertions(+), 40 deletions(-)
+ create mode 100644 hub/src/sync/followUpDelivery.test.ts
+
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 37ff4a596..291015f08 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -117,7 +117,7 @@ Source: `hub/src/web/routes/messages.ts`; schemas `MessagesQuerySchema`, `SendMe
+ | Method & path | Request | Response |
+ |---|---|---|
+ | `GET /api/sessions/:id/messages` | Query: `limit?` (1–200, default 50), cursor pairs `beforeSeq+beforeAt` \| `afterSeq+afterAt` (+ optional `untilSeq+untilAt`, `epoch` with `after`) | `MessagesResponse` `{messages: DecryptedMessage[], page: {direction, limit, epoch, reset, nextBefore*/nextAfter*, snapshotHead*, hasMore}}` — full cursor semantics in [Pagination](./pagination.md) |
+-| `POST /api/sessions/:id/messages` | `{text, localId?, attachments?, scheduledAt?, deliveryMode?: 'queue'\|'steer'}` — text or attachments required; `scheduledAt` requires `localId`, must be ≤ 7 days out, excludes attachments and steer | `{ok: true}` — the message itself arrives via SSE (`message-received`), reconciled by `localId` |
++| `POST /api/sessions/:id/messages` | `{text, localId?, attachments?, scheduledAt?, deliveryMode?: 'queue'\|'steer'\|'default'}` — text or attachments required; `scheduledAt` requires `localId`, must be ≤ 7 days out, excludes attachments and steer. `default` follows the hub's `followUpDefault`; omitted means `queue` | `{ok: true}` — the message itself arrives via SSE (`message-received`), reconciled by `localId` |
+ | `GET /api/sessions/:id/messages/:messageId/context` | — | `MessageContextResponse` `{messages, targetMessageId, page: {epoch, nextBefore*, snapshotHead*, hasMore}}` or `null` when the message is not found — a window around one message (used to jump to a search result) |
+ | `DELETE /api/sessions/:id/messages/:messageId` | — | `{status: 'cancelled', localId}` \| `{status: 'invoked', message}` \| `{status: 'busy', localId}` (cancel; `busy` = native delivery/removal is unresolved) |
+ | `POST /api/sessions/:id/messages/:messageId/steer` | — | `{status: 'steered', localId}` \| `{status: 'invoked', message}` \| `{status: 'failed', error, localId}` |
+@@ -369,7 +369,7 @@ Source: `hub/src/web/routes/hubSettings.ts`.
+ 
+ | Method & path | Response |
+ |---|---|
+-| `GET /api/hub-settings` | `{sessionSummaryContract: boolean, sessionSummaryInChat: boolean}` — readable by any namespace |
++| `GET /api/hub-settings` | `{sessionSummaryContract: boolean, sessionSummaryInChat: boolean, followUpDefault?: 'queue'\|'steer'}` — readable by any namespace; a hub without `followUpDefault` queues |
+ 
+ ### SSE
+ 
+diff --git a/docs/guide/composer.md b/docs/guide/composer.md
+index 3fad2bd34..aeed1bb72 100644
+--- a/docs/guide/composer.md
++++ b/docs/guide/composer.md
+@@ -10,9 +10,11 @@ This page covers the web app and PWA, plus the iOS and Android apps where they d
+ 
+ ## Sending while the agent is working
+ 
+-### Queue (default)
++The hub owner picks what happens to such a message under **Settings → Chat → Input → Follow-up default**: **Steer** (the default) or **Queue**. The setting applies to every session on the hub.
+ 
+-A message you send while the agent is mid-turn is **queued**. It is not lost or dropped — it waits in a small bar above the composer and is delivered when the current turn ends.
++### Queue
++
++A **queued** message is not lost or dropped — it waits in a small bar above the composer and is delivered when the current turn ends.
+ 
+ Each queued row has:
+ 
+@@ -20,7 +22,7 @@ Each queued row has:
+ - **Cancel** — removes it.
+ - **Steer** — shown only when the agent supports it (see below).
+ 
+-Sending in the web app always queues. To push a queued message into the running turn, press its **Steer** button.
++To push a queued message into the running turn, press its **Steer** button.
+ 
+ ### Steer
+ 
+@@ -40,6 +42,8 @@ Steer appears only while the session is active, a turn is running, and the sessi
+ 
+ If HAPI cannot confirm whether a steer reached the agent, the row says so and offers **Retry** or **Cancel**. A failed steer leaves the message in the queue.
+ 
++With **Steer** as the follow-up default, the web app does this for you: the message is queued, then steered as if you had pressed the button. It stays queued, and is delivered when the turn ends, if the agent cannot steer, the turn cannot take it, an approval or question is waiting for your answer, or an earlier message is still waiting. Scheduled messages, slash commands and messages with attachments always queue.
++
+ ### On iOS and Android
+ 
+ The queued-message bar works the same way, with **Steer**, **Edit**, and **Cancel** per row. The native apps also let you steer at send time: while a steerable turn is running, **long-press Send** and choose **Send & steer into current turn**. A normal tap queues.
+diff --git a/docs/guide/configuration.md b/docs/guide/configuration.md
+index 2f7044545..b63a3681d 100644
+--- a/docs/guide/configuration.md
++++ b/docs/guide/configuration.md
+@@ -230,6 +230,7 @@ Settings page; the hub writes them to `settings.json`.
+ | `sessionSummaryContract` | `false` | Ask supported agents to end turns with an `AGENT_NOTIFY_SUMMARY` line used by notifications. |
+ | `sessionSummaryInChat` | `false` | Show that summary line as a compact row in chat instead of hiding it. |
+ | `autoBridgeTransientModelErrors` | `false` | After a transient model error, Cursor sessions automatically queue one retry. |
++| `followUpDefault` | `"steer"` | How a message sent during a running turn is delivered: `"steer"` into the turn, or `"queue"` until it ends. See [Composer](./composer.md#sending-while-the-agent-is-working). |
+ | `providerCredentials` | – | Voice and dictation keys saved from Settings. |
+ | `elevenLabsMaxDurationSeconds` | `1800` | See `ELEVENLABS_MAX_DURATION_SECONDS`. |
+ | `vapidKeys` | Generated | Web Push keys. Do not edit. |
+diff --git a/docs/public/schemas/settings.schema.json b/docs/public/schemas/settings.schema.json
+index eb7345371..43521f89c 100644
+--- a/docs/public/schemas/settings.schema.json
++++ b/docs/public/schemas/settings.schema.json
+@@ -176,6 +176,12 @@
+       "default": false,
+       "description": "Cursor sessions automatically enqueue a one-shot bridge after a transient model error. Editable in web Settings."
+     },
++    "followUpDefault": {
++      "type": "string",
++      "enum": ["steer", "queue"],
++      "default": "steer",
++      "description": "How a message sent during a running turn is delivered: steered into the turn, or queued until it ends. Editable in web Settings."
++    },
+     "peerSpawnDefaults": {
+       "type": "object",
+       "description": "Hub-wide defaults for spawn_peer / hapi spawn-peer. Unset fields fall back to agent=claude, permissionMode=yolo, models={claude: sonnet}. Editable in web Settings.",
+diff --git a/hub/src/config/settings.ts b/hub/src/config/settings.ts
+index f7317b3b9..5bfcbb25b 100644
+--- a/hub/src/config/settings.ts
++++ b/hub/src/config/settings.ts
+@@ -60,6 +60,8 @@ export interface Settings {
+      * `metadata.translateInput` follow it. Default off.
+      */
+     translateInputByDefault?: boolean
++    /** Hub-wide delivery for `deliveryMode: 'default'` messages sent during a turn. Default steer. */
++    followUpDefault?: 'queue' | 'steer'
+     /**
+      * Hub-side provider API keys / endpoints managed from Settings.
+      * Env vars still win when set at process start (ops override).
+diff --git a/hub/src/sync/followUpDelivery.test.ts b/hub/src/sync/followUpDelivery.test.ts
+new file mode 100644
+index 000000000..6baf8c58e
+--- /dev/null
++++ b/hub/src/sync/followUpDelivery.test.ts
+@@ -0,0 +1,108 @@
++import { afterEach, describe, expect, it, spyOn } from 'bun:test'
++import { mkdtemp, writeFile } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { Store } from '../store'
++import { RpcRegistry } from '../socket/rpcRegistry'
++import { SyncEngine } from './syncEngine'
++import { RpcGateway } from './rpcGateway'
++
++const io = { of: () => ({ to: () => ({ emit: () => {} }) }) }
++let engine: SyncEngine
++let store: Store
++let steer: ReturnType<typeof spyOn<RpcGateway, 'steerQueuedMessage'>>
++
++async function createSession(options: { thinking?: boolean; followUpDefault?: 'queue' | 'steer'; flavor?: string; requests?: Record<string, unknown> } = {}) {
++    store = new Store(':memory:')
++    engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
++    const dataDir = await mkdtemp(join(tmpdir(), 'hapi-follow-up-'))
++    if (options.followUpDefault) {
++        await writeFile(join(dataDir, 'settings.json'), JSON.stringify({ followUpDefault: options.followUpDefault }))
++    }
++    engine.setSettingsDataDirForTests(dataDir)
++    steer = spyOn(RpcGateway.prototype, 'steerQueuedMessage').mockResolvedValue({ steered: true })
++    const session = engine.getOrCreateSession(
++        'follow-up',
++        { path: '/tmp/project', host: 'localhost', flavor: options.flavor ?? 'claude' },
++        { requests: options.requests ?? {}, completedRequests: {}, steeringActive: true },
++        'default'
++    )
++    engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: options.thinking ?? true })
++    return session.id
++}
++
++/** Lets the detached steer attempt settle. */
++const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
++
++afterEach(() => {
++    steer.mockRestore()
++    engine.stop()
++})
++
++describe('follow-up delivery', () => {
++    it('queues a default send and steers it into the running turn', async () => {
++        const sessionId = await createSession()
++        await engine.sendMessage(sessionId, { text: 'also check the tests', localId: 'm1', deliveryMode: 'default' })
++        await settle()
++
++        expect(steer).toHaveBeenCalledWith(sessionId, 'm1')
++        expect(store.messages.getUninvokedLocalMessages(sessionId).map((m) => m.localId)).toEqual(['m1'])
++    })
++
++    it('leaves the message queued when the steer is refused', async () => {
++        const sessionId = await createSession()
++        steer.mockResolvedValue({ steered: false, error: 'No active turn' })
++        await engine.sendMessage(sessionId, { text: 'later', localId: 'm1', deliveryMode: 'default' })
++        await settle()
++
++        expect(store.messages.lookupQueuedMessage(sessionId, 'm1').status).toBe('queued')
++    })
++
++    it('tries once more when the runner had not admitted the message yet', async () => {
++        const sessionId = await createSession()
++        steer.mockResolvedValueOnce({ steered: false, error: 'Message not queued' })
++        await engine.sendMessage(sessionId, { text: 'hi', localId: 'm1', deliveryMode: 'default' })
++        await new Promise((resolve) => setTimeout(resolve, 1_100))
++
++        // An earlier test's retry can land here too; count only this session.
++        expect(steer.mock.calls.filter(([id]) => id === sessionId)).toHaveLength(2)
++    })
++
++    it.each([
++        ['the hub default is Queue', { followUpDefault: 'queue' as const }, { text: 'hi', deliveryMode: 'default' as const }],
++        ['the send asks for Queue', {}, { text: 'hi', deliveryMode: 'queue' as const }],
++        ['the mode is omitted (older clients, peers)', {}, { text: 'hi' }],
++        ['no turn is running', { thinking: false }, { text: 'hi', deliveryMode: 'default' as const }],
++        ['the agent cannot steer', { flavor: 'gemini' }, { text: 'hi', deliveryMode: 'default' as const }],
++        ['an approval or question is waiting', { requests: { r1: { tool: 'Bash', arguments: {}, createdAt: 1 } } }, { text: 'hi', deliveryMode: 'default' as const }],
++        ['the text is a slash command', {}, { text: '/compact', deliveryMode: 'default' as const }],
++        ['the message has attachments', {}, {
++            text: 'hi', deliveryMode: 'default' as const,
++            attachments: [{ id: 'a', filename: 'a.txt', mimeType: 'text/plain', size: 1, path: '/tmp/a.txt' }]
++        }],
++    ])('only queues when %s', async (_name, sessionOptions, payload) => {
++        const sessionId = await createSession(sessionOptions)
++        await engine.sendMessage(sessionId, { localId: 'm1', ...payload })
++        await settle()
++
++        expect(steer).not.toHaveBeenCalled()
++        expect(store.messages.lookupQueuedMessage(sessionId, 'm1').status).toBe('queued')
++    })
++
++    it('steers an explicit Steer even when the hub default is Queue', async () => {
++        const sessionId = await createSession({ followUpDefault: 'queue' })
++        await engine.sendMessage(sessionId, { text: 'now', localId: 'm1', deliveryMode: 'steer' })
++        await settle()
++
++        expect(steer).toHaveBeenCalledWith(sessionId, 'm1')
++    })
++
++    it('keeps a later message behind one that is still queued', async () => {
++        const sessionId = await createSession()
++        await engine.sendMessage(sessionId, { text: 'first', localId: 'm1', deliveryMode: 'queue' })
++        await engine.sendMessage(sessionId, { text: 'second', localId: 'm2', deliveryMode: 'default' })
++        await settle()
++
++        expect(steer).not.toHaveBeenCalled()
++    })
++})
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index c1266d485..b7af1bd16 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -7,7 +7,7 @@
+  * - No E2E encryption; data is stored as JSON in SQLite
+  */
+ 
+-import { type SessionReadStateRequest, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
++import { type SessionReadStateRequest, isKnownFlavor, matchesClaudeSessionId, isLiveLifecycleState, isSteeringSupportedForSession, hasActiveSteeringTurn, MACHINE_CAPABILITIES, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+ import {
+     cliBinaryUpdatedOnDisk,
+     isMachineCapabilitySkewed,
+@@ -264,6 +264,7 @@ export class SyncEngine {
+     private readonly reopenTails = new Map<string, Promise<ReopenSessionResult>>()
+     /** Serialize fork/rewind per session so concurrent native rollbacks cannot stack. */
+     private readonly historyActionsInFlight = new Set<string>()
++    private readonly followUpSteerChains = new Map<string, Promise<void>>()
+     /** Track Claude rewind RPCs in flight on this hub process so live metadata writes wait for the RPC outcome. */
+     private readonly claudeRewindRpcsInFlight = new Map<string, string>()
+     /** Pending #1489 wake retries after recoverable pre-delivery failures. */
+@@ -2062,7 +2063,7 @@ export class SyncEngine {
+             }>
+             sentFrom?: 'telegram-bot' | 'webapp' | 'hapi-system'
+             scheduledAt?: number | null
+-            deliveryMode?: MessageDeliveryMode
++            deliveryMode?: MessageDeliveryMode | 'default'
+         }
+     ): Promise<void> {
+         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
+@@ -2071,7 +2072,12 @@ export class SyncEngine {
+         if (!this.sessionCache.getSession(sessionId)?.thinking) {
+             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
+         }
+-        const { actualSessionId, createdAt: activeTurnStartedAt } = await this.messageService.sendMessage(sessionId, payload)
++        const steer = await this.followUpSteers(sessionId, payload)
++        const { actualSessionId, createdAt: activeTurnStartedAt } = await this.messageService.sendMessage(sessionId, {
++            ...payload,
++            deliveryMode: steer || payload.deliveryMode === 'default' ? 'queue' : payload.deliveryMode
++        })
++        if (steer) this.steerFollowUp(actualSessionId, payload.localId!)
+         const current = this.store.sessions.getSession(actualSessionId)
+         const metadata = current?.metadata as Record<string, unknown> | null | undefined
+         if (current && typeof metadata?.codexImportedAt === 'number') {
+@@ -2084,6 +2090,58 @@ export class SyncEngine {
+         this.sessionCache.recordSessionActivity(actualSessionId, Date.now())
+     }
+ 
++    /**
++     * Whether this send should be offered to the running turn. Steering is the
++     * queued row's existing Steer action, so the message is always queued first
++     * and simply stays queued when the turn cannot take it.
++     */
++    private async followUpSteers(
++        sessionId: string,
++        payload: { text: string; localId?: string | null; attachments?: unknown[]; scheduledAt?: number | null; deliveryMode?: MessageDeliveryMode | 'default' }
++    ): Promise<boolean> {
++        const session = this.sessionCache.getSession(sessionId)
++        // Pi keeps its direct steer for an explicit request (attachments included).
++        if (payload.deliveryMode === 'steer' && session?.metadata?.flavor === 'pi') return false
++        if (!payload.localId || payload.scheduledAt != null || payload.attachments?.length) return false
++        // Slash commands run between turns.
++        if (payload.text.trimStart().startsWith('/')) return false
++        if (!this.canSteerFollowUp(sessionId)) return false
++        if (payload.deliveryMode !== 'default') return payload.deliveryMode === 'steer'
++        const dataDir = this.resolveSettingsDataDir()
++        if (!dataDir) return false
++        // Unreadable settings queue too.
++        const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir)).catch(() => null)
++        return settings !== null && settings.followUpDefault !== 'queue'
++    }
++
++    /** A turn that can take a steer now, with no approval or question waiting (a Claude steer would deny it). */
++    private canSteerFollowUp(sessionId: string): boolean {
++        const session = this.sessionCache.getSession(sessionId)
++        return Boolean(session?.active && session.thinking && hasActiveSteeringTurn(session))
++            && Object.keys(session?.agentState?.requests ?? {}).length === 0
++    }
++
++    /** One steer at a time per session, and never past an older message that is still waiting. */
++    private steerFollowUp(sessionId: string, localId: string): void {
++        const attempt = async (): Promise<boolean> => {
++            const now = Date.now()
++            const oldest = this.store.messages.getUninvokedLocalMessages(sessionId, { deliverableOnly: true })
++                .find((message) => message.scheduledAt == null || message.scheduledAt <= now)
++            // The turn may have ended, or asked for a decision, since the message was accepted.
++            if ((oldest && oldest.localId !== localId) || !this.canSteerFollowUp(sessionId)) return true
++            return (await this.steerQueuedMessage(sessionId, localId)).status !== 'failed'
++        }
++        const run = (this.followUpSteerChains.get(sessionId) ?? Promise.resolve()).then(async () => {
++            if (await attempt()) return
++            // A runner may still be admitting the message to its own queue; try once more.
++            await new Promise((resolve) => setTimeout(resolve, 1_000))
++            if (this.store.messages.lookupQueuedMessage(sessionId, localId).status === 'queued') await attempt()
++        }).catch(() => undefined).finally(() => {
++            if (this.followUpSteerChains.get(sessionId) === run) this.followUpSteerChains.delete(sessionId)
++        })
++        this.followUpSteerChains.set(sessionId, run)
++    }
++
+     async cancelQueuedMessage(
+         sessionId: string,
+         messageId: string
+diff --git a/hub/src/web/routes/hubSettings.test.ts b/hub/src/web/routes/hubSettings.test.ts
+index 8626f3f1d..e049dc388 100644
+--- a/hub/src/web/routes/hubSettings.test.ts
++++ b/hub/src/web/routes/hubSettings.test.ts
+@@ -43,6 +43,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: false,
+             autoBridgeTransientModelErrors: false,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: stockPeerSpawnDefaults
+         })
+     })
+@@ -60,6 +61,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: false,
+             autoBridgeTransientModelErrors: false,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: stockPeerSpawnDefaults
+         })
+ 
+@@ -69,6 +71,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: false,
+             autoBridgeTransientModelErrors: false,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: stockPeerSpawnDefaults
+         })
+     })
+@@ -88,6 +91,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: true,
+             autoBridgeTransientModelErrors: false,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: stockPeerSpawnDefaults
+         })
+     })
+@@ -105,10 +109,22 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: false,
+             autoBridgeTransientModelErrors: true,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: stockPeerSpawnDefaults
+         })
+     })
+ 
++    it('persists the follow-up default for owner', async () => {
++        const { app } = await createApp()
++        const put = await app.request('/api/hub-settings', {
++            method: 'PUT',
++            headers: { 'content-type': 'application/json' },
++            body: JSON.stringify({ followUpDefault: 'queue' })
++        })
++        expect(put.status).toBe(200)
++        expect(((await (await app.request('/api/hub-settings')).json()) as { followUpDefault?: string }).followUpDefault).toBe('queue')
++    })
++
+     it('persists peer spawn defaults', async () => {
+         const { app } = await createApp()
+         const put = await app.request('/api/hub-settings', {
+@@ -128,6 +144,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: false,
+             autoBridgeTransientModelErrors: false,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: {
+                 agent: 'cursor',
+                 permissionMode: 'yolo',
+@@ -170,6 +187,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: false,
+             autoBridgeTransientModelErrors: false,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: {
+                 agent: 'codex',
+                 permissionMode: 'default',
+@@ -244,6 +262,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: true,
+             autoBridgeTransientModelErrors: false,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: stockPeerSpawnDefaults
+         })
+ 
+@@ -266,6 +285,7 @@ describe('GET/PUT /api/hub-settings', () => {
+             sessionSummaryInChat: true,
+             autoBridgeTransientModelErrors: true,
+             translateInputByDefault: false,
++            followUpDefault: 'steer',
+             peerSpawnDefaults: stockPeerSpawnDefaults
+         })
+     })
+diff --git a/hub/src/web/routes/hubSettings.ts b/hub/src/web/routes/hubSettings.ts
+index 57a1bb975..efce355eb 100644
+--- a/hub/src/web/routes/hubSettings.ts
++++ b/hub/src/web/routes/hubSettings.ts
+@@ -20,6 +20,7 @@ function toHubSettings(settings: Settings): HubSettingsResponse {
+         sessionSummaryInChat: settings.sessionSummaryInChat === true,
+         autoBridgeTransientModelErrors: settings.autoBridgeTransientModelErrors === true,
+         translateInputByDefault: settings.translateInputByDefault === true,
++        followUpDefault: settings.followUpDefault === 'queue' ? 'queue' : 'steer',
+         peerSpawnDefaults: mergePeerSpawnDefaults(settings.peerSpawnDefaults)
+     }
+ }
+@@ -51,7 +52,8 @@ export function createHubSettingsRoutes(
+             parsed.data.sessionSummaryContract,
+             parsed.data.sessionSummaryInChat,
+             parsed.data.autoBridgeTransientModelErrors,
+-            parsed.data.translateInputByDefault
++            parsed.data.translateInputByDefault,
++            parsed.data.followUpDefault
+         ].filter((value) => value !== undefined).length
+         if (providedFieldCount > 1) {
+             return c.json({ error: 'Update one hub setting per request' }, 400)
+@@ -96,6 +98,9 @@ export function createHubSettingsRoutes(
+             if (parsed.data.translateInputByDefault !== undefined) {
+                 settings.translateInputByDefault = parsed.data.translateInputByDefault
+             }
++            if (parsed.data.followUpDefault !== undefined) {
++                settings.followUpDefault = parsed.data.followUpDefault
++            }
+             if (parsed.data.peerSpawnDefaults !== undefined) {
+                 settings.peerSpawnDefaults = applyPeerSpawnDefaultsPatch(
+                     current,
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index ab7796af4..02d326e17 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -82,6 +82,9 @@ export const CreateSessionResponseSchema = z.object({
+ 
+ export type CreateSessionResponse = z.infer<typeof CreateSessionResponseSchema>
+ 
++export const MessageDeliveryModeSchema = z.enum(['queue', 'steer'])
++export type MessageDeliveryMode = z.infer<typeof MessageDeliveryModeSchema>
++
+ export const HubSettingsResponseSchema = z.object({
+     sessionSummaryContract: z.boolean(),
+     /** Show compact AGENT_NOTIFY_SUMMARY in chat (default off / hide). */
+@@ -89,6 +92,8 @@ export const HubSettingsResponseSchema = z.object({
+     autoBridgeTransientModelErrors: z.boolean(),
+     /** Translate user prompts to English in sessions without an explicit per-session choice. */
+     translateInputByDefault: z.boolean(),
++    /** How a `deliveryMode: 'default'` message reaches a running turn. Absent on older hubs (queue). */
++    followUpDefault: MessageDeliveryModeSchema.optional(),
+     peerSpawnDefaults: ResolvedPeerSpawnDefaultsSchema
+ })
+ 
+@@ -100,6 +105,7 @@ export const UpdateHubSettingsRequestSchema = z
+         sessionSummaryInChat: z.boolean().optional(),
+         autoBridgeTransientModelErrors: z.boolean().optional(),
+         translateInputByDefault: z.boolean().optional(),
++        followUpDefault: MessageDeliveryModeSchema.optional(),
+         peerSpawnDefaults: PeerSpawnDefaultsSchema.optional()
+     })
+     .refine(
+@@ -108,6 +114,7 @@ export const UpdateHubSettingsRequestSchema = z
+             || data.sessionSummaryInChat !== undefined
+             || data.autoBridgeTransientModelErrors !== undefined
+             || data.translateInputByDefault !== undefined
++            || data.followUpDefault !== undefined
+             || data.peerSpawnDefaults !== undefined,
+         { message: 'At least one hub setting field is required' }
+     )
+@@ -792,15 +799,14 @@ export const MessagesQuerySchema = z.object({
+ 
+ export type MessagesQuery = z.infer<typeof MessagesQuerySchema>
+ 
+-export const MessageDeliveryModeSchema = z.enum(['queue', 'steer'])
+-export type MessageDeliveryMode = z.infer<typeof MessageDeliveryModeSchema>
+ 
+ export const SendMessageRequestSchema = z.object({
+     text: z.string(),
+     localId: z.string().min(1).optional(),
+     attachments: z.array(AttachmentMetadataSchema).optional(),
+     scheduledAt: z.number().int().positive().nullable().optional(),
+-    deliveryMode: MessageDeliveryModeSchema.optional()
++    /** `default` follows the hub's `followUpDefault`; omitted means queue. */
++    deliveryMode: z.enum([...MessageDeliveryModeSchema.options, 'default']).optional()
+ }).refine(
+     (data) => data.scheduledAt == null || typeof data.localId === 'string',
+     { message: 'scheduledAt requires localId', path: ['localId'] }
+diff --git a/web/src/api/client.test.ts b/web/src/api/client.test.ts
+index 475d6c196..b01e649ac 100644
+--- a/web/src/api/client.test.ts
++++ b/web/src/api/client.test.ts
+@@ -363,6 +363,16 @@ describe('ApiClient error mapping', () => {
+         })
+     })
+ 
++    it('asks for the hub follow-up default when no mode is selected', async () => {
++        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
++
++        await new ApiClient('test-token').sendMessage('s1', 'hello', 'local-1')
++
++        expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
++            text: 'hello', localId: 'local-1', deliveryMode: 'default',
++        })
++    })
++
+     it('posts a steer for a queued message', async () => {
+         fetchMock.mockResolvedValueOnce(
+             new Response(JSON.stringify({ status: 'steered', localId: 'local-1' }), { status: 200 })
+diff --git a/web/src/api/client.ts b/web/src/api/client.ts
+index 2a136c7b9..2d8e0ec13 100644
+--- a/web/src/api/client.ts
++++ b/web/src/api/client.ts
+@@ -886,7 +886,8 @@ export class ApiClient {
+                 localId: localId ?? undefined,
+                 attachments: attachments ?? undefined,
+                 scheduledAt: scheduledAt ?? undefined,
+-                deliveryMode: deliveryMode ?? undefined,
++                // No explicit mode: the hub applies its follow-up default.
++                deliveryMode: deliveryMode ?? 'default',
+             })
+         })
+     }
+diff --git a/web/src/components/AssistantChat/HappyComposer.sendError.test.tsx b/web/src/components/AssistantChat/HappyComposer.sendError.test.tsx
+index e3e1ede5a..4da9d28c2 100644
+--- a/web/src/components/AssistantChat/HappyComposer.sendError.test.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.sendError.test.tsx
+@@ -891,7 +891,7 @@ it('refreshes voice Send after empty attachment hydration completes', async () =
+         await act(async () => { hydrate?.() })
+         expect(screen.getByRole('button', { name: 'send' })).toHaveAttribute('data-direct-send', 'true')
+         send()
+-        await waitFor(() => expect(runtime.dictation.stopAndSend).toHaveBeenCalledWith('voice-inactive', '', 'queue', {
++        await waitFor(() => expect(runtime.dictation.stopAndSend).toHaveBeenCalledWith('voice-inactive', '', undefined, {
+             resolveSessionId: resolveSessionIdForVoice,
+             onSessionResolved: undefined,
+         }))
+diff --git a/web/src/components/SessionChat.tsx b/web/src/components/SessionChat.tsx
+index 68deb8596..c2d8089f0 100644
+--- a/web/src/components/SessionChat.tsx
++++ b/web/src/components/SessionChat.tsx
+@@ -1124,7 +1124,7 @@ function SessionChatInner(props: SessionChatProps) {
+             text: string,
+             attachments?: AttachmentMetadata[],
+             scheduledAt?: number | null,
+-            deliveryMode: MessageDeliveryMode = 'queue',
++            deliveryMode?: MessageDeliveryMode,
+         ): Promise<{ attemptId: string | null } | false> => {
+             if (
+                 scratchlistMode
+diff --git a/web/src/hooks/mutations/useSendMessage.ts b/web/src/hooks/mutations/useSendMessage.ts
+index 0734e6957..01c926a62 100644
+--- a/web/src/hooks/mutations/useSendMessage.ts
++++ b/web/src/hooks/mutations/useSendMessage.ts
+@@ -20,7 +20,7 @@ type SendMessageInput = {
+     createdAt: number
+     attachments?: AttachmentMetadata[]
+     scheduledAt?: number | null
+-    deliveryMode: MessageDeliveryMode
++    deliveryMode?: MessageDeliveryMode
+ }
+ 
+ export type SendMessageAcceptance = {
+@@ -67,7 +67,7 @@ export type SendErrorInfo = {
+     text: string
+     error: unknown
+     scheduledAt: number | null
+-    deliveryMode: MessageDeliveryMode
++    deliveryMode?: MessageDeliveryMode
+     /** True only after the message mutation was started. */
+     mutationStarted: boolean
+ }
+@@ -269,7 +269,7 @@ export function useSendMessage(
+         text: string,
+         attachments?: AttachmentMetadata[],
+         scheduledAt?: number | null,
+-        deliveryMode: MessageDeliveryMode = 'queue',
++        deliveryMode?: MessageDeliveryMode,
+     ): Promise<SendMessageAcceptance | false> => {
+         if (!api) {
+             options?.onBlocked?.('no-api')
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index 2c9c1a57e..b943dc56f 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -1281,6 +1281,10 @@ export default {
+   'settings.chat.enterBehavior': 'Enter Key',
+   'settings.chat.enterBehavior.send': 'Send message',
+   'settings.chat.enterBehavior.newline': 'Insert newline',
++  'settings.chat.followUpDefault': 'Follow-up default',
++  'settings.chat.followUpDefault.desc': 'Applies to every session on this hub. While the agent is working, Steer delivers a new message into the running turn. Queue holds it until the turn ends.',
++  'settings.chat.followUpDefault.queue': 'Queue',
++  'settings.chat.followUpDefault.steer': 'Steer',
+   'settings.chat.toolCardDisplay': 'Display Style',
+   'settings.chat.toolCardDisplay.grouped': 'Combined',
+   'settings.chat.toolCardDisplay.compact': 'Compact',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index a8322687e..7f6b52517 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -1206,6 +1206,10 @@ export default {
+   'settings.chat.enterBehavior': 'Enter キー',
+   'settings.chat.enterBehavior.send': 'メッセージを送信',
+   'settings.chat.enterBehavior.newline': '改行を挿入',
++  'settings.chat.followUpDefault': 'フォローアップの既定',
++  'settings.chat.followUpDefault.desc': 'この Hub の全セッションに適用されます。エージェントの作業中、「ステア」は新しいメッセージを実行中のターンに届け、「キュー」はターン終了まで待ちます。',
++  'settings.chat.followUpDefault.queue': 'キュー',
++  'settings.chat.followUpDefault.steer': 'ステア',
+   'settings.chat.toolCardDisplay': '表示スタイル',
+   'settings.chat.toolCardDisplay.grouped': 'まとめて表示',
+   'settings.chat.toolCardDisplay.compact': 'コンパクト',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index 9203d8b11..97796ff6c 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -1106,6 +1106,10 @@ export default {
+   'settings.chat.enterBehavior': 'Клавиша Enter',
+   'settings.chat.enterBehavior.send': 'Отправить сообщение',
+   'settings.chat.enterBehavior.newline': 'Вставить перенос строки',
++  'settings.chat.followUpDefault': 'Сообщения во время хода: по умолчанию',
++  'settings.chat.followUpDefault.desc': 'Для всех сессий этого хаба. Пока агент работает, «В текущий ход» доставляет новое сообщение сразу, а «В очередь» ждёт конца хода.',
++  'settings.chat.followUpDefault.queue': 'В очередь',
++  'settings.chat.followUpDefault.steer': 'В текущий ход',
+   'settings.chat.terminalToolDisplay': 'Карточки инструментов терминала',
+   'settings.chat.terminalToolDisplay.compact': 'Компактные (только команда)',
+   'settings.chat.terminalToolDisplay.detailed': 'Подробные (показывать предпросмотр вывода)',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 1e8836747..0d77684e8 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -1279,6 +1279,10 @@ export default {
+   'settings.chat.enterBehavior': '回车键行为',
+   'settings.chat.enterBehavior.send': '发送消息',
+   'settings.chat.enterBehavior.newline': '插入换行',
++  'settings.chat.followUpDefault': '后续消息默认方式',
++  'settings.chat.followUpDefault.desc': '对本 Hub 的所有会话生效。智能体工作时，「插入当前回合」会把新消息送进当前回合，「队列」则等回合结束再送出。',
++  'settings.chat.followUpDefault.queue': '队列',
++  'settings.chat.followUpDefault.steer': '插入当前回合',
+   'settings.chat.toolCardDisplay': '显示样式',
+   'settings.chat.toolCardDisplay.grouped': '合并',
+   'settings.chat.toolCardDisplay.compact': '简洁',
+diff --git a/web/src/lib/messageDelivery.test.ts b/web/src/lib/messageDelivery.test.ts
+index 90856ed7e..ae059f9f8 100644
+--- a/web/src/lib/messageDelivery.test.ts
++++ b/web/src/lib/messageDelivery.test.ts
+@@ -27,7 +27,7 @@ describe('retry delivery safety', () => {
+         expect(getRetryDeliveryMode(undefined)).toBe('queue')
+         expect(getRestoredComposerSendIntent('queue')).toBe('queue')
+         expect(getRestoredComposerSendIntent('steer')).toBe('queue')
+-        expect(getRestoredComposerSendIntent(undefined)).toBe('queue')
++        expect(getRestoredComposerSendIntent(undefined)).toBe('default')
+     })
+ })
+ 
+@@ -38,14 +38,15 @@ describe('resolveMessageDeliveryMode', () => {
+         intent: 'default' as const,
+     }
+ 
+-    // Every composer submission queues — mid-turn delivery happens only via
+-    // the explicit per-queued-message Steer action (issue #1466). The old Pi
+-    // automatic steer while thinking was removed.
+     it.each([
+-        { name: 'thinking Pi (previously auto-steered)', input: base },
+-        { name: 'thinking Pi with explicit queue intent', input: { ...base, intent: 'queue' as const } },
+-        { name: 'idle Pi', input: { ...base, isSessionThinking: false } },
+-        { name: 'non-Pi flavor', input: { ...base, agentFlavor: 'codex' } },
++        { name: 'thinking session', input: base },
++        { name: 'idle session', input: { ...base, isSessionThinking: false } },
++    ])('leaves an ordinary send in a $name to the hub default', ({ input }) => {
++        expect(resolveMessageDeliveryMode(input)).toBeUndefined()
++    })
++
++    it.each([
++        { name: 'explicit queue intent', input: { ...base, intent: 'queue' as const } },
+         { name: 'scheduled message', input: { ...base, scheduledAt: Date.now() + 60_000 } },
+         { name: 'scratchlist route', input: { ...base, routesToScratchlist: true } },
+     ])('queues $name', ({ input }) => {
+diff --git a/web/src/lib/messageDelivery.ts b/web/src/lib/messageDelivery.ts
+index 0e994280b..055a730d8 100644
+--- a/web/src/lib/messageDelivery.ts
++++ b/web/src/lib/messageDelivery.ts
+@@ -33,23 +33,23 @@ export function getRetryDeliveryMode(
+     return deliveryMode === 'steer' ? 'queue' : (deliveryMode ?? 'queue')
+ }
+ 
+-/** Convert retry delivery into the composer's one-shot intent representation. */
++/**
++ * Convert a failed send into the composer's one-shot intent. A send that
++ * followed the hub default (no explicit mode) follows it again.
++ */
+ export function getRestoredComposerSendIntent(
+     deliveryMode: MessageDeliveryMode | undefined,
+ ): ComposerSendIntent {
+-    return getRetryDeliveryMode(deliveryMode)
++    return deliveryMode === undefined ? 'default' : getRetryDeliveryMode(deliveryMode)
+ }
+ 
+ /**
+- * Resolve the web composer intent into the durable message delivery mode.
++ * Resolve the web composer intent into the requested delivery mode.
+  *
+- * Every composer submission queues by default — for every flavor. The Pi
+- * automatic steer (deliveryMode 'steer' while the main session is thinking)
+- * was removed in favor of the explicit per-queued-message Steer action
+- * (issue #1466), matching Codex/Claude behavior: a mid-turn message waits,
+- * and the operator presses Steer to deliver it into the running turn.
+- * Scheduled messages, scratchlist additions, and retries always queued
+- * already.
++ * `undefined` asks the hub to apply its follow-up default (Settings → Chat):
++ * the message is queued and, under Steer, offered to the running turn. An
++ * explicit queue request, a scheduled message and a scratchlist addition
++ * always queue.
+  */
+ export function resolveMessageDeliveryMode(input: {
+     agentFlavor: string | null | undefined
+@@ -57,7 +57,6 @@ export function resolveMessageDeliveryMode(input: {
+     intent: ComposerSendIntent
+     scheduledAt?: number | null
+     routesToScratchlist?: boolean
+-}): MessageDeliveryMode {
+-    void input
+-    return 'queue'
++}): MessageDeliveryMode | undefined {
++    return input.intent === 'queue' || input.scheduledAt != null || input.routesToScratchlist ? 'queue' : undefined
+ }
+diff --git a/web/src/router.tsx b/web/src/router.tsx
+index 57b4bd56c..66f32cacf 100644
+--- a/web/src/router.tsx
++++ b/web/src/router.tsx
+@@ -538,7 +538,7 @@ function SessionPage() {
+         message: string
+         code: string | null
+         scheduledAt: number | null
+-        deliveryMode: MessageDeliveryMode
++        deliveryMode?: MessageDeliveryMode
+         mutationStarted: boolean
+         restoreSuppressed: boolean
+     }
+diff --git a/web/src/routes/settings/chat.tsx b/web/src/routes/settings/chat.tsx
+index 8e510498c..5b77eb874 100644
+--- a/web/src/routes/settings/chat.tsx
++++ b/web/src/routes/settings/chat.tsx
+@@ -93,6 +93,19 @@ export default function SettingsChatPage() {
+         },
+     })
+ 
++    const followUpMutation = useMutation({
++        mutationFn: async (followUpDefault: 'queue' | 'steer') => {
++            if (!api) throw new Error('API unavailable')
++            return await api.updateHubSettings({ followUpDefault })
++        },
++        onSuccess: (data) => {
++            queryClient.setQueryData(queryKeys.hubSettings, data)
++        },
++        onError: async () => {
++            await queryClient.invalidateQueries({ queryKey: queryKeys.hubSettings })
++        },
++    })
++
+     return (
+         <SettingsPageContent description={t('settings.chat.description')}>
+             <SettingsSection title={t('settings.chat.input')}>
+@@ -102,6 +115,22 @@ export default function SettingsChatPage() {
+                     options={getComposerEnterBehaviorOptions().map((option) => ({ value: option.value, label: t(option.labelKey) }))}
+                     onChange={setComposerEnterBehavior}
+                 />
++                {isOwner && hubSettingsQuery.data ? (
++                    <SettingsChoiceGroup
++                        label={t('settings.chat.followUpDefault')}
++                        description={followUpMutation.error instanceof Error
++                            ? followUpMutation.error.message
++                            : t('settings.chat.followUpDefault.desc')}
++                        value={followUpMutation.isPending ? followUpMutation.variables : hubSettingsQuery.data.followUpDefault ?? 'queue'}
++                        options={[
++                            { value: 'steer', label: t('settings.chat.followUpDefault.steer') },
++                            { value: 'queue', label: t('settings.chat.followUpDefault.queue') },
++                        ]}
++                        onChange={(value) => {
++                            if (!followUpMutation.isPending) followUpMutation.mutate(value)
++                        }}
++                    />
++                ) : null}
+                 <ComposerToolbarLayoutControl />
+             </SettingsSection>
+             <SettingsSection title={t('settings.chat.tools')}>
