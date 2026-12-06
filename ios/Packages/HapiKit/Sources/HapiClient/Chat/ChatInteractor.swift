@@ -452,10 +452,11 @@ public final class ChatInteractor {
 
     /// Send an explicit prompt (e.g., formatted diff review comments) through
     /// the optimistic send pipeline without disturbing any unsent composer draft.
-    public func sendPromptText(_ rawText: String, as mode: MessageDeliveryMode? = nil) {
-        guard !isSending, !scratchlistBusy else { return }
+    @discardableResult
+    public func sendPromptText(_ rawText: String, as mode: MessageDeliveryMode? = nil) -> Bool {
+        guard !isSending, !scratchlistBusy else { return false }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return false }
         let deliveryMode = mode ?? (followUpDefault == nil ? .queue : .default)
         isSending = true
         let localId = makeLocalId()
@@ -472,6 +473,7 @@ public final class ChatInteractor {
                 isRetry: false
             )
         }
+        return true
     }
 
     /// Screen-level notices (attachment prep failures, mic permission) ride

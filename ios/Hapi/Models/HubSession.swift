@@ -36,6 +36,8 @@ final class HubSession {
     let scratchlist: ScratchlistStore
     /// Per-session inline diff review comment drafts (persisted across files).
     let diffReview: DiffReviewStore
+    /// Per-session send coordinator for inline diff review drafts.
+    let diffReviewSender = DiffReviewSender()
     /// `POST /api/visibility` reporter (M3b): fed every pipe's handshake
     /// subscription id, flipped with the scene phase.
     let visibility: VisibilityReporter

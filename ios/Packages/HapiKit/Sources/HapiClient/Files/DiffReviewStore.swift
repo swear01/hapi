@@ -137,6 +137,19 @@ public final class DiffReviewStore {
         save()
     }
 
+    public func remove(ids: Set<String>, sessionId: String) {
+        guard !ids.isEmpty, var list = bySession[sessionId] else { return }
+        let before = list.count
+        list.removeAll { ids.contains($0.id) }
+        guard list.count != before else { return }
+        if list.isEmpty {
+            bySession.removeValue(forKey: sessionId)
+        } else {
+            bySession[sessionId] = list
+        }
+        save()
+    }
+
     /// Formats draft comments grouped by file path into a structured review
     /// prompt ready to send to the coding agent.
     public static func formatReviewPrompt(_ comments: [DiffReviewComment]) -> String {
@@ -197,5 +210,66 @@ public final class DiffReviewStore {
             return [:]
         }
         return decoded
+    }
+}
+
+public enum DiffReviewSendError: Error, LocalizedError, Equatable, Sendable {
+    case sendInProgress
+
+    public var errorDescription: String? {
+        switch self {
+        case .sendInProgress:
+            return "Failed to send review comments"
+        }
+    }
+}
+
+/// Coordinates sending queued diff review drafts for a session so drafts are
+/// cleared only after delivery succeeds and failures surface with retry intact.
+@MainActor @Observable
+public final class DiffReviewSender {
+    public static let fallbackErrorMessage = "Failed to send review comments"
+
+    private var sendingSessionIds: Set<String> = []
+    private var errorsBySession: [String: String] = [:]
+
+    public init() {}
+
+    public func isSending(sessionId: String) -> Bool {
+        sendingSessionIds.contains(sessionId)
+    }
+
+    public func errorMessage(forSession sessionId: String) -> String? {
+        errorsBySession[sessionId]
+    }
+
+    public func clearError(forSession sessionId: String) {
+        errorsBySession.removeValue(forKey: sessionId)
+    }
+
+    @discardableResult
+    public func send(
+        sessionId: String,
+        store: DiffReviewStore,
+        via deliver: @MainActor (String) async throws -> Void
+    ) async -> Bool {
+        guard !sendingSessionIds.contains(sessionId) else { return false }
+        let comments = store.comments(forSession: sessionId)
+        let prompt = DiffReviewStore.formatReviewPrompt(comments)
+        guard !prompt.isEmpty else { return false }
+
+        let sentIds = Set(comments.map(\.id))
+        sendingSessionIds.insert(sessionId)
+        errorsBySession.removeValue(forKey: sessionId)
+        defer { sendingSessionIds.remove(sessionId) }
+
+        do {
+            try await deliver(prompt)
+            store.remove(ids: sentIds, sessionId: sessionId)
+            return true
+        } catch {
+            errorsBySession[sessionId] = (error as? LocalizedError)?.errorDescription ?? Self.fallbackErrorMessage
+            return false
+        }
     }
 }
