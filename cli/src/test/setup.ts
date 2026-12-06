@@ -1,4 +1,5 @@
-import { readFileSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { inject } from 'vitest'
 import { HAPI_TEST_CONFIG_PROVIDE_KEY, requireInjectedTestConfigFile } from './testConfigPath'
 
@@ -28,6 +29,12 @@ try {
 process.env.HAPI_API_URL = `http://127.0.0.1:${config.port}`
 process.env.CLI_API_TOKEN = config.token
 process.env.HAPI_HOME = config.tmpHome
+// Keep agent config writes out of the real home.
+const isolatedHome = join(config.tmpHome, 'home')
+mkdirSync(isolatedHome, { recursive: true })
+process.env.HOME = isolatedHome
+delete process.env.CLAUDE_CONFIG_DIR
+delete process.env.CODEX_HOME
 process.env.HAPI_BUN_EXEC = config.bunExec
 // The runner agent-availability preflight must see an installable Claude CLI
 // even on machines (CI) without one; globalSetup provides a stub binary.
