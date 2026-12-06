@@ -432,7 +432,14 @@ export class Store {
             35: () => this.migrateFromV35ToV36(),
             36: () => this.migrateFromV36ToV37(),
             37: () => this.migrateFromV37ToV38(),
-            38: () => this.migrateFromV38ToV39(),
+            38: () => {
+                // Maintained v0.36.7.3 reached schema v38 using v37/v38 for index/folders instead of
+                // upstream run_id backfill / preferences_json. Both steps are idempotent, so repeat
+                // them before leaving v38.
+                this.migrateFromV36ToV37()
+                this.migrateFromV37ToV38()
+                this.migrateFromV38ToV39()
+            },
         }
 
         if (currentVersion !== 0 && (currentVersion > SCHEMA_VERSION || !stepMigrations[currentVersion])) {
