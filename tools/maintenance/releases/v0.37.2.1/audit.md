@@ -87,6 +87,7 @@ Upstream main: dc411fd8213c45f6821401858e435ff9a6bb251b
 
 ## Open upstream pull requests
 
+- #2808 [draft] fix(cli): let DSH wait for a human answer without a timeout @ b45f398bba483b36374ba26fbb56a54beb5f9178 (https://github.com/tiann/hapi/pull/2808)
 - #2806 [CLEAN] perf(hub): stop resending answered requests' tool inputs on every state update @ 93bb9480cf6c6ece95f0305c5c6d394593b8f769 (https://github.com/tiann/hapi/pull/2806)
 - #2805 [UNSTABLE] feat(web): optimize PWA, SSE, GET timeouts, media loading, uploads, and terminals for weak and slow networks @ e1489cd4ca2d9178c00efa6408b4a57b8a0f3c09 (https://github.com/tiann/hapi/pull/2805)
 - #2804 [UNSTABLE] fix(cli,hub): unify multi-entry failover, harden RPC watchdog, control plane, and terminal reconnects @ 60c354da21156d807d023d0bfd60b9380e911b07 (https://github.com/tiann/hapi/pull/2804)
@@ -107,7 +108,7 @@ Upstream main: dc411fd8213c45f6821401858e435ff9a6bb251b
 - #2787 [CLEAN] feat(web): add a cross-project Needs you filter to the session list @ c7c862f2224dde3ee86579b323f99fd602292e83 (https://github.com/tiann/hapi/pull/2787)
 - #2786 [CLEAN] feat(hub,cli): mark a leader's own group members in list_peers and add --group @ ad241807eae42ce5feb7aaa605096514f1c3814e (https://github.com/tiann/hapi/pull/2786)
 - #2784 [CLEAN] fix(cli): never send session-alive after session-end @ 5426c6903ef94053dba85b0d8402c12489a522ee (https://github.com/tiann/hapi/pull/2784)
-- #2782 [UNSTABLE] perf(web): stop re-rendering every transcript row on each live message update @ e447ba0585dce38e6193c408fbc95bbf1f84d76f (https://github.com/tiann/hapi/pull/2782)
+- #2782 [CLEAN] perf(web): stop re-rendering every transcript row on each live message update @ b7e85c04a0b80b2008075ba29624d77eb23a9b94 (https://github.com/tiann/hapi/pull/2782)
 - #2781 [CLEAN] fix(cli): forward the runner's childStarted:false on spawn errors @ 6c8101df5e04aae6e770d9e9909a9f324a0a3fe4 (https://github.com/tiann/hapi/pull/2781)
 - #2780 [CLEAN] perf(web): subscribe to session quick-action mutations once per list @ 50723c96287c8708caa7a1158d2527e3b20f3167 (https://github.com/tiann/hapi/pull/2780)
 - #2779 [CLEAN] feat(build): pin the tunwg download and verify its sha256 @ 8af5653b3e75881de925ce2123d07c9dd0ded440 (https://github.com/tiann/hapi/pull/2779)
@@ -125,8 +126,6 @@ Upstream main: dc411fd8213c45f6821401858e435ff9a6bb251b
 - #2751 [draft] feat(web): the bots section, the New bot dialog, and the ledger (part 5 of #2746) @ a5161641634c862b40a0882624408a0dafe0be09 (https://github.com/tiann/hapi/pull/2751)
 - #2750 [draft] feat(cli): bot home chat, hapi item, hapi peer-answer, and prepare-bot-home (part 4 of #2746) @ 4fd6ab7e84fded7ccc2897e1c08449353c79e46f (https://github.com/tiann/hapi/pull/2750)
 - #2749 [draft] feat(hub): bot service, ledger routes, needs-you, and delivery (part 3 of #2746) @ 1ac53b0811edcdf1e8acda48fe42bff52d3a1034 (https://github.com/tiann/hapi/pull/2749)
-- #2748 [CLEAN] feat: peer replies through the hub (part 2 of #2746) @ 7fd16bc6cdaa5d2d59ae7c9feb9bc7bf8ea7f130 (https://github.com/tiann/hapi/pull/2748)
-- #2747 [CLEAN] feat(hub): session receipts table and protocol, with migration hardening (part 1 of #2746) @ 16728dc6a7f4ee568b190f076e417563a2eba422 (https://github.com/tiann/hapi/pull/2747)
 - #2741 [UNSTABLE] feat(cli): Cursor-only display_links MCP for unmangled URLs (re-cut #1564) @ 4515ae4c3bd454090e23ab1d6a215a0cbf5b2334 (https://github.com/tiann/hapi/pull/2741)
 - #2740 [CLEAN] feat(cli+hub): archive_peer MCP/CLI with live-work guard (#2020) @ 3f88a675128fcae20330581c18cf2c71e778d3e4 (https://github.com/tiann/hapi/pull/2740)
 - #2739 [CLEAN] feat(cli,hub): search_peers beyond list_peers recency (re-cut #2010) @ c8d53e3a79606d140d2e2075780a95a39e005b45 (https://github.com/tiann/hapi/pull/2739)
