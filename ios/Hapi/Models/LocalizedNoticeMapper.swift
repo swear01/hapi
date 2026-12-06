@@ -68,5 +68,6 @@ enum LocalizedNoticeMapper {
         "Failed to search files",
         "Failed to read file",
         "Failed to load diff",
+        "Failed to send review comments",
     ]
 }

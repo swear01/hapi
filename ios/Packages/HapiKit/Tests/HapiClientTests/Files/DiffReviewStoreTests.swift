@@ -95,4 +95,72 @@ struct DiffReviewStoreTests {
         let r40 = prompt.range(of: "**Line 40**")!.lowerBound
         #expect(r10 < r40)
     }
+
+    @Test func senderPreservesDraftsOnFailureAndClearsSentIdsOnRetrySuccess() async {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = DiffReviewStore(scope: "hub-send", defaults: defaults)
+        let first = DiffReviewComment(
+            id: "c1",
+            path: "Sources/A.swift",
+            staged: false,
+            lineNumber: 12,
+            lineKind: .addition,
+            snippet: "+ let x = 1",
+            comment: "Rename x"
+        )
+        store.upsert(first, sessionId: "s1")
+
+        let sender = DiffReviewSender()
+        var attempts = 0
+        let firstAttempt = await sender.send(sessionId: "s1", store: store) { _ in
+            attempts += 1
+            throw APIError(status: 503, code: "CLI is offline")
+        }
+        #expect(!firstAttempt)
+        #expect(attempts == 1)
+        #expect(!sender.isSending(sessionId: "s1"))
+        #expect(sender.errorMessage(forSession: "s1") == "HTTP 503 (CLI is offline)")
+        #expect(store.comments(forSession: "s1").map(\.id) == ["c1"])
+
+        // Non-LocalizedError falls back to the localized notice key.
+        let nonLocalizedAttempt = await sender.send(sessionId: "s1", store: store) { _ in
+            attempts += 1
+            throw URLError(.notConnectedToInternet)
+        }
+        #expect(!nonLocalizedAttempt)
+        #expect(sender.errorMessage(forSession: "s1") == DiffReviewSender.fallbackErrorMessage)
+        #expect(store.comments(forSession: "s1").map(\.id) == ["c1"])
+
+        // Retry succeeds: clears sent draft while preserving any draft added mid-flight,
+        // and blocks overlapping sends for the same session.
+        var deliveredPrompt: String?
+        let secondAttempt = await sender.send(sessionId: "s1", store: store) { prompt in
+            #expect(sender.isSending(sessionId: "s1"))
+            let concurrent = await sender.send(sessionId: "s1", store: store) { _ in
+                Issue.record("Overlapping send must be ignored while in flight")
+            }
+            #expect(!concurrent)
+
+            store.upsert(
+                DiffReviewComment(
+                    id: "c2",
+                    path: "Sources/B.swift",
+                    staged: false,
+                    lineNumber: 4,
+                    lineKind: .context,
+                    snippet: "  let y = 2",
+                    comment: "Added while sending"
+                ),
+                sessionId: "s1"
+            )
+            deliveredPrompt = prompt
+        }
+        #expect(secondAttempt)
+        #expect(deliveredPrompt?.contains("Rename x") == true)
+        #expect(sender.errorMessage(forSession: "s1") == nil)
+        #expect(!sender.isSending(sessionId: "s1"))
+        #expect(store.comments(forSession: "s1").map(\.id) == ["c2"])
+    }
 }

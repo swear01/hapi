@@ -14,16 +14,17 @@ import UIKit
 struct FileViewerView: View {
     private let session: HubSession
     private let sessionId: String
-    private let onSendReviewPrompt: ((String) -> Void)?
+    private let onSendReviewPrompt: ((String) throws -> Void)?
     @State private var model: FileViewerModel
     @State private var selectedDiffLine: DiffLineSelection?
     @State private var scrollToFocusTrigger = 0
+    @State private var isViewVisible = false
     @Environment(\.dismiss) private var dismiss
 
     init(
         session: HubSession,
         route: FileViewerRoute,
-        onSendReviewPrompt: ((String) -> Void)? = nil
+        onSendReviewPrompt: ((String) throws -> Void)? = nil
     ) {
         self.session = session
         self.sessionId = route.sessionId
@@ -37,10 +38,6 @@ struct FileViewerView: View {
             requester: session.api,
             hasRenderableDiff: { !UnifiedDiffParser.parse($0).isEmpty }
         ))
-    }
-
-    private var sessionReviewComments: [DiffReviewComment] {
-        session.diffReview.comments(forSession: sessionId)
     }
 
     private var fileCommentedLineKeys: Set<String> {
@@ -85,18 +82,14 @@ struct FileViewerView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !sessionReviewComments.isEmpty {
-                DiffReviewBar(
-                    comments: sessionReviewComments,
-                    onSend: sendReviewComments,
-                    onDelete: { id in
-                        session.diffReview.delete(id: id, sessionId: sessionId)
-                    },
-                    onClearAll: {
-                        session.diffReview.clear(sessionId: sessionId)
-                    }
-                )
-            }
+            SessionDiffReviewBar(
+                session: session,
+                sessionId: sessionId,
+                onSendReviewPrompt: onSendReviewPrompt,
+                onDismiss: {
+                    if isViewVisible { dismiss() }
+                }
+            )
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -153,7 +146,11 @@ struct FileViewerView: View {
             )
         }
         .onAppear {
+            isViewVisible = true
             model.start()
+        }
+        .onDisappear {
+            isViewVisible = false
         }
     }
 
@@ -168,23 +165,6 @@ struct FileViewerView: View {
         case .addition: .addition
         case .deletion: .deletion
         case .context, .noNewlineMarker: .context
-        }
-    }
-
-    private func sendReviewComments() {
-        let comments = sessionReviewComments
-        let prompt = DiffReviewStore.formatReviewPrompt(comments)
-        guard !prompt.isEmpty else { return }
-        session.diffReview.clear(sessionId: sessionId)
-        if let onSendReviewPrompt {
-            onSendReviewPrompt(prompt)
-        } else {
-            let api = session.api
-            let sessionId = self.sessionId
-            Task {
-                _ = try? await api.sendMessage(sessionId: sessionId, text: prompt)
-            }
-            dismiss()
         }
     }
 
