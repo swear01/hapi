@@ -57,11 +57,11 @@ Upstream main: 12f090e00f937ff0e7860ad85b97273e20645bae
 
 ## Open upstream pull requests
 
-- #2828 [UNSTABLE] fix(cli): tolerate filler fields on session_job list @ c660aa8bf312ca1757d589d4b501a8c97481c7c7 (https://github.com/tiann/hapi/pull/2828)
+- #2828 [CLEAN] fix(cli): tolerate filler fields on session_job list @ c660aa8bf312ca1757d589d4b501a8c97481c7c7 (https://github.com/tiann/hapi/pull/2828)
 - #2827 [CLEAN] fix(cli): give Antigravity quota commands 10s instead of 5s @ 411cb59f862aebe609bd6db3f5c1bb98c98f4def (https://github.com/tiann/hapi/pull/2827)
 - #2825 [CLEAN] fix(android): draw the image viewer behind system bars @ 9f11c9c1bf1b673467ccef9b5e642f40139e1bbb (https://github.com/tiann/hapi/pull/2825)
 - #2823 [CLEAN] refactor(android): share one percent-decoder between href policy and image routing @ 6662805fd22eba10a26ae5313417821732d8cead (https://github.com/tiann/hapi/pull/2823)
-- #2821 [UNSTABLE] fix(cursor): retry "Stream ended without turnEnded" stream drops @ bb04554bd7f5bfe39ea73c20e86dedda71e39f6d (https://github.com/tiann/hapi/pull/2821)
+- #2821 [CLEAN] fix(cursor): retry "Stream ended without turnEnded" stream drops @ bb04554bd7f5bfe39ea73c20e86dedda71e39f6d (https://github.com/tiann/hapi/pull/2821)
 - #2819 [CLEAN] fix(web): show the per-directory new-session button on touch devices @ a031c75b02a9bdf75497ae60aba64a46bfafb0c0 (https://github.com/tiann/hapi/pull/2819)
 - #2817 [UNSTABLE] feat(hermes): integrate Hermes Agent through ACP @ 7c1613360ff00c53b41e6ef45653e603030cbe03 (https://github.com/tiann/hapi/pull/2817)
 - #2816 [CLEAN] fix(ios): resize retained shell when switching back from agent mode @ 2a4c65f4fa780560c8e8d07effc0b361ef57cd98 (https://github.com/tiann/hapi/pull/2816)
@@ -132,9 +132,9 @@ Upstream main: 12f090e00f937ff0e7860ad85b97273e20645bae
 - #2649 [CLEAN] feat(cursor): fork and rewind Cursor ACP chats from native store copies @ 73fde13484287048d452471b5e8155e40ed4d91d (https://github.com/tiann/hapi/pull/2649)
 - #2647 [CLEAN] iOS: pick Cursor model variants from a submenu in live sessions @ 0d3f5a0157fafc7ce9a4790958ebc6b8a7edd781 (https://github.com/tiann/hapi/pull/2647)
 - #2645 [CLEAN] feat(web): offer text attachments for long pastes @ e7b266d5ac846d94e781fb141943a1f4a70a8b75 (https://github.com/tiann/hapi/pull/2645)
-- #2644 [CLEAN] Resume cross-host legacy Cursor sessions as ACP via the owning runner @ bde86e4c2b79bffe080c9917711abde719c6341c (https://github.com/tiann/hapi/pull/2644)
+- #2644 [UNSTABLE] Resume cross-host legacy Cursor sessions as ACP via the owning runner @ 40bf1e675f46f77b073a63d32c7ca6bec5174dab (https://github.com/tiann/hapi/pull/2644)
 - #2631 [CLEAN] feat(cursor): display reported Cursor account quotas and billing-cycle reset @ 3aa980a73bd762f4e4cebed18e9803f87fb3555f (https://github.com/tiann/hapi/pull/2631)
-- #2629 [CLEAN] feat: allow portable conversation branches to and from Cursor @ 8697e3cc9de15b1ec17fd3b47512a446e5590f89 (https://github.com/tiann/hapi/pull/2629)
+- #2629 [UNSTABLE] feat: allow portable conversation branches to and from Cursor @ 3d93687553250f9b5022fc9582a14140710a7008 (https://github.com/tiann/hapi/pull/2629)
 - #2628 [CLEAN] fix(cursor): confirm native permission changes before applying them @ 75f406fa343ee5c67dbe9db58dfdb4b5a9e00f44 (https://github.com/tiann/hapi/pull/2628)
 - #2618 [DIRTY] feat(dsh): import existing DSH sessions from the runner's disk @ d6fb499fa9f371dcae42bd6d34e79b825078d7d3 (https://github.com/tiann/hapi/pull/2618)
 - #2617 [DIRTY] feat(dsh): expose the reasoning-effort control for DSH sessions @ bcd51136fb094f96910ad8d91c75ab079aceb613 (https://github.com/tiann/hapi/pull/2617)
