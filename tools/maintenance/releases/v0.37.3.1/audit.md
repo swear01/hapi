@@ -57,7 +57,11 @@ Upstream main: 12f090e00f937ff0e7860ad85b97273e20645bae
 
 ## Open upstream pull requests
 
-- #2821 [CLEAN] fix(cursor): retry "Stream ended without turnEnded" stream drops @ 01ae7d325bdb16624e10dc30fdd8e8b23d5a403e (https://github.com/tiann/hapi/pull/2821)
+- #2828 [UNSTABLE] fix(cli): tolerate filler fields on session_job list @ c660aa8bf312ca1757d589d4b501a8c97481c7c7 (https://github.com/tiann/hapi/pull/2828)
+- #2827 [CLEAN] fix(cli): give Antigravity quota commands 10s instead of 5s @ 411cb59f862aebe609bd6db3f5c1bb98c98f4def (https://github.com/tiann/hapi/pull/2827)
+- #2825 [CLEAN] fix(android): draw the image viewer behind system bars @ 9f11c9c1bf1b673467ccef9b5e642f40139e1bbb (https://github.com/tiann/hapi/pull/2825)
+- #2823 [CLEAN] refactor(android): share one percent-decoder between href policy and image routing @ 6662805fd22eba10a26ae5313417821732d8cead (https://github.com/tiann/hapi/pull/2823)
+- #2821 [UNSTABLE] fix(cursor): retry "Stream ended without turnEnded" stream drops @ bb04554bd7f5bfe39ea73c20e86dedda71e39f6d (https://github.com/tiann/hapi/pull/2821)
 - #2819 [CLEAN] fix(web): show the per-directory new-session button on touch devices @ a031c75b02a9bdf75497ae60aba64a46bfafb0c0 (https://github.com/tiann/hapi/pull/2819)
 - #2817 [UNSTABLE] feat(hermes): integrate Hermes Agent through ACP @ 7c1613360ff00c53b41e6ef45653e603030cbe03 (https://github.com/tiann/hapi/pull/2817)
 - #2816 [CLEAN] fix(ios): resize retained shell when switching back from agent mode @ 2a4c65f4fa780560c8e8d07effc0b361ef57cd98 (https://github.com/tiann/hapi/pull/2816)
@@ -111,7 +115,7 @@ Upstream main: 12f090e00f937ff0e7860ad85b97273e20645bae
 - #2725 [DIRTY] feat(web): say of a message a stop left in the queue that it was not sent @ 243857828ccde1b0a21c37b17ed98689761ca46f (https://github.com/tiann/hapi/pull/2725)
 - #2723 [DIRTY] feat(web): say at once that a session is being stopped, and follow it to its end @ 6b91353cdaafb7e5ecc7e2367a798d4d917875af (https://github.com/tiann/hapi/pull/2723)
 - #2722 [DIRTY] feat(hub): force-stop for a session an abort did not stop @ afa25472dbbc1618b841b1eae2d5aa1e85b984df (https://github.com/tiann/hapi/pull/2722)
-- #2721 [CLEAN] fix(agy): run always-proceed in agy's native auto mode @ 3c9534cc7303d4eca135d35257c16bfbaad05d87 (https://github.com/tiann/hapi/pull/2721)
+- #2721 [CLEAN] fix(agy): run always-proceed in agy's native auto mode @ f4e966788d103e09a363fb6bd4dbc97d4a076e67 (https://github.com/tiann/hapi/pull/2721)
 - #2718 [DIRTY] fix(cursor): show terminal turns when a Cursor chat resumes over ACP @ de6c42c3f50d608fe4727401d49ba2aa600530b7 (https://github.com/tiann/hapi/pull/2718)
 - #2717 [DIRTY] fix(cursor): keep one chat across terminal and remote handoffs @ f4b2c928a092aa8f61b9d08f22c81bc17335f5f3 (https://github.com/tiann/hapi/pull/2717)
 - #2716 [CLEAN] fix(import): page local transcripts so large sessions can be imported @ 844d24a785494954d496c39a742eb0a559763594 (https://github.com/tiann/hapi/pull/2716)
@@ -197,7 +201,7 @@ Upstream main: 12f090e00f937ff0e7860ad85b97273e20645bae
 - #2151 [DIRTY] feat(android): Pi session import (list + dialog + continue-now) @ f3c39e2a58a91a8a0c2295104c02727594507b91 (https://github.com/tiann/hapi/pull/2151)
 - #2150 [DIRTY] feat(android): Codex duplicate-merge confirm + archive/restart @ fe57b0e78d4d427b2e3fa6ee5dfb5c620d71d594 (https://github.com/tiann/hapi/pull/2150)
 - #2149 [DIRTY] feat(android): Codex session import (sync dialog + inline history) @ 873b4828e52972bcb453c375894d2ded44e57eb1 (https://github.com/tiann/hapi/pull/2149)
-- #2147 [CLEAN] feat: Boards — track and create GitHub work without leaving HAPI @ 1fcc351e2c59cd89dc7df61c1f63a64b86eaeae8 (https://github.com/tiann/hapi/pull/2147)
+- #2147 [CLEAN] feat: Boards — track and create GitHub work without leaving HAPI @ 9e0e37749ea48a0f583c6f4d3a562e50078dea55 (https://github.com/tiann/hapi/pull/2147)
 - #2117 [DIRTY] feat(web): add opt-in local search history @ 943833257d278f6c9bf957a910c9c696a5632116 (https://github.com/tiann/hapi/pull/2117)
 - #2093 [DIRTY] feat(web): add project session sorting options @ 9e93fae2c957d54058cac4c90f5171bb6d0c82c9 (https://github.com/tiann/hapi/pull/2093)
 - #2092 [DIRTY] fix(codex): restore Web Rewind for shared sessions @ 7b0ef7d92b8323fae6d7f60735f480d9f123dc8a (https://github.com/tiann/hapi/pull/2092)
