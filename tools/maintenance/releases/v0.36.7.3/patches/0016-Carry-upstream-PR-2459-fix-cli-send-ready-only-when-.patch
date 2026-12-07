@@ -1,0 +1,888 @@
+From 2e0cd38547821526bb6f9dac13ac241035e365de Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:31 +0800
+Subject: [PATCH 16/72] Carry upstream PR #2459: fix(cli): send ready only when
+ no input is pending
+
+Upstream head: 5f00d22b7c6918c379789eb8b77ff1828de07f0a
+---
+ cli/src/agent/readyPolicy.guard.test.ts       |  33 +++
+ cli/src/agent/readyPolicy.test.ts             |  14 ++
+ cli/src/agent/readyPolicy.ts                  |   9 +
+ cli/src/agy/agyAcpRemoteLauncher.ts           |  17 +-
+ .../agy/legacyStreamJson/agyHeadlessDriver.ts |   5 +-
+ cli/src/claude/claudeRemoteLauncher.ts        |   3 +-
+ cli/src/codex/shared/queue.ts                 |   3 +
+ cli/src/codex/shared/root.test.ts             | 227 +++++++++++++++++-
+ cli/src/codex/shared/root.ts                  |  75 +++++-
+ cli/src/copilot/copilotRemoteLauncher.ts      |   5 +-
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     |   3 +-
+ cli/src/cursor/cursorLegacyRemoteLauncher.ts  |   5 +-
+ cli/src/dsh/dshRemoteLauncher.ts              |  19 +-
+ cli/src/grok/grokRemoteLauncher.ts            |   5 +-
+ cli/src/kimi/kimiRemoteLauncher.ts            |   5 +-
+ cli/src/opencode/opencodeRemoteLauncher.ts    |   5 +-
+ 16 files changed, 383 insertions(+), 50 deletions(-)
+ create mode 100644 cli/src/agent/readyPolicy.guard.test.ts
+ create mode 100644 cli/src/agent/readyPolicy.test.ts
+ create mode 100644 cli/src/agent/readyPolicy.ts
+
+diff --git a/cli/src/agent/readyPolicy.guard.test.ts b/cli/src/agent/readyPolicy.guard.test.ts
+new file mode 100644
+index 000000000..f29641548
+--- /dev/null
++++ b/cli/src/agent/readyPolicy.guard.test.ts
+@@ -0,0 +1,33 @@
++import { readdir, readFile } from 'node:fs/promises';
++import { join, relative } from 'node:path';
++import { describe, expect, it } from 'vitest';
++
++const sourceRoot = join(import.meta.dirname, '..');
++// Platform separators on both sides: relative() returns backslashes on Windows.
++const policySource = join('agent', 'readyPolicy.ts');
++// Regression tripwire: catches the literal sendSessionEvent({ type: 'ready' })
++// form outside the policy. Novel indirections (prebuilt event objects, helper
++// wrappers) stay review concerns rather than covered shapes.
++const directReadyEvent = /sendSessionEvent\s*\(\s*\{\s*type\s*:\s*['"]ready['"]/;
++
++async function sourceFiles(directory: string): Promise<string[]> {
++    const entries = await readdir(directory, { withFileTypes: true });
++    const files = await Promise.all(entries.map(async entry => {
++        const path = join(directory, entry.name);
++        if (entry.isDirectory()) return sourceFiles(path);
++        return /\.(?:ts|tsx)$/.test(entry.name) && !/\.test\.(?:ts|tsx)$/.test(entry.name) ? [path] : [];
++    }));
++    return files.flat();
++}
++
++describe('ready event policy boundary', () => {
++    it('regression tripwire: no literal ready emits outside the shared policy', async () => {
++        const offenders: string[] = [];
++        for (const file of await sourceFiles(sourceRoot)) {
++            const path = relative(sourceRoot, file);
++            if (path === policySource || !directReadyEvent.test(await readFile(file, 'utf8'))) continue;
++            offenders.push(path);
++        }
++        expect(offenders).toEqual([]);
++    });
++});
+diff --git a/cli/src/agent/readyPolicy.test.ts b/cli/src/agent/readyPolicy.test.ts
+new file mode 100644
+index 000000000..4090eb013
+--- /dev/null
++++ b/cli/src/agent/readyPolicy.test.ts
+@@ -0,0 +1,14 @@
++import { describe, expect, it, vi } from 'vitest';
++import { emitReadyIfIdle } from './readyPolicy';
++
++describe('emitReadyIfIdle', () => {
++    it('sends ready only when no input is pending', () => {
++        const session = { sendSessionEvent: vi.fn() };
++
++        emitReadyIfIdle(session as never, () => true);
++        expect(session.sendSessionEvent).not.toHaveBeenCalled();
++
++        emitReadyIfIdle(session as never, () => false);
++        expect(session.sendSessionEvent).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++});
+diff --git a/cli/src/agent/readyPolicy.ts b/cli/src/agent/readyPolicy.ts
+new file mode 100644
+index 000000000..aae46e5f5
+--- /dev/null
++++ b/cli/src/agent/readyPolicy.ts
+@@ -0,0 +1,9 @@
++import type { ApiSessionClient } from '@/api/apiSession';
++
++type ReadyEventSender = Pick<ApiSessionClient, 'sendSessionEvent'>;
++
++/** Sends ready only after the caller confirms that no input remains to run. */
++export function emitReadyIfIdle(session: ReadyEventSender, hasPendingInput: () => boolean): void {
++    if (hasPendingInput()) return;
++    session.sendSessionEvent({ type: 'ready' });
++}
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index 8caaa1f80..14d3a643a 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -6,6 +6,7 @@ import { RPC_METHODS, splitAgyModelSelection } from '@hapi/protocol';
+ import type { PermissionMode as ProtocolPermissionMode } from '@hapi/protocol/types';
+ import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { hashObject } from '@/utils/deterministicJson';
+ import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -827,9 +828,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                     this.syncTranscriptCursor();
+                     if (!this.usesLiveWakeupRendering()) await this.advanceBackendCursor();
+                     session.onThinkingChange(false);
+-                    if (session.queue.size() === 0 && !this.shouldExit) {
+-                        session.sendSessionEvent({ type: 'ready' });
+-                    }
++                    emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+                     return;
+                 }
+                 if (session.queue.size() > 0) {
+@@ -904,9 +903,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                         );
+                     }
+                     session.onThinkingChange(false);
+-                    if (session.queue.size() === 0 && !this.shouldExit) {
+-                        session.sendSessionEvent({ type: 'ready' });
+-                    }
++                    emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+                     return;
+                 }
+ 
+@@ -916,9 +913,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                     this.pausedWakeupStepIndex = inspection.latestStepIndex;
+                     if (this.usesLiveWakeupRendering()) await this.backend?.flushPendingMessageBuffers();
+                     session.onThinkingChange(false);
+-                    if (session.queue.size() === 0 && !this.shouldExit) {
+-                        session.sendSessionEvent({ type: 'ready' });
+-                    }
++                    emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+                     return;
+                 }
+ 
+@@ -1428,9 +1423,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+             }
+             session.onThinkingChange(false);
+             await this.permissionHandler?.cancelAll('Prompt finished');
+-            if (session.queue.size() === 0 && !this.shouldExit) {
+-                session.sendSessionEvent({ type: 'ready' });
+-            }
++            emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+         }
+     }
+ 
+diff --git a/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts b/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
+index c004fb93b..4ae0c7fdc 100644
+--- a/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
++++ b/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
+@@ -1,6 +1,7 @@
+ import React from 'react';
+ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay';
+ import { AgyPlannerAccumulator, parseAgyNdjsonLine } from './agyNdjsonParser';
+ import type { AgySession } from '../session';
+@@ -863,9 +864,7 @@ export class AgyHeadlessDriver extends RemoteLauncherBase {
+                         // Turn completed: the user-facing ready signal (waiting
+                         // for input) fires once thinking has stopped and the queue
+                         // is empty — NOT at conversation-id discovery.
+-                        if (accepted && session.queue.size() === 0 && !turnController.signal.aborted) {
+-                            session.client.sendSessionEvent({ type: 'ready' });
+-                        }
++                        emitReadyIfIdle(session.client, () => !accepted || session.queue.size() > 0 || turnController.signal.aborted);
+                     }
+                 } finally {
+                     this.loopAbortController.signal.removeEventListener('abort', onLoopAbort);
+diff --git a/cli/src/claude/claudeRemoteLauncher.ts b/cli/src/claude/claudeRemoteLauncher.ts
+index b90607cfc..a2d8aad9e 100644
+--- a/cli/src/claude/claudeRemoteLauncher.ts
++++ b/cli/src/claude/claudeRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import { Session } from "./session";
+ import { claudeRemote, type ClaudeSteerTarget, type CompactSummaryPayload } from "./claudeRemote";
+ import { convertAgentMessage } from "@/agent/messageConverter";
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { PermissionHandler } from "./utils/permissionHandler";
+ import { Future } from "@/utils/future";
+ import { hashObject } from "@/utils/deterministicJson";
+@@ -865,7 +866,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                                 `(hasPending=${Boolean(pending)}, queueSize=${session.queue.size()})`
+                             );
+                             if (!pending && session.queue.size() === 0) {
+-                                session.client.sendSessionEvent({ type: 'ready' });
++                                emitReadyIfIdle(session.client, () => Boolean(pending) || session.queue.size() > 0);
+                                 logger.debug('[claudeRemoteLauncher][async-debug] ready event sent to hub');
+                             } else {
+                                 logger.debug('[claudeRemoteLauncher][async-debug] ready event suppressed (pending input exists)');
+diff --git a/cli/src/codex/shared/queue.ts b/cli/src/codex/shared/queue.ts
+index b48b7db2d..15425ebc3 100644
+--- a/cli/src/codex/shared/queue.ts
++++ b/cli/src/codex/shared/queue.ts
+@@ -117,6 +117,9 @@ export class SharedCodexQueue {
+     }
+     owns(id: string): boolean { return id in this.entries; }
+     state(id: string): Entry['state'] | undefined { return this.entries[id]?.state; }
++    hasPendingInput(): boolean {
++        return Object.values(this.entries).some(entry => entry.state === 'queued');
++    }
+ 
+     private nativeIdFor(entry: Entry): string | undefined {
+         if (entry.detachedSteer) return undefined;
+diff --git a/cli/src/codex/shared/root.test.ts b/cli/src/codex/shared/root.test.ts
+index e531bb3e4..072973039 100644
+--- a/cli/src/codex/shared/root.test.ts
++++ b/cli/src/codex/shared/root.test.ts
+@@ -25,6 +25,7 @@ vi.mock('../codexAppServerClient', () => ({
+         abandoned?: () => void;
+         serverRequest?: (request: NativeRequest) => void;
+         responses: Array<{ id: string | number; result: unknown }> = [];
++        gate?: (method: string) => Promise<void> | undefined;
+         setNotificationHandler(handler: typeof this.notify) { this.notify = handler; }
+         setTransportAbandonedHandler(handler: (() => void) | null) { this.abandoned = handler ?? undefined; }
+         setServerRequestHandler(handler: (request: NativeRequest) => void) { this.serverRequest = handler; }
+@@ -34,6 +35,8 @@ vi.mock('../codexAppServerClient', () => ({
+         isInitialized() { return this.initialized; }
+         async disconnect() { this.initialized = false; }
+         async request(method: string, params: Record<string, unknown> = {}) {
++            const gate = this.gate?.(method);
++            if (gate) await gate;
+             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
+             if (method === 'thread/list') return { data: [] };
+             if (method === 'thread/queue/list') return { data: this.queue };
+@@ -53,6 +56,12 @@ vi.mock('../codexAppServerClient', () => ({
+                 this.queue.push(entry);
+                 return { queuedSubmission: entry };
+             }
++            if (method === 'thread/queue/delete') {
++                const index = this.queue.findIndex(item => item.id === params.queuedSubmissionId);
++                if (index >= 0) this.queue.splice(index, 1);
++                return { deleted: index >= 0 };
++            }
++            if (method === 'thread/goal/get') return { goal: { status: 'active' } };
+             throw new Error(`Unexpected request: ${method}`);
+         }
+     },
+@@ -77,6 +86,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+     if (opts?.attached) metadata.codexRuntime = { kind: 'attached', bindingId: '11111111-1111-4111-8111-111111111111', state: 'attached' };
+     let reconnect: (() => void) | null = null;
+     let userMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
++    let cancelMessage: Parameters<ApiSessionClient['onCancelQueuedMessage']>[0] | undefined;
+     let retryMessage: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0] | undefined;
+     const updateState = vi.fn((fn: (value: AgentState) => AgentState) => { state = fn(state); });
+     const rpc = new Map<string, (raw: unknown) => Promise<unknown>>();
+@@ -92,7 +102,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+         updateMetadata: (fn: (value: Metadata) => Metadata) => { metadata = fn(metadata); },
+         updateAgentState: updateState, keepAlive() {},
+         onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
+-        onCancelQueuedMessage() {},
++        onCancelQueuedMessage: (callback: Parameters<ApiSessionClient['onCancelQueuedMessage']>[0]) => { cancelMessage = callback; },
+         onRetryQueuedMessage: (callback: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0]) => { retryMessage = callback; },
+         onReconnect: (fn: (() => void) | null) => { reconnect = fn; },
+         on(event: string, listener: () => void) {
+@@ -121,10 +131,12 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+         abandoned(): void;
+         serverRequest(request: NativeRequest): void;
+         responses: Array<{ id: string | number; result: unknown }>;
++        gate?: (method: string) => Promise<void> | undefined;
+     };
+     return {
+ session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
+         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
++        cancel: (id: string) => cancelMessage?.(id),
+         retry: (id: string) => retryMessage?.(id),
+         submit: (text: string, id: string) => userMessage?.({ role: 'user', content: { type: 'text', text } }, id), metadata: () => metadata, state: () => state, updateState,
+         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
+@@ -135,6 +147,219 @@ session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
+     };
+ }
+ 
++describe('ready events', () => {
++    it('waits for pending native input before announcing the final completed turn', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'first', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        const queued = f.native.queue.pop()!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 'second', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'second', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('announces ready after the last queued prompt is canceled before it starts', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'first', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        await expect(f.cancel('next-turn')).resolves.toBe(true);
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('announces ready for an id-less completion even while input is queued', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        expect((await f.ledger()).entries['next-turn'].state).toBe('queued');
++    });
++
++    it('waits for a dequeued queued prompt to finish instead of announcing ready at the earlier completion', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = structuredClone(f.native.queue[0]!);
++
++        // The engine dequeues the confirmed prompt before the queue-change
++        // reconciliation reads the native queue, so the read only proves the
++        // prompt left the queue.
++        f.native.queue = [];
++        f.native.notify('thread/queue/changed', { threadId: 'thread' });
++        await vi.waitFor(() => expect(f.uncertain).toHaveBeenCalledWith(expect.arrayContaining(['next-turn'])));
++        expect((await f.ledger()).entries['next-turn'].state).toBe('unknown');
++
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('keeps the dequeue an attached turn-start refresh observed until the next turn completes', async () => {
++        const f = await fixture({ attached: true });
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = structuredClone(f.native.queue[0]!);
++
++        // The attached turn-start handler refreshes while the running turn is
++        // still finishing; delay that refresh's queue read until the engine
++        // has dequeued the confirmed prompt, so the read only proves the
++        // prompt left the queue.
++        let release!: () => void;
++        const queueRead = new Promise<void>(resolve => { release = resolve; });
++        let gateQueueReads = false;
++        const original = f.root.client.request.bind(f.root.client);
++        const request = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/queue/list' && gateQueueReads) await queueRead;
++            return original(method, params);
++        });
++        try {
++            gateQueueReads = true;
++            f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++            f.native.queue = [];
++            gateQueueReads = false;
++            release();
++            await vi.waitFor(() => expect(f.uncertain).toHaveBeenCalledWith(expect.arrayContaining(['next-turn'])));
++            expect((await f.ledger()).entries['next-turn'].state).toBe('unknown');
++
++            f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++            await f.drain();
++            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++            f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
++                id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++            } });
++            f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++            await f.drain();
++            expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        } finally { request.mockRestore(); }
++    });
++
++    it('does not let a failed slash command hold ready', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('/agent on', 'cmd-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['cmd-1']?.state).toBe('unknown'));
++        f.submit('real turn', 'real-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready while a non-turn command is still in flight', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('first', 'first-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const first = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: first.clientUserMessageId, content: first.input
++        } });
++        let release!: () => void;
++        const gate = new Promise<void>(resolve => { release = resolve; });
++        f.native.gate = method => method === 'thread/goal/get' ? gate : undefined;
++        f.submit('/goal', 'goal-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['goal-1']?.state).toBe('unknown'));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledWith({ type: 'ready' });
++        release();
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready on an interrupted turn although the paused queue holds input', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('A', 'a-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'interrupted' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        expect((await f.ledger()).entries['b-1'].state).toBe('queued');
++    });
++
++    it('announces ready once for a duplicated completion', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('only', 'only-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready for a completion superseded by a newer started turn', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('only', 'only-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready when a turn fails although queued input remains', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('A', 'a-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'failed' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++        expect((await f.ledger()).entries['b-1'].state).toBe('queued');
++    });
++});
++
+ describe('shared root startup collaboration mode', () => {
+     it.each(['default', 'plan'] as const)('keeps the reported %s mode without sending another update', async mode => {
+         const f = await fixture({ resumeSettings: { collaborationMode: { mode } } });
+diff --git a/cli/src/codex/shared/root.ts b/cli/src/codex/shared/root.ts
+index 267b559a7..fe9422c9d 100644
+--- a/cli/src/codex/shared/root.ts
++++ b/cli/src/codex/shared/root.ts
+@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
+ import { z } from 'zod';
+ import type { SessionBootstrapResult } from '@/agent/sessionFactory';
+ import type { ApiSessionClient } from '@/api/apiSession';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { SESSION_KEEP_ALIVE_INTERVAL_MS } from '@/api/keepAlive';
+ import { logger } from '@/ui/logger';
+ import { listSlashCommands } from '@/modules/common/slashCommands';
+@@ -60,8 +61,20 @@ export class SharedCodexRoot {
+     private work: Promise<unknown> = Promise.resolve();
+     private notifications = Promise.resolve();
+     private currentTurn: string | undefined;
++    // Recently completed root turn ids, bounded: a duplicate or late completion
++    // notification must not announce ready twice.
++    private readonly completedTurns = new Set<string>();
++    // A successful completion held back by queued input is released by a
++    // confirmed cancellation, not by the next unrelated notification.
++    private deferredCompletion = false;
+     // Ephemeral observations only: dequeue/compaction never prove acceptance.
++    // A dequeue of confirmed queued input still means the drainer may be
++    // running it next, so readiness counts it until its outcome resolves.
+     private readonly dequeuedInputs = new Set<string>();
++    // The same observation taken by a refresh snapshot: it proves the take
++    // happened at some point, so readiness counts it, while the live
++    // compaction wait list keeps counting only queue-change observations.
++    private readonly refreshedDequeues = new Set<string>();
+     private deliveryTurn?: string;
+     private compactingTurn?: string;
+     private publishedCompactionIds?: string;
+@@ -100,6 +113,7 @@ export class SharedCodexRoot {
+             if (record(params).threadId === this.threadId) {
+                 if (method === 'turn/started') {
+                     this.turnRevision++; this.currentTurn = string(record(record(params).turn).id); this.interrupted = false;
++                    this.deferredCompletion = false;
+                     if (this.currentTurn) this.latestTurn = { id: this.currentTurn, status: 'inProgress' };
+                     this.publishSteering();
+                 }
+@@ -165,7 +179,13 @@ export class SharedCodexRoot {
+                     text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
+             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
+         });
+-        this.session.onCancelQueuedMessage(async id => { await this.bound; return this.stopping ? 'indeterminate' : this.queue.cancel(id); });
++        this.session.onCancelQueuedMessage(async id => {
++            await this.bound;
++            if (this.stopping) return 'indeterminate';
++            const result = await this.queue.cancel(id);
++            if (result === true) this.emitDeferredCompletion();
++            return result;
++        });
+         // Absence from history is NOT proof an uncertain mutation failed.
+         this.session.onRetryQueuedMessage(async id => {
+             await this.bound;
+@@ -284,7 +304,7 @@ export class SharedCodexRoot {
+         this.queue = new SharedCodexQueue(this.client, threadId, join(this.host.directory, `${this.session.sessionId}.queue.json`),
+             (ids, steered) => {
+                 this.session.emitMessagesConsumed(ids, { steered });
+-                for (const id of ids) this.dequeuedInputs.delete(id);
++                for (const id of ids) { this.dequeuedInputs.delete(id); this.refreshedDequeues.delete(id); }
+                 this.publishCompaction();
+             }, ids => this.session.emitSteerIndeterminate(ids),
+             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
+@@ -369,6 +389,22 @@ export class SharedCodexRoot {
+         for (const listener of this.settingsListeners) listener();
+         this.publishPlan();
+     }
++    /** Queued ledger entries plus confirmed input a reconciliation observed the
++     * drainer taking: both may be about to run, so readiness waits until their
++     * outcomes resolve. */
++    private hasUnsettledInput(): boolean {
++        return this.queue.hasPendingInput()
++            || [...this.dequeuedInputs].some(id => this.queue.state(id) === 'unknown')
++            || [...this.refreshedDequeues].some(id => this.queue.state(id) === 'unknown');
++    }
++
++    private emitDeferredCompletion(): void {
++        if (!this.deferredCompletion || this.currentTurn || this.stopping || this.closed || !this.client.isInitialized()
++            || this.hasUnsettledInput()) return;
++        this.deferredCompletion = false;
++        emitReadyIfIdle(this.session, () => this.hasUnsettledInput());
++    }
++
+     private async notification(method: string, params: unknown, modelAtReceipt?: string, receivedAt = Date.now()): Promise<void> {
+         // Native broadcasts can arrive while bind() is loading the local
+         // ledger, before a projection exists. bind's full read reconciles them.
+@@ -395,7 +431,26 @@ export class SharedCodexRoot {
+             }
+             await projection.notification(method, params); return;
+         }
+-        if (method === 'turn/completed') this.session.sendSessionEvent({ type: 'ready' });
++        // Decide once per completed turn: hold ready only when this turn completed
++        // successfully while input may still run next: the native queue holds an
++        // entry, or a reconciliation saw the drainer take a confirmed queued
++        // entry whose outcome is not yet known. Failed and interrupted turns
++        // tell the user now, whether or not the engine pauses its queue, and a
++        // duplicate or late completion never announces twice.
++        if (method === 'turn/completed') {
++            const turnId = string(record(p.turn).id);
++            // An id-less completion cannot be deduplicated and announces as before.
++            if (!turnId || !this.completedTurns.has(turnId)) {
++                if (turnId) {
++                    this.completedTurns.add(turnId);
++                    if (this.completedTurns.size > 64) this.completedTurns.delete(this.completedTurns.keys().next().value!);
++                }
++                const completed = string(record(p.turn).status) === 'completed';
++                const held = Boolean(turnId) && completed && this.hasUnsettledInput();
++                this.deferredCompletion = held;
++                emitReadyIfIdle(this.session, () => held);
++            }
++        }
+         if (method === 'thread/name/updated' && (typeof p.threadName === 'string' || p.threadName === null)) {
+             const name = p.threadName ?? undefined; this.session.updateMetadata(metadata => ({ ...metadata, name }));
+         }
+@@ -407,16 +462,16 @@ export class SharedCodexRoot {
+         // Older unknown input must not acquire a later turn's compaction status.
+         if (method === 'turn/started') {
+             const id = string(record(p.turn).id);
+-            if (this.deliveryTurn && this.deliveryTurn !== id) this.dequeuedInputs.clear();
++            if (this.deliveryTurn && this.deliveryTurn !== id) { this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); }
+             this.deliveryTurn = id;
+             this.compactingTurn = undefined;
+         }
+         if (method === 'turn/completed' && record(p.turn).id === this.deliveryTurn) {
+-            this.dequeuedInputs.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
++            this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
+         }
+         if (p.turnId === this.currentTurn && record(p.item).type === 'contextCompaction') {
+             if (method === 'item/started') this.compactingTurn = string(p.turnId);
+-            if (method === 'item/completed') { this.compactingTurn = undefined; this.dequeuedInputs.clear(); }
++            if (method === 'item/completed') { this.compactingTurn = undefined; this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); }
+         }
+         if (method === 'thread/queue/changed') {
+             for (const id of await this.queue.reconcile()) this.dequeuedInputs.add(id);
+@@ -492,7 +547,11 @@ export class SharedCodexRoot {
+                     conversationHistory: { ...metadata.capabilities?.conversationHistory, forkLatestCompleted: canForkLatest } }
+             }));
+         }
+-        await this.projectHistory(this.projection, thread); await this.queue.reconcile(); this.alive();
++        await this.projectHistory(this.projection, thread);
++        // A refresh snapshot also observes the drainer taking confirmed input;
++        // readiness must see it even when no queue-change notification repeats it.
++        for (const id of await this.queue.reconcile()) this.refreshedDequeues.add(id);
++        this.alive();
+     }
+     private async refreshChildren(subscribe: boolean): Promise<void> {
+         // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
+@@ -547,7 +606,7 @@ export class SharedCodexRoot {
+     private async reconnect(): Promise<void> {
+         if (this.closed || this.stopping || this.reconnecting || !this.threadId) return;
+         this.reconnecting = true;
+-        this.dequeuedInputs.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
++        this.dequeuedInputs.clear(); this.refreshedDequeues.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
+         this.publishSteering(); this.publishPlan(); this.permissions.close();
+         try {
+             while (!this.closed && !this.stopping) {
+diff --git a/cli/src/copilot/copilotRemoteLauncher.ts b/cli/src/copilot/copilotRemoteLauncher.ts
+index a727ebc3f..c9b439895 100644
+--- a/cli/src/copilot/copilotRemoteLauncher.ts
++++ b/cli/src/copilot/copilotRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import React from 'react';
+ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
+ import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -197,9 +198,7 @@ export class CopilotRemoteLauncher extends RemoteLauncherBase {
+         // A rejected cancel must not leave the loop on the aborted signal.
+         () => { if (this.abortController.signal.aborted) this.abortController = new AbortController(); });
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         while (!this.shouldExit) {
+             await this.waitForAbortBarrier();
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index f65951730..d4a74e45c 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -3,6 +3,7 @@ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLaun
+ import { randomUUID } from 'node:crypto';
+ import { basename } from 'node:path';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { AsyncLock } from '@/utils/lock';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -814,7 +815,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 // Don't clear the error state with a 'ready' — banner stays visible.
+                 return;
+             }
+-            session.sendSessionEvent({ type: 'ready' });
++            emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit || this.turnHasModelError);
+         };
+ 
+         try {
+diff --git a/cli/src/cursor/cursorLegacyRemoteLauncher.ts b/cli/src/cursor/cursorLegacyRemoteLauncher.ts
+index 610fda619..76158aa54 100644
+--- a/cli/src/cursor/cursorLegacyRemoteLauncher.ts
++++ b/cli/src/cursor/cursorLegacyRemoteLauncher.ts
+@@ -2,6 +2,7 @@ import React from 'react';
+ import { spawn } from 'node:child_process';
+ import { createInterface } from 'node:readline';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { killProcessByChildProcess } from '@/utils/process';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+ import { OpencodeDisplay } from '@/ui/ink/OpencodeDisplay';
+@@ -160,9 +161,7 @@ class CursorRemoteLauncher extends RemoteLauncherBase {
+             })
+         );
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         let cursorSessionId: string | null = session.sessionId;
+         if (cursorSessionId) {
+diff --git a/cli/src/dsh/dshRemoteLauncher.ts b/cli/src/dsh/dshRemoteLauncher.ts
+index 95a2d976a..25746cc4a 100644
+--- a/cli/src/dsh/dshRemoteLauncher.ts
++++ b/cli/src/dsh/dshRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import React from 'react'
+ import { RPC_METHODS } from '@hapi/protocol'
+ import { logger } from '@/ui/logger'
++import { emitReadyIfIdle } from '@/agent/readyPolicy'
+ import { convertAgentMessage } from '@/agent/messageConverter'
+ import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types'
+ import {
+@@ -249,7 +250,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; the queued message will run after the stop settles', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -268,7 +269,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; dropping the queued message', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -351,7 +352,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while restarting the DSH session; the queued message will run after the stop settles', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -406,7 +407,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                     // kill() drops are sibling drop branches too: an empty
+                     // queue still owes the idle 'ready' signal.
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -438,7 +439,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                             this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
+                         }
+                         if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                            this.session.sendSessionEvent({ type: 'ready' })
++                            emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                         }
+                         continue
+                     }
+@@ -471,7 +472,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -499,7 +500,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while switching the DSH reasoning effort; dropping the queued message', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -542,7 +543,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                 this.session.onThinkingChange(false)
+                 await this.permissionHandler?.cancelAll('Prompt finished')
+                 if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                    this.session.sendSessionEvent({ type: 'ready' })
++                    emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                 }
+                 continue
+             }
+@@ -627,7 +628,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+             this.session.onThinkingChange(false)
+             await this.permissionHandler?.cancelAll('Prompt finished')
+             if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                this.session.sendSessionEvent({ type: 'ready' })
++                emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+             }
+             } finally {
+                 if (!batchSettled) {
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+index 32f0013fd..e389fa76a 100644
+--- a/cli/src/grok/grokRemoteLauncher.ts
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
+ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown'
+ import React from 'react'
+ import { logger } from '@/ui/logger'
++import { emitReadyIfIdle } from '@/agent/readyPolicy'
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
+ import { convertAgentMessage } from '@/agent/messageConverter'
+ import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types'
+@@ -465,9 +466,7 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+                 this.conversationHistory.setBusy(false)
+                 session.onThinkingChange(false)
+                 await this.permissionHandler?.cancelAll('Prompt finished')
+-                if (session.queue.size() === 0 && !this.shouldExit) {
+-                    session.sendSessionEvent({ type: 'ready' })
+-                }
++                emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit)
+             }
+             } finally {
+                 if (!batchSettled) {
+diff --git a/cli/src/kimi/kimiRemoteLauncher.ts b/cli/src/kimi/kimiRemoteLauncher.ts
+index 1547389f6..b2ea0b649 100644
+--- a/cli/src/kimi/kimiRemoteLauncher.ts
++++ b/cli/src/kimi/kimiRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import React from 'react';
+ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
+ import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -177,9 +178,7 @@ class KimiRemoteLauncher extends RemoteLauncherBase {
+         // A rejected cancel must not leave the loop on the aborted signal.
+         () => { if (this.abortController.signal.aborted) this.abortController = new AbortController(); });
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         while (!this.shouldExit) {
+             await this.waitForAbortBarrier();
+diff --git a/cli/src/opencode/opencodeRemoteLauncher.ts b/cli/src/opencode/opencodeRemoteLauncher.ts
+index f74efc3a8..ba0655980 100644
+--- a/cli/src/opencode/opencodeRemoteLauncher.ts
++++ b/cli/src/opencode/opencodeRemoteLauncher.ts
+@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer';
+ import { once } from 'node:events';
+ import { isObject } from '@hapi/protocol';
+ import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import type { AcpSdkBackend } from '@/agent/backends/acp';
+@@ -1207,9 +1208,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
+             this.options.onSteerCancelHandlerChange?.(localId => this.v2Steers.get(localId)?.cancel('explicit'));
+         }
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         while (!this.shouldExit) {
+             const waitSignal = this.abortController.signal;
