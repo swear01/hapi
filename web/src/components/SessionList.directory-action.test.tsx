@@ -124,7 +124,10 @@ describe('SessionList directory action', () => {
             />
         )
 
-        fireEvent.click(screen.getByRole('button', { name: 'New session in this directory' }))
+        const newSessionButton = screen.getByRole('button', { name: 'New session in this directory' })
+        // Hover-only reveal hides it on touch devices, which have no hover.
+        expect(newSessionButton).not.toHaveClass('opacity-0')
+        fireEvent.click(newSessionButton)
 
         expect(onNewSessionInDirectory).toHaveBeenCalledWith({
             machineId: 'machine-1',
