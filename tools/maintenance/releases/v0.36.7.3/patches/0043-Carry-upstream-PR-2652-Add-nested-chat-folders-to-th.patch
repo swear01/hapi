@@ -1,0 +1,1199 @@
+From 527821af4ad445158e187aca00393d9b5fd92bb7 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:34 +0800
+Subject: [PATCH 43/72] Carry upstream PR #2652: Add nested chat folders to the
+ Web session list
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Upstream head: 6823631e8d29be1f656315ab5d0a9fd459ad7f81
+
+Integration repair: resolved: session_folders at v37→v38, schema 38
+---
+ docs/api/client-contract/rest.md           |  10 +
+ docs/guide/session-list.md                 |  11 ++
+ hub/src/store/index.ts                     |  31 ++-
+ hub/src/store/migration-v13.test.ts        |   6 +-
+ hub/src/store/migration-v15.test.ts        |   6 +-
+ hub/src/store/migration-v18.test.ts        |   2 +-
+ hub/src/store/migration-v19.test.ts        |   2 +-
+ hub/src/store/migration-v20.test.ts        |   2 +-
+ hub/src/store/migration-v23.test.ts        |  10 +-
+ hub/src/store/migration-v24.test.ts        |   4 +-
+ hub/src/store/migration-v25.test.ts        |   2 +-
+ hub/src/store/migration-v26.test.ts        |   2 +-
+ hub/src/store/migration-v28.test.ts        |   2 +-
+ hub/src/store/migration-v30.test.ts        |   4 +-
+ hub/src/store/migration-v36.test.ts        |   6 +-
+ hub/src/store/migration-v37.test.ts        |   4 +-
+ hub/src/web/routes/sessionFolders.test.ts  |  30 +++
+ hub/src/web/routes/sessionFolders.ts       |  26 +++
+ hub/src/web/server.ts                      |   2 +
+ shared/src/apiTypes.ts                     |  12 ++
+ web/src/api/client.ts                      |  11 +-
+ web/src/components/SessionActionMenu.tsx   |  18 +-
+ web/src/components/SessionFolders.test.tsx |  41 ++++
+ web/src/components/SessionFolders.tsx      | 213 +++++++++++++++++++++
+ web/src/components/SessionList.tsx         |  57 +++++-
+ web/src/components/icons.tsx               |   7 +
+ web/src/lib/locales/en.ts                  |  12 ++
+ web/src/lib/locales/ja.ts                  |  12 ++
+ web/src/lib/locales/ru.ts                  |  12 ++
+ web/src/lib/locales/zh-CN.ts               |  12 ++
+ web/src/lib/query-keys.ts                  |   1 +
+ 31 files changed, 528 insertions(+), 42 deletions(-)
+ create mode 100644 hub/src/web/routes/sessionFolders.test.ts
+ create mode 100644 hub/src/web/routes/sessionFolders.ts
+ create mode 100644 web/src/components/SessionFolders.test.tsx
+ create mode 100644 web/src/components/SessionFolders.tsx
+
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 1a5a1f92d..c54d04aa2 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -70,6 +70,16 @@ the `content-search` routes above. List badges come from
+ `pendingRequests` (capped at 5, oldest-first) — do not derive counts from
+ `pendingRequests.length`.
+ 
++### Session folders
++
++Source: `hub/src/web/routes/sessionFolders.ts`; `SessionFoldersSchema` in
++`shared/src/apiTypes.ts`. One tree per namespace.
++
++| Method & path | Request | Response |
++|---|---|---|
++| `GET /api/session-folders` | — | `{folders: [{id, name, parentId}], assignments}`; `assignments` maps session IDs to folder IDs |
++| `PUT /api/session-folders` | the whole tree, same shape | the saved tree; `400` if invalid. Last write wins |
++
+ ### Sessions — lifecycle
+ 
+ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiTypes.ts`.
+diff --git a/docs/guide/session-list.md b/docs/guide/session-list.md
+index 8a4eceba0..80205ebcb 100644
+--- a/docs/guide/session-list.md
++++ b/docs/guide/session-list.md
+@@ -63,6 +63,17 @@ A session counts as working while it has open tool calls, even between agent
+ rounds. Autonomous loops that keep running tools therefore show as working
+ rather than as waiting for input.
+ 
++## Custom folders
++
++Use **New folder** in the session list to create a folder, and **New
++subfolder** inside it to nest. From a session’s row menu, choose **Move to
++folder**; **No folder** returns it to the regular list.
++
++The Hub saves folders for the current namespace. Search and the root **Unread
++only** view show sessions across folders, and filed sessions still appear in
++the root pinned and in-progress sections. Deleting a folder removes its
++subfolders and returns their sessions to the regular list.
++
+ ## Text search
+ 
+ The search field has two scopes. The icon at its left edge switches between
+diff --git a/hub/src/store/index.ts b/hub/src/store/index.ts
+index b48dfa876..0bb814bff 100644
+--- a/hub/src/store/index.ts
++++ b/hub/src/store/index.ts
+@@ -60,7 +60,8 @@ export {
+     WorkGraphValidationError
+ } from './workGraph'
+ 
+-const SCHEMA_VERSION: number = 37
++const SCHEMA_VERSION: number = 38
++const SESSION_FOLDERS_TABLE_SQL = 'CREATE TABLE IF NOT EXISTS session_folders (namespace TEXT PRIMARY KEY, data TEXT NOT NULL);'
+ const REQUIRED_TABLES = [
+     'sessions',
+     'machines',
+@@ -80,7 +81,8 @@ const REQUIRED_TABLES = [
+     'event_links',
+     'session_turns',
+     'session_redirects',
+-    'passkey_credentials'
++    'passkey_credentials',
++    'session_folders'
+ ] as const
+ 
+ export class Store {
+@@ -405,7 +407,8 @@ export class Store {
+             // upstream read-state at v29→v30;
+             // #1404 session_jobs at v31→v32 (after upstream FTS v30→v31); run_id fence at v32→v33;
+             // #1489 wake-on-terminal at v33→v34; session_redirects at v34→v35;
+-            // passkey_credentials at v35→v36; uninvoked-local index at v36→v37
++            // passkey_credentials at v35→v36; uninvoked-local index at v36→v37;
++            // session_folders at v37→v38 (re-applies the v37 index: fork DBs used v37 for folders)
+             // (jobs remapped again after upstream took 28/29/30).
+             21: () => this.migrateFromV21ToV22(),
+             22: () => this.migrateFromV22ToV23(),
+@@ -423,6 +426,7 @@ export class Store {
+             34: () => this.migrateFromV34ToV35(),
+             35: () => this.migrateFromV35ToV36(),
+             36: () => this.migrateFromV36ToV37(),
++            37: () => this.migrateFromV37ToV38(),
+         }
+ 
+         if (currentVersion !== 0 && (currentVersion > SCHEMA_VERSION || !stepMigrations[currentVersion])) {
+@@ -454,6 +458,7 @@ export class Store {
+             this.migrateFromV34ToV35()
+             this.migrateFromV35ToV36()
+             this.migrateFromV36ToV37()
++            this.migrateFromV37ToV38()
+         } else {
+             for (let v = currentVersion; v < SCHEMA_VERSION; v++) {
+                 const step = stepMigrations[v]
+@@ -641,6 +646,7 @@ export class Store {
+                 ON session_redirects(namespace, new_id);
+ 
+             ${PASSKEY_CREDENTIALS_TABLE_SQL}
++            ${SESSION_FOLDERS_TABLE_SQL}
+ 
+             CREATE TABLE IF NOT EXISTS usage_events (
+                 session_id TEXT NOT NULL,
+@@ -1405,6 +1411,25 @@ export class Store {
+         `)
+     }
+ 
++    /** v37→v38: chat-folder table. Idempotent; also re-runs the v37 index, which
++     *  maintained-fork databases skipped because their v37 step created session_folders. */
++    private migrateFromV37ToV38(): void {
++        this.db.exec(SESSION_FOLDERS_TABLE_SQL)
++        this.migrateFromV36ToV37()
++    }
++
++    /** Web chat-folder tree for a namespace, stored as one JSON document. */
++    getSessionFolders(namespace: string): string | null {
++        const row = this.db.prepare('SELECT data FROM session_folders WHERE namespace = ?').get(namespace) as { data: string } | null
++        return row?.data ?? null
++    }
++
++    setSessionFolders(namespace: string, data: string): void {
++        this.db.prepare(
++            'INSERT INTO session_folders (namespace, data) VALUES (?, ?) ON CONFLICT(namespace) DO UPDATE SET data = excluded.data'
++        ).run(namespace, data)
++    }
++
+     private ensureUsageScanParserVersion(): void {
+         const columns = this.db.prepare('PRAGMA table_info(usage_scan_state)').all() as Array<{ name: string }>
+         if (columns.length === 0) return
+diff --git a/hub/src/store/migration-v13.test.ts b/hub/src/store/migration-v13.test.ts
+index 91a549a4b..e2fd5f18f 100644
+--- a/hub/src/store/migration-v13.test.ts
++++ b/hub/src/store/migration-v13.test.ts
+@@ -10,7 +10,7 @@ describe('Store V12/V13→V14 schema reconciliation', () => {
+         const store = new Store(':memory:')
+         expect(tableExists(store, 'message_epochs')).toBe(true)
+         expect(tableExists(store, 'session_scratchlist')).toBe(true)
+-        expect(getUserVersion(store)).toBe(37)
++        expect(getUserVersion(store)).toBe(38)
+         store.close()
+     })
+ 
+@@ -34,7 +34,7 @@ describe('Store V12/V13→V14 schema reconciliation', () => {
+             store = new Store(dbPath)
+             expect(tableExists(store, 'message_epochs')).toBe(true)
+             expect(tableExists(store, 'session_scratchlist')).toBe(true)
+-            expect(getUserVersion(store)).toBe(37)
++            expect(getUserVersion(store)).toBe(38)
+             expect(store.messages.getMessageEpoch('session-1')).toBe(0)
+             expect(store.messages.getMessages('session-1')).toHaveLength(1)
+         } finally {
+@@ -72,7 +72,7 @@ describe('Store V12/V13→V14 schema reconciliation', () => {
+             store = new Store(dbPath)
+             expect(tableExists(store, 'message_epochs')).toBe(true)
+             expect(tableExists(store, 'session_scratchlist')).toBe(true)
+-            expect(getUserVersion(store)).toBe(37)
++            expect(getUserVersion(store)).toBe(38)
+             expect(store.messages.getMessages('session-1')).toHaveLength(1)
+         } finally {
+             store?.close()
+diff --git a/hub/src/store/migration-v15.test.ts b/hub/src/store/migration-v15.test.ts
+index ee47cc1d0..1665b894c 100644
+--- a/hub/src/store/migration-v15.test.ts
++++ b/hub/src/store/migration-v15.test.ts
+@@ -19,7 +19,7 @@ describe('Store V14→V15 migration: scratchlist attachments column', () => {
+         expect(cols).toContain('attachments')
+         expect(getColumns(store, 'usage_events')).toContain('last_input_tokens')
+         expect(getColumns(store, 'usage_scan_state')).toContain('last_seq')
+-        expect(getUserVersion(store)).toBe(37)
++        expect(getUserVersion(store)).toBe(38)
+         store.close()
+     })
+ 
+@@ -40,7 +40,7 @@ describe('Store V14→V15 migration: scratchlist attachments column', () => {
+             expect(cols).toContain('attachments')
+             expect(getColumns(store, 'usage_events')).toContain('last_input_tokens')
+             expect(getColumns(store, 'usage_scan_state')).toContain('last_seq')
+-            expect(getUserVersion(store)).toBe(37)
++            expect(getUserVersion(store)).toBe(38)
+         } finally {
+             store?.close()
+             rmSync(dir, { recursive: true, force: true })
+@@ -60,7 +60,7 @@ describe('Store V14→V15 migration: scratchlist attachments column', () => {
+             store2 = new Store(dbPath)
+             const cols2 = getColumns(store2, 'session_scratchlist')
+             expect(cols2).toEqual(cols1)
+-            expect(getUserVersion(store2)).toBe(37)
++            expect(getUserVersion(store2)).toBe(38)
+         } finally {
+             store2?.close()
+             store1?.close()
+diff --git a/hub/src/store/migration-v18.test.ts b/hub/src/store/migration-v18.test.ts
+index 88db7143e..7bc2e7fff 100644
+--- a/hub/src/store/migration-v18.test.ts
++++ b/hub/src/store/migration-v18.test.ts
+@@ -38,7 +38,7 @@ describe('Store V18->V19 migration: usage scan state', () => {
+             const usageRows = internalDb.prepare('SELECT COUNT(*) AS count FROM usage_events').get() as { count: number }
+ 
+             expect(table?.name).toBe('usage_scan_state')
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+             expect(usageRows.count).toBe(0)
+         } finally {
+             store?.close()
+diff --git a/hub/src/store/migration-v19.test.ts b/hub/src/store/migration-v19.test.ts
+index aeecabd1e..ab6e15bc1 100644
+--- a/hub/src/store/migration-v19.test.ts
++++ b/hub/src/store/migration-v19.test.ts
+@@ -37,7 +37,7 @@ describe('Store V19->current migration: usage re-index', () => {
+             const scanRows = internalDb.prepare('SELECT COUNT(*) AS count FROM usage_scan_state').get() as { count: number }
+             const usageRows = internalDb.prepare('SELECT COUNT(*) AS count FROM usage_events').get() as { count: number }
+ 
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+             expect(scanRows.count).toBe(0)
+             expect(usageRows.count).toBe(0)
+         } finally {
+diff --git a/hub/src/store/migration-v20.test.ts b/hub/src/store/migration-v20.test.ts
+index 9fdbc9a8e..cf5df0041 100644
+--- a/hub/src/store/migration-v20.test.ts
++++ b/hub/src/store/migration-v20.test.ts
+@@ -43,7 +43,7 @@ describe('Store V20->V21 migration: usage semantics re-index', () => {
+             store = new Store(dbPath)
+             const internalDb = (store as unknown as { db: Database }).db
+             const count = (table: string): number => (internalDb.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count
+-            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
++            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(38)
+             expect(count('usage_events')).toBe(0)
+             expect(count('usage_scan_state')).toBe(0)
+             expect(store.messages.getMessages(session.id)).toHaveLength(1)
+diff --git a/hub/src/store/migration-v23.test.ts b/hub/src/store/migration-v23.test.ts
+index 8079da9ae..64cd23d85 100644
+--- a/hub/src/store/migration-v23.test.ts
++++ b/hub/src/store/migration-v23.test.ts
+@@ -45,7 +45,7 @@ describe('schema migrations through v33', () => {
+             expect(links?.name).toBe('event_links')
+             const columns = internalDb.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>
+             expect(columns.map((column) => column.name)).toContain('delivery_state')
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+         } finally {
+             migrated.close()
+         }
+@@ -78,7 +78,7 @@ describe('schema migrations through v33', () => {
+             expect(migrated.messages.searchContent('backfill this', 'default')[0]?.sessionId).toBe(session.id)
+             const internalDb = (migrated as unknown as { db: Database }).db
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+         } finally {
+             migrated.close()
+         }
+@@ -114,7 +114,7 @@ describe('schema migrations through v33', () => {
+             ).get() as { name: string } | null
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+             expect(lookup?.name).toBe('message_content_search_lookup')
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+         } finally {
+             migrated.close()
+         }
+@@ -177,7 +177,7 @@ describe('schema migrations through v33', () => {
+             expect(target?.target_message_id).toBe(message.id)
+             expect(indexed?.searchable_text.length).toBeLessThanOrEqual(MAX_INDEXED_MESSAGE_CHARACTERS)
+             expect(indexed?.searchable_text).toContain('tail-migration-needle')
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+         } finally {
+             migrated.close()
+         }
+@@ -239,7 +239,7 @@ describe('schema migrations through v33', () => {
+             expect(indexed?.searchable_text).toContain('v30-middle-needle')
+             expect(metadata?.is_truncated).toBe(1)
+             expect(metadata?.short_index_truncated).toBe(1)
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+         } finally {
+             migrated.close()
+         }
+diff --git a/hub/src/store/migration-v24.test.ts b/hub/src/store/migration-v24.test.ts
+index 909f06a5f..b0144e050 100644
+--- a/hub/src/store/migration-v24.test.ts
++++ b/hub/src/store/migration-v24.test.ts
+@@ -41,7 +41,7 @@ describe('schema migrations through v33', () => {
+             expect(columns.some((col) => col.name === 'push_key')).toBe(true)
+             const messageColumns = messageColumnsStatement.all() as Array<{ name: string }>
+             expect(messageColumns.some((col) => col.name === 'delivery_state')).toBe(true)
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+ 
+             // Existing Android rows survive with a NULL push key.
+             const devices = migrated.fcm.getDevicesByNamespace('default')
+@@ -91,7 +91,7 @@ describe('schema migrations through v33', () => {
+             const version = versionStatement.get() as { user_version: number }
+             const indexes = indexesStatement.all() as Array<{ name: string }>
+             expect(columns.some((col) => col.name === 'delivery_state')).toBe(true)
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+             expect(indexes.map((index) => index.name)).toEqual(expect.arrayContaining([
+                 'idx_messages_immediate_queued',
+                 'idx_messages_future_scheduled_queued'
+diff --git a/hub/src/store/migration-v25.test.ts b/hub/src/store/migration-v25.test.ts
+index 02e9c9087..6332dd3ea 100644
+--- a/hub/src/store/migration-v25.test.ts
++++ b/hub/src/store/migration-v25.test.ts
+@@ -41,7 +41,7 @@ describe('schema migration v25 to v26', () => {
+             ORDER BY seq ASC
+         `).all('session-id') as Array<{ detail: string }>
+ 
+-        expect(version.user_version).toBe(37)
++        expect(version.user_version).toBe(38)
+         expect(plan.some((row) => row.detail.includes('idx_messages_immediate_queued'))).toBe(true)
+         migrated.close()
+     })
+diff --git a/hub/src/store/migration-v26.test.ts b/hub/src/store/migration-v26.test.ts
+index ed60b8bd5..1a43a5188 100644
+--- a/hub/src/store/migration-v26.test.ts
++++ b/hub/src/store/migration-v26.test.ts
+@@ -59,7 +59,7 @@ describe('schema migration v26 to v27', () => {
+         const minPlan = minPlanStatement.all('a', 'b', 123) as Array<{ detail: string }>
+         minPlanStatement.finalize()
+ 
+-        expect(version.user_version).toBe(37)
++        expect(version.user_version).toBe(38)
+         expect(countPlan.some((row) => row.detail.includes('idx_messages_future_scheduled_queued'))).toBe(true)
+         expect(minPlan.some((row) => row.detail.includes('idx_messages_future_scheduled_queued'))).toBe(true)
+         migrated.close()
+diff --git a/hub/src/store/migration-v28.test.ts b/hub/src/store/migration-v28.test.ts
+index 75241c4ba..048232671 100644
+--- a/hub/src/store/migration-v28.test.ts
++++ b/hub/src/store/migration-v28.test.ts
+@@ -32,7 +32,7 @@ describe('schema migration v27 to v28', () => {
+         const migrated = new Store(dbPath)
+         const internalDb = (migrated as unknown as { db: Database }).db
+         const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-        expect(version.user_version).toBe(37)
++        expect(version.user_version).toBe(38)
+ 
+         expect(migrated.turns.open(session.id, 'default', 1_000, 'agent')).toBe(true)
+         expect(migrated.turns.open(session.id, 'default', 2_000, 'agent')).toBe(false)
+diff --git a/hub/src/store/migration-v30.test.ts b/hub/src/store/migration-v30.test.ts
+index 2e35d9368..731449f66 100644
+--- a/hub/src/store/migration-v30.test.ts
++++ b/hub/src/store/migration-v30.test.ts
+@@ -52,7 +52,7 @@ it('creates and backfills search tables when upgrading a base v30 database', ()
+         try {
+             const internalDb = (migrated as unknown as { db: Database }).db
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+             expect(migrated.messages.searchContent('searchable', 'default')[0]?.sessionId).toBe(session.id)
+         } finally { migrated.close() }
+     } finally { Bun.gc(true); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
+@@ -84,7 +84,7 @@ it('upgrades a genuine v26 schema without read-state or search table shortcuts',
+         try {
+             const internalDb = (migrated as unknown as { db: Database }).db
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-            expect(version.user_version).toBe(37)
++            expect(version.user_version).toBe(38)
+             expect(migrated.sessions.getSession(session.id)?.readState).toEqual({ readRevision: 0, manualUnread: false, version: 0 })
+             migrated.messages.addMessage(session.id, {
+                 role: 'user', content: { type: 'text', text: 'genuine v26 searchable text' }
+diff --git a/hub/src/store/migration-v36.test.ts b/hub/src/store/migration-v36.test.ts
+index 481ba8942..c18a090d5 100644
+--- a/hub/src/store/migration-v36.test.ts
++++ b/hub/src/store/migration-v36.test.ts
+@@ -18,11 +18,11 @@ it('adds passkey_credentials when upgrading a v35 database', () => {
+         const migrated = new Store(path)
+         try {
+             expect(log.mock.calls).toEqual([
+-                ['[Store] Migrating database schema from v35 to v37...'],
+-                ['[Store] Database schema migration complete (v35 to v37).']
++                ['[Store] Migrating database schema from v35 to v38...'],
++                ['[Store] Database schema migration complete (v35 to v38).']
+             ])
+             const internalDb = (migrated as unknown as { db: Database }).db
+-            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
++            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(38)
+             migrated.passkeys.add({
+                 id: 'cred', namespace: 'default', rpId: 'localhost', publicKey: new Uint8Array([1, 2, 3]),
+                 counter: 0, transports: ['internal'], tokenFingerprint: 'fp', name: null, createdAt: 1
+diff --git a/hub/src/store/migration-v37.test.ts b/hub/src/store/migration-v37.test.ts
+index 50e6c5f14..989971fe8 100644
+--- a/hub/src/store/migration-v37.test.ts
++++ b/hub/src/store/migration-v37.test.ts
+@@ -17,7 +17,7 @@ function planUsesUninvokedLocalIndex(db: Database): boolean {
+     return plan.some((row) => row.detail.includes('idx_messages_uninvoked_local'))
+ }
+ 
+-it.each([26, 36])('indexes the uninvoked-local-message lookup on a fresh database and when upgrading from v%i', (version) => {
++it.each([26, 36, 37])('indexes the uninvoked-local-message lookup on a fresh database and when upgrading from v%i', (version) => {
+     const dir = mkdtempSync(join(tmpdir(), 'hapi-migration-v37-'))
+     try {
+         const path = join(dir, 'hapi.db')
+@@ -34,7 +34,7 @@ it.each([26, 36])('indexes the uninvoked-local-message lookup on a fresh databas
+         const migrated = new Store(path)
+         try {
+             const db = (migrated as unknown as { db: Database }).db
+-            expect((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
++            expect((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(38)
+             expect(planUsesUninvokedLocalIndex(db)).toBe(true)
+         } finally { migrated.close() }
+     } finally { Bun.gc(true); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
+diff --git a/hub/src/web/routes/sessionFolders.test.ts b/hub/src/web/routes/sessionFolders.test.ts
+new file mode 100644
+index 000000000..2530fc74f
+--- /dev/null
++++ b/hub/src/web/routes/sessionFolders.test.ts
+@@ -0,0 +1,30 @@
++import { expect, it } from 'bun:test'
++import { Hono } from 'hono'
++import { Store } from '../../store'
++import type { WebAppEnv } from '../middleware/auth'
++import { createSessionFoldersRoutes } from './sessionFolders'
++
++function createApp(store: Store, namespace: string): Hono<WebAppEnv> {
++    const app = new Hono<WebAppEnv>()
++    app.use('*', async (c, next) => {
++        c.set('namespace', namespace)
++        await next()
++    })
++    app.route('/api', createSessionFoldersRoutes(store))
++    return app
++}
++
++it('stores the folder tree per namespace and rejects invalid trees', async () => {
++    const store = new Store(':memory:')
++    const doc = {
++        folders: [{ id: 'a', name: 'Work', parentId: null }, { id: 'b', name: 'Client', parentId: 'a' }],
++        assignments: { 'session-1': 'b' }
++    }
++    const put = (app: Hono<WebAppEnv>, body: unknown) => app.request('/api/session-folders', { method: 'PUT', body: JSON.stringify(body) })
++
++    expect((await put(createApp(store, 'alice'), doc)).status).toBe(200)
++    expect(await (await createApp(store, 'alice').request('/api/session-folders')).json()).toEqual(doc)
++    expect(await (await createApp(store, 'bob').request('/api/session-folders')).json()).toEqual({ folders: [], assignments: {} })
++    expect((await put(createApp(store, 'alice'), { folders: [{ id: 'x', name: ' ', parentId: null }], assignments: {} })).status).toBe(400)
++    store.close()
++})
+diff --git a/hub/src/web/routes/sessionFolders.ts b/hub/src/web/routes/sessionFolders.ts
+new file mode 100644
+index 000000000..958bb6029
+--- /dev/null
++++ b/hub/src/web/routes/sessionFolders.ts
+@@ -0,0 +1,26 @@
++import { Hono } from 'hono'
++import { SessionFoldersSchema, type SessionFolders } from '@hapi/protocol/apiTypes'
++import type { Store } from '../../store'
++import type { WebAppEnv } from '../middleware/auth'
++
++export function createSessionFoldersRoutes(store: Store): Hono<WebAppEnv> {
++    const app = new Hono<WebAppEnv>()
++
++    app.get('/session-folders', (c) => {
++        const data = store.getSessionFolders(c.get('namespace'))
++        const empty: SessionFolders = { folders: [], assignments: {} }
++        return c.json(data ? JSON.parse(data) as SessionFolders : empty)
++    })
++
++    // ponytail: whole-document last write wins; per-folder rows if concurrent edits become common.
++    app.put('/session-folders', async (c) => {
++        const parsed = SessionFoldersSchema.safeParse(await c.req.json().catch(() => null))
++        if (!parsed.success) {
++            return c.json({ error: 'Invalid body' }, 400)
++        }
++        store.setSessionFolders(c.get('namespace'), JSON.stringify(parsed.data))
++        return c.json(parsed.data)
++    })
++
++    return app
++}
+diff --git a/hub/src/web/server.ts b/hub/src/web/server.ts
+index 73a8b3a82..0b5179bb7 100644
+--- a/hub/src/web/server.ts
++++ b/hub/src/web/server.ts
+@@ -29,6 +29,7 @@ import { createMessagesRoutes } from './routes/messages'
+ import { createPermissionsRoutes } from './routes/permissions'
+ import { createMachinesRoutes } from './routes/machines'
+ import { createStorageRoutes } from './routes/storage'
++import { createSessionFoldersRoutes } from './routes/sessionFolders'
+ import { createUsageRoutes } from './routes/usage'
+ import { createActivityRoutes } from './routes/activity'
+ import { createGitRoutes } from './routes/git'
+@@ -404,6 +405,7 @@ export function createWebApp(options: {
+     app.route('/api', createHubSettingsRoutes(configuration.dataDir, options.getSyncEngine))
+     app.route('/api', createUsageRoutes(options.store, options.getSyncEngine))
+     app.route('/api', createActivityRoutes(options.store))
++    app.route('/api', createSessionFoldersRoutes(options.store))
+     app.route('/api', createGitRoutes(options.getSyncEngine))
+     // 中文注释：这里提供两类 Codex 辅助能力：扫描本地 transcript 以导入到 Hapi，以及按需重启 Codex Desktop 客户端。
+     app.route('/api', createCodexDesktopRoutes({
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index 89228a932..fd7bf7ff7 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -1612,3 +1612,15 @@ export type AgentActivityResponse = {
+     generatedAt: number
+     sessions: AgentActivitySession[]
+ }
++
++export const SessionFoldersSchema = z.object({
++    folders: z.array(z.object({
++        id: z.string().min(1).max(100),
++        name: z.string().trim().min(1).max(100),
++        parentId: z.string().nullable()
++    })).max(1000),
++    /** Session ID → folder ID. Unlisted sessions stay in the regular list. */
++    assignments: z.record(z.string(), z.string())
++})
++
++export type SessionFolders = z.infer<typeof SessionFoldersSchema>
+diff --git a/web/src/api/client.ts b/web/src/api/client.ts
+index 2d8e0ec13..b5aeb7702 100644
+--- a/web/src/api/client.ts
++++ b/web/src/api/client.ts
+@@ -1,6 +1,6 @@
+ import { HubClock } from '@/lib/hubClock'
+ import type { AttachedJob } from '@hapi/protocol'
+-import type { BranchConversationRequest, BranchConversationResponse } from '@hapi/protocol/apiTypes'
++import { SessionFoldersSchema, type BranchConversationRequest, type BranchConversationResponse, type SessionFolders } from '@hapi/protocol/apiTypes'
+ import { isAuthRejectionStatus } from '@/lib/authConnection'
+ import type {
+     AttachmentMetadata,
+@@ -444,6 +444,15 @@ export class ApiClient {
+         return response.sessionIds
+     }
+ 
++    async getSessionFolders(): Promise<SessionFolders> {
++        // Validate: an older or proxied hub may answer this path with an unrelated body.
++        return SessionFoldersSchema.parse(await this.request<unknown>('/api/session-folders'))
++    }
++
++    async putSessionFolders(data: SessionFolders): Promise<SessionFolders> {
++        return SessionFoldersSchema.parse(await this.request<unknown>('/api/session-folders', { method: 'PUT', body: JSON.stringify(data) }))
++    }
++
+     async getHealth(): Promise<HubHealthResponse> {
+         return await this.request<HubHealthResponse>('/health')
+     }
+diff --git a/web/src/components/SessionActionMenu.tsx b/web/src/components/SessionActionMenu.tsx
+index 9c82af88d..80c9d649c 100644
+--- a/web/src/components/SessionActionMenu.tsx
++++ b/web/src/components/SessionActionMenu.tsx
+@@ -4,7 +4,7 @@ import { safeCopyToClipboard } from '@/lib/clipboard'
+ import { buildSessionReferenceText } from '@/lib/sessionReference'
+ import { usePlatform } from '@/hooks/usePlatform'
+ import { useAnchoredMenu } from '@/hooks/useAnchoredMenu'
+-import { ArchiveIcon, CheckIcon, CopyIcon, ForkIcon } from '@/components/icons'
++import { ArchiveIcon, CheckIcon, CopyIcon, FolderIcon, ForkIcon } from '@/components/icons'
+ import { buildSessionWindowPath } from '@/lib/sessionNavigation'
+ import { getSessionManualUnreadAt, sessionNeedsReadAction, markListedSessionSeen, markSessionUnread, useSessionLastSeenVersion } from '@/lib/sessionLastSeen'
+ import type { SessionSummary } from '@/types/api'
+@@ -69,6 +69,7 @@ type SessionActionMenuProps = {
+     sessionActive: boolean
+     canArchive?: boolean
+     onRename: () => void
++    onMoveToFolder?: () => void
+     onLinkPr?: () => void
+     /** When linked, shown at the top of the long-press / more menu. */
+     linkedPr?: SessionActionMenuLinkedPr | null
+@@ -219,7 +220,7 @@ function SyncIcon(props: { className?: string }) {
+     )
+ }
+ 
+-function TrashIcon(props: { className?: string }) {
++export function TrashIcon(props: { className?: string }) {
+     return (
+         <svg
+             xmlns="http://www.w3.org/2000/svg"
+@@ -273,6 +274,7 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
+         sessionActive,
+         canArchive = sessionActive,
+         onRename,
++        onMoveToFolder,
+         onLinkPr,
+         linkedPr,
+         sessionPinned = false,
+@@ -424,6 +426,18 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
+                     {t('session.action.rename')}
+                 </button>
+ 
++                {onMoveToFolder ? (
++                    <button
++                        type="button"
++                        role="menuitem"
++                        className={`${baseItemClassName} hover:bg-[var(--app-subtle-bg)]`}
++                        onClick={() => { onClose(); onMoveToFolder() }}
++                    >
++                        <FolderIcon className="h-[18px] w-[18px] text-[var(--app-hint)]" />
++                        {t('sessions.folders.moveTo')}
++                    </button>
++                ) : null}
++
+                 {onLinkPr ? (
+                     <button
+                         type="button"
+diff --git a/web/src/components/SessionFolders.test.tsx b/web/src/components/SessionFolders.test.tsx
+new file mode 100644
+index 000000000..06498792c
+--- /dev/null
++++ b/web/src/components/SessionFolders.test.tsx
+@@ -0,0 +1,41 @@
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
++import { afterEach, expect, it, vi } from 'vitest'
++import type { SessionFolders } from '@hapi/protocol/apiTypes'
++import { I18nProvider } from '@/lib/i18n-context'
++import { MoveToFolderDialog, SessionFoldersNav } from './SessionFolders'
++
++afterEach(cleanup)
++
++const data: SessionFolders = {
++    folders: [
++        { id: 'work', name: 'Work', parentId: null },
++        { id: 'client', name: 'Client', parentId: 'work' },
++        { id: 'home', name: 'Home', parentId: null },
++    ],
++    assignments: { s1: 'client', s2: 'home' },
++}
++
++it('deletes a folder with its subfolders and unfiles their chats', async () => {
++    const save = vi.fn(async (update: (current: SessionFolders) => SessionFolders) => update(data))
++    const onOpen = vi.fn()
++    render(<I18nProvider><SessionFoldersNav data={data} openId="work" onOpen={onOpen} save={save} /></I18nProvider>)
++    fireEvent.click(screen.getByRole('button', { name: 'Delete folder' }))
++    fireEvent.click(screen.getAllByRole('button', { name: 'Delete folder' }).at(-1)!)
++    await waitFor(() => expect(onOpen).toHaveBeenCalledWith(null))
++    expect(await save.mock.results[0]!.value).toEqual({
++        folders: [{ id: 'home', name: 'Home', parentId: null }],
++        assignments: { s2: 'home' },
++    })
++})
++
++it('moves a chat to a nested folder and back out', async () => {
++    const save = vi.fn(async (update: (current: SessionFolders) => SessionFolders) => update(data))
++    render(<I18nProvider><MoveToFolderDialog data={data} sessionId="s2" save={save} onClose={vi.fn()} /></I18nProvider>)
++    const select = screen.getByRole('combobox')
++    expect(screen.getByRole('option', { name: 'Work / Client' })).toBeTruthy()
++    fireEvent.change(select, { target: { value: 'client' } })
++    fireEvent.click(screen.getByRole('button', { name: 'Move' }))
++    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
++    expect((await save.mock.results[0]!.value).assignments).toEqual({ s1: 'client', s2: 'client' })
++    expect(save.mock.calls[0]![0]({ ...data, assignments: { s2: 'home' } }).assignments).toEqual({ s2: 'client' })
++})
+diff --git a/web/src/components/SessionFolders.tsx b/web/src/components/SessionFolders.tsx
+new file mode 100644
+index 000000000..4a136e719
+--- /dev/null
++++ b/web/src/components/SessionFolders.tsx
+@@ -0,0 +1,213 @@
++import { useState, type FormEvent, type ReactNode } from 'react'
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
++import type { SessionFolders } from '@hapi/protocol/apiTypes'
++import { apiErrorMessage, type ApiClient } from '@/api/client'
++import { ArrowLeftIcon, FolderIcon, PlusCircleIcon } from '@/components/icons'
++import { TrashIcon } from '@/components/SessionActionMenu'
++import { Button } from '@/components/ui/button'
++import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
++import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
++import { queryKeys } from '@/lib/query-keys'
++import { useTranslation } from '@/lib/use-translation'
++
++type Folder = SessionFolders['folders'][number]
++type FolderUpdate = (current: SessionFolders) => SessionFolders
++
++export function useSessionFolders(api: ApiClient | null) {
++    const queryClient = useQueryClient()
++    // Scoped per hub + namespace so a switched login never writes another namespace's tree.
++    const queryKey = queryKeys.sessionFolders(api?.getReadStateScope?.() ?? null)
++    const query = useQuery({
++        queryKey,
++        queryFn: () => api ? api.getSessionFolders() : Promise.resolve({ folders: [], assignments: {} }),
++        enabled: Boolean(api),
++    })
++    const mutation = useMutation({
++        // Apply edits to the hub's latest tree so a stale tab doesn't overwrite another device's folders.
++        mutationFn: async (update: FolderUpdate) => api!.putSessionFolders(update(await api!.getSessionFolders())),
++        onSuccess: (saved) => queryClient.setQueryData(queryKey, saved),
++    })
++    return { data: query.data, save: mutation.mutateAsync, refetch: query.refetch }
++}
++
++/** Folder paths in tree order, e.g. "Work / Client A". */
++function folderPaths(folders: Folder[], parentId: string | null = null, prefix = ''): { id: string; path: string }[] {
++    return folders.filter(folder => folder.parentId === parentId).flatMap(folder => {
++        const path = prefix + folder.name
++        return [{ id: folder.id, path }, ...folderPaths(folders, folder.id, `${path} / `)]
++    })
++}
++
++const rowButton = 'flex min-h-9 min-w-0 items-center gap-2 rounded-lg px-2 text-left text-sm hover:bg-[var(--app-subtle-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]'
++
++export function SessionFoldersNav(props: {
++    data: SessionFolders
++    openId: string | null
++    onOpen: (folderId: string | null) => void
++    save: (update: FolderUpdate) => Promise<unknown>
++}) {
++    const { t } = useTranslation()
++    const { data, openId, onOpen, save } = props
++    const [creating, setCreating] = useState(false)
++    const [deleting, setDeleting] = useState(false)
++    const folder = data.folders.find(f => f.id === openId)
++
++    const deleteFolder = async () => {
++        await save(current => {
++            const doomed = new Set([openId, ...folderPaths(current.folders, openId).map(f => f.id)])
++            return {
++                folders: current.folders.filter(f => !doomed.has(f.id)),
++                assignments: Object.fromEntries(Object.entries(current.assignments).filter(([, id]) => !doomed.has(id))),
++            }
++        })
++        onOpen(folder?.parentId ?? null)
++    }
++
++    return (
++        <nav className="flex flex-col gap-0.5" aria-label={t('sessions.folders.label')}>
++            <div className="flex min-w-0 items-center gap-1">
++                {folder ? (
++                    <>
++                        <button type="button" aria-label={t('sessions.folders.back')} className={rowButton} onClick={() => onOpen(folder.parentId)}>
++                            <ArrowLeftIcon className="h-4 w-4" />
++                        </button>
++                        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={folder.name}>{folder.name}</span>
++                    </>
++                ) : null}
++                <button type="button" className={rowButton} onClick={() => setCreating(true)}>
++                    <PlusCircleIcon className="h-4 w-4 shrink-0 text-[var(--app-hint)]" />
++                    <span>{t(folder ? 'sessions.folders.newSubfolder' : 'sessions.folders.new')}</span>
++                </button>
++                {folder ? (
++                    <button type="button" className={rowButton} aria-label={t('sessions.folders.delete')} title={t('sessions.folders.delete')} onClick={() => setDeleting(true)}>
++                        <TrashIcon className="h-4 w-4 text-[var(--app-hint)]" />
++                    </button>
++                ) : null}
++            </div>
++            {data.folders.filter(f => f.parentId === (folder?.id ?? null)).map(child => (
++                <button key={child.id} type="button" className={rowButton} title={child.name} onClick={() => onOpen(child.id)}>
++                    <FolderIcon className="h-4 w-4 shrink-0 text-[var(--app-hint)]" />
++                    <span className="min-w-0 truncate font-medium">{child.name}</span>
++                </button>
++            ))}
++            {creating ? (
++                <FolderDialog
++                    title={t(folder ? 'sessions.folders.newSubfolder' : 'sessions.folders.new')}
++                    submitLabel={t('sessions.folders.create')}
++                    initial=""
++                    valid={value => value.trim() !== ''}
++                    onClose={() => setCreating(false)}
++                    onSubmit={name => save(current => ({
++                        ...current,
++                        folders: [...current.folders, { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, name, parentId: folder?.id ?? null }],
++                    }))}
++                >
++                    {(value, setValue) => (
++                        <input
++                            autoFocus
++                            aria-label={t('sessions.folders.name')}
++                            placeholder={t('sessions.folders.name')}
++                            className={inputClass}
++                            maxLength={100}
++                            value={value}
++                            onChange={event => setValue(event.target.value)}
++                        />
++                    )}
++                </FolderDialog>
++            ) : null}
++            {folder ? (
++                <ConfirmDialog
++                    isOpen={deleting}
++                    title={t('sessions.folders.delete')}
++                    description={t('sessions.folders.deleteDescription', { name: folder.name })}
++                    confirmLabel={t('sessions.folders.delete')}
++                    confirmingLabel={t('sessions.folders.deleting')}
++                    isPending={false}
++                    destructive
++                    onClose={() => setDeleting(false)}
++                    onConfirm={deleteFolder}
++                />
++            ) : null}
++        </nav>
++    )
++}
++
++export function MoveToFolderDialog(props: {
++    data: SessionFolders
++    sessionId: string
++    onClose: () => void
++    save: (update: FolderUpdate) => Promise<unknown>
++}) {
++    const { t } = useTranslation()
++    const { data, sessionId, save } = props
++    return (
++        <FolderDialog
++            title={t('sessions.folders.moveTo')}
++            submitLabel={t('sessions.folders.move')}
++            initial={data.assignments[sessionId] ?? ''}
++            valid={value => value !== (data.assignments[sessionId] ?? '')}
++            onClose={props.onClose}
++            onSubmit={folderId => save(current => {
++                const { [sessionId]: _, ...assignments } = current.assignments
++                return { ...current, assignments: folderId ? { ...assignments, [sessionId]: folderId } : assignments }
++            })}
++        >
++            {(value, setValue) => (
++                <select aria-label={t('sessions.folders.label')} className={inputClass} value={value} onChange={event => setValue(event.target.value)}>
++                    <option value="">{t('sessions.folders.none')}</option>
++                    {folderPaths(data.folders).map(option => <option key={option.id} value={option.id}>{option.path}</option>)}
++                </select>
++            )}
++        </FolderDialog>
++    )
++}
++
++const inputClass = 'w-full rounded-md border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 text-base text-[var(--app-fg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]'
++
++function FolderDialog(props: {
++    title: string
++    submitLabel: string
++    initial: string
++    onClose: () => void
++    onSubmit: (value: string) => Promise<unknown>
++    valid: (value: string) => boolean
++    children: (value: string, setValue: (value: string) => void) => ReactNode
++}) {
++    const { t } = useTranslation()
++    const [value, setValue] = useState(props.initial)
++    const [busy, setBusy] = useState(false)
++    const [error, setError] = useState<string | null>(null)
++    const invalid = !props.valid(value)
++
++    const submit = async (event: FormEvent) => {
++        event.preventDefault()
++        if (busy || invalid) return
++        setBusy(true)
++        setError(null)
++        try {
++            await props.onSubmit(value.trim())
++            props.onClose()
++        } catch (err) {
++            setError(apiErrorMessage(err, t('dialog.error.default')))
++            setBusy(false)
++        }
++    }
++
++    return (
++        <Dialog open onOpenChange={open => { if (!open && !busy) props.onClose() }}>
++            <DialogContent className="max-w-sm" aria-describedby={undefined}>
++                <DialogHeader>
++                    <DialogTitle>{props.title}</DialogTitle>
++                </DialogHeader>
++                <form className="flex flex-col gap-3" onSubmit={submit}>
++                    {props.children(value, setValue)}
++                    {error ? <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p> : null}
++                    <div className="flex justify-end gap-2">
++                        <Button type="button" variant="secondary" disabled={busy} onClick={props.onClose}>{t('button.cancel')}</Button>
++                        <Button type="submit" disabled={busy || invalid}>{props.submitLabel}</Button>
++                    </div>
++                </form>
++            </DialogContent>
++        </Dialog>
++    )
++}
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index 449f3c595..d01a689ca 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -19,6 +19,7 @@ import { isMentionableSession } from '@/lib/sessionReference'
+ import { sessionArchiveMutationKey, sessionPinMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
+ import { useIsMutating } from '@tanstack/react-query'
+ import { SessionActionMenu } from '@/components/SessionActionMenu'
++import { MoveToFolderDialog, SessionFoldersNav, useSessionFolders } from '@/components/SessionFolders'
+ import { SessionExportDialog } from '@/components/SessionExportDialog'
+ import { RenameSessionDialog } from '@/components/RenameSessionDialog'
+ import { LinkPrDialog } from '@/components/LinkPrDialog'
+@@ -1340,6 +1341,7 @@ const CollapsiblePanelOpenContext = createContext(true)
+ 
+ type QuickUnpinFocusTarget = { sessionId: string; pending: boolean }
+ const QuickUnpinFocusContext = createContext<{ current: QuickUnpinFocusTarget | null } | null>(null)
++const MoveToFolderContext = createContext<((sessionId: string) => void) | null>(null)
+ const QUICK_ACTION_BUTTON_CLASS_NAME = 'flex h-7 w-7 items-center justify-center rounded-md text-[var(--app-hint)] transition-colors hover:bg-[var(--app-bg)] hover:text-[var(--app-fg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)] disabled:cursor-wait'
+ 
+ // Collapsed rows unmount after the close transition; mounted-but-hidden rows
+@@ -1445,6 +1447,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+     const rowRef = useRef<HTMLDivElement>(null)
+     const rowButtonRef = useRef<HTMLButtonElement>(null)
+     const quickUnpinFocusRef = useContext(QuickUnpinFocusContext)
++    const openMoveToFolder = useContext(MoveToFolderContext)
+     const panelOpen = useContext(CollapsiblePanelOpenContext)
+     const {
+         status: cursorChatStoreStatus,
+@@ -1806,6 +1809,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+                 sessionGlobalPinned={Boolean(s.globalPinned)}
+                 onSetPinMode={(mode) => void handleSetPinMode(mode)}
+                 onRename={() => setRenameOpen(true)}
++                onMoveToFolder={openMoveToFolder ? () => openMoveToFolder(s.id) : undefined}
+                 onLinkPr={githubPrAwarenessEnabled ? () => setLinkPrOpen(true) : undefined}
+                 linkedPr={linkedPr}
+                 onExport={() => setExportOpen(true)}
+@@ -2007,6 +2011,13 @@ export function SessionList(props: {
+         onNewSessionInDirectory
+     } = props
+     const [deleteTarget, setDeleteTarget] = useState<SessionSummary | null>(null)
++    const sessionFolders = useSessionFolders(api)
++    const folderData = sessionFolders.data
++    const [openFolderId, setOpenFolderId] = useState<string | null>(null)
++    const folderIds = useMemo(() => new Set(folderData?.folders.map(folder => folder.id)), [folderData])
++    const folderId = openFolderId !== null && folderIds.has(openFolderId) ? openFolderId : null
++    const [moveSessionId, setMoveSessionId] = useState<string | null>(null)
++    const openMoveToFolder = folderData?.folders.length ? setMoveSessionId : null
+     const { features } = useFeatures(api)
+     const githubPrAwarenessEnabled = Boolean(features?.githubPrAwareness.enabled)
+     const hasJobs = useMemo(() => props.sessions.some(hasRunningAttachedJob), [props.sessions])
+@@ -2506,22 +2517,38 @@ export function SessionList(props: {
+         listView.unreadOnly,
+         visibleSessions
+     ])
+-    const machineFilteredSessions = useMemo(
++    const allMachineFilteredSessions = useMemo(
+         () => activeMachineFilter === null
+             ? sessionFilteredSessions
+             : sessionFilteredSessions.filter(session =>
+                 (session.metadata?.machineId ?? UNKNOWN_MACHINE_ID) === activeMachineFilter
+             ),
+         [sessionFilteredSessions, activeMachineFilter]
+-
+     )
++    // Search and root unread-only look across folders; otherwise show the open folder's chats.
++    const showAcrossFolders = isSearchFiltering || (folderId === null && listView.unreadOnly)
++    const inOpenFolder = useCallback(
++        (session: SessionSummary) => {
++            if (showAcrossFolders) return true
++            const assigned = folderData?.assignments[session.id]
++            // A chat filed in a folder deleted elsewhere falls back to the main list.
++            return (assigned !== undefined && folderIds.has(assigned) ? assigned : null) === folderId
++        },
++        [showAcrossFolders, folderData, folderIds, folderId]
++    )
++    const machineFilteredSessions = useMemo(
++        () => allMachineFilteredSessions.filter(inOpenFolder),
++        [allMachineFilteredSessions, inOpenFolder]
++    )
++    // The root keeps pinned and running rows visible even when they are filed.
++    const prioritySessions = folderId === null ? allMachineFilteredSessions : machineFilteredSessions
+     const globalPinnedSessions = useMemo(() => {
+-        const pinned = machineFilteredSessions.filter((session) => Boolean(session.globalPinned))
++        const pinned = prioritySessions.filter((session) => Boolean(session.globalPinned))
+         if (searchScoreIndex && hasTextQuery) {
+             return sortSessionsBySearchRelevance(pinned, searchScoreIndex)
+         }
+         return [...pinned].sort(listComparator)
+-    }, [machineFilteredSessions, searchScoreIndex, hasTextQuery, listComparator])
++    }, [prioritySessions, searchScoreIndex, hasTextQuery, listComparator])
+     const runningSessions = useMemo(() => {
+         const byRelevanceOrRecent = (a: SessionSummary, b: SessionSummary) => {
+             if (searchScoreIndex && hasTextQuery) {
+@@ -2529,8 +2556,8 @@ export function SessionList(props: {
+             }
+             return listComparator(a, b)
+         }
+-        return bucketRunningSessions(machineFilteredSessions, effectivePinInProgressMode, byRelevanceOrRecent, api?.hubClock?.now())
+-    }, [api, listClockTick, machineFilteredSessions, effectivePinInProgressMode, searchScoreIndex, hasTextQuery, listComparator])
++        return bucketRunningSessions(prioritySessions, effectivePinInProgressMode, byRelevanceOrRecent, api?.hubClock?.now())
++    }, [api, listClockTick, prioritySessions, effectivePinInProgressMode, searchScoreIndex, hasTextQuery, listComparator])
+     // Stopped rows show their stop time only where the list orders them by it:
+     // Active first, and no text query (which orders rows by relevance or, for
+     // project rows in either search mode, by the legacy comparator).
+@@ -2568,10 +2595,10 @@ export function SessionList(props: {
+         ),
+         [machineFilteredSessions, listView]
+     )
+-    // Unfiltered project membership for group-wide actions (archive all).
++    // Project membership for group-wide actions (archive all), limited to the open folder.
+     const projectSessionsByKey = useMemo(
+-        () => new Map(groupSessionsByDirectory(props.sessions).map((group) => [group.key, group.sessions])),
+-        [props.sessions]
++        () => new Map(groupSessionsByDirectory(props.sessions.filter(inOpenFolder)).map((group) => [group.key, group.sessions])),
++        [props.sessions, inOpenFolder]
+     )
+     const actionOnlyGroups = useMemo(() => {
+         if (effectivePinInProgressMode === 'off') {
+@@ -3217,6 +3244,8 @@ export function SessionList(props: {
+     const onRefreshRef = useRef(props.onRefresh)
+     const scratchlistFilterEnabledRef = useRef(showScratchlistOnly)
+     const refetchScratchlistSessionIdsRef = useRef(refetchScratchlistSessionIds)
++    const refetchFoldersRef = useRef(sessionFolders.refetch)
++    refetchFoldersRef.current = sessionFolders.refetch
+     useEffect(() => {
+         onRefreshRef.current = props.onRefresh
+         scratchlistFilterEnabledRef.current = showScratchlistOnly
+@@ -3243,7 +3272,7 @@ export function SessionList(props: {
+             }
+             isRefreshingRef.current = true
+             setIsRefreshing(true)
+-            const refreshes = [Promise.resolve(onRefreshRef.current())]
++            const refreshes = [Promise.resolve(onRefreshRef.current()), refetchFoldersRef.current()]
+             if (scratchlistFilterEnabledRef.current) {
+                 refreshes.push(refetchScratchlistSessionIdsRef.current())
+             }
+@@ -3305,6 +3334,9 @@ export function SessionList(props: {
+ 
+     return (
+         <div ref={sessionListRef} className="flex min-h-0 w-full flex-1 flex-col">
++            {folderData && moveSessionId !== null ? (
++                <MoveToFolderDialog data={folderData} sessionId={moveSessionId} save={sessionFolders.save} onClose={() => setMoveSessionId(null)} />
++            ) : null}
+             {deleteTarget && <SidebarDeleteDialog key={deleteTarget.id} session={deleteTarget} api={api} onClose={() => setDeleteTarget(null)} />}
+             <div className="session-list-scrollbar-offset mx-auto w-full max-w-content shrink-0">
+             {showHeaderRow ? (
+@@ -3540,8 +3572,12 @@ export function SessionList(props: {
+                 </div>
+             ) : null}
+             <div ref={scrollContainerRef} className="app-scroll-y session-list-scrollbar-left scrollbar-auto-hide min-h-0 flex-1">
++            <MoveToFolderContext.Provider value={openMoveToFolder}>
+             <QuickUnpinFocusContext.Provider value={quickUnpinFocusRef}>
+             <SessionListScrollAnchor sessions={props.sessions} className="mx-auto flex w-full max-w-content flex-col gap-1 pl-1.5 pr-2 pb-2">
++                {folderData && !isSearchFiltering ? (
++                    <SessionFoldersNav data={folderData} openId={folderId} onOpen={setOpenFolderId} save={sessionFolders.save} />
++                ) : null}
+                 {props.sessions.length === 0 && !props.isLoading ? (
+                     <SessionsEmptyState
+                         onNewSession={props.onNewSession}
+@@ -3681,6 +3717,7 @@ export function SessionList(props: {
+                 {actionOnlyGroups.map(renderActionOnlyGroupHeader)}
+             </SessionListScrollAnchor>
+             </QuickUnpinFocusContext.Provider>
++            </MoveToFolderContext.Provider>
+             </div>
+             </div>
+             <ConfirmDialog
+diff --git a/web/src/components/icons.tsx b/web/src/components/icons.tsx
+index 8d95b0a4a..a5a62db96 100644
+--- a/web/src/components/icons.tsx
++++ b/web/src/components/icons.tsx
+@@ -100,6 +100,13 @@ export function ShareIcon(props: IconProps) {
+     )
+ }
+ 
++export function FolderIcon(props: IconProps) {
++    return createIcon(
++        <path d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z" />,
++        props
++    )
++}
++
+ export function PlusCircleIcon(props: IconProps) {
+     return createIcon(
+         <path d="M12 9v6m3-3H9m12 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />,
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index dedfed98e..9aa0cfcae 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -96,6 +96,18 @@ export default {
+ 
+   // Sessions page
+   'sessions.new': 'New Session',
++  'sessions.folders.label': 'Chat folders',
++  'sessions.folders.new': 'New folder',
++  'sessions.folders.newSubfolder': 'New subfolder',
++  'sessions.folders.back': 'Parent folder',
++  'sessions.folders.name': 'Folder name',
++  'sessions.folders.create': 'Create',
++  'sessions.folders.moveTo': 'Move to folder',
++  'sessions.folders.none': 'No folder',
++  'sessions.folders.move': 'Move',
++  'sessions.folders.delete': 'Delete folder',
++  'sessions.folders.deleteDescription': 'Delete “{name}” and its subfolders? Their chats move back to the main list.',
++  'sessions.folders.deleting': 'Deleting…',
+   'sessions.empty.title': 'No sessions yet',
+   'sessions.empty.hint': 'Start a coding session in any folder under your workspace, or browse the tree first.',
+   'sessions.empty.startSession': 'Start a session',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index 26c2c48bc..e87225d0e 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -94,6 +94,18 @@ export default {
+ 
+   // セッションページ
+   'sessions.new': '新規セッション',
++  'sessions.folders.label': 'チャットフォルダ',
++  'sessions.folders.new': '新規フォルダ',
++  'sessions.folders.newSubfolder': '新規サブフォルダ',
++  'sessions.folders.back': '親フォルダ',
++  'sessions.folders.name': 'フォルダ名',
++  'sessions.folders.create': '作成',
++  'sessions.folders.moveTo': 'フォルダへ移動',
++  'sessions.folders.none': 'フォルダなし',
++  'sessions.folders.move': '移動',
++  'sessions.folders.delete': 'フォルダを削除',
++  'sessions.folders.deleteDescription': '「{name}」とそのサブフォルダを削除しますか？チャットはメインの一覧に戻ります。',
++  'sessions.folders.deleting': '削除中…',
+   'sessions.empty.title': 'セッションはまだありません',
+   'sessions.empty.hint': 'ワークスペース内の任意のフォルダでコーディングセッションを開始するか、まずツリーを参照してください。',
+   'sessions.empty.startSession': 'セッションを開始',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index f4d7d02fa..66aa28e11 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -75,6 +75,18 @@ export default {
+ 
+   // Страница сессий
+   'sessions.new': 'Новая сессия',
++  'sessions.folders.label': 'Папки чатов',
++  'sessions.folders.new': 'Новая папка',
++  'sessions.folders.newSubfolder': 'Новая подпапка',
++  'sessions.folders.back': 'Родительская папка',
++  'sessions.folders.name': 'Название папки',
++  'sessions.folders.create': 'Создать',
++  'sessions.folders.moveTo': 'Переместить в папку',
++  'sessions.folders.none': 'Без папки',
++  'sessions.folders.move': 'Переместить',
++  'sessions.folders.delete': 'Удалить папку',
++  'sessions.folders.deleteDescription': 'Удалить «{name}» и её подпапки? Чаты вернутся в основной список.',
++  'sessions.folders.deleting': 'Удаление…',
+   'sessions.empty.title': 'Сессий пока нет',
+   'sessions.empty.hint': 'Запустите сессию в любой папке рабочего пространства или сначала просмотрите дерево.',
+   'sessions.empty.startSession': 'Запустить сессию',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index a49d5d292..88bad1dce 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -96,6 +96,18 @@ export default {
+ 
+   // Sessions page
+   'sessions.new': '新建会话',
++  'sessions.folders.label': '聊天文件夹',
++  'sessions.folders.new': '新建文件夹',
++  'sessions.folders.newSubfolder': '新建子文件夹',
++  'sessions.folders.back': '上级文件夹',
++  'sessions.folders.name': '文件夹名称',
++  'sessions.folders.create': '创建',
++  'sessions.folders.moveTo': '移到文件夹',
++  'sessions.folders.none': '无文件夹',
++  'sessions.folders.move': '移动',
++  'sessions.folders.delete': '删除文件夹',
++  'sessions.folders.deleteDescription': '删除“{name}”及其子文件夹？其中的聊天会回到主列表。',
++  'sessions.folders.deleting': '正在删除…',
+   'sessions.empty.title': '还没有会话',
+   'sessions.empty.hint': '在 workspace 下任意目录启动一个会话，或先浏览目录树看看。',
+   'sessions.empty.startSession': '启动会话',
+diff --git a/web/src/lib/query-keys.ts b/web/src/lib/query-keys.ts
+index af1c39400..90d6901aa 100644
+--- a/web/src/lib/query-keys.ts
++++ b/web/src/lib/query-keys.ts
+@@ -1,6 +1,7 @@
+ export const queryKeys = {
+     sessions: ['sessions'] as const,
+     scratchlistSessionIds: ['scratchlist-session-ids'] as const,
++    sessionFolders: (scope: string | null) => ['session-folders', scope] as const,
+     session: (sessionId: string) => ['session', sessionId] as const,
+     messages: (sessionId: string) => ['messages', sessionId] as const,
+     sessionContentSearch: (sessionId: string, query: string) => ['session-content-search', sessionId, query] as const,

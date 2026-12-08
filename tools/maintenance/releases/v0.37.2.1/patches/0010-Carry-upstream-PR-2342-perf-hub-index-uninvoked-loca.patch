@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:56:28 +0800
+Subject: [PATCH 10/28] Carry upstream PR #2342: perf(hub): index uninvoked
+ local message lookup
+
+Source-PR: tiann/hapi#2342 @ 25d43a9acf1e243fa8d0e90e6049cfa4fe7249e7
+---
+ hub/src/store/index.ts              | 16 +++++++++++
+ hub/src/store/migration-v38.test.ts | 41 +++++++++++++++++++++++++++++
+ 2 files changed, 57 insertions(+)
+
+diff --git a/hub/src/store/index.ts b/hub/src/store/index.ts
+index eb750918e..6d410217a 100644
+--- a/hub/src/store/index.ts
++++ b/hub/src/store/index.ts
+@@ -365,12 +365,14 @@ export class Store {
+         if (currentVersion === SCHEMA_VERSION) {
+             this.assertRequiredTablesPresent()
+             this.ensureUsageScanParserVersion()
++            this.ensureUninvokedLocalMessageIndex()
+             return
+         }
+ 
+         if (currentVersion === 0 && !this.hasAnyUserTables()) {
+             this.createSchema()
+             this.ensureUsageScanParserVersion()
++            this.ensureUninvokedLocalMessageIndex()
+             this.setUserVersion(SCHEMA_VERSION)
+             return
+         }
+@@ -467,6 +469,7 @@ export class Store {
+         }
+ 
+         this.ensureUsageScanParserVersion()
++        this.ensureUninvokedLocalMessageIndex()
+         this.setUserVersion(SCHEMA_VERSION)
+         console.log(`[Store] Database schema migration complete (${versions}).`)
+     }
+@@ -1436,6 +1439,19 @@ export class Store {
+         }
+     }
+ 
++    /**
++     * Unversioned so databases already at the current schema version pick it
++     * up without consuming a schema version that upstream may claim.
++     */
++    private ensureUninvokedLocalMessageIndex(): void {
++        if (this.getMessageColumnNames().size === 0) return
++        this.db.exec(`
++            CREATE INDEX IF NOT EXISTS idx_messages_uninvoked_local
++                ON messages(session_id, seq)
++                WHERE invoked_at IS NULL AND local_id IS NOT NULL
++        `)
++    }
++
+     private getUserVersion(): number {
+         const row = this.db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined
+         return row?.user_version ?? 0
+diff --git a/hub/src/store/migration-v38.test.ts b/hub/src/store/migration-v38.test.ts
+index b0603985d..d03fa0e3b 100644
+--- a/hub/src/store/migration-v38.test.ts
++++ b/hub/src/store/migration-v38.test.ts
+@@ -65,3 +65,44 @@ it('adds preferences_json to fcm_devices when upgrading a v37 database', () => {
+         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+     }
+ })
++
++function planUsesUninvokedLocalIndex(db: Database): boolean {
++    const plan = db.prepare(`
++        EXPLAIN QUERY PLAN
++        SELECT * FROM messages
++        WHERE session_id = ? AND invoked_at IS NULL AND local_id IS NOT NULL
++        ORDER BY seq ASC
++    `).all('s') as Array<{ detail: string }>
++    return plan.some((row) => row.detail.includes('idx_messages_uninvoked_local'))
++}
++
++it.each([26, 37, 38])('indexes the uninvoked-local-message lookup on a fresh database and on reopening a v%i database without it', (version) => {
++    const dir = mkdtempSync(join(tmpdir(), 'hapi-uninvoked-local-index-'))
++    const log = spyOn(console, 'log').mockImplementation(() => {})
++    try {
++        const path = join(dir, 'hub.db')
++        const fresh = new Store(path)
++        try {
++            expect(planUsesUninvokedLocalIndex((fresh as unknown as { db: Database }).db)).toBe(true)
++        } finally {
++            fresh.close()
++        }
++
++        const legacy = new Database(path)
++        legacy.exec(`DROP INDEX idx_messages_uninvoked_local; PRAGMA user_version = ${version};`)
++        legacy.close()
++
++        const reopened = new Store(path)
++        try {
++            const db = (reopened as unknown as { db: Database }).db
++            expect((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(38)
++            expect(planUsesUninvokedLocalIndex(db)).toBe(true)
++        } finally {
++            reopened.close()
++        }
++    } finally {
++        log.mockRestore()
++        Bun.gc(true)
++        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
++    }
++})
+-- 
+2.54.0 (Apple Git-157)
+
