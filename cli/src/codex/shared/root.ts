@@ -583,7 +583,13 @@ export class SharedCodexRoot {
             // The transport can already have received a later start.
             const turnId = reportedTurnId || this.processedActiveTurn;
             if (turnId) this.pendingDestinations.delete(turnId);
-            // A buffered completion older than the recovered turn, including one lazy history did not read, can still emit ready once more, as on main.
+            // A buffered completion older than the recovered turn, including one
+            // lazy history did not read, can still emit ready once more, as on
+            // main; if it reaches the hub past the ready push cooldown, one batch
+            // pushes twice. Suppressing it would track which completions a
+            // recovered batch covered, and history proves a turn terminal without
+            // proving its notification arrived, so a buffered interrupted turn
+            // would lose its immediate notification.
             if (!reportedTurnId || !this.completedTurns.has(reportedTurnId)) {
                 if (turnId) this.rememberCompletedTurn(turnId);
                 if (reportedTurnId && turn.status === 'completed' && this.hasUnsettledInput()) {
@@ -773,7 +779,9 @@ export class SharedCodexRoot {
         if (this.closed || this.stopping || this.reconnecting || !this.threadId) return;
         this.reconnecting = true;
         this.resetReadyCheck();
-        this.liveDequeues.clear(); this.compactingTurn = undefined;
+        // A lazy snapshot can miss the turn that was active before the drop, so its
+        // id is cleared here, as main cleared its delivery turn.
+        this.liveDequeues.clear(); this.compactingTurn = undefined; this.processedActiveTurn = undefined;
         this.publishSteering(); this.publishPlan(); this.permissions.close();
         try {
             while (!this.closed && !this.stopping) {
