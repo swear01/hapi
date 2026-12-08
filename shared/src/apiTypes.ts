@@ -72,12 +72,21 @@ export const CliMessagesResponseSchema = z.object({
 
 export type CliMessagesResponse = z.infer<typeof CliMessagesResponseSchema>
 
+/** Hub policy for agent-driven session titles (tiann/hapi#271). */
+export const AgentTitlePolicySchema = z.enum(['allow_rename', 'name_once'])
+export type AgentTitlePolicy = z.infer<typeof AgentTitlePolicySchema>
+
 export const CreateSessionResponseSchema = z.object({
     session: SessionSchema,
     /** Hub opt-in for AGENT_NOTIFY_SUMMARY prompt injection (default off when omitted). */
     sessionSummaryContract: z.boolean().optional(),
     /** Hub opt-in: Cursor auto-bridge after transient model errors (default off). */
-    autoBridgeTransientModelErrors: z.boolean().optional()
+    autoBridgeTransientModelErrors: z.boolean().optional(),
+    /**
+     * Hub agent title policy. Default `allow_rename` when omitted (older hubs).
+     * `name_once` lets agents set a title only while untitled, then locks.
+     */
+    agentTitlePolicy: AgentTitlePolicySchema.optional()
 })
 
 export type CreateSessionResponse = z.infer<typeof CreateSessionResponseSchema>
@@ -94,6 +103,8 @@ export const HubSettingsResponseSchema = z.object({
     translateInputByDefault: z.boolean(),
     /** How a `deliveryMode: 'default'` message reaches a running turn. Absent on older hubs (queue). */
     followUpDefault: MessageDeliveryModeSchema.optional(),
+    /** Agent title naming vs renaming policy (default allow_rename). */
+    agentTitlePolicy: AgentTitlePolicySchema,
     peerSpawnDefaults: ResolvedPeerSpawnDefaultsSchema
 })
 
@@ -106,6 +117,7 @@ export const UpdateHubSettingsRequestSchema = z
         autoBridgeTransientModelErrors: z.boolean().optional(),
         translateInputByDefault: z.boolean().optional(),
         followUpDefault: MessageDeliveryModeSchema.optional(),
+        agentTitlePolicy: AgentTitlePolicySchema.optional(),
         peerSpawnDefaults: PeerSpawnDefaultsSchema.optional()
     })
     .refine(
@@ -115,6 +127,7 @@ export const UpdateHubSettingsRequestSchema = z
             || data.autoBridgeTransientModelErrors !== undefined
             || data.translateInputByDefault !== undefined
             || data.followUpDefault !== undefined
+            || data.agentTitlePolicy !== undefined
             || data.peerSpawnDefaults !== undefined,
         { message: 'At least one hub setting field is required' }
     )
@@ -823,16 +836,19 @@ export const SendMessageRequestSchema = z.object({
 
 export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>
 
+/** One path component: letters, digits, `.`, `_`, `-`; starts with a letter or digit, no trailing `.`. */
+export const SAFE_WORKTREE_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])?$/
+
 /** Portable visible-history branch; native fork remains a separate operation. */
 export const BranchConversationRequestSchema = z.object({
     requestId: z.uuid(),
     messageLocalId: z.string().min(1).optional(),
     messageId: z.string().min(1).optional(),
     boundary: z.enum(['before', 'after']).default('before'),
-    agent: z.enum(['claude', 'codex']),
+    agent: z.enum(['claude', 'codex', 'cursor']),
     model: z.string().trim().min(1).max(256).optional(),
     workspace: z.enum(['current', 'worktree']).default('current'),
-    worktreeName: z.string().trim().min(1).max(100).optional(),
+    worktreeName: z.string().trim().regex(SAFE_WORKTREE_NAME, 'Worktree name may use letters, digits, ., _ and - and must start with a letter or digit').optional(),
     instruction: z.string().trim().min(1).max(16_000)
 }).strict().refine(data => !(data.messageLocalId && data.messageId), {
     message: 'Specify only one branch boundary identifier', path: ['messageId']
