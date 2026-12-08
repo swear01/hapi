@@ -1,0 +1,317 @@
+From a31dfe0d420b01506fea43d08ba16f596eebc52d Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:32 +0800
+Subject: [PATCH 26/72] Carry upstream PR #2628: fix(cursor): confirm native
+ permission changes before applying them
+
+Upstream head: cb9b01d8faee1b74784f3c7bace6c11638373950
+---
+ .../cursor/cursorAcpRemoteLauncher.test.ts    | 80 +++++++++++++++++++
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     | 49 ++++++++++--
+ cli/src/cursor/runCursor.ts                   |  9 +--
+ cli/src/cursor/session.ts                     |  8 ++
+ cli/src/cursor/utils/cursorModeConfig.test.ts | 14 ++--
+ cli/src/cursor/utils/cursorModeConfig.ts      |  7 +-
+ web/src/components/SessionChat.tsx            |  8 +-
+ 7 files changed, 155 insertions(+), 20 deletions(-)
+
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index 1a8e8b2a0..45383f526 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -997,6 +997,86 @@ describe('cursorAcpRemoteLauncher', () => {
+         await runPromise;
+     }, 10_000);
+ 
++    describe('permission mode confirmation', () => {
++        const mode = (permissionMode: string) => ({ permissionMode, model: undefined }) as unknown as EnhancedMode;
++        const start = async () => {
++            const session = makeSession(null, { keepQueueOpen: true });
++            const waiting = vi.spyOn(session.queue, 'waitForMessagesAndGetAsString');
++            const running = cursorAcpRemoteLauncher(session);
++            await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
++            const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
++            const accept = vi.mocked(backend.setConfigOption).getMockImplementation()!;
++            const rejectModes = (rejecting: boolean) => {
++                const outcome = async () => { if (rejecting) throw new Error('mode rejected'); };
++                vi.mocked(backend.setMode).mockImplementation(outcome);
++                vi.mocked(backend.setConfigOption).mockImplementation(async (sessionId: string, configId: string, value: string) => {
++                    if (configId === 'mode-opt') return await outcome();
++                    return await accept(sessionId, configId, value);
++                });
++            };
++            const stop = async () => {
++                session.queue.close();
++                await running.catch(() => {});
++            };
++            return { session, rejectModes, stop };
++        };
++
++        it('fails the turn instead of prompting under a mode Cursor rejected', async () => {
++            const { session, rejectModes, stop } = await start();
++            try {
++                rejectModes(true);
++                session.queue.push('plan this', mode('plan'), 'first');
++                await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['first']));
++                await vi.waitFor(() => expect(session.client.sendAgentMessage).toHaveBeenCalledWith(
++                    expect.objectContaining({ message: expect.stringContaining('did not accept plan mode') })
++                ));
++                expect(harness.promptCalls).toBe(0);
++
++                rejectModes(false);
++                session.queue.push('plan this', mode('plan'), 'second');
++                await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
++            } finally {
++                await stop();
++            }
++        });
++
++        it('rejects an idle mode change Cursor refuses and keeps the previous mode', async () => {
++            const { session, rejectModes, stop } = await start();
++            try {
++                rejectModes(true);
++                await expect(session.applyPermissionMode('plan')).rejects.toThrow('did not accept plan mode');
++                expect(session.getPermissionMode()).toBe('default');
++
++                rejectModes(false);
++                await session.applyPermissionMode('plan');
++                expect(session.getPermissionMode()).toBe('plan');
++            } finally {
++                await stop();
++            }
++        });
++
++        it('records a mid-turn mode change and returns to the confirmed mode when the next prompt is refused', async () => {
++            const { session, rejectModes, stop } = await start();
++            const prompt = Promise.withResolvers<void>();
++            harness.deferPrompt = prompt.promise;
++            try {
++                session.queue.push('work', mode('default'), 'first');
++                await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
++                rejectModes(true);
++                await session.applyPermissionMode('plan');
++                expect(session.getPermissionMode()).toBe('plan');
++
++                prompt.resolve();
++                session.queue.push('plan this', mode('plan'), 'second');
++                await vi.waitFor(() => expect(session.getPermissionMode()).toBe('default'));
++                expect(harness.promptCalls).toBe(1);
++            } finally {
++                prompt.resolve();
++                await stop();
++            }
++        });
++    });
++
+     it('requeues the never-ACKed batch when a plain Stop lands during the model apply', async () => {
+         const session = makeSession(null, { keepQueueOpen: true });
+         const mode = { permissionMode: 'default', model: 'gpt-5.3-codex[reasoning=medium,fast=false]' } as EnhancedMode;
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index c9450f018..18fb71185 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -1051,8 +1051,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 if (this.backend !== liveBackend || this.acpSessionId !== liveSessionId) {
+                     requeueBatch = true;
+                 } else {
+-                    await applyCursorAcpMode(liveBackend, liveSessionId, batch.mode.permissionMode as PermissionMode);
+-                    this.applyDisplayMode(batch.mode.permissionMode as PermissionMode);
++                    const batchMode = batch.mode.permissionMode as PermissionMode;
++                    const modeConfirmed = await applyCursorAcpMode(liveBackend, liveSessionId, batchMode);
++                    if (modeConfirmed) this.applyDisplayMode(batchMode);
+                     if (this.shouldExit) {
+                         // Terminal teardown ran while mode-apply awaited: end
+                         // without dispatching (the queue was reset and the
+@@ -1078,6 +1079,29 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                         continue;
+                     }
+ 
++                    if (!modeConfirmed) {
++                        // Never run a prompt under a mode Cursor did not
++                        // confirm: end the turn with an error instead.
++                        this.bridgingForEventId = null;
++                        this.bridgingSource = null;
++                        batchSettled = true;
++                        this.session.queue.commitBatch(batch);
++                        messageBuffer.addMessage(batch.message, 'user');
++                        this.surfacePromptFailure(
++                            `Cursor did not accept ${batchMode} mode, so this message was not sent. Pick another mode and send it again.`
++                        );
++                        // A mode recorded mid-turn was never confirmed: return
++                        // to the last one Cursor accepted.
++                        const confirmedMode = this.displayPermissionMode;
++                        if (confirmedMode && session.getPermissionMode() === batchMode) {
++                            session.setPermissionMode(confirmedMode);
++                            // Settle the re-sync before the next batch applies its own mode.
++                            await applyCursorAcpMode(liveBackend, liveSessionId, confirmedMode);
++                            session.pushKeepAlive();
++                        }
++                        continue;
++                    }
++
+                     // Dispatch commit point — reached only after every
+                     // pre-dispatch bail-out has passed. The hub ack, the
+                     // durable Bridge-gate mutations and the user-turn echo all
+@@ -1614,8 +1638,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         // Leave plan/ask for an executable mode, then queue a continue prompt so
+         // Yes means "keep going on the user task" (Claude ExitPlanMode parallel).
+         session.setPermissionMode(executeMode);
+-        void applyCursorAcpMode(backend, acpSessionId, executeMode).then(() => {
+-            this.applyDisplayMode(executeMode);
++        void applyCursorAcpMode(backend, acpSessionId, executeMode).then((confirmed) => {
++            if (confirmed) this.applyDisplayMode(executeMode);
+         });
+ 
+         session.queue.unshiftIsolated(CURSOR_PLAN_CONTINUE, {
+@@ -2300,11 +2324,24 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 this.maybeQueueAutoReviewSlash(mode);
+                 return;
+             }
+-            void applyCursorAcpMode(backend, acpSessionId, mode).then(() => {
+-                this.applyDisplayMode(mode);
++            void applyCursorAcpMode(backend, acpSessionId, mode).then((confirmed) => {
++                if (confirmed) this.applyDisplayMode(mode);
+             });
+             this.maybeQueueAutoReviewSlash(mode);
+         };
++        session.applyPermissionMode = async (mode: PermissionMode) => {
++            const backend = this.backend;
++            const acpSessionId = this.acpSessionId;
++            // Mid-turn or mid-relaunch there is nothing to ask yet: the mode is
++            // confirmed when the next prompt is dispatched.
++            const confirmNow = backend && acpSessionId && !this.promptInFlight && !this.acpRelaunchPromise;
++            if (confirmNow && !await applyCursorAcpMode(backend, acpSessionId, mode)) {
++                throw new Error(`Cursor did not accept ${mode} mode; the session keeps its previous mode`);
++            }
++            previousSetPermissionMode(mode);
++            if (confirmNow) this.applyDisplayMode(mode);
++            this.maybeQueueAutoReviewSlash(mode);
++        };
+ 
+         this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) => (
+             await this.applyLiveModel(model, previousSetModel, {
+diff --git a/cli/src/cursor/runCursor.ts b/cli/src/cursor/runCursor.ts
+index d58c9ad6d..d1beecbc6 100644
+--- a/cli/src/cursor/runCursor.ts
++++ b/cli/src/cursor/runCursor.ts
+@@ -167,14 +167,11 @@ export async function runCursor(opts: {
+         }
+ 
+         if (nextPermissionMode !== undefined) {
++            // Throws when Cursor rejects the mode: the hub then keeps the previous one.
++            await sessionWrapperRef.current?.applyPermissionMode(nextPermissionMode);
+             currentPermissionMode = nextPermissionMode;
+             applied.permissionMode = currentPermissionMode;
+-
+-            const sessionInstance = sessionWrapperRef.current;
+-            if (sessionInstance) {
+-                sessionInstance.setPermissionMode(currentPermissionMode);
+-                sessionInstance.pushKeepAlive();
+-            }
++            sessionWrapperRef.current?.pushKeepAlive();
+         }
+ 
+         return {
+diff --git a/cli/src/cursor/session.ts b/cli/src/cursor/session.ts
+index 69e1a8e3a..d9b5c2bf3 100644
+--- a/cli/src/cursor/session.ts
++++ b/cli/src/cursor/session.ts
+@@ -79,6 +79,14 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
+         this.permissionModeChangedHandler?.(mode);
+     };
+ 
++    /**
++     * Operator-requested mode change. The ACP launcher replaces this to wait for
++     * Cursor's acknowledgement and reject when Cursor keeps the previous mode.
++     */
++    applyPermissionMode = async (mode: PermissionMode): Promise<void> => {
++        this.setPermissionMode(mode);
++    };
++
+     setModel = (model: string | null | undefined): void => {
+         this.model = model ?? undefined;
+     };
+diff --git a/cli/src/cursor/utils/cursorModeConfig.test.ts b/cli/src/cursor/utils/cursorModeConfig.test.ts
+index 0fd592357..9d5912666 100644
+--- a/cli/src/cursor/utils/cursorModeConfig.test.ts
++++ b/cli/src/cursor/utils/cursorModeConfig.test.ts
+@@ -109,13 +109,17 @@ describe('applyCursorAcpMode', () => {
+         expect(setMode).toHaveBeenCalledWith('session-1', 'ask');
+     });
+ 
+-    it('swallows setMode errors', async () => {
+-        const setMode = vi.fn(async () => {
+-            throw new Error('method not found');
++    it('reports whether Cursor accepted the mode', async () => {
++        const reject = vi.fn(async () => {
++            throw new Error('rejected');
+         });
+-        const backend = { setMode } as unknown as AcpSdkBackend;
++        const getConfigOptionByCategory = vi.fn(() => ({ id: 'mode-opt', options: [{ value: 'ask' }] }));
++        const rejecting = { setConfigOption: reject, setMode: reject, getConfigOptionByCategory } as unknown as AcpSdkBackend;
++        const accepting = { setMode: vi.fn(async () => {}) } as unknown as AcpSdkBackend;
+ 
+-        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).resolves.toBeUndefined();
++        await expect(applyCursorAcpMode(rejecting, 'session-1', 'ask')).resolves.toBe(false);
++        expect(reject).toHaveBeenCalledTimes(2);
++        await expect(applyCursorAcpMode(accepting, 'session-1', 'ask')).resolves.toBe(true);
+     });
+ });
+ 
+diff --git a/cli/src/cursor/utils/cursorModeConfig.ts b/cli/src/cursor/utils/cursorModeConfig.ts
+index 09ab78db2..ada07a171 100644
+--- a/cli/src/cursor/utils/cursorModeConfig.ts
++++ b/cli/src/cursor/utils/cursorModeConfig.ts
+@@ -54,18 +54,19 @@ function resolveAcpModeConfigValue(
+     return acpMode;
+ }
+ 
++/** Resolves false when Cursor rejected the mode, so the native session kept its previous one. */
+ export async function applyCursorAcpMode(
+     backend: AcpSdkBackend,
+     sessionId: string,
+     mode: PermissionModeOf<typeof Flavors.cursor> | undefined
+-): Promise<void> {
++): Promise<boolean> {
+     const configValue = resolveAcpModeConfigValue(mode, backend, sessionId);
+ 
+     const modeOption = backend.getConfigOptionByCategory?.(sessionId, 'mode');
+     if (modeOption && backend.setConfigOption) {
+         try {
+             await backend.setConfigOption(sessionId, modeOption.id, configValue);
+-            return;
++            return true;
+         } catch (error) {
+             logger.debug('[cursor-acp] session/set_config_option for mode failed, trying set_mode', error);
+         }
+@@ -73,8 +74,10 @@ export async function applyCursorAcpMode(
+ 
+     try {
+         await backend.setMode(sessionId, configValue);
++        return true;
+     } catch (error) {
+         logger.warn(`[cursor-acp] Failed to set mode ${configValue}`, error);
++        return false;
+     }
+ }
+ 
+diff --git a/web/src/components/SessionChat.tsx b/web/src/components/SessionChat.tsx
+index c2d8089f0..e397d2e08 100644
+--- a/web/src/components/SessionChat.tsx
++++ b/web/src/components/SessionChat.tsx
+@@ -1950,8 +1950,14 @@ function SessionChatInner(props: SessionChatProps) {
+         } catch (e) {
+             haptic.notification('error')
+             console.error('Failed to set permission mode:', e)
++            addToast?.({
++                title: t('dialog.error.default'),
++                body: e instanceof Error ? e.message : t('dialog.error.default'),
++                sessionId: props.session.id,
++                url: `/sessions/${props.session.id}`
++            })
+         }
+-    }, [setPermissionMode, props.onRefresh, haptic])
++    }, [setPermissionMode, props.onRefresh, haptic, addToast, t, props.session.id])
+ 
+     const handleCollaborationModeChange = useCallback(async (mode: CodexCollaborationMode) => {
+         try {

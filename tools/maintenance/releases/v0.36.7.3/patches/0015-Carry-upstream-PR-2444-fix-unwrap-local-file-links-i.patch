@@ -1,0 +1,926 @@
+From 888a857457c362039da43af2d556483d10890d43 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:31 +0800
+Subject: [PATCH 15/72] Carry upstream PR #2444: fix: unwrap local file:///
+ links in markdown and add bounded disk snapshot cache for generated media
+
+Upstream head: 43681f9be557e642b8a8dd0cb95e861c5e530cac
+---
+ .../modules/common/generatedImages.test.ts    | 169 ++++++++++-
+ cli/src/modules/common/generatedImages.ts     | 262 +++++++++++++++++-
+ cli/src/modules/common/handlers/files.ts      |   4 +-
+ .../assistant-ui/markdown-a.test.tsx          |  97 +++++++
+ .../components/assistant-ui/markdown-text.tsx |   1 +
+ web/src/lib/markdown-href-policy.ts           |  29 +-
+ web/src/lib/remark-file-path-links.test.ts    |  57 +++-
+ web/src/lib/remark-file-path-links.ts         |  71 ++++-
+ 8 files changed, 643 insertions(+), 47 deletions(-)
+
+diff --git a/cli/src/modules/common/generatedImages.test.ts b/cli/src/modules/common/generatedImages.test.ts
+index 6672cc372..b2e9e8067 100644
+--- a/cli/src/modules/common/generatedImages.test.ts
++++ b/cli/src/modules/common/generatedImages.test.ts
+@@ -1,17 +1,36 @@
+-import { describe, expect, it } from 'vitest'
++import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+ import { mkdirSync, writeFileSync } from 'node:fs'
+ import { execFile, spawn } from 'node:child_process'
+ import { once } from 'node:events'
+ import { promisify } from 'node:util'
+ import { join } from 'node:path'
+ import { pathToFileURL } from 'node:url'
+-import { mkdtemp, rm } from 'node:fs/promises'
++import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+-import { clearGeneratedImages, decodeGeneratedImageBase64, detectAudioMimeType, detectDisplayMediaMimeType, detectImageMimeType, detectVideoMimeType, getGeneratedImage, MAX_GENERATED_IMAGE_BASE64_CHARS, MAX_GENERATED_IMAGE_BYTES, readBoundedRegularFile, registerGeneratedImage, registerGeneratedImageFromAcpBlock, registerGeneratedImageFromPath, safeAcpFileName } from './generatedImages'
++import { clearGeneratedImages, decodeGeneratedImageBase64, detectAudioMimeType, detectDisplayMediaMimeType, detectImageMimeType, detectVideoMimeType, flushGeneratedImageDiskWritesForTesting, getGeneratedImage, MAX_GENERATED_IMAGE_BASE64_CHARS, MAX_GENERATED_IMAGE_BYTES, readBoundedRegularFile, registerGeneratedImage, registerGeneratedImageFromAcpBlock, registerGeneratedImageFromPath, resetGeneratedImageMemoryCacheForTesting, resolveGeneratedImage, safeAcpFileName } from './generatedImages'
+ 
+ const execFileAsync = promisify(execFile)
+ 
+ describe('generatedImages', () => {
++    let prevCacheDirOverride: string | undefined
++    let suiteCacheDir: string
++
++    beforeAll(async () => {
++        prevCacheDirOverride = process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++        suiteCacheDir = await mkdtemp(join(tmpdir(), 'hapi-genimg-suite-'))
++        process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = suiteCacheDir
++    })
++
++    afterAll(async () => {
++        clearGeneratedImages()
++        await flushGeneratedImageDiskWritesForTesting()
++        if (prevCacheDirOverride === undefined) {
++            delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++        } else {
++            process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = prevCacheDirOverride
++        }
++        await rm(suiteCacheDir, { recursive: true, force: true })
++    })
+     it('detects supported image MIME types from file bytes', () => {
+         expect(detectImageMimeType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe('image/png')
+         expect(detectImageMimeType(Buffer.from([0xff, 0xd8, 0xff, 0xdb]))).toBe('image/jpeg')
+@@ -307,4 +326,148 @@ describe('generatedImages', () => {
+         expect(image?.fileName.startsWith('data:')).toBe(false)
+         clearGeneratedImages()
+     })
++
++    it('recovers immutable snapshots after memory eviction and restart even if source file changes', async () => {
++        clearGeneratedImages()
++        const dir = await mkdtemp(join(tmpdir(), 'hapi-genimg-reload-'))
++        try {
++            const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00])
++            const replacementBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef])
++            const firstPath = join(dir, 'first.png')
++            await writeFile(firstPath, pngBytes)
++            const first = await registerGeneratedImageFromPath({ id: 'first-id', path: firstPath })
++            expect(first).not.toBeNull()
++
++            // Overwrite and remove the original file before eviction; snapshot must remain immutable.
++            await writeFile(firstPath, replacementBytes)
++            await rm(firstPath)
++
++            for (let i = 0; i < 105; i++) {
++                registerGeneratedImage({
++                    id: `extra-${i}`,
++                    path: `extra-${i}.png`,
++                    mimeType: 'image/png',
++                    bytes: pngBytes,
++                })
++            }
++            expect(getGeneratedImage('first-id')).toBeNull()
++
++            const reloaded = await resolveGeneratedImage('first-id')
++            expect(reloaded?.id).toBe('first-id')
++            expect(reloaded?.content.equals(pngBytes)).toBe(true)
++
++            // Simulate process restart (empty in-memory map, intact disk snapshot cache).
++            resetGeneratedImageMemoryCacheForTesting()
++            expect(getGeneratedImage('first-id')).toBeNull()
++            const afterRestart = await resolveGeneratedImage('first-id')
++            expect(afterRestart?.id).toBe('first-id')
++            expect(afterRestart?.content.equals(pngBytes)).toBe(true)
++        } finally {
++            clearGeneratedImages()
++            await rm(dir, { recursive: true, force: true })
++        }
++    })
++
++    it('never reads untrusted ACP URI paths after memory eviction', async () => {
++        clearGeneratedImages()
++        const dir = await mkdtemp(join(tmpdir(), 'hapi-genimg-acp-'))
++        try {
++            const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00])
++            const secretPath = join(dir, 'secret.png')
++            await writeFile(secretPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x99, 0x99, 0x99, 0x99]))
++
++            const acpImage = registerGeneratedImageFromAcpBlock({
++                type: 'image',
++                mimeType: 'image/png',
++                data: pngBytes.toString('base64'),
++                uri: pathToFileURL(secretPath).href,
++            })
++            expect(acpImage).not.toBeNull()
++
++            resetGeneratedImageMemoryCacheForTesting()
++            const resolved = await resolveGeneratedImage(acpImage!.id)
++            expect(resolved?.content.equals(pngBytes)).toBe(true)
++        } finally {
++            clearGeneratedImages()
++            await rm(dir, { recursive: true, force: true })
++        }
++    })
++
++    it('clearGeneratedImages does not wipe sibling worker snapshot files in a shared cache directory', async () => {
++        const prevOverride = process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++        const prevHome = process.env.HAPI_HOME
++        const sharedHome = await mkdtemp(join(tmpdir(), 'hapi-genimg-shared-'))
++        delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++        process.env.HAPI_HOME = sharedHome
++        const sharedCacheDir = join(sharedHome, 'cache', 'generated-media')
++        mkdirSync(sharedCacheDir, { recursive: true })
++        const foreignBin = join(sharedCacheDir, 'foreign-worker.bin')
++        writeFileSync(foreignBin, Buffer.from([1, 2, 3, 4]))
++        try {
++            const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00])
++            const own = registerGeneratedImage({
++                id: 'own-worker-img',
++                path: 'own.png',
++                mimeType: 'image/png',
++                bytes: pngBytes,
++            })
++            expect(own).not.toBeNull()
++            await flushGeneratedImageDiskWritesForTesting()
++            await resolveGeneratedImage('own-worker-img')
++
++            clearGeneratedImages()
++            expect(await readdir(sharedCacheDir)).toContain('foreign-worker.bin')
++        } finally {
++            clearGeneratedImages()
++            await flushGeneratedImageDiskWritesForTesting()
++            if (prevHome === undefined) delete process.env.HAPI_HOME
++            else process.env.HAPI_HOME = prevHome
++            if (prevOverride === undefined) delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++            else process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = prevOverride
++            await rm(sharedHome, { recursive: true, force: true })
++        }
++    })
++
++    it('bounds pending async disk snapshot writes during synchronous large bursts', async () => {
++        const prevOverride = process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++        const prevHome = process.env.HAPI_HOME
++        const burstHome = await mkdtemp(join(tmpdir(), 'hapi-genimg-burst-'))
++        delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++        process.env.HAPI_HOME = burstHome
++        clearGeneratedImages()
++        try {
++            const chunk = Buffer.alloc(16 * 1024 * 1024)
++            chunk[0] = 0x89
++            chunk[1] = 0x50
++            chunk[2] = 0x4e
++            chunk[3] = 0x47
++            chunk[4] = 0x0d
++            chunk[5] = 0x0a
++            chunk[6] = 0x1a
++            chunk[7] = 0x0a
++
++            for (let i = 0; i < 8; i++) {
++                registerGeneratedImage({
++                    id: `burst-${i}`,
++                    path: `burst-${i}.png`,
++                    mimeType: 'image/png',
++                    bytes: chunk,
++                })
++            }
++
++            await flushGeneratedImageDiskWritesForTesting()
++            const cacheDir = join(burstHome, 'cache', 'generated-media')
++            const binFiles = (await readdir(cacheDir)).filter((name) => name.endsWith('.bin'))
++            // 8 x 16 MiB = 128 MiB exceeds the 100 MiB pending snapshot budget, so later items must be skipped.
++            expect(binFiles.length).toBe(6)
++        } finally {
++            clearGeneratedImages()
++            await flushGeneratedImageDiskWritesForTesting()
++            if (prevHome === undefined) delete process.env.HAPI_HOME
++            else process.env.HAPI_HOME = prevHome
++            if (prevOverride === undefined) delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
++            else process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = prevOverride
++            await rm(burstHome, { recursive: true, force: true })
++        }
++    })
+ })
+diff --git a/cli/src/modules/common/generatedImages.ts b/cli/src/modules/common/generatedImages.ts
+index f0dd744af..6194a2e01 100644
+--- a/cli/src/modules/common/generatedImages.ts
++++ b/cli/src/modules/common/generatedImages.ts
+@@ -1,8 +1,9 @@
+-import { basename, extname } from 'node:path'
+-import { constants } from 'node:fs'
++import { basename, extname, join, posix } from 'node:path'
++import { constants, rmSync } from 'node:fs'
++import { homedir } from 'node:os'
+ import { fileURLToPath } from 'node:url'
+-import { open } from 'node:fs/promises'
+-import { randomUUID } from 'node:crypto'
++import { mkdir, open, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
++import { createHash, randomUUID } from 'node:crypto'
+ import { asString, isObject } from '@hapi/protocol'
+ 
+ /**
+@@ -58,6 +59,18 @@ export const MAX_GENERATED_IMAGE_BYTES = 25 * 1024 * 1024
+ export const MAX_GENERATED_IMAGE_BASE64_CHARS = Math.ceil(MAX_GENERATED_IMAGE_BYTES * 4 / 3) + 4
+ const MAX_GENERATED_IMAGE_TOTAL_BYTES = 100 * 1024 * 1024
+ const MAX_GENERATED_IMAGE_COUNT = 100
++const MAX_GENERATED_IMAGE_DISK_COUNT = 200
++const MAX_GENERATED_IMAGE_DISK_BYTES = 256 * 1024 * 1024
++const MAX_GENERATED_IMAGE_META_BYTES = 64 * 1024
++const MAX_PENDING_SNAPSHOT_COUNT = 32
++const MAX_PENDING_SNAPSHOT_BYTES = MAX_GENERATED_IMAGE_TOTAL_BYTES
++
++type PersistedGeneratedImageMeta = {
++    id: string
++    fileName: string
++    mimeType: string
++    createdAt: number
++}
+ 
+ /** Decode inline media base64 only after a cheap length gate (avoids huge Buffer allocations). */
+ export function decodeGeneratedImageBase64(data: string): Buffer | null {
+@@ -72,7 +85,147 @@ export function decodeGeneratedImageBase64(data: string): Buffer | null {
+ }
+ 
+ const generatedImages = new Map<string, GeneratedImageMetadata>()
++const pendingDiskWrites = new Map<string, Promise<void>>()
++const writtenDiskFilePaths = new Set<string>()
++let diskWriteQueue: Promise<void> = Promise.resolve()
++let cacheGeneration = 0
++let tmpWriteSequence = 0
+ let generatedImageBytes = 0
++let pendingDiskWriteCount = 0
++let pendingDiskWriteBytes = 0
++
++function resolveGeneratedMediaCacheDir(): string {
++    const overrideDir = process.env.HAPI_GENERATED_MEDIA_CACHE_DIR?.trim()
++    if (overrideDir) {
++        return overrideDir.replace(/^~/, homedir())
++    }
++    const home = process.env.HAPI_HOME
++        ? process.env.HAPI_HOME.replace(/^~/, homedir())
++        : join(homedir(), '.hapi')
++    return join(home, 'cache', 'generated-media')
++}
++
++function diskCacheKey(id: string): string {
++    return createHash('sha256').update(id).digest('hex')
++}
++
++async function writeFileAtomic(targetPath: string, data: string | Uint8Array): Promise<void> {
++    tmpWriteSequence += 1
++    const tmpPath = `${targetPath}.${process.pid}.${tmpWriteSequence}.tmp`
++    try {
++        await writeFile(tmpPath, data)
++        await rename(tmpPath, targetPath)
++    } catch (error) {
++        await rm(tmpPath, { force: true }).catch(() => undefined)
++        throw error
++    }
++}
++
++async function pruneDiskCache(cacheDir: string, generation: number): Promise<void> {
++    if (generation !== cacheGeneration) return
++    const entries = await readdir(cacheDir, { withFileTypes: true }).catch(() => [])
++    const snapshots: Array<{ key: string; binPath: string; metaPath: string; size: number; mtimeMs: number }> = []
++    let totalBytes = 0
++
++    for (const entry of entries) {
++        if (!entry.isFile() || !entry.name.endsWith('.bin')) continue
++        const key = entry.name.slice(0, -4)
++        const binPath = join(cacheDir, entry.name)
++        const metaPath = join(cacheDir, `${key}.json`)
++        const info = await stat(binPath).catch(() => null)
++        if (!info || !info.isFile()) continue
++        totalBytes += info.size
++        snapshots.push({ key, binPath, metaPath, size: info.size, mtimeMs: info.mtimeMs })
++    }
++
++    if (snapshots.length <= MAX_GENERATED_IMAGE_DISK_COUNT && totalBytes <= MAX_GENERATED_IMAGE_DISK_BYTES) {
++        return
++    }
++
++    snapshots.sort((a, b) => a.mtimeMs - b.mtimeMs)
++    let remainingCount = snapshots.length
++    for (const snap of snapshots) {
++        if (generation !== cacheGeneration) return
++        if (remainingCount <= MAX_GENERATED_IMAGE_DISK_COUNT && totalBytes <= MAX_GENERATED_IMAGE_DISK_BYTES) {
++            break
++        }
++        await rm(snap.binPath, { force: true }).catch(() => undefined)
++        await rm(snap.metaPath, { force: true }).catch(() => undefined)
++        writtenDiskFilePaths.delete(snap.binPath)
++        writtenDiskFilePaths.delete(snap.metaPath)
++        remainingCount -= 1
++        totalBytes -= snap.size
++    }
++}
++
++function scheduleSnapshotWrite(metadata: GeneratedImageMetadata): void {
++    const byteLength = metadata.content.byteLength
++    if (
++        pendingDiskWriteCount >= MAX_PENDING_SNAPSHOT_COUNT
++        || pendingDiskWriteBytes + byteLength > MAX_PENDING_SNAPSHOT_BYTES
++    ) {
++        return
++    }
++
++    const generation = cacheGeneration
++    const cacheDir = resolveGeneratedMediaCacheDir()
++    const key = diskCacheKey(metadata.id)
++    const binPath = join(cacheDir, `${key}.bin`)
++    const metaPath = join(cacheDir, `${key}.json`)
++    const payload: PersistedGeneratedImageMeta = {
++        id: metadata.id,
++        fileName: metadata.fileName,
++        mimeType: metadata.mimeType,
++        createdAt: metadata.createdAt
++    }
++
++    pendingDiskWriteCount += 1
++    pendingDiskWriteBytes += byteLength
++
++    const task = diskWriteQueue.then(async () => {
++        if (generation !== cacheGeneration) return
++        await mkdir(cacheDir, { recursive: true })
++        if (generation !== cacheGeneration) return
++        writtenDiskFilePaths.add(binPath)
++        writtenDiskFilePaths.add(metaPath)
++        await writeFileAtomic(binPath, metadata.content)
++        if (generation !== cacheGeneration) {
++            await rm(binPath, { force: true }).catch(() => undefined)
++            writtenDiskFilePaths.delete(binPath)
++            return
++        }
++        await writeFileAtomic(metaPath, JSON.stringify(payload))
++        if (generation !== cacheGeneration) {
++            await rm(binPath, { force: true }).catch(() => undefined)
++            await rm(metaPath, { force: true }).catch(() => undefined)
++            writtenDiskFilePaths.delete(binPath)
++            writtenDiskFilePaths.delete(metaPath)
++            return
++        }
++        await pruneDiskCache(cacheDir, generation)
++    }).catch(() => undefined)
++
++    diskWriteQueue = task
++    pendingDiskWrites.set(metadata.id, task)
++    void task.finally(() => {
++        pendingDiskWriteCount = Math.max(0, pendingDiskWriteCount - 1)
++        pendingDiskWriteBytes = Math.max(0, pendingDiskWriteBytes - byteLength)
++        if (pendingDiskWrites.get(metadata.id) === task) {
++            pendingDiskWrites.delete(metadata.id)
++        }
++    })
++}
++
++function storeInMemoryGeneratedImage(metadata: GeneratedImageMetadata): void {
++    const previous = generatedImages.get(metadata.id)
++    if (previous) {
++        generatedImageBytes -= previous.content.byteLength
++        generatedImages.delete(metadata.id)
++    }
++    generatedImages.set(metadata.id, metadata)
++    generatedImageBytes += metadata.content.byteLength
++    evictOldGeneratedImages()
++}
+ 
+ export function detectImageMimeType(bytes: Uint8Array): string | null {
+     if (bytes.length >= 8
+@@ -323,11 +476,6 @@ export function registerGeneratedImage(args: { id: string; path: string; mimeTyp
+         throw new Error('Unsupported generated media MIME type')
+     }
+ 
+-    const previous = generatedImages.get(args.id)
+-    if (previous) {
+-        generatedImageBytes -= previous.content.byteLength
+-    }
+-
+     const fallbackFileName = basename(args.path) || `${args.id}.png`
+     const metadata: GeneratedImageMetadata = {
+         id: args.id,
+@@ -336,10 +484,8 @@ export function registerGeneratedImage(args: { id: string; path: string; mimeTyp
+         mimeType: args.mimeType,
+         createdAt: Date.now()
+     }
+-    generatedImages.set(args.id, metadata)
+-    generatedImageBytes += content.byteLength
+-
+-    evictOldGeneratedImages()
++    storeInMemoryGeneratedImage(metadata)
++    scheduleSnapshotWrite(metadata)
+ 
+     return metadata
+ }
+@@ -357,12 +503,86 @@ function evictOldGeneratedImages(): void {
+ }
+ 
+ export function getGeneratedImage(id: string): GeneratedImageMetadata | null {
+-    return generatedImages.get(id) ?? null
++    const existing = generatedImages.get(id) ?? null
++    if (!existing) {
++        return null
++    }
++    generatedImages.delete(id)
++    generatedImages.set(id, existing)
++    return existing
++}
++
++export async function resolveGeneratedImage(id: string): Promise<GeneratedImageMetadata | null> {
++    const cached = getGeneratedImage(id)
++    if (cached) {
++        return cached
++    }
++    const pendingWrite = pendingDiskWrites.get(id)
++    if (pendingWrite) {
++        await pendingWrite
++        const afterWrite = getGeneratedImage(id)
++        if (afterWrite) {
++            return afterWrite
++        }
++    }
++
++    const cacheDir = resolveGeneratedMediaCacheDir()
++    const key = diskCacheKey(id)
++    const binPath = join(cacheDir, `${key}.bin`)
++    const metaPath = join(cacheDir, `${key}.json`)
++
++    try {
++        const metaBytes = await readBoundedRegularFile(metaPath, MAX_GENERATED_IMAGE_META_BYTES)
++        const parsed = JSON.parse(metaBytes.toString('utf8')) as Partial<PersistedGeneratedImageMeta>
++        if (
++            !parsed
++            || parsed.id !== id
++            || typeof parsed.fileName !== 'string'
++            || typeof parsed.mimeType !== 'string'
++            || typeof parsed.createdAt !== 'number'
++            || (!isInlineMediaMimeType(parsed.mimeType) && parsed.mimeType !== 'application/octet-stream')
++        ) {
++            return null
++        }
++        const content = await readBoundedRegularFile(binPath, MAX_GENERATED_IMAGE_BYTES)
++        const metadata: GeneratedImageMetadata = {
++            id,
++            fileName: parsed.fileName,
++            content,
++            mimeType: parsed.mimeType,
++            createdAt: parsed.createdAt
++        }
++        storeInMemoryGeneratedImage(metadata)
++        const now = new Date()
++        await utimes(binPath, now, now).catch(() => undefined)
++        return metadata
++    } catch {
++        return null
++    }
++}
++
++export function resetGeneratedImageMemoryCacheForTesting(): void {
++    generatedImages.clear()
++    generatedImageBytes = 0
++}
++
++export async function flushGeneratedImageDiskWritesForTesting(): Promise<void> {
++    await diskWriteQueue
+ }
+ 
+ export function clearGeneratedImages(): void {
++    cacheGeneration += 1
+     generatedImages.clear()
++    pendingDiskWrites.clear()
+     generatedImageBytes = 0
++    for (const filePath of writtenDiskFilePaths) {
++        try {
++            rmSync(filePath, { force: true })
++        } catch {
++            // ignore cleanup errors in tests
++        }
++    }
++    writtenDiskFilePaths.clear()
+ }
+ 
+ export async function registerGeneratedImageFromPath(args: {
+@@ -407,7 +627,19 @@ export function safeAcpFileName(uri: string | undefined | null): string | null {
+     if (!uri) return null
+     try {
+         if (uri.startsWith('file://')) {
+-            return basename(fileURLToPath(uri)).slice(0, 255) || null
++            try {
++                return basename(fileURLToPath(uri)).slice(0, 255) || null
++            } catch {
++                const parsed = new URL(uri)
++                if (
++                    parsed.protocol === 'file:'
++                    && (!parsed.hostname || parsed.hostname.toLowerCase() === 'localhost')
++                    && parsed.pathname.startsWith('/')
++                ) {
++                    return posix.basename(decodeURIComponent(parsed.pathname)).slice(0, 255) || null
++                }
++                return null
++            }
+         }
+         if (/^https?:\/\//i.test(uri)) {
+             const name = basename(new URL(uri).pathname)
+diff --git a/cli/src/modules/common/handlers/files.ts b/cli/src/modules/common/handlers/files.ts
+index 02623edc7..f57e54258 100644
+--- a/cli/src/modules/common/handlers/files.ts
++++ b/cli/src/modules/common/handlers/files.ts
+@@ -6,7 +6,7 @@ import type { FileReadResponse, GeneratedImageResponse } from '@hapi/protocol/ap
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+ import type { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager'
+ import { validatePath } from '../pathSecurity'
+-import { getGeneratedImage, readBoundedRegularFile } from '../generatedImages'
++import { readBoundedRegularFile, resolveGeneratedImage } from '../generatedImages'
+ import { getErrorMessage, rpcError } from '../rpcResponses'
+ 
+ interface ReadFileRequest {
+@@ -81,7 +81,7 @@ export function registerFileHandlers(rpcHandlerManager: RpcHandlerManager, worki
+     rpcHandlerManager.registerHandler<ReadGeneratedImageRequest, ReadGeneratedImageResponse>(RPC_METHODS.ReadGeneratedImage, async (data) => {
+         logger.debug('Read generated image request:', data.id)
+ 
+-        const image = getGeneratedImage(data.id)
++        const image = await resolveGeneratedImage(data.id)
+         if (!image) {
+             return rpcError('Generated image not found')
+         }
+diff --git a/web/src/components/assistant-ui/markdown-a.test.tsx b/web/src/components/assistant-ui/markdown-a.test.tsx
+index c677c8034..75af7074e 100644
+--- a/web/src/components/assistant-ui/markdown-a.test.tsx
++++ b/web/src/components/assistant-ui/markdown-a.test.tsx
+@@ -13,8 +13,10 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
+ import { render, screen, fireEvent, cleanup, act, waitFor } from '@testing-library/react'
+ import React from 'react'
+ import { defaultComponents, classifyScheme, denyOnlyTransform, UriConfirmProvider } from '@/components/assistant-ui/markdown-text'
++import { MarkdownRenderer } from '@/components/MarkdownRenderer'
+ import { HappyChatProvider, type HappyChatContextValue } from '@/components/AssistantChat/context'
+ import { I18nProvider } from '@/lib/i18n-context'
++import { encodeBase64 } from '@/lib/utils'
+ import type { ApiClient } from '@/api/client'
+ 
+ const navigate = vi.fn()
+@@ -248,6 +250,101 @@ describe('markdown <A> component — click handler', () => {
+     })
+ })
+ 
++describe('MarkdownRenderer end-to-end local file:/// links', () => {
++    it('routes in-workspace file:/// links to FilePathAnchor and keeps out-of-workspace links inert', () => {
++        render(
++            <I18nProvider>
++                <HappyChatProvider value={chatContext({ metadata: { path: 'D:\\3d', host: 'win' } })}>
++                    <MarkdownRenderer
++                        content={'[result](file:///D:/3d/result.json) and [outside](file:///C:/Windows/win.ini)'}
++                    />
++                </HappyChatProvider>
++            </I18nProvider>
++        )
++
++        const resultLink = screen.getByRole('link', { name: 'result' })
++        const href = new URL(resultLink.getAttribute('href')!, 'https://hapi.example')
++        expect(href.pathname).toBe('/sessions/session-1/file')
++        expect(href.searchParams.get('path')).toBe(encodeBase64('D:/3d/result.json'))
++
++        fireEvent.click(resultLink)
++        expect(navigate).toHaveBeenCalledWith({
++            to: '/sessions/$sessionId/file',
++            params: { sessionId: 'session-1' },
++            search: {
++                path: encodeBase64('D:/3d/result.json'),
++                origin: 'chat',
++            },
++            resetScroll: false,
++        })
++
++        expect(screen.queryByRole('link', { name: 'outside' })).toBeNull()
++        expect(screen.getByText('outside')).toBeTruthy()
++    })
++
++    it('preserves #, ?, and % in POSIX file:/// links through MarkdownRenderer to FilePathAnchor', () => {
++        render(
++            <I18nProvider>
++                <HappyChatProvider value={chatContext({ metadata: { path: '/home/ada/coding/hapi', host: 'linux' } })}>
++                    <MarkdownRenderer
++                        content={
++                            '[hash](file:///home/ada/coding/hapi/docs/report%23draft.md) '
++                            + '[query](file:///home/ada/coding/hapi/docs/report%3Fdraft.md) '
++                            + '[pct](file:///home/ada/coding/hapi/docs/report%25draft.md)'
++                        }
++                    />
++                </HappyChatProvider>
++            </I18nProvider>
++        )
++
++        const expectedPaths = [
++            ['hash', '/home/ada/coding/hapi/docs/report#draft.md'],
++            ['query', '/home/ada/coding/hapi/docs/report?draft.md'],
++            ['pct', '/home/ada/coding/hapi/docs/report%draft.md'],
++        ] as const
++
++        for (const [name, expectedPath] of expectedPaths) {
++            const link = screen.getByRole('link', { name })
++            const href = new URL(link.getAttribute('href')!, 'https://hapi.example')
++            expect(href.pathname).toBe('/sessions/session-1/file')
++            expect(href.searchParams.get('path')).toBe(encodeBase64(expectedPath))
++        }
++    })
++
++    it('preserves literal #, ?, and % in Windows file:/// links through MarkdownRenderer to FilePathAnchor', () => {
++        render(
++            <I18nProvider>
++                <HappyChatProvider value={chatContext({ metadata: { path: 'D:\\3d', host: 'win' } })}>
++                    <MarkdownRenderer
++                        content={
++                            '[hash](file:///D:/3d/report.md%23draft.md) '
++                            + '[query](file:///D:/3d/report%3Fdraft.md) '
++                            + '[pct](file:///D:/3d/report%25draft.md) '
++                            + '[pct20](file:///D:/3d/report%2520draft.md) '
++                            + '[explicit](D:/3d/foo%20bar.md)'
++                        }
++                    />
++                </HappyChatProvider>
++            </I18nProvider>
++        )
++
++        const expectedPaths = [
++            ['hash', 'D:/3d/report.md#draft.md'],
++            ['query', 'D:/3d/report?draft.md'],
++            ['pct', 'D:/3d/report%draft.md'],
++            ['pct20', 'D:/3d/report%20draft.md'],
++            ['explicit', 'D:/3d/foo bar.md'],
++        ] as const
++
++        for (const [name, expectedPath] of expectedPaths) {
++            const link = screen.getByRole('link', { name })
++            const href = new URL(link.getAttribute('href')!, 'https://hapi.example')
++            expect(href.pathname).toBe('/sessions/session-1/file')
++            expect(href.searchParams.get('path')).toBe(encodeBase64(expectedPath))
++        }
++    })
++})
++
+ // ── relative / no-scheme hrefs — fail-closed (#1452) ─────────────────────────
+ //
+ // Finding 2 (historical): denyOnlyTransform passes relative hrefs through, but
+diff --git a/web/src/components/assistant-ui/markdown-text.tsx b/web/src/components/assistant-ui/markdown-text.tsx
+index 12dd12a94..d7a3984f9 100644
+--- a/web/src/components/assistant-ui/markdown-text.tsx
++++ b/web/src/components/assistant-ui/markdown-text.tsx
+@@ -783,6 +783,7 @@ function A(props: ComponentPropsWithoutRef<'a'>) {
+     if (windowsPathFromHref || (href && !hasScheme(href))) {
+         const decision = classifyNoSchemeHref(windowsPathFromHref ?? href!, {
+             workspacePath: chat?.metadata?.path ?? null,
++            literalPath: Boolean(candidatePath),
+         })
+         if (decision.action === 'file') {
+             if (!chat) {
+diff --git a/web/src/lib/markdown-href-policy.ts b/web/src/lib/markdown-href-policy.ts
+index bb1994af8..9a6fd27c5 100644
+--- a/web/src/lib/markdown-href-policy.ts
++++ b/web/src/lib/markdown-href-policy.ts
+@@ -170,25 +170,30 @@ function looksPathLike(path: string): boolean {
+  */
+ export function classifyNoSchemeHref(
+     href: string,
+-    options: { workspacePath?: string | null } = {}
++    options: { workspacePath?: string | null; literalPath?: boolean } = {}
+ ): MarkdownHrefDecision {
+     const trimmed = href.trim()
+     if (!trimmed) return { action: 'inert' }
+ 
+-    // Protocol-relative URLs keep browser navigation (existing policy).
+-    if (trimmed.startsWith('//')) return { action: 'navigate' }
++    let path: string
++    if (options.literalPath) {
++        path = trimmed
++    } else {
++        // Protocol-relative URLs keep browser navigation (existing policy).
++        if (trimmed.startsWith('//')) return { action: 'navigate' }
+ 
+-    if (isKnownSpaHref(trimmed)) return { action: 'navigate' }
++        if (isKnownSpaHref(trimmed)) return { action: 'navigate' }
+ 
+-    const { path: rawPath } = splitHrefMeta(trimmed)
+-    // mdast→hast percent-encodes spaces etc.; compare against literal workspace.
+-    let decodedPath: string
+-    try {
+-        decodedPath = decodeURIComponent(rawPath)
+-    } catch {
+-        return { action: 'inert' }
++        const { path: rawPath } = splitHrefMeta(trimmed)
++        // mdast→hast percent-encodes spaces etc.; compare against literal workspace.
++        let decodedPath: string
++        try {
++            decodedPath = decodeURIComponent(rawPath)
++        } catch {
++            return { action: 'inert' }
++        }
++        path = stripLineSuffix(decodedPath)
+     }
+-    const path = stripLineSuffix(decodedPath)
+     const workspacePath = options.workspacePath ?? null
+ 
+     if (isRepoRelativeCandidate(path)) {
+diff --git a/web/src/lib/remark-file-path-links.test.ts b/web/src/lib/remark-file-path-links.test.ts
+index 8b74879fa..ddb83a307 100644
+--- a/web/src/lib/remark-file-path-links.test.ts
++++ b/web/src/lib/remark-file-path-links.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from 'vitest'
+-import { decodeFilePathHref, remarkFilePathLinks } from '@/lib/remark-file-path-links'
++import { decodeFilePathCandidateHref, decodeFilePathHref, remarkFilePathLinks } from '@/lib/remark-file-path-links'
+ 
+ type TestNode = {
+     type: string
+@@ -195,15 +195,68 @@ describe('remarkFilePathLinks — explicit markdown links', () => {
+         'C:\\Users\\dev\\project\\handoff.md',
+         'D:/work/app/src/main.ts:12',
+         'D:/outside/secret.ts#L1',
++        'D:/3d/foo%20bar.md',
+     ])('rewrites Windows absolute file link %s to hapi-file-candidate (not premature hapi-file)', (url) => {
+         const nodes = transformNodes([linkNode(url)])
+         const link = nodes.find((node) => node.type === 'link')!
+         const withoutMeta = url.replace(/#.*$/, '').replace(/\?.*$/, '')
+-        const expectedPath = withoutMeta.replace(/:\d+(?::\d+)?$/, '')
++        const expectedPath = decodeURIComponent(withoutMeta).replace(/:\d+(?::\d+)?$/, '')
+         expect(decodeFilePathHref(link.url as string)).toBeNull()
+         expect(link.url).toBe('hapi-file-candidate:' + encodeURIComponent(expectedPath))
+     })
+ 
++    it.each([
++        ['file:///D:/3d/result.json', 'D:/3d/result.json'],
++        ['file:///D:/3d/foo%20bar/preview.png#L10', 'D:/3d/foo bar/preview.png'],
++        ['file://localhost/C:/Users/dev/docs/handoff.md:12:4', 'C:/Users/dev/docs/handoff.md'],
++        ['file:///D:/3d/report%2520draft.md', 'D:/3d/report%20draft.md'],
++    ])('rewrites local Windows file URI %s to hapi-file-candidate', (url, expectedPath) => {
++        const nodes = transformNodes([linkNode(url)])
++        const link = nodes.find((node) => node.type === 'link')!
++        expect(decodeFilePathHref(link.url as string)).toBeNull()
++        expect(link.url).toBe('hapi-file-candidate:' + encodeURIComponent(expectedPath))
++    })
++
++    it('decodes hapi-file-candidate payloads exactly once while normalizing scheme bypasses', () => {
++        expect(
++            decodeFilePathCandidateHref('hapi-file-candidate:' + encodeURIComponent('D:/3d/report%20draft.md'))
++        ).toBe('D:/3d/report%20draft.md')
++        expect(
++            decodeFilePathCandidateHref('hapi%2Dfile%2Dcandidate:' + encodeURIComponent('D:/3d/report%20draft.md'))
++        ).toBe('D:/3d/report%20draft.md')
++        expect(decodeFilePathCandidateHref('hapi-file-candidate:')).toBeNull()
++        expect(decodeFilePathCandidateHref('hapi-file-candidate:D:/3d/%ZZbad.md')).toBeNull()
++    })
++
++    it('unwraps local POSIX file:/// URI to scheme-less path for <A> workspace check', () => {
++        const nodes = transformNodes([linkNode('file:///home/ada/coding/hapi/docs/a.md#section')])
++        const link = nodes.find((node) => node.type === 'link')!
++        expect(decodeFilePathHref(link.url as string)).toBeNull()
++        expect(link.url).toBe('/home/ada/coding/hapi/docs/a.md')
++    })
++
++    it.each([
++        ['file:///home/ada/coding/hapi/docs/report%23draft.md', '/home/ada/coding/hapi/docs/report%23draft.md'],
++        ['file:///home/ada/coding/hapi/docs/report%3Fdraft.md', '/home/ada/coding/hapi/docs/report%3Fdraft.md'],
++        ['file:///home/ada/coding/hapi/docs/report%25draft.md', '/home/ada/coding/hapi/docs/report%25draft.md'],
++        ['file:///home/ada/coding/hapi/docs/report%23draft.md#section', '/home/ada/coding/hapi/docs/report%23draft.md'],
++    ])('preserves encoded delimiters when unwrapping local POSIX file URI %s', (url, expectedHref) => {
++        const nodes = transformNodes([linkNode(url)])
++        const link = nodes.find((node) => node.type === 'link')!
++        expect(decodeFilePathHref(link.url as string)).toBeNull()
++        expect(link.url).toBe(expectedHref)
++    })
++
++    it.each([
++        'file://remote-server/share/a.md',
++        'file:///D:/3d/unknown.bin',
++        'file:///D:/3d/%ZZbad.md',
++    ])('leaves unsafe or non-allowlisted file URI %s untouched', (url) => {
++        const nodes = transformNodes([linkNode(url)])
++        const link = nodes.find((node) => node.type === 'link')!
++        expect(link.url).toBe(url)
++    })
++
+     it.each([
+         'https://example.com/a.md',
+         'mailto:dev@example.com',
+diff --git a/web/src/lib/remark-file-path-links.ts b/web/src/lib/remark-file-path-links.ts
+index 21e3e2aa3..4f353457d 100644
+--- a/web/src/lib/remark-file-path-links.ts
++++ b/web/src/lib/remark-file-path-links.ts
+@@ -44,27 +44,32 @@ export function decodeFilePathHref(href: string): string | null {
+ }
+ 
+ export function decodeFilePathCandidateHref(href: string): string | null {
+-    // Decode scheme bypass spellings (`HAPI-FILE-CANDIDATE:`, percent-encoded)
+-    // before extracting the payload. Empty payload → null (caller fails closed).
+-    let value = href.trimStart()
++    const trimmed = href.trimStart()
++    const colonIdx = trimmed.indexOf(':')
++    if (colonIdx <= 0) return null
++
++    // Normalize only the scheme prefix (case, control/whitespace, percent-encoded
++    // bypass spellings) so the payload is decoded exactly once.
++    let scheme = trimmed.slice(0, colonIdx)
+     for (let i = 0; i < 2; i++) {
+         try {
+-            const next = decodeURIComponent(value)
+-            if (next === value) break
+-            value = next
++            const next = decodeURIComponent(scheme)
++            if (next === scheme) break
++            scheme = next
+         } catch {
+             break
+         }
+     }
+-    const match = /^hapi-file-candidate:(.*)$/i.exec(value)
+-    if (!match) return null
+-    const payload = match[1]
++    if (scheme.replace(/[\x00-\x1F\x7F\s]/g, '').toLowerCase() !== 'hapi-file-candidate') {
++        return null
++    }
++
++    const payload = trimmed.slice(colonIdx + 1)
+     if (!payload) return null
+     try {
+-        // Payload may already be decoded by the loop above; retry is a no-op.
+         return decodeURIComponent(payload)
+     } catch {
+-        return payload
++        return null
+     }
+ }
+ 
+@@ -113,6 +118,22 @@ function isWindowsAbsolutePath(value: string): boolean {
+     return /^[A-Za-z]:[\\/]/.test(value)
+ }
+ 
++function extractLocalFileUriPath(rawUrl: string): string | null {
++    const match = /^file:\/\/(?:localhost)?(\/.*)$/i.exec(rawUrl)
++    if (!match) return null
++    let decoded: string
++    try {
++        decoded = decodeURIComponent(match[1])
++    } catch {
++        return null
++    }
++    const stripped = stripLineSuffix(decoded)
++    if (/^\/[A-Za-z]:[\\/]/.test(stripped)) {
++        return stripped.slice(1)
++    }
++    return stripped
++}
++
+ function shouldLinkPath(value: string): boolean {
+     if (value.includes('://')) return false
+     const path = stripLineSuffix(value)
+@@ -211,6 +232,10 @@ function linkInlineCodeNode(node: MarkdownNode): MarkdownNode | null {
+ //
+ // Still rejects: POSIX/Windows abs / `~/` (need session cwd — handled fail-closed in <A>),
+ // `../`, scheme-bearing URLs, and non-file targets (`/settings`, `#section`).
++function encodePosixHrefPath(path: string): string {
++    return path.replace(/[%#?\s]/g, (ch) => encodeURIComponent(ch))
++}
++
+ function rewriteFileLinkNode(node: MarkdownNode): void {
+     if (node.type !== 'link') return
+     const url = node.url
+@@ -228,12 +253,32 @@ function rewriteFileLinkNode(node: MarkdownNode): void {
+ 
+     const target = stripLineSuffix(withoutMeta)
+ 
++    const fileUriPath = extractLocalFileUriPath(withoutMeta)
++    if (fileUriPath) {
++        if (isWindowsAbsolutePath(fileUriPath)) {
++            if (hasKnownFileExtension(fileUriPath)) {
++                node.url = createFileCandidateHref(fileUriPath)
++            }
++            return
++        }
++        if (fileUriPath.startsWith('/') && !fileUriPath.startsWith('//') && hasKnownFileExtension(fileUriPath)) {
++            node.url = encodePosixHrefPath(fileUriPath)
++        }
++        return
++    }
++
+     // Absolute paths (POSIX or Windows) need chat workspace metadata for
+     // containment — leave POSIX for <A>; encode Windows as candidate so
+     // backslashes survive mdast→hast URI normalization.
+     if (isWindowsAbsolutePath(target)) {
+-        if (!hasKnownFileExtension(target)) return
+-        node.url = createFileCandidateHref(target)
++        let decodedTarget: string
++        try {
++            decodedTarget = stripLineSuffix(decodeURIComponent(target))
++        } catch {
++            return
++        }
++        if (!hasKnownFileExtension(decodedTarget)) return
++        node.url = createFileCandidateHref(decodedTarget)
+         return
+     }
+     if (target.startsWith('/') && !target.startsWith('//')) return
