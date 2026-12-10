@@ -269,21 +269,29 @@ export const CursorChatStoreStatusSchema = z.object({
 
 export type CursorChatStoreStatus = z.infer<typeof CursorChatStoreStatusSchema>
 
+/** CLI-authored import/projection meta. Closed Zod object — declare fields or they strip. */
+export const CliImportedMessageMetaSchema = z.object({
+    sentFrom: z.literal('cli'),
+    // Optional Claude chain ids when a projected/imported user row carries them (#2853).
+    uuid: z.string().optional(),
+    parentUuid: z.string().nullable().optional()
+})
+
 export const CodexImportedMessageSchema = z.union([
     z.object({
         role: z.literal('user'),
         content: z.object({ type: z.literal('text'), text: z.string() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     }),
     z.object({
         role: z.literal('agent'),
         content: z.object({ type: z.literal('codex'), data: z.unknown() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     }),
     z.object({
         role: z.literal('agent'),
         content: z.object({ type: z.literal('event'), data: z.unknown() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     })
 ])
 
@@ -407,12 +415,12 @@ export const ClaudeImportedMessageSchema = z.object({
         z.object({
             role: z.literal('user'),
             content: z.object({ type: z.literal('text'), text: z.string() }),
-            meta: z.object({ sentFrom: z.literal('cli') })
+            meta: CliImportedMessageMetaSchema
         }),
         z.object({
             role: z.literal('agent'),
             content: z.object({ type: z.literal('output'), data: z.unknown() }),
-            meta: z.object({ sentFrom: z.literal('cli') })
+            meta: CliImportedMessageMetaSchema
         })
     ])
 })
@@ -836,16 +844,19 @@ export const SendMessageRequestSchema = z.object({
 
 export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>
 
+/** One path component: letters, digits, `.`, `_`, `-`; starts with a letter or digit, no trailing `.`. */
+export const SAFE_WORKTREE_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])?$/
+
 /** Portable visible-history branch; native fork remains a separate operation. */
 export const BranchConversationRequestSchema = z.object({
     requestId: z.uuid(),
     messageLocalId: z.string().min(1).optional(),
     messageId: z.string().min(1).optional(),
     boundary: z.enum(['before', 'after']).default('before'),
-    agent: z.enum(['claude', 'codex']),
+    agent: z.enum(['claude', 'codex', 'cursor']),
     model: z.string().trim().min(1).max(256).optional(),
     workspace: z.enum(['current', 'worktree']).default('current'),
-    worktreeName: z.string().trim().min(1).max(100).optional(),
+    worktreeName: z.string().trim().regex(SAFE_WORKTREE_NAME, 'Worktree name may use letters, digits, ., _ and - and must start with a letter or digit').optional(),
     instruction: z.string().trim().min(1).max(16_000)
 }).strict().refine(data => !(data.messageLocalId && data.messageId), {
     message: 'Specify only one branch boundary identifier', path: ['messageId']

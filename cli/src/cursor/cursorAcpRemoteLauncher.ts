@@ -24,7 +24,7 @@ import type { EnhancedMode, PermissionMode } from './loop';
 import {
     createCursorAcpBackend,
     CURSOR_ACP_REQUIRED_MESSAGE,
-    resolveCursorNativeWorktreePath
+    cursorNativeWorktreeMetadata
 } from './utils/cursorAcpBackend';
 import { setCursorAcpModelsSnapshot } from './utils/cursorAcpModelsBridge';
 import { buildCursorModelsSnapshotFromAcp } from './utils/cursorAcpModelsSnapshot';
@@ -123,6 +123,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private defaultBackendModel: string | null = null;
     private unregisterModelApplyHandler: (() => void) | null = null;
     private readonly modelApplyLock = new AsyncLock();
+    private readonly pickerModeLock = new AsyncLock();
     private activePromptModeHash: string | null = null;
     /** A slash-command turn runs alone: nothing may be steered into it. */
     private activePromptIsSlash = false;
@@ -2324,6 +2325,22 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
             });
             this.maybeQueueAutoReviewSlash(mode);
         };
+        // One at a time, so a slow older selection cannot land after a newer one.
+        session.applyPermissionMode = (mode: PermissionMode) => this.pickerModeLock.inLock(async () => {
+            const backend = this.backend;
+            const acpSessionId = this.acpSessionId;
+            // ACP holds mode writes until the turn ends, past the hub's RPC timeout.
+            if (!backend || !acpSessionId || this.promptInFlight) {
+                session.setPermissionMode(mode);
+                return;
+            }
+            if (!await applyCursorAcpMode(backend, acpSessionId, mode)) {
+                throw new Error(`Cursor did not accept ${mode} mode`);
+            }
+            previousSetPermissionMode(mode);
+            this.applyDisplayMode(mode);
+            this.maybeQueueAutoReviewSlash(mode);
+        });
 
         this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) => (
             await this.applyLiveModel(model, previousSetModel, {
@@ -2815,23 +2832,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
         if (worktree === undefined || worktree === false) {
             return;
         }
-        const name = typeof worktree === 'string' ? worktree.trim() : '';
-        if (!name) {
-            this.messageBuffer.addMessage('Cursor native worktree enabled', 'status');
-            return;
-        }
-        const worktreePath = resolveCursorNativeWorktreePath(this.session.path, name);
-        this.session.client.updateMetadata((metadata) => ({
-            ...metadata,
-            worktree: {
-                basePath: this.session.path,
-                branch: name,
-                name,
-                worktreePath,
-                createdAt: Date.now()
-            }
-        }));
-        this.messageBuffer.addMessage(`Cursor worktree: ${worktreePath}`, 'status');
+        // runCursor records the metadata for both local and remote modes.
+        const recorded = cursorNativeWorktreeMetadata(this.session.path, worktree);
+        this.messageBuffer.addMessage(recorded ? `Cursor worktree: ${recorded.worktreePath}` : 'Cursor native worktree enabled', 'status');
     }
 
     /**

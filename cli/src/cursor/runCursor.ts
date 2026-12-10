@@ -14,6 +14,7 @@ import {
 } from '@/agent/sessionConfigRpc';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { getInvokedCwd } from '@/utils/invokedCwd';
+import { cursorNativeWorktreeMetadata } from './utils/cursorAcpBackend';
 import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
@@ -67,6 +68,13 @@ export async function runCursor(opts: {
     const startingMode: 'local' | 'remote' = startedBy === 'runner' ? 'remote' : 'local';
 
     setControlledByUser(session, startingMode);
+
+    // Record the Cursor-native worktree in both local and remote modes so a
+    // branch from this session resolves its real workspace.
+    const worktree = cursorNativeWorktreeMetadata(workingDirectory, opts.cursorWorktree);
+    if (worktree) {
+        session.updateMetadata((metadata) => ({ ...metadata, worktree }));
+    }
 
     const messageQueue = new MessageQueue2<EnhancedMode>((mode) =>
         hashObject({
@@ -167,14 +175,16 @@ export async function runCursor(opts: {
         }
 
         if (nextPermissionMode !== undefined) {
-            currentPermissionMode = nextPermissionMode;
-            applied.permissionMode = currentPermissionMode;
-
             const sessionInstance = sessionWrapperRef.current;
             if (sessionInstance) {
-                sessionInstance.setPermissionMode(currentPermissionMode);
+                // Throws when Cursor refuses, so the hub keeps the previous mode.
+                // currentPermissionMode follows via onPermissionModeChanged.
+                await sessionInstance.applyPermissionMode(nextPermissionMode);
                 sessionInstance.pushKeepAlive();
+            } else {
+                currentPermissionMode = nextPermissionMode;
             }
+            applied.permissionMode = nextPermissionMode;
         }
 
         return {

@@ -44,32 +44,27 @@ export function decodeFilePathHref(href: string): string | null {
 }
 
 export function decodeFilePathCandidateHref(href: string): string | null {
-    const trimmed = href.trimStart()
-    const colonIdx = trimmed.indexOf(':')
-    if (colonIdx <= 0) return null
-
-    // Normalize only the scheme prefix (case, control/whitespace, percent-encoded
-    // bypass spellings) so the payload is decoded exactly once.
-    let scheme = trimmed.slice(0, colonIdx)
+    // Decode scheme bypass spellings (`HAPI-FILE-CANDIDATE:`, percent-encoded)
+    // before extracting the payload. Empty payload → null (caller fails closed).
+    let value = href.trimStart()
     for (let i = 0; i < 2; i++) {
         try {
-            const next = decodeURIComponent(scheme)
-            if (next === scheme) break
-            scheme = next
+            const next = decodeURIComponent(value)
+            if (next === value) break
+            value = next
         } catch {
             break
         }
     }
-    if (scheme.replace(/[\x00-\x1F\x7F\s]/g, '').toLowerCase() !== 'hapi-file-candidate') {
-        return null
-    }
-
-    const payload = trimmed.slice(colonIdx + 1)
+    const match = /^hapi-file-candidate:(.*)$/i.exec(value)
+    if (!match) return null
+    const payload = match[1]
     if (!payload) return null
     try {
+        // Payload may already be decoded by the loop above; retry is a no-op.
         return decodeURIComponent(payload)
     } catch {
-        return null
+        return payload
     }
 }
 
@@ -118,32 +113,14 @@ function isWindowsAbsolutePath(value: string): boolean {
     return /^[A-Za-z]:[\\/]/.test(value)
 }
 
-function extractLocalFileUriPath(rawUrl: string): string | null {
-    const match = /^file:\/\/(?:localhost)?(\/.*)$/i.exec(rawUrl)
-    if (!match) return null
-    let decoded: string
-    try {
-        decoded = decodeURIComponent(match[1])
-    } catch {
-        return null
-    }
-    const stripped = stripLineSuffix(decoded)
-    if (/^\/[A-Za-z]:[\\/]/.test(stripped)) {
-        return stripped.slice(1)
-    }
-    return stripped
-}
-
-function shouldLinkPath(value: string): boolean {
+function shouldLinkPath(value: string, allowBareFilename = false): boolean {
     if (value.includes('://')) return false
     const path = stripLineSuffix(value)
     if (path.length < 3) return false
     if (path.startsWith('/') || path.startsWith('~/')) return false
     if (path.startsWith('../') || path.includes('/../')) return false
-    // Windows abs: autolink with the raw path (not hapi-file:) so <A> can
-    // apply workspace containment before painting FilePathAnchor.
-    if (isWindowsAbsolutePath(path)) return hasKnownFileExtension(path)
-    if (path.includes('/')) return hasKnownFileExtension(path)
+    // Require a directory path for automatic links; explicit links may use bare filenames.
+    if (!allowBareFilename && !path.includes('/') && !isWindowsAbsolutePath(path)) return false
     return hasKnownFileExtension(path)
 }
 
@@ -232,10 +209,6 @@ function linkInlineCodeNode(node: MarkdownNode): MarkdownNode | null {
 //
 // Still rejects: POSIX/Windows abs / `~/` (need session cwd — handled fail-closed in <A>),
 // `../`, scheme-bearing URLs, and non-file targets (`/settings`, `#section`).
-function encodePosixHrefPath(path: string): string {
-    return path.replace(/[%#?\s]/g, (ch) => encodeURIComponent(ch))
-}
-
 function rewriteFileLinkNode(node: MarkdownNode): void {
     if (node.type !== 'link') return
     const url = node.url
@@ -253,38 +226,18 @@ function rewriteFileLinkNode(node: MarkdownNode): void {
 
     const target = stripLineSuffix(withoutMeta)
 
-    const fileUriPath = extractLocalFileUriPath(withoutMeta)
-    if (fileUriPath) {
-        if (isWindowsAbsolutePath(fileUriPath)) {
-            if (hasKnownFileExtension(fileUriPath)) {
-                node.url = createFileCandidateHref(fileUriPath)
-            }
-            return
-        }
-        if (fileUriPath.startsWith('/') && !fileUriPath.startsWith('//') && hasKnownFileExtension(fileUriPath)) {
-            node.url = encodePosixHrefPath(fileUriPath)
-        }
-        return
-    }
-
     // Absolute paths (POSIX or Windows) need chat workspace metadata for
     // containment — leave POSIX for <A>; encode Windows as candidate so
     // backslashes survive mdast→hast URI normalization.
     if (isWindowsAbsolutePath(target)) {
-        let decodedTarget: string
-        try {
-            decodedTarget = stripLineSuffix(decodeURIComponent(target))
-        } catch {
-            return
-        }
-        if (!hasKnownFileExtension(decodedTarget)) return
-        node.url = createFileCandidateHref(decodedTarget)
+        if (!hasKnownFileExtension(target)) return
+        node.url = createFileCandidateHref(target)
         return
     }
     if (target.startsWith('/') && !target.startsWith('//')) return
     if (target.includes(':')) return
 
-    if (!shouldLinkPath(target)) return
+    if (!shouldLinkPath(target, true)) return
 
     node.url = createFileHref(target)
 }
@@ -294,7 +247,7 @@ export type RemarkFilePathLinksOptions = {
     // Routing a `hapi-file:` href needs session context (FilePathAnchor); surfaces
     // that render without HappyChatContext (standalone file-preview) must disable
     // this or the anchor collapses to plain text (`A` returns props.children when
-    // `!chat`). Bare-path / inlineCode autolinks are unaffected — they were already
+    // `!chat`). Path / inlineCode autolinks are unaffected — they were already
     // plain text on those surfaces. Default: true (chat surface).
     rewriteExplicitLinks?: boolean
 }
