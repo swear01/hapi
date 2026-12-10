@@ -52,7 +52,8 @@ import { readWindowsProcessTable } from '@/utils/windowsProcessStop';
 import { coalesceStopRequests } from './stopSessionRequests';
 import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewarm';
 import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
-import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
+import { agentUnavailableMessage, getSpawnAvailability } from '@/agent/agentAvailability';
+import { refreshGrokCommandCache } from '@/agent/grokCommand';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
 
 /**
@@ -660,7 +661,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
       const { directory, sessionId, machineId, approvedNewDirectoryCreation = true } = options;
       const agent = options.agent ?? 'claude';
-      const availability = getAgentAvailability(agent);
+      const availability = await getSpawnAvailability(agent, options, async (savedSessionId) =>
+        (await (await ApiClient.create()).getSession(savedSessionId)).metadata?.grokCommand);
       if (!availability.available) {
         const errorMessage = agentUnavailableMessage(availability);
         logger.debug(`[RUNNER RUN] Agent preflight failed: ${errorMessage}`);
@@ -1937,6 +1939,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     });
 
     // Connect to server
+    // Availability RPCs only read this cache, so fill it before the first one.
+    await refreshGrokCommandCache();
     apiMachine.connect();
     // Route unexpected child exits to the hub on the same machine socket.
     reportChildExitToHub = (notice) => apiMachine.reportSessionChildExited(notice);
@@ -2009,6 +2013,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     let nextHandoffAttemptAt = 0;
     const HANDOFF_RETRY_BACKOFF_MS = 5 * 60_000;
     const restartOnStaleVersionAndHeartbeat = setInterval(async () => {
+      // Only runs executables that changed since the last call.
+      void refreshGrokCommandCache();
       if (heartbeatRunning) {
         return;
       }
