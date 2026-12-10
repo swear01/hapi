@@ -1,0 +1,67 @@
+From 466ec1dc15debe19a2594ec45184ff40fb75746e Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 12:39:32 +0800
+Subject: [PATCH 70/72] fix(cursor): keep an unsaved rewind live and let its
+ intent reconcile the hub
+
+---
+ cli/src/cursor/cursorAcpRemoteLauncher.test.ts |  7 ++++++-
+ cli/src/cursor/cursorAcpRemoteLauncher.ts      | 13 ++++++++-----
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index 16955f72d..02ba926ea 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -517,7 +517,12 @@ describe('cursorAcpRemoteLauncher', () => {
+             if (!saved) {
+                 vi.mocked(session.client.flushMetadata).mockResolvedValue(false);
+                 await expect(handlers.get(RPC_METHODS.RewindConversation)!({ messageLocalId: 'msg-1', discardedThroughSeq: 7 }))
+-                    .rejects.toThrow('Cursor rewind was not saved');
++                    .rejects.toThrow('Cursor rewind is still being saved');
++                // The copy stays live, matching the pending intent the hub reconciles later.
++                expect(metadata()).toMatchObject({
++                    cursorSessionId: 'copy-acp-session',
++                    cursorRewind: { truncateFromLocalId: 'msg-1', discardedThroughSeq: 7 }
++                });
+                 return;
+             }
+             await expect(handlers.get(RPC_METHODS.RewindConversation)!({ messageLocalId: 'msg-1', discardedThroughSeq: 7 }))
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index 6f4f61555..d652ec791 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -115,6 +115,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+     private historyStore: typeof import('./cursorHistoryStore') | null = null;
+     /** Metadata written atomically with the rebound native ID during a rewind relaunch. */
+     private rewindMetadata: Partial<Metadata> | null = null;
++    private rewindMetadataSaved = true;
+     private permissionAdapter: PermissionAdapter | null = null;
+     private extensionAdapter: CursorExtensionAdapter | null = null;
+     private happyServer: { stop: () => void } | null = null;
+@@ -2550,6 +2551,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             this.lastRecordedModelError = null;
+             this.historyRoots.clear();
+             this.publishConversationHistory();
++            // The copy stays live either way. Without a durable ID the hub must not truncate yet:
++            // the pending cursorRewind intent reconciles the transcript once the write lands.
++            if (!this.rewindMetadataSaved) {
++                this.rewindMetadataSaved = true;
++                throw new Error('Cursor rewind is still being saved; the conversation updates when it is');
++            }
+             return { success: true, truncateFromLocalId: payload.messageLocalId };
+         });
+     }
+@@ -2764,11 +2771,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         if (acpSessionId !== this.acpSessionId) {
+             session.onSessionFound(acpSessionId, { cursorSessionProtocol: 'acp', ...this.rewindMetadata });
+             const flushed = await session.client.flushMetadata();
+-            // The hub truncates on rewind success, so the new native ID must be durable first.
+-            if (!flushed && this.rewindMetadata) {
+-                await this.disconnectBackend(backend).catch(() => {});
+-                throw new Error('Cursor rewind was not saved; try again');
+-            }
++            if (this.rewindMetadata) this.rewindMetadataSaved = flushed;
+         }
+ 
+         if (this.sessionTeardownStarted || this.shouldExit) {

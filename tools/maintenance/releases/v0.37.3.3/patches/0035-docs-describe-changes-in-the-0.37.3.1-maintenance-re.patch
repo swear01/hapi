@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 7 Dec 2026 17:45:41 +0800
+Subject: [PATCH 35/42] docs: describe changes in the 0.37.3.1 maintenance
+ release
+
+---
+ .github/release-notes/v0.37.3.1.md | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.1.md
+
+diff --git a/.github/release-notes/v0.37.3.1.md b/.github/release-notes/v0.37.3.1.md
+new file mode 100644
+index 000000000..7fe48fca0
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.1.md
+@@ -0,0 +1,20 @@
++# HAPI v0.37.3.1
++
++## Compared with the previous maintained release
++
++- Rebuilds on official upstream `v0.37.3` (`12f090e00`, 24 commits past `dc411fd82`): peer replies delivered through the hub with a new session receipts table, the SSE fix for `activeTurnStartedAt`, and a large set of Android features (remote terminal, session export, status and outline panels, scratchlist actions, image viewer, machines settings).
++- Web: the "+" on each project directory row in the session list ("New session in this directory") is visible again without hovering. Upstream `8e4253386` (in `v0.37.1`) made it hover-only, so it never appeared on phones and tablets.
++- Integrates two previous carries now merged upstream: `#2630` (Cursor plan, question and task events) and the Android non-BMP percent-decoding fix (`#2814`). Neither is replayed.
++- Refreshes `#2342` to its current head `23432b3ea` and keeps `#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#2444`, `#2459`, `#2631`, `#2647`, `#2649`, `#2735`, and `#2737` at unchanged heads.
++- Hub database schema version goes from `38` to `39` (upstream session receipts table). The upgrade runs on first start. Maintained `v0.36.7.3` databases still at schema 38 are reconciled during that step so `fcm_devices.preferences_json` and the `session_jobs.run_id` backfill exist. An older hub cannot open a schema 39 database; take a verified database backup before upgrading if you need to roll back to `v0.37.2.1`.
++
++## Compared with the official release
++
++- Builds on official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`) with 13 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#2342`, `#2444`, `#2459`, `#2631`, `#2647`, `#2649`, `#2735`, `#2737`) and reviewed maintenance overlays.
++- Uses four-part version `0.37.3.1` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++
++## Fork-only fixes
++
++- Web: the per-directory "+" in the session list stays visible on every device. Reported upstream as issue `#2818`; upstream PR `#2819` proposes showing it at rest on touch devices only.
++- iOS: the shell terminal no longer duplicates output after a reconnect, and switching back to Shell from Agent resizes it to the current screen.
++- iOS: diff review comments stay as drafts until they are actually delivered, and the chat window cache no longer risks overwriting newer data with older data.

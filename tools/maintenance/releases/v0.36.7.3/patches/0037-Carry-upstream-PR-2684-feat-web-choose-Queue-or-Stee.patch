@@ -1,0 +1,350 @@
+From 38219df2751380a38d945886963674115e5eec70 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:33 +0800
+Subject: [PATCH 37/72] Carry upstream PR #2684: feat(web): choose Queue or
+ Steer for one message from the Send button
+
+Upstream head: e9c602533e8d502b6916b3466de8473eb34505b8
+---
+ docs/guide/composer.md                        |  2 +
+ .../AssistantChat/ComposerButtons.test.tsx    | 36 ++++++++
+ .../AssistantChat/ComposerButtons.tsx         | 83 ++++++++++++++++++-
+ .../AssistantChat/HappyComposer.tsx           |  5 ++
+ web/src/lib/locales/en.ts                     |  1 +
+ web/src/lib/locales/ja.ts                     |  1 +
+ web/src/lib/locales/ru.ts                     |  1 +
+ web/src/lib/locales/zh-CN.ts                  |  1 +
+ web/src/lib/messageDelivery.test.ts           |  4 +
+ web/src/lib/messageDelivery.ts                | 16 ++--
+ 10 files changed, 140 insertions(+), 10 deletions(-)
+
+diff --git a/docs/guide/composer.md b/docs/guide/composer.md
+index aeed1bb72..89a88fb65 100644
+--- a/docs/guide/composer.md
++++ b/docs/guide/composer.md
+@@ -44,6 +44,8 @@ If HAPI cannot confirm whether a steer reached the agent, the row says so and of
+ 
+ With **Steer** as the follow-up default, the web app does this for you: the message is queued, then steered as if you had pressed the button. It stays queued, and is delivered when the turn ends, if the agent cannot steer, the turn cannot take it, an approval or question is waiting for your answer, or an earlier message is still waiting. Scheduled messages, slash commands and messages with attachments always queue.
+ 
++To choose for one message, right-click **Send** (long-press on a touchscreen) while a turn is running and pick **Steer** or **Queue**.
++
+ ### On iOS and Android
+ 
+ The queued-message bar works the same way, with **Steer**, **Edit**, and **Cancel** per row. The native apps also let you steer at send time: while a steerable turn is running, **long-press Send** and choose **Send & steer into current turn**. A normal tap queues.
+diff --git a/web/src/components/AssistantChat/ComposerButtons.test.tsx b/web/src/components/AssistantChat/ComposerButtons.test.tsx
+index e4ca4768f..05624ddaa 100644
+--- a/web/src/components/AssistantChat/ComposerButtons.test.tsx
++++ b/web/src/components/AssistantChat/ComposerButtons.test.tsx
+@@ -210,6 +210,42 @@ describe('UnifiedButton — default send intent', () => {
+         expect(onSend).toHaveBeenNthCalledWith(2, 'default')
+         expect(contextMenuWasNotPrevented).toBe(true)
+     })
++
++    it.each(['steer', 'queue'] as const)('sends with an explicit %s from the right-click menu while a turn runs', (intent) => {
++        const { onSend, button } = renderSendButton({ sendMenu: true })
++
++        expect(fireEvent.contextMenu(button)).toBe(false)
++        fireEvent.click(screen.getByRole('menuitem', { name: intent === 'steer' ? 'Steer' : 'Queue' }))
++
++        expect(onSend).toHaveBeenCalledExactlyOnceWith(intent)
++        expect(screen.queryByRole('menu')).toBeNull()
++    })
++
++    it('opens the menu from the keyboard and forgets it when the turn ends', () => {
++        const onSend = vi.fn()
++        const props = { canSend: true, voiceStatus: 'disconnected' as const, voiceEnabled: false, controlsDisabled: false, onSend, onVoiceToggle: () => {} }
++        const { rerender } = renderInProviders(<UnifiedButton {...props} sendMenu />)
++
++        fireEvent.keyDown(getButton('Send'), { key: 'F10', shiftKey: true })
++        expect(screen.getByRole('menu')).toBeInTheDocument()
++
++        rerender(<I18nProvider><UnifiedButton {...props} sendMenu={false} /></I18nProvider>)
++        rerender(<I18nProvider><UnifiedButton {...props} sendMenu /></I18nProvider>)
++        expect(screen.queryByRole('menu')).toBeNull()
++    })
++
++    it('opens the same menu on a touch long-press without sending', () => {
++        vi.useFakeTimers()
++        const { onSend, button } = renderSendButton({ sendMenu: true })
++
++        fireEvent.touchStart(button, { touches: [{ clientX: 10, clientY: 10 }] })
++        act(() => vi.advanceTimersByTime(500))
++        fireEvent.touchEnd(button, { changedTouches: [{ clientX: 10, clientY: 10 }] })
++        fireEvent.click(button, { detail: 1 })
++
++        expect(screen.getByRole('menu')).toBeInTheDocument()
++        expect(onSend).not.toHaveBeenCalled()
++    })
+ })
+ 
+ describe('UnifiedButton — fill-height primary (voice ↔ send)', () => {
+diff --git a/web/src/components/AssistantChat/ComposerButtons.tsx b/web/src/components/AssistantChat/ComposerButtons.tsx
+index f244e4664..25ca92187 100644
+--- a/web/src/components/AssistantChat/ComposerButtons.tsx
++++ b/web/src/components/AssistantChat/ComposerButtons.tsx
+@@ -1,3 +1,6 @@
++import { createPortal } from 'react-dom'
++import { useAnchoredMenu, type AnchoredMenuPoint } from '@/hooks/useAnchoredMenu'
++import { useLongPress } from '@/hooks/useLongPress'
+ import { ComposerPrimitive, useAui } from '@assistant-ui/react'
+ import type { ConversationStatus } from '@/realtime/types'
+ import { useTranslation } from '@/lib/use-translation'
+@@ -7,7 +10,7 @@ import { ScheduleTimePicker } from './ScheduleTimePicker'
+ import type { PendingSchedule } from './ScheduleTimePicker'
+ import { useFue } from '@/lib/use-fue'
+ import { FueCallout, FueDot } from '@/components/Fue'
+-import { Children, isValidElement, useCallback, useRef, useState, type ReactElement, type ReactNode, type Ref } from 'react'
++import { Children, isValidElement, useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode, type Ref } from 'react'
+ import { useComposerToolbarLayout, type ComposerToolbarItemId, type ComposerToolbarLayout } from '@/hooks/useComposerToolbarLayout'
+ import { useNarrowViewport } from '@/hooks/useNarrowViewport'
+ import type { ComposerSendIntent } from '@/lib/messageDelivery'
+@@ -598,6 +601,8 @@ export function UnifiedButton(props: {
+     dictationCanDirectSend?: boolean
+     controlsDisabled: boolean
+     onSend: (intent?: ComposerSendIntent) => void
++    /** Offer Queue / Steer for this message on right-click or long-press (a turn is running). */
++    sendMenu?: boolean
+     onVoiceToggle: () => void
+     voiceLabel?: string
+     /**
+@@ -683,11 +688,55 @@ export function UnifiedButton(props: {
+             : !hasText && !props.voiceEnabled && !isVoiceActive
+     )
+ 
++    const menuEnabled = Boolean(props.sendMenu) && hasText && !isVoiceActive && !routesToScratchlist && !isDisabled
++    const buttonRef = useRef<HTMLButtonElement | null>(null)
++    const [menuPoint, setMenuPoint] = useState<AnchoredMenuPoint | null>(null)
++    const menuOpen = menuEnabled && menuPoint !== null
++    const closeMenu = useCallback(() => setMenuPoint(null), [])
++    // Forget the anchor once the menu stops applying, or it would reopen by itself.
++    useEffect(() => {
++        if (!menuEnabled) setMenuPoint(null)
++    }, [menuEnabled])
++    const openMenu = useCallback(() => {
++        const rect = buttonRef.current?.getBoundingClientRect()
++        if (rect) setMenuPoint({ x: rect.left + rect.width / 2, y: rect.top })
++    }, [])
++    const { menuRef, menuStyle } = useAnchoredMenu({
++        isOpen: menuOpen,
++        onClose: closeMenu,
++        anchorPoint: menuPoint ?? { x: 0, y: 0 },
++    })
++    const longPress = useLongPress({
++        interaction: 'touch-only-native-click',
++        longPressEnabled: menuEnabled,
++        disabled: isDisabled,
++        onLongPress: openMenu,
++        onClick: handleClick,
++    })
++
+     return (
+         <>
+             <button
++                ref={buttonRef}
+                 type="button"
+-                onClick={handleClick}
++                onClick={longPress.onClick}
++                onTouchStart={longPress.onTouchStart}
++                onTouchMove={longPress.onTouchMove}
++                onTouchEnd={longPress.onTouchEnd}
++                onTouchCancel={longPress.onTouchCancel}
++                onContextMenu={menuEnabled ? (event) => {
++                    event.preventDefault()
++                    openMenu()
++                } : undefined}
++                onKeyDown={menuEnabled ? (event) => {
++                    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
++                        event.preventDefault()
++                        openMenu()
++                    }
++                } : undefined}
++                aria-haspopup={menuEnabled ? 'menu' : undefined}
++                aria-expanded={menuEnabled ? menuOpen : undefined}
++                style={menuEnabled ? { WebkitTouchCallout: 'none' } : undefined}
+                 disabled={isDisabled}
+                 aria-label={ariaLabel}
+                 title={ariaLabel}
+@@ -697,6 +746,34 @@ export function UnifiedButton(props: {
+             >
+                 {icon}
+             </button>
++            {menuOpen ? createPortal(
++                <div
++                    ref={menuRef}
++                    role="menu"
++                    aria-label={t('composer.sendOptions')}
++                    className="fixed z-[61] box-border w-max max-w-[calc(100vw-16px)] rounded-lg border border-[var(--app-border)] bg-[var(--app-bg)] p-1 shadow-lg animate-menu-pop"
++                    style={menuStyle}
++                    onKeyDown={(event) => {
++                        if (event.key === 'Escape') buttonRef.current?.focus()
++                    }}
++                >
++                    {(['steer', 'queue'] as const).map((intent) => (
++                        <button
++                            key={intent}
++                            type="button"
++                            role="menuitem"
++                            className="flex min-h-11 w-full items-center rounded-md px-3 text-left text-sm hover:bg-[var(--app-subtle-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]"
++                            onClick={() => {
++                                closeMenu()
++                                props.onSend(intent)
++                            }}
++                        >
++                            {t(`settings.chat.followUpDefault.${intent}`)}
++                        </button>
++                    ))}
++                </div>,
++                document.body,
++            ) : null}
+             {isDictation && isConnected && props.dictationCanDirectSend ? (
+                 // Explicit send action while dictation is connected: mouse/touch
+                 // users must be able to reach the session-bound stopAndSend path
+@@ -786,6 +863,7 @@ export async function addSelectedAttachments(
+ 
+ export function ComposerButtons(props: {
+     canSend: boolean
++    sendMenu?: boolean
+     controlsDisabled: boolean
+     showSettingsButton: boolean
+     settingsButtonRef?: Ref<HTMLButtonElement>
+@@ -1147,6 +1225,7 @@ export function ComposerButtons(props: {
+                     dictationCanDirectSend={props.dictationCanDirectSend}
+                     controlsDisabled={props.controlsDisabled}
+                     onSend={props.onSend}
++                    sendMenu={props.sendMenu}
+                     onVoiceToggle={props.onVoiceToggle}
+                     voiceLabel={voiceLabel}
+                     fillHeight={false}
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index fe9a4e72d..4c2d14411 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -1401,6 +1401,9 @@ export function HappyComposer(props: {
+         props.onVoiceSessionResolved,
+     ])
+ 
++    // Queue or Steer only differ while a turn is running; scheduled sends always queue.
++    const sendMenu = Boolean(props.thinking) && !pendingSchedule
++
+     const flushAndSend = useCallback((intent: ComposerSendIntent = 'default') => {
+         void handleSend(intent)
+     }, [handleSend])
+@@ -2678,6 +2681,7 @@ export function HappyComposer(props: {
+ 
+                             <ComposerButtons
+                                 canSend={canSend}
++                                sendMenu={sendMenu}
+                                 controlsDisabled={controlsDisabled}
+                                 showSettingsButton={showSettingsButton}
+                                 settingsButtonRef={settingsButtonRef}
+@@ -2748,6 +2752,7 @@ export function HappyComposer(props: {
+                                 dictationCanDirectSend={dictationCanDirectSend}
+                                 controlsDisabled={controlsDisabled}
+                                 onSend={handleSend}
++                                sendMenu={sendMenu}
+                                 onVoiceToggle={effectiveVoiceToggle ?? (() => {})}
+                                 voiceLabel={voiceLabel}
+                                 fillHeight={primaryFillHeight}
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index a44a62848..dedfed98e 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -946,6 +946,7 @@ export default {
+   'composer.collapse': 'Collapse message editor',
+   'composer.dropToAttach': 'Drop to attach',
+   'composer.send': 'Send',
++  'composer.sendOptions': 'Send options',
+   'composer.stop': 'Stop',
+   'composer.voice': 'Voice assistant',
+   'composer.dictate': 'Dictate',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index f54b02eb9..26c2c48bc 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -896,6 +896,7 @@ export default {
+   'composer.collapse': 'メッセージエディタを折りたたむ',
+   'composer.dropToAttach': 'ドロップして添付',
+   'composer.send': '送信',
++  'composer.sendOptions': '送信オプション',
+   'composer.stop': '停止',
+   'composer.voice': '音声アシスタント',
+   'composer.dictate': '音声入力',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index dc0fb9c99..f4d7d02fa 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -811,6 +811,7 @@ export default {
+   'composer.collapse': 'Свернуть редактор сообщений',
+   'composer.dropToAttach': 'Перетащите, чтобы прикрепить',
+   'composer.send': 'Отправить',
++  'composer.sendOptions': 'Параметры отправки',
+   'composer.stop': 'Остановить',
+   'composer.voice': 'Голосовой ассистент',
+   'composer.dictate': 'Диктовка',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 11a3f2b13..a49d5d292 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -944,6 +944,7 @@ export default {
+   'composer.collapse': '收起消息编辑器',
+   'composer.dropToAttach': '松开以添加文件',
+   'composer.send': '发送',
++  'composer.sendOptions': '发送选项',
+   'composer.stop': '停止',
+   'composer.voice': '语音助手',
+   'composer.dictate': '语音输入',
+diff --git a/web/src/lib/messageDelivery.test.ts b/web/src/lib/messageDelivery.test.ts
+index ae059f9f8..54b4843ce 100644
+--- a/web/src/lib/messageDelivery.test.ts
++++ b/web/src/lib/messageDelivery.test.ts
+@@ -45,6 +45,10 @@ describe('resolveMessageDeliveryMode', () => {
+         expect(resolveMessageDeliveryMode(input)).toBeUndefined()
+     })
+ 
++    it('sends an explicit steer intent as steer', () => {
++        expect(resolveMessageDeliveryMode({ ...base, intent: 'steer' })).toBe('steer')
++    })
++
+     it.each([
+         { name: 'explicit queue intent', input: { ...base, intent: 'queue' as const } },
+         { name: 'scheduled message', input: { ...base, scheduledAt: Date.now() + 60_000 } },
+diff --git a/web/src/lib/messageDelivery.ts b/web/src/lib/messageDelivery.ts
+index 055a730d8..0b0f7ecef 100644
+--- a/web/src/lib/messageDelivery.ts
++++ b/web/src/lib/messageDelivery.ts
+@@ -1,12 +1,11 @@
+ import type { MessageDeliveryMode } from '@hapi/protocol'
+ 
+ /**
+- * The one-shot UI intent associated with a composer submission.  It is not
+- * the wire delivery mode: `default` is resolved against the current session
+- * state at the SessionChat boundary, while `queue` is an explicit operator
+- * request not to steer an in-flight Pi turn.
++ * The one-shot UI intent associated with a composer submission. `default`
++ * follows the hub's follow-up default; `queue` and `steer` override it for
++ * this message only.
+  */
+-export type ComposerSendIntent = 'default' | 'queue'
++export type ComposerSendIntent = 'default' | MessageDeliveryMode
+ 
+ /** Structural shape shared by React's mutable ref and the runtime adapter. */
+ export type ComposerSendIntentRef = { current: ComposerSendIntent }
+@@ -48,8 +47,8 @@ export function getRestoredComposerSendIntent(
+  *
+  * `undefined` asks the hub to apply its follow-up default (Settings → Chat):
+  * the message is queued and, under Steer, offered to the running turn. An
+- * explicit queue request, a scheduled message and a scratchlist addition
+- * always queue.
++ * explicit intent overrides the default; a scheduled message and a
++ * scratchlist addition always queue.
+  */
+ export function resolveMessageDeliveryMode(input: {
+     agentFlavor: string | null | undefined
+@@ -58,5 +57,6 @@ export function resolveMessageDeliveryMode(input: {
+     scheduledAt?: number | null
+     routesToScratchlist?: boolean
+ }): MessageDeliveryMode | undefined {
+-    return input.intent === 'queue' || input.scheduledAt != null || input.routesToScratchlist ? 'queue' : undefined
++    if (input.scheduledAt != null || input.routesToScratchlist) return 'queue'
++    return input.intent === 'default' ? undefined : input.intent
+ }

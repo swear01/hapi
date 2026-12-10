@@ -1,0 +1,107 @@
+From a3de17fbd755cbf05c0041b852b79f154040a24b Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:33 +0800
+Subject: [PATCH 38/72] Carry upstream PR #2685: feat(peer): deliver forwarded
+ peer replies by the Hub follow-up default
+
+Upstream head: 19054b17141b36bb34847fde8779d2d4becbd6ef
+---
+ cli/src/modules/pingPeer/peerReply.test.ts | 14 +++++++++++++-
+ cli/src/modules/pingPeer/pingPeer.ts       | 11 +++++++----
+ docs/guide/peer-sessions.md                |  1 +
+ 3 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/cli/src/modules/pingPeer/peerReply.test.ts b/cli/src/modules/pingPeer/peerReply.test.ts
+index 73bf973f7..0ac3a60b8 100644
+--- a/cli/src/modules/pingPeer/peerReply.test.ts
++++ b/cli/src/modules/pingPeer/peerReply.test.ts
+@@ -17,7 +17,7 @@ type Poll = {
+     active?: boolean
+ }
+ 
+-function hub(options: { polls?: Poll[]; scheduled?: string; canceled?: boolean; offPage?: boolean } = {}) {
++function hub(options: { polls?: Poll[]; scheduled?: string; canceled?: boolean; offPage?: boolean; oldHub?: boolean } = {}) {
+     const posts: Array<{ url: string; body: any }> = []
+     const polls = [...(options.polls ?? [])]
+     let current = polls[0]
+@@ -26,6 +26,7 @@ function hub(options: { polls?: Poll[]; scheduled?: string; canceled?: boolean;
+             posts.push({ url, body })
+             if (url.endsWith('/api/auth')) return { status: 200, data: { token: 'jwt' } }
+             if (url.endsWith('/queued-state')) return { status: 200, data: { queuedLocalIds: [], indeterminateLocalIds: [], invokedLocalMessages: options.offPage ? [{ localId: 'task-1', invokedAt: 10 }] : [] } }
++            if (options.oldHub && body.deliveryMode) return { status: 400, data: { error: 'Invalid body' } }
+             return { status: 200, data: { ok: true } }
+         },
+         get: async (url: string, config?: { params?: Record<string, number> }) => {
+@@ -77,6 +78,17 @@ async function forwarded(polls: Poll[], scheduled?: string, canceled?: boolean,
+ describe('forwardPeerReply', () => {
+     const done = (reply?: string): Poll => ({ thinking: false, invoked: true, reply, ready: true })
+ 
++    it.each([
++        ['asks the Hub to apply its follow-up default', false, ['default']],
++        ['queues on a retry when an older Hub rejects that', true, ['default', undefined]],
++    ])('%s', async (_name, oldHub, modes) => {
++        const { posts, auth } = hub({ polls: [done('ok'), done('ok')], oldHub })
++        await forwardPeerReply({ ...auth, peerSessionId: 'peer-1', taskLocalId: 'task-1', callerSessionId: 'caller', sleep: async () => {} })
++        const sends = posts.filter((p) => p.url.endsWith('/sessions/caller/messages'))
++        expect(sends.map((p) => p.body.deliveryMode)).toEqual(modes)
++        expect(new Set(sends.map((p) => p.body.localId)).size).toBe(1)
++    })
++
+     it('posts the full reply once the turn after the task ends', async () => {
+         const long = `line 1\n\n${'x'.repeat(2_000)}`
+         expect(await forwarded([
+diff --git a/cli/src/modules/pingPeer/pingPeer.ts b/cli/src/modules/pingPeer/pingPeer.ts
+index 193c32ae0..280c72339 100644
+--- a/cli/src/modules/pingPeer/pingPeer.ts
++++ b/cli/src/modules/pingPeer/pingPeer.ts
+@@ -442,7 +442,8 @@ async function sendMessage(
+     message: string,
+     localId: string,
+     http: AxiosInstance,
+-    deliveryMode: MessageDeliveryMode,
++    /** `default` lets the Hub apply its follow-up default; an older Hub rejects it. */
++    deliveryMode: MessageDeliveryMode | 'default',
+     autoSteerFallback = false,
+     onProgress?: (message: string) => void
+ ): Promise<{ delivery: PingPeerResult['delivery']; steerNote?: string }> {
+@@ -450,7 +451,7 @@ async function sendMessage(
+     // Both modes retain the peer identity so only runtime ACKs prove delivery.
+     const response = await http.post(
+         `${apiUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+-        { text: message, localId },
++        deliveryMode === 'default' ? { text: message, localId, deliveryMode } : { text: message, localId },
+         {
+             headers: authHeaders(jwt),
+             timeout: 30_000,
+@@ -464,7 +465,7 @@ async function sendMessage(
+     if (response.status >= 200 && response.status < 300 && response.data?.ok === true) {
+         // HTTP success means hub-accepted, not proof the row is still queued:
+         // the recipient runtime's consumption ACK may race this response.
+-        if (deliveryMode === 'queue') return { delivery: 'accepted' }
++        if (deliveryMode !== 'steer') return { delivery: 'accepted' }
+         let hubRejection: string | null = null
+         try {
+             const steer = await http.post(
+@@ -1295,7 +1296,9 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
+     for (let attempt = 1; ; attempt++) {
+         try {
+             const jwt = await exchangeJwt(apiUrl, accessToken, http)
+-            await sendMessage(apiUrl, jwt, options.callerSessionId, text, localId, http, 'queue')
++            // A busy caller gets the reply the way the Hub delivers the user's own follow-ups.
++            // A retry queues: it also covers a Hub that predates `default`.
++            await sendMessage(apiUrl, jwt, options.callerSessionId, text, localId, http, attempt === 1 ? 'default' : 'queue')
+             return
+         } catch (error) {
+             if (attempt >= SEND_ATTEMPTS) throw error
+diff --git a/docs/guide/peer-sessions.md b/docs/guide/peer-sessions.md
+index eb6bacfe8..edf7f90ae 100644
+--- a/docs/guide/peer-sessions.md
++++ b/docs/guide/peer-sessions.md
+@@ -63,6 +63,7 @@ Pass `waitForReply: true` to `ping_peer` or `spawn_peer` and the calling agent c
+ - If the peer took further messages before finishing, the reply to your task and the peer's latest reply are both included.
+ - If the task is canceled before it runs, or the peer stops without replying, the caller is told so.
+ - HAPI stops waiting after 6 hours and tells the caller to check the peer with `inspect_peer`.
++- If the caller is busy in another turn, the reply follows the hub's [follow-up default](./composer.md#sending-while-the-agent-is-working): steered into that turn, or queued until it ends.
+ 
+ Reply forwarding is MCP-only (no shell flag) and runs inside the calling session's HAPI process: if that process exits first, the reply stays only in the peer session. Pi peers do not report the end of a turn, so the tool returns immediately and asks the caller to check with `inspect_peer` instead.
+ 
