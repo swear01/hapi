@@ -472,6 +472,8 @@ describe('NewSession launch preferences', () => {
         fireEvent.click(screen.getByRole('button', { name: 'newSession.moreAgents' }))
         await waitFor(() => expect(screen.getByDisplayValue('agy')).toBeDisabled())
         expect(screen.getByDisplayValue('agy')).toHaveAccessibleName(/newSession\.agentUnavailableReason\.notFound/)
+        // An Agent the machine leaves out (Cursor hidden behind unified Grok Build) is not listed at all.
+        expect(screen.queryByDisplayValue('cursor')).not.toBeInTheDocument()
         expect(screen.getByDisplayValue('claude')).toBeEnabled()
         expect(screen.getByTestId('create')).toBeEnabled()
     })
