@@ -461,12 +461,8 @@ export function NewSession(props: {
         const availabilityByAgent = new Map(
             agentAvailability.agents.map((entry) => [entry.agent, entry])
         )
-        return CREATABLE_AGENT_FLAVORS
-            .map((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? {
-                agent: agentFlavor,
-                available: false,
-                reason: 'not_found' as const,
-            })
+        // An agent the machine leaves out (Cursor replaced by unified Grok Build) is not offered at all.
+        return CREATABLE_AGENT_FLAVORS.flatMap((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? [])
     }, [agentAvailability.agents, agentAvailability.error, agentAvailability.isLoading, machineId])
     const availableAgents = useMemo(
         () => agentOptions

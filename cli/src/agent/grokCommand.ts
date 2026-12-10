@@ -78,7 +78,8 @@ async function classify(command: string, env: NodeJS.ProcessEnv): Promise<void> 
 }
 
 export async function refreshGrokCommandCache(env: NodeJS.ProcessEnv = process.env): Promise<void> {
-    await Promise.all(['grok', ...ALIASES].map(command => classify(command, env)))
+    // Callers only read the cache, so a failed refresh must never reject (runner startup awaits this).
+    await Promise.all(['grok', ...ALIASES].map(command => classify(command, env).catch(() => {})))
 }
 
 /** Static: true when `command` has already been classified as unified Grok Build. */
