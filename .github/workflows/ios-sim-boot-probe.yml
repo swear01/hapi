@@ -48,3 +48,26 @@ jobs:
                   echo "TIMING $MODE-boot-start $(date -u +%FT%TZ)"
                   xcrun simctl bootstatus "$device_id" -b
                   echo "TIMING $MODE-ready $(date -u +%FT%TZ)"
+                  xcrun simctl shutdown "$device_id"
+                  python3 - "$device_id" "$runtime" <<'PYTHON'
+                  import json
+                  import subprocess
+                  import sys
+                  import time
+
+                  device_id, runtime = sys.argv[1:]
+                  deadline = time.monotonic() + 90
+                  while time.monotonic() < deadline:
+                      devices = json.loads(subprocess.check_output(
+                          ["xcrun", "simctl", "list", "devices", "available", "-j"]
+                      ))["devices"][runtime]
+                      device = next(d for d in devices if d["udid"] == device_id)
+                      if device["state"] == "Shutdown":
+                          break
+                      time.sleep(1)
+                  else:
+                      raise SystemExit("Simulator did not shut down")
+                  PYTHON
+                  echo "TIMING $MODE-second-boot-start $(date -u +%FT%TZ)"
+                  xcrun simctl bootstatus "$device_id" -b
+                  echo "TIMING $MODE-second-ready $(date -u +%FT%TZ)"
