@@ -14,8 +14,9 @@ import app.hapi.companion.R
  * "now" word localizes (via [localizedRelativeAge]).
  */
 fun formatRelativeAge(nowMs: Long, thenMs: Long): String {
-    val minutes = (nowMs - thenMs) / 60_000
-    if (minutes < 1) return "now"
+    val delta = nowMs - thenMs
+    if (delta <= 59_999) return "now"
+    val minutes = delta / 60_000
     if (minutes < 60) return "${minutes}m"
     val hours = minutes / 60
     if (hours < 24) return "${hours}h"
