@@ -156,12 +156,9 @@ android {
         // Robolectric specimens resolve fonts, drawables and strings.
         unitTests.isIncludeAndroidResources = true
         unitTests.all { test ->
-            // Chat pipeline smoke tests replay golden fixtures from the repo
-            // root (same wiring as :core:protocol / :core:data).
-            test.systemProperty(
-                "hapi.fixtures.dir",
-                rootDir.parentFile.resolve("shared/fixtures").absolutePath,
-            )
+            val fixtures = rootDir.parentFile.resolve("shared/fixtures")
+            test.inputs.dir(fixtures).withPathSensitivity(PathSensitivity.RELATIVE)
+            test.systemProperty("hapi.fixtures.dir", fixtures.absolutePath)
         }
     }
 }
