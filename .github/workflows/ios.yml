@@ -3,7 +3,7 @@ name: ios
 on:
     push:
         branches:
-            - experiment/ios-ci-diagnostics-2878
+            - experiment/ios-ci-stable-ui-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
