@@ -152,10 +152,12 @@ android {
         buildConfig = true
     }
 
+    val ciTestForks = providers.gradleProperty("ciTestForks").map(String::toInt).orElse(1)
     testOptions {
         // Robolectric specimens resolve fonts, drawables and strings.
         unitTests.isIncludeAndroidResources = true
         unitTests.all { test ->
+            test.maxParallelForks = ciTestForks.get()
             val fixtures = rootDir.parentFile.resolve("shared/fixtures")
             test.inputs.dir(fixtures).withPathSensitivity(PathSensitivity.RELATIVE)
             test.systemProperty("hapi.fixtures.dir", fixtures.absolutePath)
