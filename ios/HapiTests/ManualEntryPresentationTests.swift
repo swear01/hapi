@@ -51,12 +51,11 @@ final class ManualEntryPresentationTests: XCTestCase {
         XCTAssertEqual(address.autocapitalizationType, .none)
         XCTAssertEqual(address.autocorrectionType, .no)
         XCTAssertEqual(address.clearButtonMode, .whileEditing)
-        XCTAssertTrue(address.isFirstResponder)
+        try await waitForFocus(on: address)
 
         type("Hub.Example.com", into: address)
         _ = address.delegate?.textFieldShouldReturn?(address)
-        try await settle()
-        XCTAssertTrue(token.isFirstResponder)
+        try await waitForFocus(on: token)
         XCTAssertEqual(address.text, "hub.example.com")
         type(" Secret+Value:team ", into: token)
         try await settle()
@@ -343,6 +342,15 @@ final class ManualEntryPresentationTests: XCTestCase {
     private func type(_ value: String, into field: UITextField) {
         field.text = value
         field.sendActions(for: .editingChanged)
+    }
+
+    private func waitForFocus(on field: UITextField, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while !field.isFirstResponder, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(field.isFirstResponder, file: file, line: line)
     }
 
     private func waitForText(_ text: String, in field: UITextField, file: StaticString = #filePath, line: UInt = #line) async throws {

@@ -120,14 +120,16 @@ final class ComposerMentionPresentationTests: XCTestCase {
         defer { window.isHidden = true }
         try await settle()
         let input = try textView(in: window)
-        input.becomeFirstResponder()
+        interactor.focusComposer()
+        try await waitForComposer { input.isFirstResponder }
+        XCTAssertTrue(input.isFirstResponder)
         input.insertText("old")
-        try await settle()
+        try await waitForComposer { interactor.composerText == "old" }
         interactor.setComposerText("A restored 😀 draft")
-        try await settle()
+        try await waitForComposer { input.text == interactor.composerText }
         XCTAssertEqual(input.selectedRange, NSRange(location: interactor.composerText.utf16.count, length: 0))
         interactor.selectSlashCommand(.init(name: "compact", source: "builtin"))
-        try await settle()
+        try await waitForComposer { input.text == "/compact " }
         XCTAssertEqual(input.text, "/compact ")
         XCTAssertEqual(input.selectedRange, NSRange(location: 9, length: 0))
         XCTAssertTrue(input.isFirstResponder)
@@ -230,6 +232,18 @@ final class ComposerMentionPresentationTests: XCTestCase {
     }
 
     private func settle() async throws { try await Task.sleep(for: .milliseconds(600)) }
+
+    private func waitForComposer(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while !condition() {
+            guard clock.now < deadline else {
+                XCTFail("Composer state did not update", file: file, line: line)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
 
     private func textView(in view: UIView) throws -> UITextView {
         func find(_ view: UIView) -> UITextView? {

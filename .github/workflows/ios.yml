@@ -3,7 +3,7 @@ name: ios
 on:
     push:
         branches:
-            - experiment/ios-ci-local-serial-2878
+            - experiment/ios-ci-local-combined-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -42,34 +42,41 @@ jobs:
                     - device: iphone
                       device-type: com.apple.CoreSimulator.SimDeviceType.iPhone-15
                       bundle: iphone-transcript
-                      test-timeout: 18
+                      test-timeout: 20
                     - device: ipad
                       device-type: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
                       bundle: ipad-regression
-                      test-timeout: 15
+                      test-timeout: 18
         steps:
             - uses: actions/checkout@v4
             - name: Identify Xcode and runner image
               id: toolchain
               shell: bash
               run: |
-                  xcodebuild -version
-                  echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+                  echo "TIMING xcode-resolution-start $(date -u +%FT%TZ)"
+                  xcodebuild_bin="$(xcode-select -p)/usr/bin/xcodebuild"
+                  test -x "$xcodebuild_bin"
+                  echo "binary=$xcodebuild_bin" >> "$GITHUB_OUTPUT"
+                  echo "TIMING xcode-resolution-end $(date -u +%FT%TZ)"
+                  version=$("$xcodebuild_bin" -version)
+                  echo "$version"
+                  echo "inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)" >> "$GITHUB_OUTPUT"
+                  echo "build=$(awk '/Build version/ {print $3}' <<< "$version")" >> "$GITHUB_OUTPUT"
                   echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
             - name: Cache SwiftPM sources
               id: spm-cache
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: hapi-ios-local-serial-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+                  key: hapi-ios-local-combined-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               id: xcode-cache
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: hapi-ios-local-serial-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
+                  key: hapi-ios-local-combined-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
                   restore-keys: |
-                      hapi-ios-local-serial-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+                      hapi-ios-local-combined-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
@@ -89,24 +96,13 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
-            - name: Start simulator
-              id: prepare
+            - name: Boot simulator and run regression tests
+              timeout-minutes: ${{ matrix.test-timeout }}
               shell: bash
               env:
                   HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
                   DEVICE: ${{ matrix.device }}
-              run: |
-                  device_id=$(ios/scripts/test-transcript.sh --reuse-device)
-                  echo "device-id=$device_id" >> "$GITHUB_OUTPUT"
-                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
-                  xcrun simctl bootstatus "$device_id" -b
-                  echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
-            - name: Run simulator regression tests
-              timeout-minutes: ${{ matrix.test-timeout }}
-              shell: bash
-              env:
-                  DEVICE: ${{ matrix.device }}
-                  DEVICE_ID: ${{ steps.prepare.outputs.device-id }}
+                  XCODEBUILD: ${{ steps.toolchain.outputs.binary }}
                   RESULT_BUNDLE: ${{ matrix.bundle }}
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
@@ -124,10 +120,14 @@ jobs:
                           -only-testing:HapiTests/TranscriptTypographyTests \
                           -only-testing:HapiTests/TranscriptGeometryTests
                   fi
+                  device_id=$(ios/scripts/test-transcript.sh --reuse-device)
+                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
+                  xcrun simctl bootstatus "$device_id" -b
+                  echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
                   echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
                   status=0
-                  xcodebuild test-without-building -xctestrun "${plans[0]}" \
-                      -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+                  "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
+                      -destination "platform=iOS Simulator,id=$device_id" \
                       -parallel-testing-enabled NO \
                       -collect-test-diagnostics never \
                       -test-timeouts-enabled YES \
