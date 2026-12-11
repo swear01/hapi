@@ -128,12 +128,14 @@ class QuestionDetailsTest {
         compose.onNodeWithTag("question-0-option-1").assertIsNotSelected().assertHasNoClickAction()
         compose.onNodeWithText("after tests").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("duplicate result").assertDoesNotExist()
-        compose.onNodeWithText("Source").performScrollTo().performClick()
+        compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("Input").assertExists()
         // Source JSON prepares off-main; wait for the content above Answers
         // to acquire its final height before checking scroll-to visibility.
         compose.waitUntil("expanded source JSON appears", 10_000) { compose.onAllNodesWithText("\"questions\"", substring = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Answers").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("Source").performScrollTo().performClick()
+        compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("Input").assertDoesNotExist()
         compose.runOnIdle { tool.value = tool.value.copy(state = "error", result = JsonPrimitive("answer delivery failed")) }
         compose.waitUntil("answer delivery error appears", 10_000) { compose.onAllNodesWithText("answer delivery failed", substring = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("answer delivery failed", substring = true).performScrollTo().assertIsDisplayed()
