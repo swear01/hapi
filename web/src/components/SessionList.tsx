@@ -5379,6 +5379,8 @@ export function SessionList(props: {
                                             targetMessageQuery={contentSearchActive ? normalizedQuery : undefined}
                                             lastSeenVersion={lastSeenVersion}
                                             flashHighlight={s.id === flashBlockedSessionId}
+                                            quickUnpinPending={quickUnpinPendingIds.has(s.id)}
+                                            quickArchivePending={quickArchivePendingIds.has(s.id)}
                                             showStoppedTime={stoppedTimeShown}
                                             {...getGroupRowProps(s)}
                                         />
