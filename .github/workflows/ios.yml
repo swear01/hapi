@@ -73,10 +73,36 @@ jobs:
               run: |
                   python3 ios/scripts/localizations.py --check
                   python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
-            - name: Build tests on simulator runner
+            - name: Build tests and preboot simulator
               id: build
+              timeout-minutes: 12
               shell: bash
+              env:
+                  HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
+                  DEVICE: ${{ matrix.device }}
               run: |
+                  workers=1
+                  if [[ $DEVICE == iphone && $GITHUB_RUN_ATTEMPT -ge 2 ]]; then
+                      workers=2
+                      python3 - <<'PYTHON'
+                  from pathlib import Path
+
+                  scheme = Path("ios/Hapi.xcodeproj/xcshareddata/xcschemes/Hapi.xcscheme")
+                  contents = scheme.read_text()
+                  assert contents.count('parallelizable="NO"') + contents.count('parallelizable = "NO"') == 1
+                  scheme.write_text(contents.replace('parallelizable = "NO"', 'parallelizable = "YES"'))
+                  PYTHON
+                  fi
+                  echo "workers=$workers" >> "$GITHUB_OUTPUT"
+                  device_id=$(ios/scripts/test-transcript.sh --create-device)
+                  echo "device-id=$device_id" >> "$GITHUB_OUTPUT"
+                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
+                  (
+                      xcrun simctl boot "$device_id" &&
+                          xcrun simctl bootstatus "$device_id" -b &&
+                          echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
+                  ) &
+                  boot_pid=$!
                   echo "TIMING build-start $(date -u +%FT%TZ)"
                   xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
                       -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
@@ -85,22 +111,14 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
-            - name: Start simulator
-              id: prepare
-              shell: bash
-              env:
-                  HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
-                  DEVICE: ${{ matrix.device }}
-              run: |
-                  device_id=$(ios/scripts/test-transcript.sh --create-device)
-                  echo "device-id=$device_id" >> "$GITHUB_OUTPUT"
-                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
-                  xcrun simctl boot "$device_id"
+                  wait "$boot_pid"
             - name: Run simulator regression tests
+              timeout-minutes: 16
               shell: bash
               env:
                   DEVICE: ${{ matrix.device }}
-                  DEVICE_ID: ${{ steps.prepare.outputs.device-id }}
+                  DEVICE_ID: ${{ steps.build.outputs.device-id }}
+                  WORKERS: ${{ steps.build.outputs.workers }}
                   RESULT_BUNDLE: ${{ matrix.bundle }}
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
@@ -110,8 +128,6 @@ jobs:
                       echo "::error::Expected one simulator .xctestrun, found ${#plans[@]}"
                       exit 1
                   fi
-                  xcrun simctl bootstatus "$DEVICE_ID" -b
-                  echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
                   # Keep the full iPhone suite and the existing four iPad suites.
                   set --
                   if [[ $DEVICE == ipad ]]; then
@@ -120,11 +136,17 @@ jobs:
                           -only-testing:HapiTests/TranscriptTypographyTests \
                           -only-testing:HapiTests/TranscriptGeometryTests
                   fi
+                  if [[ $WORKERS == 2 ]]; then
+                      set -- -parallel-testing-enabled YES -parallel-testing-worker-count 2 "$@"
+                  else
+                      set -- -parallel-testing-enabled NO "$@"
+                  fi
                   echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
                   status=0
                   xcodebuild test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$DEVICE_ID" \
-                      -parallel-testing-enabled NO \
+                      -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
+                      -maximum-test-execution-time-allowance 180 \
                       -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
                   echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
                   exit "$status"
@@ -135,6 +157,24 @@ jobs:
                   name: ios-simulator-regression-test-results-${{ matrix.device }}-attempt-${{ github.run_attempt }}
                   path: ${{ runner.temp }}/${{ matrix.bundle }}.xcresult
                   if-no-files-found: error
+                  retention-days: 7
+            - name: Export XCTest case inventory
+              if: ${{ always() && !cancelled() }}
+              shell: bash
+              env:
+                  RESULT_BUNDLE: ${{ matrix.bundle }}
+              run: |
+                  if [[ -d "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" ]]; then
+                      xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" \
+                          --format json > "$RUNNER_TEMP/$RESULT_BUNDLE-tests.json"
+                  fi
+            - name: Upload XCTest case inventory
+              if: ${{ always() && !cancelled() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ios-simulator-test-inventory-${{ matrix.device }}-attempt-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/${{ matrix.bundle }}-tests.json
+                  if-no-files-found: ignore
                   retention-days: 7
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
