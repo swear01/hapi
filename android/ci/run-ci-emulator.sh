@@ -12,6 +12,7 @@ export ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-"$HOME/.android/avd"}
 export ANDROID_SERIAL=emulator-5554
 adb="$sdk/platform-tools/adb"
 emulator="$sdk/emulator/emulator"
+sdk_tools="$sdk/cmdline-tools/latest/bin"
 prebuild_pid=
 emulator_pid=
 
@@ -47,9 +48,9 @@ if [[ ! -s "$image/system.img" || ! -s "$image/package.xml" ]]; then
     packages+=("$sdk_package")
 fi
 if (( ${#packages[@]} > 0 )); then
-    if ! timeout 150s sdkmanager --install "${packages[@]}"; then
+    if ! timeout 150s "$sdk_tools/sdkmanager" --install "${packages[@]}"; then
         sleep 2
-        timeout 150s sdkmanager --install "${packages[@]}"
+        timeout 150s "$sdk_tools/sdkmanager" --install "${packages[@]}"
     fi
 fi
 test -s "$image/system.img"
@@ -65,7 +66,7 @@ cat "$work/hapi-emulator-apk.log"
 (( prebuild_status == 0 )) || exit "$prebuild_status"
 
 mkdir -p "$ANDROID_AVD_HOME"
-avdmanager create avd --force --name "$avd" --package "$sdk_package" <<<"no"
+"$sdk_tools/avdmanager" create avd --force --name "$avd" --package "$sdk_package" <<<"no"
 printf 'hw.cpu.ncore=2\n' >> "$ANDROID_AVD_HOME/$avd.avd/config.ini"
 "$adb" start-server
 log_time emulator_boot_start
