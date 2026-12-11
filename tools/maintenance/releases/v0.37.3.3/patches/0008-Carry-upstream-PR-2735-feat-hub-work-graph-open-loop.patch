@@ -1,0 +1,904 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:56:27 +0800
+Subject: [PATCH 08/42] Carry upstream PR #2735: feat(hub): work-graph
+ open-loops query over work_ad status
+
+Source-PR: tiann/hapi#2735 @ 6db0e1f5ea7ae895b562be1f7fd22a7f707960be
+---
+ docs/api/client-contract/rest.md         |   2 +-
+ hub/src/store/workGraphOpenLoops.test.ts | 444 +++++++++++++++++++++++
+ hub/src/store/workGraphOpenLoops.ts      | 203 +++++++++++
+ hub/src/store/workGraphStore.ts          |  13 +
+ hub/src/web/routes/workGraph.test.ts     | 132 +++++++
+ hub/src/web/routes/workGraph.ts          |  33 ++
+ 6 files changed, 826 insertions(+), 1 deletion(-)
+ create mode 100644 hub/src/store/workGraphOpenLoops.test.ts
+ create mode 100644 hub/src/store/workGraphOpenLoops.ts
+
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index e8d02cfd2..5fe2afced 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -396,7 +396,7 @@ internal and must never be used by clients.
+ |------|-------|------------------|
+ | Codex Desktop import | `/api/codex/*` (`hub/src/web/routes/codexDesktop.ts`) | Desktop-import tooling |
+ | Local session import | `GET /api/{pi,opencode,claude}/sessions?machineId=&cwd=`, `POST /api/{pi,opencode,claude}/import-sessions` `{sessionIds, machineId?, cwd?}` (`hub/src/web/routes/localSessions/`) | Import registry for local agent histories; Codex uses `/api/codex/*` |
+-| Work graph | `/api/work-graph/*` (`hub/src/web/routes/workGraph.ts`) | Web-only feature |
++| Work graph | `/api/work-graph/*` (`hub/src/web/routes/workGraph.ts`), including `GET /api/work-graph/open-loops` (`min_age_ms?`, `bucket?=waiting_on_you\|half_finished`, `project?`, `limit?` 1–100) → `{openLoops, counts}` over latest elevated `work_ad` per session with status ≠ `done` | Web-only feature |
+ | Web Push | `/api/push/*` (`hub/src/web/routes/push.ts`) | Browser Push API; natives use `/api/devices/register` (Android/iOS push contract) |
+ | Hub settings write | `PUT /api/hub-settings` | Owner-only hub administration |
+ | Session jobs | `GET /api/sessions/:id/jobs`, `PUT`/`PATCH`/`DELETE /api/sessions/:id/jobs/:jobKey`, `POST /api/sessions/:id/jobs/:jobKey/clear-stale` (requires the observed `startedAt`, `heartbeatAt` and, when present, `runId`; returns 409 if changed or still fresh) | Web job meters and controls; see [Session jobs](../../guide/session-jobs.md) |
+diff --git a/hub/src/store/workGraphOpenLoops.test.ts b/hub/src/store/workGraphOpenLoops.test.ts
+new file mode 100644
+index 000000000..e7236ddb9
+--- /dev/null
++++ b/hub/src/store/workGraphOpenLoops.test.ts
+@@ -0,0 +1,444 @@
++import { describe, expect, it } from 'bun:test'
++import type { Database } from 'bun:sqlite'
++import { Store } from './index'
++import {
++    isNoOpAction,
++    LATEST_WORK_AD_ROWS_PER_SESSION_SQL,
++    openLoopBucketForWorkAdStatus
++} from './workGraphOpenLoops'
++
++const humanPrincipal = { kind: 'human' as const, id: '1' }
++
++function ensureSession(store: Store, sessionId: string, namespace = 'default') {
++    store.sessions.getOrCreateSession(
++        `open-loops-test:${sessionId}`,
++        { path: '/tmp/open-loops', host: 'test' },
++        null,
++        namespace,
++        undefined,
++        undefined,
++        undefined,
++        sessionId
++    )
++}
++
++function insertWorkAd(
++    store: Store,
++    opts: {
++        namespace?: string
++        sessionId: string
++        status: string
++        summary?: string
++        action?: string | null
++        project?: string | null
++        ts: number
++        idempotencyKey: string
++        /** When false, skip creating the sessions row (deleted-session cases). */
++        ensureLivingSession?: boolean
++    }
++) {
++    const namespace = opts.namespace ?? 'default'
++    if (opts.ensureLivingSession !== false) {
++        ensureSession(store, opts.sessionId, namespace)
++    }
++    return store.workGraph.insertEvent(
++        namespace,
++        {
++            source_kind: 'session',
++            source_ref: opts.sessionId,
++            event_type: 'work_ad',
++            related_session_id: opts.sessionId,
++            summary: opts.summary ?? `status ${opts.status}`,
++            payload_json: {
++                status: opts.status,
++                action: opts.action ?? null,
++                project: opts.project ?? null
++            },
++            provenance: 'AGENT_NOTIFY_SUMMARY',
++            idempotency_key: opts.idempotencyKey,
++            principal: humanPrincipal
++        },
++        { ts: opts.ts }
++    )
++}
++
++describe('isNoOpAction', () => {
++    it('treats empty and known placeholders as no-ops', () => {
++        expect(isNoOpAction(null)).toBe(true)
++        expect(isNoOpAction('')).toBe(true)
++        expect(isNoOpAction('none')).toBe(true)
++        expect(isNoOpAction('Complete.')).toBe(true)
++        expect(isNoOpAction('pick approach B')).toBe(false)
++    })
++})
++
++describe('openLoopBucketForWorkAdStatus', () => {
++    it('puts needs_decision in waiting_on_you and other open statuses in half_finished', () => {
++        expect(openLoopBucketForWorkAdStatus('needs_decision')).toBe('waiting_on_you')
++        expect(openLoopBucketForWorkAdStatus('blocked')).toBe('half_finished')
++        expect(openLoopBucketForWorkAdStatus('failed')).toBe('half_finished')
++        expect(openLoopBucketForWorkAdStatus('in_progress')).toBe('half_finished')
++        expect(openLoopBucketForWorkAdStatus('unknown')).toBe('half_finished')
++    })
++})
++
++describe('queryWorkGraphOpenLoops', () => {
++    it('surfaces cold non-done threads, waiting-on-you first, coldest-first', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const day = 86_400_000
++
++        const a = 'sess-a'
++        const b = 'sess-b'
++        const c = 'sess-c'
++        const d = 'sess-d'
++
++        // A: needs_decision 10d cold (waiting_on_you)
++        insertWorkAd(store, {
++            sessionId: a,
++            status: 'needs_decision',
++            action: 'choose target',
++            project: 'web',
++            ts: now - 10 * day,
++            idempotencyKey: 'a1'
++        })
++        // B: blocked 5d cold (half_finished)
++        insertWorkAd(store, {
++            sessionId: b,
++            status: 'blocked',
++            action: 'fix flaky CI',
++            project: 'cli',
++            ts: now - 5 * day,
++            idempotencyKey: 'b1'
++        })
++        // C: done — closed loop
++        insertWorkAd(store, {
++            sessionId: c,
++            status: 'done',
++            action: 'none',
++            ts: now - 20 * day,
++            idempotencyKey: 'c1'
++        })
++        // D: needs_decision 7d cold (waiting_on_you), colder than B but warmer than A
++        insertWorkAd(store, {
++            sessionId: d,
++            status: 'needs_decision',
++            action: 'approve plan',
++            project: 'hub',
++            ts: now - 7 * day,
++            idempotencyKey: 'd1'
++        })
++
++        const result = store.workGraph.queryOpenLoops('default', { now })
++        expect(result.openLoops.map((l) => l.sessionId)).toEqual([a, d, b])
++        expect(result.counts).toEqual({ total: 3, waitingOnYou: 2, halfFinished: 1 })
++
++        const first = result.openLoops[0]!
++        expect(first.bucket).toBe('waiting_on_you')
++        expect(first.status).toBe('needs_decision')
++        expect(first.action).toBe('choose target')
++        expect(first.project).toBe('web')
++        expect(first.ageDays).toBe(10)
++
++        const second = result.openLoops[1]!
++        expect(second.sessionId).toBe(d)
++        expect(second.bucket).toBe('waiting_on_you')
++
++        expect(result.openLoops[2]!.bucket).toBe('half_finished')
++    })
++
++    it('uses the latest work_ad per session so a later done closes the loop', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const sessionId = 'sess-close'
++
++        insertWorkAd(store, {
++            sessionId,
++            status: 'needs_decision',
++            action: 'pick one',
++            ts: now - 5_000,
++            idempotencyKey: 'close-1'
++        })
++        insertWorkAd(store, {
++            sessionId,
++            status: 'done',
++            action: 'none',
++            ts: now - 1_000,
++            idempotencyKey: 'close-2'
++        })
++
++        const result = store.workGraph.queryOpenLoops('default', { now })
++        expect(result.openLoops).toEqual([])
++        expect(result.counts.total).toBe(0)
++    })
++
++    it('nulls no-op actions but still surfaces non-done status', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        insertWorkAd(store, {
++            sessionId: 'sess-noop',
++            status: 'blocked',
++            action: 'none',
++            ts: now - 60_000,
++            idempotencyKey: 'noop-1'
++        })
++
++        const result = store.workGraph.queryOpenLoops('default', { now })
++        expect(result.openLoops).toHaveLength(1)
++        expect(result.openLoops[0]!.action).toBeNull()
++        expect(result.openLoops[0]!.status).toBe('blocked')
++    })
++
++    it('honors minAgeMs, project, bucket, and limit filters', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const day = 86_400_000
++
++        insertWorkAd(store, {
++            sessionId: 'a',
++            status: 'needs_decision',
++            project: 'web',
++            action: 'decide',
++            ts: now - 10 * day,
++            idempotencyKey: 'f-a'
++        })
++        insertWorkAd(store, {
++            sessionId: 'b',
++            status: 'blocked',
++            project: 'cli',
++            action: 'unbreak',
++            ts: now - 5 * day,
++            idempotencyKey: 'f-b'
++        })
++        insertWorkAd(store, {
++            sessionId: 'c',
++            status: 'needs_decision',
++            project: 'web',
++            action: 'recent',
++            ts: now - 1 * day,
++            idempotencyKey: 'f-c'
++        })
++
++        expect(
++            store.workGraph.queryOpenLoops('default', { now, minAgeMs: 4 * day })
++                .openLoops.map((l) => l.sessionId)
++        ).toEqual(['a', 'b'])
++        expect(
++            store.workGraph.queryOpenLoops('default', { now, project: 'web' })
++                .openLoops.map((l) => l.sessionId)
++        ).toEqual(['a', 'c'])
++        expect(
++            store.workGraph.queryOpenLoops('default', { now, bucket: 'half_finished' })
++                .openLoops.map((l) => l.sessionId)
++        ).toEqual(['b'])
++        expect(
++            store.workGraph.queryOpenLoops('default', { now, limit: 1 }).openLoops
++        ).toHaveLength(1)
++    })
++
++    it('isolates by namespace', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        // Session ids are globally unique (PK); namespaces get distinct rows.
++        insertWorkAd(store, {
++            namespace: 'alpha',
++            sessionId: 'sess-alpha',
++            status: 'needs_decision',
++            action: 'alpha only',
++            ts: now - 60_000,
++            idempotencyKey: 'ns-a'
++        })
++        insertWorkAd(store, {
++            namespace: 'beta',
++            sessionId: 'sess-beta',
++            status: 'blocked',
++            action: 'beta only',
++            ts: now - 60_000,
++            idempotencyKey: 'ns-b'
++        })
++
++        const alpha = store.workGraph.queryOpenLoops('alpha', { now })
++        const beta = store.workGraph.queryOpenLoops('beta', { now })
++        expect(alpha.openLoops).toHaveLength(1)
++        expect(alpha.openLoops[0]!.action).toBe('alpha only')
++        expect(beta.openLoops).toHaveLength(1)
++        expect(beta.openLoops[0]!.action).toBe('beta only')
++        expect(store.workGraph.queryOpenLoops('alpha', { now }).openLoops[0]!.sessionId)
++            .toBe('sess-alpha')
++    })
++
++    it('ignores later client-posted work_ads so elevated status stays intact', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const sessionId = 'sess-elevated'
++
++        insertWorkAd(store, {
++            sessionId,
++            status: 'done',
++            action: 'none',
++            ts: now - 10_000,
++            idempotencyKey: 'elevated-done'
++        })
++        // Client HTTP work_ad (no reserved provenance) arrives later with open status.
++        store.workGraph.insertEvent(
++            'default',
++            {
++                source_kind: 'session',
++                source_ref: sessionId,
++                event_type: 'work_ad',
++                related_session_id: sessionId,
++                summary: 'client reopen attempt',
++                payload_json: { status: 'needs_decision', action: 'ignore me' },
++                idempotency_key: 'client-open',
++                principal: humanPrincipal
++            },
++            { ts: now - 1_000 }
++        )
++
++        expect(store.workGraph.queryOpenLoops('default', { now }).openLoops).toEqual([])
++
++        // Symmetric: elevated open must not be closed by a later client done.
++        const openSession = 'sess-still-open'
++        insertWorkAd(store, {
++            sessionId: openSession,
++            status: 'needs_decision',
++            action: 'decide',
++            ts: now - 10_000,
++            idempotencyKey: 'elevated-open'
++        })
++        store.workGraph.insertEvent(
++            'default',
++            {
++                source_kind: 'session',
++                source_ref: openSession,
++                event_type: 'work_ad',
++                related_session_id: openSession,
++                summary: 'client close attempt',
++                payload_json: { status: 'done', action: 'none' },
++                idempotency_key: 'client-done',
++                principal: humanPrincipal
++            },
++            { ts: now - 1_000 }
++        )
++
++        const stillOpen = store.workGraph.queryOpenLoops('default', { now })
++        expect(stillOpen.openLoops.map((l) => l.sessionId)).toEqual([openSession])
++        expect(stillOpen.openLoops[0]!.status).toBe('needs_decision')
++    })
++
++    it('picks highest ts (not later insert of an older timestamp)', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const sessionId = 'sess-reorder'
++
++        insertWorkAd(store, {
++            sessionId,
++            status: 'done',
++            action: 'none',
++            ts: now - 1_000,
++            idempotencyKey: 'newer-done'
++        })
++        // Arrives later in insert order but carries an older transcript timestamp.
++        insertWorkAd(store, {
++            sessionId,
++            status: 'blocked',
++            action: 'late older',
++            ts: now - 20_000,
++            idempotencyKey: 'older-blocked'
++        })
++
++        expect(store.workGraph.queryOpenLoops('default', { now }).openLoops).toEqual([])
++    })
++
++    it('breaks equal timestamps with higher rowid', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const sessionId = 'sess-tie'
++        const ts = now - 5_000
++
++        insertWorkAd(store, {
++            sessionId,
++            status: 'needs_decision',
++            action: 'first',
++            ts,
++            idempotencyKey: 'tie-1'
++        })
++        insertWorkAd(store, {
++            sessionId,
++            status: 'done',
++            action: 'none',
++            ts,
++            idempotencyKey: 'tie-2'
++        })
++
++        expect(store.workGraph.queryOpenLoops('default', { now }).openLoops).toEqual([])
++    })
++
++    it('drops elevated ads whose session row was deleted', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const gone = 'sess-deleted'
++        const alive = 'sess-alive'
++
++        ensureSession(store, gone)
++        insertWorkAd(store, {
++            sessionId: gone,
++            status: 'needs_decision',
++            action: 'old deleted',
++            ts: now - 10 * 86_400_000,
++            idempotencyKey: 'gone-1'
++        })
++        expect(store.sessions.deleteSession(gone, 'default')).toBe(true)
++
++        insertWorkAd(store, {
++            sessionId: alive,
++            status: 'needs_decision',
++            action: 'still here',
++            ts: now - 60_000,
++            idempotencyKey: 'alive-1'
++        })
++
++        const result = store.workGraph.queryOpenLoops('default', { now, limit: 1 })
++        expect(result.openLoops.map((l) => l.sessionId)).toEqual([alive])
++        expect(result.counts.total).toBe(1)
++    })
++
++    it('picks the latest elevated ad after a deep per-session history', () => {
++        const store = new Store(':memory:')
++        const now = 1_700_000_000_000
++        const cold = 'sess-deep-cold'
++        const warm = 'sess-deep-warm'
++
++        for (let i = 0; i < 40; i++) {
++            insertWorkAd(store, {
++                sessionId: cold,
++                status: i === 39 ? 'needs_decision' : 'done',
++                action: i === 39 ? 'decide cold' : 'none',
++                ts: now - (40 - i) * 60_000,
++                idempotencyKey: `cold-${i}`
++            })
++            insertWorkAd(store, {
++                sessionId: warm,
++                status: i === 39 ? 'blocked' : 'done',
++                action: i === 39 ? 'unblock warm' : 'none',
++                ts: now - (20 - i) * 60_000,
++                idempotencyKey: `warm-${i}`
++            })
++        }
++
++        const limited = store.workGraph.queryOpenLoops('default', { now, limit: 1 })
++        expect(limited.counts.total).toBe(2)
++        expect(limited.openLoops).toHaveLength(1)
++        expect(limited.openLoops[0]!.sessionId).toBe(cold)
++        expect(limited.openLoops[0]!.action).toBe('decide cold')
++
++        const db = (store as unknown as { db: Database }).db
++        const plan = db.prepare(
++            `EXPLAIN QUERY PLAN ${LATEST_WORK_AD_ROWS_PER_SESSION_SQL}`
++        ).all('default') as Array<{ detail: string }>
++        const details = plan.map((row) => row.detail).join('\n')
++        expect(details).toContain('idx_events_namespace_related_session')
++        expect(details).toContain('related_session_id=?')
++        expect(details).toContain('CORRELATED SCALAR SUBQUERY')
++    })
++})
+diff --git a/hub/src/store/workGraphOpenLoops.ts b/hub/src/store/workGraphOpenLoops.ts
+new file mode 100644
+index 000000000..40ad3de43
+--- /dev/null
++++ b/hub/src/store/workGraphOpenLoops.ts
+@@ -0,0 +1,203 @@
++import type { Database } from 'bun:sqlite'
++
++/**
++ * Cold open-loops lens over the A2A work-graph ledger (#2733).
++ *
++ * A cold open loop = a session whose *latest* `work_ad` has status ≠ `done`
++ * (self-populated from AGENT_NOTIFY_SUMMARY elevation). No new tables —
++ * same substrate as notify ingest.
++ */
++
++export type WorkGraphOpenLoopBucket = 'waiting_on_you' | 'half_finished'
++
++export type WorkGraphOpenLoop = {
++    sessionId: string
++    eventId: string
++    status: string
++    action: string | null
++    project: string | null
++    summary: string | null
++    lastTs: number
++    ageMs: number
++    ageDays: number
++    bucket: WorkGraphOpenLoopBucket
++}
++
++export type WorkGraphOpenLoopsResult = {
++    openLoops: WorkGraphOpenLoop[]
++    counts: { total: number; waitingOnYou: number; halfFinished: number }
++}
++
++export type QueryWorkGraphOpenLoopsArgs = {
++    minAgeMs?: number
++    bucket?: WorkGraphOpenLoopBucket
++    project?: string
++    limit?: number
++    /** Injected for tests; defaults to Date.now(). */
++    now?: number
++}
++
++/**
++ * No-op `action` placeholders agents stuff into a done-shaped summary.
++ * Matching is trimmed / lowercased / trailing-punctuation-stripped.
++ */
++const NO_OP_ACTION_VALUES = new Set([
++    '',
++    'none',
++    'n/a',
++    'na',
++    'nil',
++    'nothing',
++    'no action',
++    'no further action',
++    'no followup',
++    'no follow-up',
++    'no follow up',
++    'no-op',
++    'noop',
++    'complete',
++    'completed',
++    'done',
++    'finished',
++    'optional',
++    'tbd'
++])
++
++export function isNoOpAction(action: string | null | undefined): boolean {
++    if (action == null) return true
++    const normalized = action
++        .trim()
++        .toLowerCase()
++        .replace(/[.\-!\s\u2013\u2014]+$/g, '')
++        .trim()
++    return normalized.length === 0 || NO_OP_ACTION_VALUES.has(normalized)
++}
++
++/** needs_decision = operator owes a call; everything else open is half-finished. */
++export function openLoopBucketForWorkAdStatus(status: string): WorkGraphOpenLoopBucket {
++    return status === 'needs_decision' ? 'waiting_on_you' : 'half_finished'
++}
++
++type LatestWorkAdRow = {
++    id: string
++    ts: number
++    summary: string | null
++    payload_json: string | null
++    related_session_id: string
++}
++
++function parsePayload(raw: string | null): Record<string, unknown> | null {
++    if (raw == null) return null
++    try {
++        const parsed = JSON.parse(raw) as unknown
++        return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
++            ? parsed as Record<string, unknown>
++            : null
++    } catch {
++        return null
++    }
++}
++
++function stringField(payload: Record<string, unknown> | null, key: string): string | null {
++    const value = payload?.[key]
++    return typeof value === 'string' && value.length > 0 ? value : null
++}
++
++/**
++ * Latest elevated `work_ad` per living session in a namespace.
++ *
++ * Starts from `sessions` so hard-deleted rows drop out (ledger ads are
++ * retained after deleteSession). For each living session, an indexed
++ * `ORDER BY ts DESC, rowid DESC LIMIT 1` seek picks the winner id via
++ * `idx_events_namespace_related_session`, then the outer join loads
++ * summary/payload only for that row - deep ad history never carries wide
++ * columns through a full-partition window.
++ *
++ * Only `provenance = 'AGENT_NOTIFY_SUMMARY'` rows count — HTTP-posted
++ * client work_ads must not reopen or close a session's notify status.
++ * Winner = highest `ts`, then highest `rowid` on ties (late-arriving older
++ * transcript timestamps lose to the newer elevation).
++ *
++ * No row cap here — one row per session. The caller applies `limit` only to
++ * the final openLoops slice after filtering.
++ */
++export const LATEST_WORK_AD_ROWS_PER_SESSION_SQL = `
++    SELECT e.id, e.ts, e.summary, e.payload_json, e.related_session_id
++    FROM sessions s
++    INNER JOIN events e ON e.rowid = (
++        SELECT e2.rowid
++        FROM events e2
++        WHERE e2.namespace = s.namespace
++          AND e2.related_session_id = s.id
++          AND e2.event_type = 'work_ad'
++          AND e2.provenance = 'AGENT_NOTIFY_SUMMARY'
++        ORDER BY e2.ts DESC, e2.rowid DESC
++        LIMIT 1
++    )
++    WHERE s.namespace = ?
++`
++
++export function listLatestWorkAdRowsPerSession(
++    db: Database,
++    namespace: string
++): LatestWorkAdRow[] {
++    return db.prepare(LATEST_WORK_AD_ROWS_PER_SESSION_SQL).all(namespace) as LatestWorkAdRow[]
++}
++
++/**
++ * Neglect-axis query: open = latest work_ad status ≠ done.
++ * Waiting-on-you first, then half-finished; each coldest-first.
++ */
++export function queryWorkGraphOpenLoops(
++    db: Database,
++    namespace: string,
++    args: QueryWorkGraphOpenLoopsArgs = {}
++): WorkGraphOpenLoopsResult {
++    const now = args.now ?? Date.now()
++    const minAgeMs = args.minAgeMs ?? 0
++    const limit = Math.min(Math.max(args.limit ?? 50, 1), 100)
++
++    const loops: WorkGraphOpenLoop[] = []
++    for (const row of listLatestWorkAdRowsPerSession(db, namespace)) {
++        const payload = parsePayload(row.payload_json)
++        const status = stringField(payload, 'status') ?? 'unknown'
++        if (status === 'done') continue
++
++        const rawAction = stringField(payload, 'action')
++        const action = rawAction && !isNoOpAction(rawAction) ? rawAction.trim() : null
++        const project = stringField(payload, 'project')
++        if (args.project && project !== args.project) continue
++
++        const ageMs = Math.max(0, now - row.ts)
++        if (ageMs < minAgeMs) continue
++
++        const bucket = openLoopBucketForWorkAdStatus(status)
++        if (args.bucket && bucket !== args.bucket) continue
++
++        loops.push({
++            sessionId: row.related_session_id,
++            eventId: row.id,
++            status,
++            action,
++            project,
++            summary: row.summary,
++            lastTs: row.ts,
++            ageMs,
++            ageDays: Math.round((ageMs / 86_400_000) * 10) / 10,
++            bucket
++        })
++    }
++
++    const bucketRank = (b: WorkGraphOpenLoopBucket): number => (b === 'waiting_on_you' ? 0 : 1)
++    loops.sort((a, b) => bucketRank(a.bucket) - bucketRank(b.bucket) || b.ageMs - a.ageMs)
++
++    const waitingOnYou = loops.filter((l) => l.bucket === 'waiting_on_you').length
++    return {
++        openLoops: loops.slice(0, limit),
++        counts: {
++            total: loops.length,
++            waitingOnYou,
++            halfFinished: loops.length - waitingOnYou
++        }
++    }
++}
+diff --git a/hub/src/store/workGraphStore.ts b/hub/src/store/workGraphStore.ts
+index 74a6d9ce9..d798168e8 100644
+--- a/hub/src/store/workGraphStore.ts
++++ b/hub/src/store/workGraphStore.ts
+@@ -15,6 +15,11 @@ import {
+     reassignWorkGraphNotifySession,
+     type InsertWorkGraphEventResult
+ } from './workGraph'
++import {
++    queryWorkGraphOpenLoops,
++    type QueryWorkGraphOpenLoopsArgs,
++    type WorkGraphOpenLoopsResult
++} from './workGraphOpenLoops'
+ 
+ export class WorkGraphStore {
+     private readonly db: Database
+@@ -58,4 +63,12 @@ export class WorkGraphStore {
+     listLinksForEvent(namespace: string, eventId: string): WorkGraphEventLink[] {
+         return listWorkGraphEventLinksForEvent(this.db, namespace, eventId)
+     }
++
++    /** Neglect-axis open loops over latest work_ad per session (#2733). */
++    queryOpenLoops(
++        namespace: string,
++        args: QueryWorkGraphOpenLoopsArgs = {}
++    ): WorkGraphOpenLoopsResult {
++        return queryWorkGraphOpenLoops(this.db, namespace, args)
++    }
+ }
+diff --git a/hub/src/web/routes/workGraph.test.ts b/hub/src/web/routes/workGraph.test.ts
+index bd68f616f..53744fffb 100644
+--- a/hub/src/web/routes/workGraph.test.ts
++++ b/hub/src/web/routes/workGraph.test.ts
+@@ -217,4 +217,136 @@ describe('work-graph routes', () => {
+         const body = await response.json() as { error: string }
+         expect(body.error).toBe('Invalid limit')
+     })
++
++    it('GET /work-graph/open-loops returns cold non-done work_ads in the namespace', async () => {
++        const store = new Store(':memory:')
++        const app = createApp(store)
++        const headers = await authHeaders('default')
++        const now = Date.now()
++
++        for (const id of ['sess-open', 'sess-done']) {
++            store.sessions.getOrCreateSession(
++                `route-open-loops:${id}`,
++                { path: '/tmp', host: 'test' },
++                null,
++                'default',
++                undefined,
++                undefined,
++                undefined,
++                id
++            )
++        }
++
++        store.workGraph.insertEvent(
++            'default',
++            {
++                source_kind: 'session',
++                source_ref: 'sess-open',
++                event_type: 'work_ad',
++                related_session_id: 'sess-open',
++                summary: 'Need a call',
++                payload_json: {
++                    status: 'needs_decision',
++                    action: 'pick approach',
++                    project: 'hub'
++                },
++                provenance: 'AGENT_NOTIFY_SUMMARY',
++                principal: { kind: 'human', id: '1' }
++            },
++            { ts: now - 86_400_000 }
++        )
++        store.workGraph.insertEvent(
++            'default',
++            {
++                source_kind: 'session',
++                source_ref: 'sess-done',
++                event_type: 'work_ad',
++                related_session_id: 'sess-done',
++                summary: 'Finished',
++                payload_json: { status: 'done', action: 'none' },
++                provenance: 'AGENT_NOTIFY_SUMMARY',
++                principal: { kind: 'human', id: '1' }
++            },
++            { ts: now - 86_400_000 }
++        )
++
++        const response = await app.request('/api/work-graph/open-loops?min_age_ms=1000', {
++            headers
++        })
++        expect(response.status).toBe(200)
++        const body = await response.json() as {
++            openLoops: Array<{ sessionId: string; status: string; bucket: string }>
++            counts: { total: number; waitingOnYou: number; halfFinished: number }
++        }
++        expect(body.openLoops.map((l) => l.sessionId)).toEqual(['sess-open'])
++        expect(body.openLoops[0]?.bucket).toBe('waiting_on_you')
++        expect(body.counts.waitingOnYou).toBe(1)
++    })
++
++    it('GET /work-graph/open-loops rejects invalid bucket', async () => {
++        const store = new Store(':memory:')
++        const app = createApp(store)
++        const headers = await authHeaders('default')
++        const response = await app.request('/api/work-graph/open-loops?bucket=urgency', {
++            headers
++        })
++        expect(response.status).toBe(400)
++    })
++
++    it('GET /work-graph/open-loops rejects invalid limit and min_age_ms', async () => {
++        const store = new Store(':memory:')
++        const app = createApp(store)
++        const headers = await authHeaders('default')
++        expect(
++            (await app.request('/api/work-graph/open-loops?limit=101', { headers })).status
++        ).toBe(400)
++        expect(
++            (await app.request('/api/work-graph/open-loops?min_age_ms=-1', { headers })).status
++        ).toBe(400)
++    })
++
++    it('GET /work-graph/open-loops does not leak across namespaces', async () => {
++        const store = new Store(':memory:')
++        const app = createApp(store)
++        const alpha = await authHeaders('alpha')
++        const beta = await authHeaders('beta')
++        const now = Date.now()
++
++        store.sessions.getOrCreateSession(
++            'route-open-loops:sess-a',
++            { path: '/tmp', host: 'test' },
++            null,
++            'alpha',
++            undefined,
++            undefined,
++            undefined,
++            'sess-a'
++        )
++        store.workGraph.insertEvent(
++            'alpha',
++            {
++                source_kind: 'session',
++                source_ref: 'sess-a',
++                event_type: 'work_ad',
++                related_session_id: 'sess-a',
++                summary: 'alpha open',
++                payload_json: { status: 'needs_decision', action: 'alpha only' },
++                provenance: 'AGENT_NOTIFY_SUMMARY',
++                principal: { kind: 'human', id: '1' }
++            },
++            { ts: now - 60_000 }
++        )
++
++        const betaRes = await app.request('/api/work-graph/open-loops', { headers: beta })
++        expect(betaRes.status).toBe(200)
++        const betaBody = await betaRes.json() as { openLoops: unknown[] }
++        expect(betaBody.openLoops).toHaveLength(0)
++
++        const alphaRes = await app.request('/api/work-graph/open-loops', { headers: alpha })
++        const alphaBody = await alphaRes.json() as {
++            openLoops: Array<{ action: string | null }>
++        }
++        expect(alphaBody.openLoops).toHaveLength(1)
++        expect(alphaBody.openLoops[0]?.action).toBe('alpha only')
++    })
+ })
+diff --git a/hub/src/web/routes/workGraph.ts b/hub/src/web/routes/workGraph.ts
+index 8d272b0c3..da290e028 100644
+--- a/hub/src/web/routes/workGraph.ts
++++ b/hub/src/web/routes/workGraph.ts
+@@ -79,6 +79,39 @@ export function createWorkGraphRoutes(store: Store): Hono<WebAppEnv> {
+         return c.json({ events })
+     })
+ 
++    /**
++     * Neglect axis over elevated work_ads (#2733): latest status ≠ done per
++     * session, waiting_on_you before half_finished, coldest-first.
++     */
++    app.get('/work-graph/open-loops', (c) => {
++        const namespace = c.get('namespace')
++        const minAgeRaw = c.req.query('min_age_ms')
++        const limitRaw = c.req.query('limit')
++        const project = c.req.query('project') || undefined
++        const bucketRaw = c.req.query('bucket')
++
++        const minAgeMs = minAgeRaw ? Number(minAgeRaw) : undefined
++        if (minAgeMs !== undefined && (!Number.isFinite(minAgeMs) || minAgeMs < 0)) {
++            return c.json({ error: 'Invalid min_age_ms' }, 400)
++        }
++        const limit = limitRaw ? Number(limitRaw) : undefined
++        if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
++            return c.json({ error: 'Invalid limit' }, 400)
++        }
++        if (bucketRaw != null && bucketRaw !== 'waiting_on_you' && bucketRaw !== 'half_finished') {
++            return c.json({ error: 'Invalid bucket' }, 400)
++        }
++
++        const result = store.workGraph.queryOpenLoops(namespace, {
++            minAgeMs,
++            limit,
++            project,
++            bucket: bucketRaw as 'waiting_on_you' | 'half_finished' | undefined
++        })
++        c.header('Cache-Control', 'no-store')
++        return c.json(result)
++    })
++
+     app.get('/work-graph/events/:eventId', (c) => {
+         const namespace = c.get('namespace')
+         const eventId = c.req.param('eventId')

@@ -1,0 +1,28 @@
+From 474ca1d82c7bf0ff774c01f0e46b3adf438b02e9 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 7 Dec 2026 00:27:01 +0800
+Subject: [PATCH 28/52] docs: disclose fork-only fixes in the 0.37.2.1 release
+ notes
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ .github/release-notes/v0.37.2.1.md | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/.github/release-notes/v0.37.2.1.md b/.github/release-notes/v0.37.2.1.md
+index d7481e6ef..8d94b6a10 100644
+--- a/.github/release-notes/v0.37.2.1.md
++++ b/.github/release-notes/v0.37.2.1.md
+@@ -12,3 +12,9 @@
+ 
+ - Builds on official `v0.37.2` (`dc411fd8213c45f6821401858e435ff9a6bb251b`) with 14 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#2342`, `#2444`, `#2459`, `#2630`, `#2631`, `#2647`, `#2649`, `#2735`, `#2737`) and reviewed maintenance overlays.
+ - Uses four-part version `0.37.2.1` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++
++## Fork-only fixes
++
++- iOS: the shell terminal no longer duplicates output after a reconnect, and switching back to Shell from Agent resizes it to the current screen.
++- iOS: diff review comments stay as drafts until they are actually delivered, and the chat window cache no longer risks overwriting newer data with older data.
++- Android: markdown image paths with emoji or other non-BMP characters now decode correctly.
+-- 
+2.54.0 (Apple Git-157)
+
