@@ -66,7 +66,7 @@ jobs:
               run: |
                   echo "TIMING build-start $(date -u +%FT%TZ)"
                   xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
-                      -destination 'generic/platform=iOS Simulator' \
+                      -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
                       -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
                       -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
