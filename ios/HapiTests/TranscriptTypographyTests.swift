@@ -156,14 +156,14 @@ final class TranscriptTypographyTests: XCTestCase {
         let oldHeight = cell.frame.height
         let offset = cell.frame.minY - view.contentOffset.y
         driver.size = .xxxLarge
-        driver.version += 1
         let index = IndexPath(item: 25, section: 0)
         await settle {
-            driver.layouts.contains(driver.version)
-                && (driver.typography?.bodySize ?? 0) > 16
+            view.layoutIfNeeded()
+            return (driver.typography?.bodySize ?? 0) > 16
                 && view.indexPathsForVisibleItems.contains(index)
                 && (view.cellForItem(at: index)?.frame.height ?? 0) > oldHeight
         }
+        // The previous cell reference may have been recycled during invalidation.
         view.layoutIfNeeded()
         let resized = try XCTUnwrap(view.cellForItem(at: index))
         XCTAssertEqual(resized.frame.minY - view.contentOffset.y, offset, accuracy: 1)
@@ -196,14 +196,19 @@ final class TranscriptTypographyTests: XCTestCase {
         defer { window.isHidden = true }
         await settle { driver.layouts.contains(0) }
         let cell = try await browse(view, index: 25)
+        let oldHeight = cell.frame.height
+        let index = IndexPath(item: 25, section: 0)
         view.contentOffset.y = cell.frame.minY + 400
         view.layoutIfNeeded()
         await settle()
         driver.size = .large
-        driver.version += 1
-        await settle { driver.layouts.contains(driver.version) && driver.typography?.bodySize == 16 }
+        await settle {
+            view.layoutIfNeeded()
+            guard let updated = view.cellForItem(at: index) else { return false }
+            return driver.typography?.bodySize == 16 && updated.frame.height < oldHeight
+        }
         view.layoutIfNeeded()
-        let resized = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0)))
+        let resized = try XCTUnwrap(view.cellForItem(at: index))
         XCTAssertEqual(resized.frame.maxY - view.contentOffset.y, 1, accuracy: 1)
     }
 
@@ -286,11 +291,10 @@ final class TranscriptTypographyTests: XCTestCase {
         let offset = cell.frame.minY - view.contentOffset.y
         for width: CGFloat in [1024, 768, 507, 320] {
             driver.width = width
-            driver.version += 1
             await settle {
+                view.layoutIfNeeded()
                 guard let frame = view.cellForItem(at: IndexPath(item: 25, section: 0))?.frame else { return false }
-                return driver.layouts.contains(driver.version)
-                    && abs(view.bounds.width - width) < 1
+                return abs(view.bounds.width - width) < 1
                     && abs(frame.width - HapiReadingLayout.contentWidth(in: width)) < 1
                     && abs(frame.midX - width / 2) < 1
             }
@@ -301,8 +305,7 @@ final class TranscriptTypographyTests: XCTestCase {
             XCTAssertEqual(frame.minY - view.contentOffset.y, offset, accuracy: 1)
         }
         driver.weight = .bold
-        driver.version += 1
-        await settle { driver.layouts.contains(driver.version) && driver.typography?.boldText == true }
+        await settle { driver.typography?.boldText == true }
         view.layoutIfNeeded()
         let frame = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0))).frame
         XCTAssertEqual(frame.minY - view.contentOffset.y, offset, accuracy: 1)
