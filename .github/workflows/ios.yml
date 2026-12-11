@@ -3,7 +3,7 @@ name: ios
 on:
     push:
         branches:
-            - experiment/ios-ci-parallel-2878
+            - experiment/ios-ci-small-artifact-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -47,14 +47,14 @@ jobs:
               uses: actions/cache@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: hapi-ios-2878-v3-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+                  key: hapi-ios-2878-small-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               uses: actions/cache@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: hapi-ios-2878-v3-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
+                  key: hapi-ios-2878-small-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
                   restore-keys: |
-                      hapi-ios-2878-v3-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+                      hapi-ios-2878-small-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
@@ -73,14 +73,15 @@ jobs:
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
 
-                  # Preserve executable modes and relative .xctestrun paths.
-                  tar -czf "$RUNNER_TEMP/hapi-simulator-build.tar.gz" \
-                      -C "$RUNNER_TEMP/hapi-test-build/Build/Products" .
+                  # Keep the full Products tree. Long-distance matching compresses
+                  # repeated frameworks even across the app and test bundles.
+                  tar -cf - -C "$RUNNER_TEMP/hapi-test-build/Build/Products" . |
+                      zstd -q -8 --long=28 -T2 -o "$RUNNER_TEMP/hapi-simulator-build.tar.zst"
             - name: Upload the shared simulator build
               uses: actions/upload-artifact@v4
               with:
                   name: hapi-simulator-build-${{ github.run_attempt }}
-                  path: ${{ runner.temp }}/hapi-simulator-build.tar.gz
+                  path: ${{ runner.temp }}/hapi-simulator-build.tar.zst
                   compression-level: 0
                   if-no-files-found: error
                   retention-days: 1
@@ -128,8 +129,8 @@ jobs:
                       directory=$(mktemp -d "$RUNNER_TEMP/hapi-download.XXXXXX")
                       if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
                           --name "hapi-simulator-build-$GITHUB_RUN_ATTEMPT" --dir "$directory" &&
-                          gzip -t "$directory/hapi-simulator-build.tar.gz"; then
-                          mv "$directory/hapi-simulator-build.tar.gz" "$RUNNER_TEMP/"
+                          zstd -q -t --long=28 "$directory/hapi-simulator-build.tar.zst"; then
+                          mv "$directory/hapi-simulator-build.tar.zst" "$RUNNER_TEMP/"
                           exit 0
                       fi
                       echo "::warning::Build download or integrity check failed (attempt $attempt)"
@@ -144,7 +145,7 @@ jobs:
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
                   mkdir -p "$products"
-                  tar -xzf "$RUNNER_TEMP/hapi-simulator-build.tar.gz" -C "$products"
+                  zstd -q -dc --long=28 "$RUNNER_TEMP/hapi-simulator-build.tar.zst" | tar -xf - -C "$products"
                   shopt -s nullglob
                   plans=("$products"/*.xctestrun)
                   if [[ ${#plans[@]} -ne 1 ]]; then
