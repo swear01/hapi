@@ -69,7 +69,7 @@ mkdir -p "$ANDROID_AVD_HOME"
 printf 'hw.cpu.ncore=2\n' >> "$ANDROID_AVD_HOME/$avd.avd/config.ini"
 "$adb" start-server
 log_time emulator_boot_start
-"$emulator" -port 5554 -avd "$avd" -no-window -gpu swiftshader_indirect \
+"$emulator" -port 5554 -avd "$avd" -no-window -gpu swiftshader \
     -no-snapshot -noaudio -no-boot-anim -no-metrics > "$work/hapi-emulator.log" 2>&1 &
 emulator_pid=$!
 
