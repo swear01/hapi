@@ -47,14 +47,14 @@ jobs:
               uses: actions/cache@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: hapi-ios-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+                  key: hapi-ios-2878-v2-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               uses: actions/cache@v4
               with:
-                  path: ~/Library/Developer/Xcode/CompilationCache.noindex
-                  key: hapi-ios-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
+                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
+                  key: hapi-ios-2878-v2-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
                   restore-keys: |
-                      hapi-ios-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+                      hapi-ios-2878-v2-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
