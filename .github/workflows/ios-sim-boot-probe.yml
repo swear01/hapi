@@ -1,0 +1,50 @@
+name: iOS stock simulator boot probe
+
+on:
+    push:
+        branches:
+            - experiment/ios-ci-stock-boot-probe-2878
+        paths:
+            - '.github/workflows/ios-sim-boot-probe.yml'
+
+permissions:
+    contents: read
+
+jobs:
+    boot:
+        runs-on: xcode-27
+        timeout-minutes: 12
+        strategy:
+            fail-fast: false
+            matrix:
+                mode: [stock, created]
+        steps:
+            - name: Measure iPhone 17 cold boot on the same runtime
+              shell: bash
+              env:
+                  MODE: ${{ matrix.mode }}
+              run: |
+                  xcodebuild -version
+                  echo "Runner image ${ImageVersion:-unknown}"
+                  runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-0
+                  device_type=com.apple.CoreSimulator.SimDeviceType.iPhone-17
+                  echo "TIMING $MODE-select-start $(date -u +%FT%TZ)"
+                  if [[ $MODE == stock ]]; then
+                      device_id=$(xcrun simctl list devices available -j | python3 -c '
+                  import json, sys
+                  runtime, device_type = sys.argv[1:]
+                  devices = json.load(sys.stdin)["devices"].get(runtime, [])
+                  matching = [d for d in devices if d.get("deviceTypeIdentifier") == device_type]
+                  assert matching, f"No stock simulator {device_type} on {runtime}"
+                  device = sorted(matching, key=lambda d: d["udid"])[0]
+                  print("SIMULATOR initial-state", device["state"], file=sys.stderr)
+                  print(device["udid"])
+                  ' "$runtime" "$device_type")
+                  else
+                      device_id=$(xcrun simctl create "HAPI stock boot probe" "$device_type" "$runtime")
+                      echo "SIMULATOR initial-state Shutdown (created)"
+                  fi
+                  echo "SIMULATOR $MODE $runtime $device_type $device_id"
+                  echo "TIMING $MODE-boot-start $(date -u +%FT%TZ)"
+                  xcrun simctl bootstatus "$device_id" -b
+                  echo "TIMING $MODE-ready $(date -u +%FT%TZ)"
