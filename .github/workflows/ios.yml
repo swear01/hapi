@@ -31,6 +31,7 @@ jobs:
             - name: Run HapiKit package tests
               run: swift test --package-path ios/Packages/HapiKit
 
+    # Simulator jobs build and test in the same runner workspace.
     ios-simulator:
         runs-on: xcode-27
         timeout-minutes: 30
