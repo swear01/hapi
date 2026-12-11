@@ -43,9 +43,19 @@ jobs:
               env:
                   # Robolectric fetches instrumented SDKs outside Gradle's mavenCentral() resolver.
                   JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2
-              run: ./gradlew :core:protocol:test :core:data:testDebugUnitTest :app:testDebugUnitTest
+              run: ./gradlew --profile :core:protocol:test :core:data:testDebugUnitTest :app:testDebugUnitTest
             - name: Assemble debug APK and lint
-              run: ./gradlew :app:assembleDebug :app:lintDebug
+              run: ./gradlew --profile :app:assembleDebug :app:lintDebug
+            - name: Upload Gradle profile and JVM results
+              if: ${{ !cancelled() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: android-build-profile
+                  path: |
+                      android/build/reports/profile/*.html
+                      android/**/build/test-results/**/*.xml
+                  if-no-files-found: error
+                  retention-days: 1
 
     transcript-layout:
         runs-on: ubuntu-latest
