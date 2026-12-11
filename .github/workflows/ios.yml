@@ -166,7 +166,7 @@ jobs:
               run: |
                   if [[ -d "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" ]]; then
                       xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" \
-                          --format json > "$RUNNER_TEMP/$RESULT_BUNDLE-tests.json"
+                          > "$RUNNER_TEMP/$RESULT_BUNDLE-tests.json"
                   fi
             - name: Upload XCTest case inventory
               if: ${{ always() && !cancelled() }}
