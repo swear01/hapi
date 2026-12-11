@@ -3,7 +3,7 @@ name: ios
 on:
     push:
         branches:
-            - experiment/ios-ci-diagnostics-2878
+            - experiment/ios-ci-artifact-id-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -34,6 +34,9 @@ jobs:
     simulator-build:
         runs-on: xcode-27
         timeout-minutes: 30
+        outputs:
+            artifact-id: ${{ steps.simulator-artifact.outputs.artifact-id }}
+            artifact-digest: ${{ steps.simulator-artifact.outputs.artifact-digest }}
         steps:
             - uses: actions/checkout@v4
             - name: Identify Xcode and runner image
@@ -79,6 +82,7 @@ jobs:
                   tar -cf - -C "$RUNNER_TEMP/hapi-test-build/Build/Products" . |
                       zstd -q -8 --long=28 -T2 -o "$RUNNER_TEMP/hapi-simulator-build.tar.zst"
             - name: Upload the shared simulator build
+              id: simulator-artifact
               uses: actions/upload-artifact@v4
               with:
                   name: hapi-simulator-build-${{ github.run_attempt }}
@@ -123,22 +127,29 @@ jobs:
                   echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
                   xcrun simctl boot "$device_id"
             - name: Download and verify the shared simulator build
-              timeout-minutes: 8
+              timeout-minutes: 3
               shell: bash
               env:
                   GH_TOKEN: ${{ github.token }}
+                  ARTIFACT_ID: ${{ needs.simulator-build.outputs.artifact-id }}
+                  ARTIFACT_DIGEST: ${{ needs.simulator-build.outputs.artifact-digest }}
+                  DEVICE: ${{ matrix.device }}
               run: |
-                  for attempt in 1 2 3; do
-                      directory=$(mktemp -d "$RUNNER_TEMP/hapi-download.XXXXXX")
-                      if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-                          --name "hapi-simulator-build-$GITHUB_RUN_ATTEMPT" --dir "$directory" &&
-                          zstd -q -t --long=28 "$directory/hapi-simulator-build.tar.zst"; then
-                          mv "$directory/hapi-simulator-build.tar.zst" "$RUNNER_TEMP/"
-                          exit 0
-                      fi
-                      echo "::warning::Build download or integrity check failed (attempt $attempt)"
-                  done
-                  exit 1
+                  archive=$(mktemp "$RUNNER_TEMP/hapi-download.XXXXXX")
+                  trap 'rm -f "$archive"' EXIT
+                  echo "TIMING $DEVICE-download-start $(date -u +%FT%TZ)"
+                  curl --fail --silent --show-error --location \
+                      --connect-timeout 10 --max-time 60 --retry 2 --retry-max-time 100 \
+                      --header "Authorization: Bearer $GH_TOKEN" --output "$archive" \
+                      "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip"
+                  echo "TIMING $DEVICE-download-complete $(date -u +%FT%TZ)"
+                  # Verify the exact archive uploaded by the build job before extracting.
+                  if [[ "$(shasum -a 256 "$archive" | awk '{print $1}')" != "$ARTIFACT_DIGEST" ]]; then
+                      echo "::error::Simulator build artifact SHA-256 did not match"
+                      exit 1
+                  fi
+                  unzip -p "$archive" hapi-simulator-build.tar.zst > "$RUNNER_TEMP/hapi-simulator-build.tar.zst"
+                  echo "TIMING $DEVICE-verify-complete $(date -u +%FT%TZ)"
             - name: Run simulator regression tests
               timeout-minutes: ${{ matrix.test-timeout }}
               shell: bash
