@@ -15,6 +15,7 @@ import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSession
 import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
 import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
+import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
@@ -181,15 +182,6 @@ const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>(AGY_SAFE_HAPI_MCP_TOOLS);
 const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
     [...AGY_SAFE_HAPI_MCP_TOOL_NAMES].map((tool) => `mcp__hapi__${tool}`)
 );
-
-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
-    return Object.entries(config).map(([name, entry]) => ({
-        name,
-        command: entry.command,
-        args: entry.args,
-        env: []
-    }));
-}
 
 /**
  * Auto-approves only verified safe HAPI MCP tools on the `hapi` server while
