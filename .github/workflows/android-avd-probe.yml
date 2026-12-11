@@ -1,0 +1,48 @@
+name: android-avd-probe
+
+on:
+    push:
+        branches: [experiment/android-avd-probe-2878]
+        paths: [.github/workflows/android-avd-probe.yml]
+
+permissions:
+    contents: read
+
+jobs:
+    snapshot:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        strategy:
+            fail-fast: false
+            matrix:
+                api-level: [29, 36]
+        steps:
+            - name: Enable KVM
+              run: |
+                  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+                  sudo udevadm control --reload-rules
+                  sudo udevadm trigger --name-match=kvm
+            - name: Cold start and save a clean AVD locally
+              uses: reactivecircus/android-emulator-runner@v2
+              with:
+                  api-level: ${{ matrix.api-level }}
+                  arch: x86_64
+                  force-avd-creation: false
+                  disable-animations: false
+                  emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+                  script: date -u +"COLD_READY %FT%TZ"
+            - name: Measure local AVD snapshot size
+              run: |
+                  find "$HOME/.android/avd" -path '*/snapshots/default_boot' -type d | tee "$RUNNER_TEMP/avd-snapshots"
+                  test -s "$RUNNER_TEMP/avd-snapshots"
+                  du -sh "$HOME/.android/avd"
+                  tar -cf - -C "$HOME/.android" avd | gzip -1 | wc -c
+            - name: Restore the clean AVD on the same runner
+              uses: reactivecircus/android-emulator-runner@v2
+              with:
+                  api-level: ${{ matrix.api-level }}
+                  arch: x86_64
+                  force-avd-creation: false
+                  disable-animations: true
+                  emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+                  script: date -u +"RESTORE_READY %FT%TZ"
