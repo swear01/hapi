@@ -44,21 +44,72 @@ jobs:
               run: |
                   python3 ios/scripts/localizations.py --check
                   python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
+            - name: Build tests once and prepare both simulators
+              id: prepare
+              shell: bash
+              run: |
+                  iphone=$(ios/scripts/test-transcript.sh --create-device)
+                  echo "iphone=$iphone" >> "$GITHUB_OUTPUT"
+                  ipad=$(HAPI_TEST_DEVICE_TYPE=com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2 ios/scripts/test-transcript.sh --create-device)
+                  echo "ipad=$ipad" >> "$GITHUB_OUTPUT"
+
+                  boot() {
+                      xcrun simctl boot "$2" && xcrun simctl bootstatus "$2" -b &&
+                          echo "TIMING $1-ready $(date -u +%FT%TZ)"
+                  }
+                  echo "TIMING boot-and-build-start $(date -u +%FT%TZ)"
+                  boot iphone "$iphone" &
+                  iphone_boot=$!
+                  boot ipad "$ipad" &
+                  ipad_boot=$!
+
+                  xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
+                      -destination 'generic/platform=iOS Simulator' \
+                      -derivedDataPath "$RUNNER_TEMP/hapi-test-build" CODE_SIGNING_ALLOWED=NO
+                  echo "TIMING build-complete $(date -u +%FT%TZ)"
+                  wait "$iphone_boot"
+                  wait "$ipad_boot"
+
+                  shopt -s nullglob
+                  plans=("$RUNNER_TEMP"/hapi-test-build/Build/Products/*.xctestrun)
+                  if [[ ${#plans[@]} -ne 1 ]]; then
+                      echo "::error::Expected one simulator .xctestrun, found ${#plans[@]}"
+                      exit 1
+                  fi
+                  echo "plan=${plans[0]}" >> "$GITHUB_OUTPUT"
             - name: Transcript layout regression tests
+              shell: bash
               env:
-                  HAPI_TEST_RESULT_BUNDLE_PATH: ${{ runner.temp }}/iphone-transcript.xcresult
-              run: ios/scripts/test-transcript.sh
+                  TEST_DEVICE: ${{ steps.prepare.outputs.iphone }}
+                  TEST_PLAN: ${{ steps.prepare.outputs.plan }}
+              run: |
+                  echo "TIMING iphone-test-invoked $(date -u +%FT%TZ)"
+                  status=0
+                  xcodebuild test-without-building -xctestrun "$TEST_PLAN" \
+                      -destination "platform=iOS Simulator,id=$TEST_DEVICE" \
+                      -parallel-testing-enabled NO \
+                      -resultBundlePath "$RUNNER_TEMP/iphone-transcript.xcresult" || status=$?
+                  echo "TIMING iphone-test-ended $(date -u +%FT%TZ)"
+                  exit "$status"
             - name: iPad navigation and layout regression tests
-              if: ${{ !cancelled() }}
+              if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+              shell: bash
               env:
-                  HAPI_TEST_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
-                  HAPI_TEST_RESULT_BUNDLE_PATH: ${{ runner.temp }}/ipad-regression.xcresult
-              run: >-
-                  ios/scripts/test-transcript.sh
-                  -only-testing:HapiTests/SessionNavigationTests
-                  -only-testing:HapiTests/SessionSplitPresentationTests
-                  -only-testing:HapiTests/TranscriptTypographyTests
-                  -only-testing:HapiTests/TranscriptGeometryTests
+                  TEST_DEVICE: ${{ steps.prepare.outputs.ipad }}
+                  TEST_PLAN: ${{ steps.prepare.outputs.plan }}
+              run: |
+                  echo "TIMING ipad-test-invoked $(date -u +%FT%TZ)"
+                  status=0
+                  xcodebuild test-without-building -xctestrun "$TEST_PLAN" \
+                      -destination "platform=iOS Simulator,id=$TEST_DEVICE" \
+                      -parallel-testing-enabled NO \
+                      -resultBundlePath "$RUNNER_TEMP/ipad-regression.xcresult" \
+                      -only-testing:HapiTests/SessionNavigationTests \
+                      -only-testing:HapiTests/SessionSplitPresentationTests \
+                      -only-testing:HapiTests/TranscriptTypographyTests \
+                      -only-testing:HapiTests/TranscriptGeometryTests || status=$?
+                  echo "TIMING ipad-test-ended $(date -u +%FT%TZ)"
+                  exit "$status"
             - name: Upload regression test results
               if: ${{ always() }}
               uses: actions/upload-artifact@v4

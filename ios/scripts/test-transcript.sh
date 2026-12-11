@@ -15,6 +15,10 @@ items = [x for x in json.load(sys.stdin)["runtimes"]
 print(max(items, key=lambda x: tuple(map(int, x["version"].split("."))))["identifier"])
 ' "$device_type")
 device=$(xcrun simctl create "HAPI Transcript Tests" "$device_type" "$runtime")
+if [[ ${1:-} == --create-device ]]; then
+    printf '%s\n' "$device"
+    exit 0
+fi
 trap 'xcrun simctl delete "$device" >/dev/null 2>&1 || true' EXIT
 
 result_bundle_args=()
