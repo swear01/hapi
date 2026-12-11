@@ -1,0 +1,98 @@
+name: iOS single-invocation startup probe
+
+on:
+    push:
+        branches:
+            - experiment/ios-ci-single-command-2878
+        paths:
+            - '.github/workflows/ios-startup-probe.yml'
+
+concurrency:
+    group: ios-startup-probe-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    iphone-probe:
+        runs-on: xcode-27
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v4
+            - name: Identify Xcode and runner image
+              id: toolchain
+              shell: bash
+              run: |
+                  echo "TIMING xcode-resolution-start $(date -u +%FT%TZ)"
+                  xcodebuild_bin="$(xcode-select -p)/usr/bin/xcodebuild"
+                  test -x "$xcodebuild_bin"
+                  echo "binary=$xcodebuild_bin" >> "$GITHUB_OUTPUT"
+                  echo "TIMING xcode-resolution-end $(date -u +%FT%TZ)"
+                  version=$("$xcodebuild_bin" -version)
+                  echo "$version"
+                  echo "inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)" >> "$GITHUB_OUTPUT"
+                  echo "build=$(awk '/Build version/ {print $3}' <<< "$version")" >> "$GITHUB_OUTPUT"
+                  echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
+            - name: Cache SwiftPM sources
+              id: spm-cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
+                  key: hapi-ios-single-command-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+            - name: Cache Xcode compilation outputs
+              id: xcode-cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
+                  key: hapi-ios-single-command-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
+                  restore-keys: |
+                      hapi-ios-single-command-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+            - name: Check manual localization catalog
+              env:
+                  PYTHONDONTWRITEBYTECODE: '1'
+              run: |
+                  python3 ios/scripts/localizations.py --check
+                  python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
+            - name: Build and run the full iPhone suite in one Xcode invocation
+              id: test
+              timeout-minutes: 23
+              shell: bash
+              env:
+                  XCODEBUILD: ${{ steps.toolchain.outputs.binary }}
+              run: |
+                  device_id=$(ios/scripts/test-transcript.sh --create-device)
+                  echo "TIMING iphone-test-invoked $(date -u +%FT%TZ)"
+                  status=0
+                  "$XCODEBUILD" test -project ios/Hapi.xcodeproj -scheme Hapi \
+                      -destination "platform=iOS Simulator,id=$device_id" ARCHS="$(uname -m)" \
+                      -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
+                      -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
+                      -enableCodeCoverage NO -parallel-testing-enabled NO \
+                      -collect-test-diagnostics never -test-timeouts-enabled YES \
+                      -default-test-execution-time-allowance 120 \
+                      -maximum-test-execution-time-allowance 180 \
+                      -resultBundlePath "$RUNNER_TEMP/iphone-transcript.xcresult" \
+                      CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
+                      COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES || status=$?
+                  echo "TIMING iphone-test-ended $(date -u +%FT%TZ)"
+                  exit "$status"
+            - name: Upload iPhone result bundle
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ios-single-invocation-iphone-results
+                  path: ${{ runner.temp }}/iphone-transcript.xcresult
+                  if-no-files-found: error
+                  retention-days: 7
+            - name: Verify localization catalog was not rewritten
+              run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
+            - name: Save SwiftPM sources
+              if: ${{ !cancelled() && steps.test.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
+              uses: actions/cache/save@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
+                  key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+            - name: Save Xcode compilation outputs
+              if: ${{ !cancelled() && steps.test.outcome == 'success' && steps.xcode-cache.outputs.cache-hit != 'true' }}
+              uses: actions/cache/save@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
+                  key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
