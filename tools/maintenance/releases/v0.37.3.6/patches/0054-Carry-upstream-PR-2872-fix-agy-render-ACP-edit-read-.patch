@@ -1,0 +1,323 @@
+From 20c7e8e3c28c0fa6b0abc4958e83f6ded3de0a77 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:04 +0800
+Subject: [PATCH 54/62] Carry upstream PR #2872: fix(agy): render ACP edit,
+ read, and background task cards
+
+Source-PR: tiann/hapi#2872 @ c815de43291dd7304b43fd32126407df3b92c0e3
+---
+ .../__fixtures__/agy-1.5.28-tool-updates.json | 96 +++++++++++++++++++
+ cli/src/agy/agyToolCards.test.ts              | 51 +++++++++-
+ cli/src/agy/agyToolCards.ts                   | 37 ++++++-
+ .../ToolCard/views/_results.test.tsx          | 16 ++++
+ .../components/ToolCard/views/_results.tsx    | 11 ++-
+ 5 files changed, 200 insertions(+), 11 deletions(-)
+ create mode 100644 cli/src/agy/__fixtures__/agy-1.5.28-tool-updates.json
+
+diff --git a/cli/src/agy/__fixtures__/agy-1.5.28-tool-updates.json b/cli/src/agy/__fixtures__/agy-1.5.28-tool-updates.json
+new file mode 100644
+index 000000000..bb59af4f8
+--- /dev/null
++++ b/cli/src/agy/__fixtures__/agy-1.5.28-tool-updates.json
+@@ -0,0 +1,96 @@
++{
++    "multiEdit": {
++        "jsonrpc": "2.0",
++        "method": "session/update",
++        "params": {
++            "sessionId": "session",
++            "update": {
++                "sessionUpdate": "tool_call_update",
++                "toolCallId": "call-multiEdit",
++                "name": "edit_file",
++                "args": {"Edits": [{"Replacement": "ALPHA", "Target": "alpha"}, {"Replacement": "GAMMA", "Target": "gamma"}], "Path": "/workspace/sample.txt"},
++                "status": "completed",
++                "kind": "edit",
++                "title": "File sample.txt",
++                "locations": [{"path": "/workspace/sample.txt"}],
++                "rawInput": {"Edits": [{"Replacement": "ALPHA", "Target": "alpha"}, {"Replacement": "GAMMA", "Target": "gamma"}], "Path": "/workspace/sample.txt"},
++                "rawOutput": {},
++                "content": [{"type": "diff", "path": "/workspace/sample.txt", "newText": "ALPHA\nbeta\nGAMMA\n", "oldText": "alpha\nbeta\ngamma\n"}]
++            }
++        }
++    },
++    "singleEdit": {
++        "jsonrpc": "2.0",
++        "method": "session/update",
++        "params": {
++            "sessionId": "session",
++            "update": {
++                "sessionUpdate": "tool_call_update",
++                "toolCallId": "call-singleEdit",
++                "name": "edit_file",
++                "args": {"Edits": [{"Replacement": "GAMMA\ndelta", "Target": "GAMMA"}], "Path": "/workspace/sample.txt"},
++                "status": "completed",
++                "kind": "edit",
++                "title": "File sample.txt",
++                "locations": [{"path": "/workspace/sample.txt"}],
++                "rawInput": {"Edits": [{"Replacement": "GAMMA\ndelta", "Target": "GAMMA"}], "Path": "/workspace/sample.txt"},
++                "rawOutput": {},
++                "content": [{"type": "diff", "path": "/workspace/sample.txt", "newText": "ALPHA\nbeta\nGAMMA\ndelta\n", "oldText": "ALPHA\nbeta\nGAMMA\n"}]
++            }
++        }
++    },
++    "read": {
++        "jsonrpc": "2.0",
++        "method": "session/update",
++        "params": {
++            "sessionId": "session",
++            "update": {
++                "sessionUpdate": "tool_call_update",
++                "toolCallId": "call-read",
++                "name": "read_file",
++                "args": {"Path": "/workspace/sample.txt"},
++                "status": "completed",
++                "kind": "read",
++                "title": "File sample.txt",
++                "locations": [{"path": "/workspace/sample.txt"}],
++                "rawInput": {"Path": "/workspace/sample.txt"},
++                "rawOutput": "Showing lines 1-3 of 3\n1: alpha\n2: BETA\n3: gamma",
++                "content": [{"type": "content", "content": {"type": "text", "text": "Showing lines 1-3 of 3\n1: alpha\n2: BETA\n3: gamma"}}]
++            }
++        }
++    },
++    "taskStatus": {
++        "jsonrpc": "2.0",
++        "method": "session/update",
++        "params": {
++            "sessionId": "session",
++            "update": {
++                "sessionUpdate": "tool_call_update",
++                "toolCallId": "call-taskStatus",
++                "name": "manage_task",
++                "args": {"Action": "status", "TaskId": "session/task-10"},
++                "status": "completed",
++                "kind": "other",
++                "title": "Run manage_task",
++                "rawInput": {"Action": "status", "TaskId": "session/task-10"}
++            }
++        }
++    },
++    "taskKill": {
++        "jsonrpc": "2.0",
++        "method": "session/update",
++        "params": {
++            "sessionId": "session",
++            "update": {
++                "sessionUpdate": "tool_call_update",
++                "toolCallId": "call-taskKill",
++                "name": "manage_task",
++                "args": {"Action": "kill", "TaskId": "session/task-10"},
++                "status": "completed",
++                "kind": "other",
++                "title": "Run manage_task",
++                "rawInput": {"Action": "kill", "TaskId": "session/task-10"}
++            }
++        }
++    }
++}
+diff --git a/cli/src/agy/agyToolCards.test.ts b/cli/src/agy/agyToolCards.test.ts
+index 097967104..663ae80f3 100644
+--- a/cli/src/agy/agyToolCards.test.ts
++++ b/cli/src/agy/agyToolCards.test.ts
+@@ -1,5 +1,8 @@
+ import { describe, expect, it } from 'vitest';
++import { AcpMessageHandler } from '@/agent/backends/acp/AcpMessageHandler';
++import { convertAgentMessage } from '@/agent/messageConverter';
+ import type { AgentMessage } from '@/agent/types';
++import captured from './__fixtures__/agy-1.5.28-tool-updates.json';
+ import { mapAgyToolCall, mapAgyToolResult, AGY_BACKGROUND_COMMAND_RESULT } from './agyToolCards';
+ 
+ type ToolCall = Extract<AgentMessage, { type: 'tool_call' }>;
+@@ -33,7 +36,7 @@ describe('mapAgyToolCall', () => {
+ 
+     it('maps read_file to Read', () => {
+         expect(mapAgyToolCall(call('read_file', { Path: '/a/b.md' }))).toMatchObject({
+-            name: 'Read', input: { file_path: '/a/b.md' }
++            name: 'Read', input: { file_path: '/a/b.md' }, kind: 'agy-numbered-read'
+         });
+     });
+ 
+@@ -194,7 +197,7 @@ describe('mapAgyToolCall', () => {
+     });
+ 
+     it('leaves unknown agy tools, ask_question and calls without a native name alone', () => {
+-        const unknown = call('manage_task', { a: 1 });
++        const unknown = call('manage_task', { Action: 'update', TaskId: 'session/task-1' });
+         expect(mapAgyToolCall(unknown)).toBe(unknown);
+         const question = call('ask_question', { questions: [] });
+         expect(mapAgyToolCall(question)).toBe(question);
+@@ -203,11 +206,51 @@ describe('mapAgyToolCall', () => {
+     });
+ 
+     it('keeps id, status, title and kind of the mapped call', () => {
+-        const mapped = mapAgyToolCall(call('read_file', { Path: '/a' }, { status: 'pending', kind: 'read' }));
+-        expect(mapped).toMatchObject({ type: 'tool_call', id: 'call_1', status: 'pending', title: 'some title', kind: 'read' });
++        const mapped = mapAgyToolCall(call('edit_file', { Path: '/a' }, { status: 'pending', kind: 'edit' }));
++        expect(mapped).toMatchObject({ type: 'tool_call', id: 'call_1', status: 'pending', title: 'some title', kind: 'edit' });
+     });
+ });
+ 
++describe('captured agy 1.5.28 ACP updates', () => {
++    it.each([
++        ['multiEdit', 'MultiEdit', {
++            file_path: '/workspace/sample.txt',
++            edits: [
++                { old_string: 'alpha', new_string: 'ALPHA' },
++                { old_string: 'gamma', new_string: 'GAMMA' }
++            ]
++        }, 'edit'],
++        ['singleEdit', 'Edit', {
++            file_path: '/workspace/sample.txt', old_string: 'GAMMA', new_string: 'GAMMA\ndelta'
++        }, 'edit'],
++        ['read', 'Read', { file_path: '/workspace/sample.txt' }, 'agy-numbered-read']
++    ] as const)('converts %s to a canonical wire card', async (key, name, input, nativeKind) => {
++        const frame = captured[key].params.update;
++        expect(convertAgentMessage(mapAgyToolCall(await capturedCall(frame)))).toMatchObject({
++            type: 'tool-call', callId: frame.toolCallId, name, input, nativeKind, status: 'completed'
++        });
++    });
++
++    it.each([
++        ['taskStatus', 'Check background task (task-10)'],
++        ['taskKill', 'Stop background task (task-10)']
++    ] as const)('converts %s to a Bash card titled by its action, without input', async (key, nativeTitle) => {
++        const frame = captured[key].params.update;
++        const converted = convertAgentMessage(mapAgyToolCall(await capturedCall(frame)));
++        expect(converted).toMatchObject({ type: 'tool-call', callId: frame.toolCallId, name: 'Bash', nativeTitle });
++        expect(JSON.parse(JSON.stringify(converted))).not.toHaveProperty('input');
++    });
++
++    async function capturedCall(frame: unknown): Promise<ToolCall> {
++        const messages: AgentMessage[] = [];
++        const handler = new AcpMessageHandler((message) => messages.push(message), { flavor: 'agy' });
++        await handler.handleUpdate(frame as Parameters<AcpMessageHandler['handleUpdate']>[0]);
++        const call = messages.find((message): message is ToolCall => message.type === 'tool_call');
++        if (!call) throw new Error('Missing tool call');
++        return call;
++    }
++});
++
+ describe('mapAgyToolResult', () => {
+     it('strips run_command framing into stdout', () => {
+         const result: Extract<AgentMessage, { type: 'tool_result' }> = {
+diff --git a/cli/src/agy/agyToolCards.ts b/cli/src/agy/agyToolCards.ts
+index 4b67d4edd..8ced169f5 100644
+--- a/cli/src/agy/agyToolCards.ts
++++ b/cli/src/agy/agyToolCards.ts
+@@ -74,17 +74,44 @@ export function mapAgyToolCall(message: ToolCall): ToolCall {
+                 description: args.toolSummary
+             });
+             break;
++        case 'manage_task': {
++            const taskId = asText(args.TaskId);
++            if (!taskId || (args.Action !== 'status' && args.Action !== 'kill')) return message;
++            const action = args.Action === 'status' ? 'Check' : 'Stop';
++            // No command to show: the title carries the action, and an absent
++            // input renders the card's placeholder instead of a raw JSON block.
++            return {
++                ...message,
++                name: 'Bash',
++                title: `${action} background task (${taskId.split('/').at(-1)})`,
++                input: undefined
++            };
++        }
+         case 'read_file':
+-            name = 'Read';
+-            input = compact({ file_path: args.Path });
+-            break;
+-        case 'edit_file':
++            return { ...message, name: 'Read', input: compact({ file_path: args.Path }), kind: 'agy-numbered-read' };
++        case 'edit_file': {
++            const edits = Array.isArray(args.Edits) ? args.Edits.flatMap((value: unknown) => {
++                const edit = asRecord(value);
++                return typeof edit?.Target === 'string' && typeof edit.Replacement === 'string'
++                    ? [{ old_string: edit.Target, new_string: edit.Replacement }]
++                    : [];
++            }) : [];
++            if (edits.length > 1) {
++                name = 'MultiEdit';
++                input = compact({ file_path: args.Path, edits });
++                break;
++            }
+             name = 'Edit';
+             input = compactKeepingEmpty(
+-                { file_path: args.Path, old_string: args.Target, new_string: args.Replacement },
++                {
++                    file_path: args.Path,
++                    old_string: edits[0]?.old_string ?? args.Target,
++                    new_string: edits[0]?.new_string ?? args.Replacement
++                },
+                 ['old_string', 'new_string']
+             );
+             break;
++        }
+         case 'write_file': {
+             const plan = artifactPlan(args);
+             if (plan !== null) {
+diff --git a/web/src/components/ToolCard/views/_results.test.tsx b/web/src/components/ToolCard/views/_results.test.tsx
+index de88263d1..51eab4320 100644
+--- a/web/src/components/ToolCard/views/_results.test.tsx
++++ b/web/src/components/ToolCard/views/_results.test.tsx
+@@ -557,6 +557,18 @@ describe('read file result formatting', () => {
+         expect(container.querySelector('pre')).toHaveAttribute('data-start-line', '50')
+     })
+ 
++    it.each([
++        ['Showing lines 1-3 of 3\n1: alpha\n2: BETA\n3: gamma', 'alpha\nBETA\ngamma', '1'],
++        ['Showing lines 1-1 of 1\n1:   print(42)  ', '  print(42)  ', '1'],
++        ['Showing lines 50-51 of 110\n50: first\n51: second', 'first\nsecond', '50'],
++        ['Showing lines 1-2 of 2\r\n1: alpha\r\n2: beta', 'alpha\nbeta', '1']
++    ])('renders AGY ACP numbered Read output (%s)', (result, body, startLine) => {
++        const { container } = renderToolResult('Read', result, {}, 'dialog', 'agy-numbered-read')
++
++        expect(container.querySelector('code')?.textContent).toBe(body)
++        expect(container.querySelector('pre')).toHaveAttribute('data-start-line', startLine)
++    })
++
+     it('suppresses the CodeBlock wrap toggle on the inline surface (avoids nesting a <button> in the role="button" preview)', () => {
+         const { container } = renderToolResult(
+             'Read',
+@@ -598,6 +610,10 @@ describe('parseNumberedFileLines', () => {
+         expect(parseNumberedFileLines('1: a\n3: c')).toBeNull()
+     })
+ 
++    it('returns null when the numbered lines disagree with the AGY header', () => {
++        expect(parseNumberedFileLines('Showing lines 50-52 of 110\n50: first\n51: second')).toBeNull()
++    })
++
+     it('returns null for non-numbered content (e.g. claude read output)', () => {
+         expect(parseNumberedFileLines('just some\nplain text')).toBeNull()
+     })
+diff --git a/web/src/components/ToolCard/views/_results.tsx b/web/src/components/ToolCard/views/_results.tsx
+index 5ef1774e4..33ac6e8eb 100644
+--- a/web/src/components/ToolCard/views/_results.tsx
++++ b/web/src/components/ToolCard/views/_results.tsx
+@@ -423,8 +423,10 @@ function extractReadPathFromInput(input: unknown): string | null {
+  * Returns null when the text isn't a consecutively-numbered block.
+  */
+ export function parseNumberedFileLines(text: string): { startLine: number; body: string } | null {
+-    const lines = text.split('\n')
+-    if (lines.length < 2) return null
++    const lines = text.replace(/\r\n/g, '\n').split('\n')
++    const header = lines[0].match(/^Showing lines (\d+)-(\d+) of (\d+)$/)
++    if (header) lines.shift()
++    else if (lines.length < 2) return null
+     let startLine: number | null = null
+     let expected = 0
+     const body: string[] = []
+@@ -437,6 +439,11 @@ export function parseNumberedFileLines(text: string): { startLine: number; body:
+         expected++
+         body.push(match[2])
+     }
++    if (header) {
++        const [headerStart, headerEnd, total] = header.slice(1).map(Number)
++        const lastLine = expected - 1
++        if (startLine !== headerStart || lastLine !== headerEnd || lastLine > total) return null
++    }
+     return startLine === null ? null : { startLine, body: body.join('\n') }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

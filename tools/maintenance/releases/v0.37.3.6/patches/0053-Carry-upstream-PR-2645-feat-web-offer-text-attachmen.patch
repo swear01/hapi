@@ -1,0 +1,717 @@
+From aee6c990da8bdf55138d81e6ffb459db2d649a1b Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:03 +0800
+Subject: [PATCH 53/62] Carry upstream PR #2645: feat(web): offer text
+ attachments for long pastes
+
+Source-PR: tiann/hapi#2645 @ 4a675cfbffdcaebc96a87f0a3828d8cb183d7428
+---
+ .github/workflows/test.yml                    |   1 +
+ e2e/composer-long-paste.spec.ts               |  92 +++++++++++++++
+ web/e2e-fixtures/mention-groups-fixture.tsx   |  10 +-
+ .../AssistantChat/HappyComposer.tsx           | 109 +++++++++++++++++-
+ .../AssistantChat/RichComposerInput.tsx       |  25 ++--
+ .../AssistantChat/ShareTurnDialog.test.tsx    |   6 +
+ .../AssistantChat/ShareTurnDialog.tsx         |   4 +
+ .../messages/UserMessage.test.tsx             |  13 +++
+ .../AssistantChat/messages/UserMessage.tsx    |  19 ++-
+ web/src/lib/composer-attachment-drafts.ts     |  10 +-
+ web/src/lib/locales/en.ts                     |   4 +
+ web/src/lib/locales/ja.ts                     |   4 +
+ web/src/lib/locales/ru.ts                     |   4 +
+ web/src/lib/locales/zh-CN.ts                  |   4 +
+ web/src/lib/longMessage.test.ts               |   9 ++
+ web/src/lib/longMessage.ts                    |  10 ++
+ 16 files changed, 300 insertions(+), 24 deletions(-)
+ create mode 100644 e2e/composer-long-paste.spec.ts
+ create mode 100644 web/src/lib/longMessage.test.ts
+ create mode 100644 web/src/lib/longMessage.ts
+
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 8af875d55..10d380a65 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -31,6 +31,7 @@ jobs:
+                   share-turn.spec.ts
+                   share-turn-blob-export.spec.ts
+                   composer-attachment-controls.spec.ts
++                  composer-long-paste.spec.ts
+                   image-preview-back.spec.ts
+                   opencode-fork-buttons.spec.ts
+                   auth-network-recovery.spec.ts
+diff --git a/e2e/composer-long-paste.spec.ts b/e2e/composer-long-paste.spec.ts
+new file mode 100644
+index 000000000..6a8389a53
+--- /dev/null
++++ b/e2e/composer-long-paste.spec.ts
+@@ -0,0 +1,92 @@
++import { expect, test, type Page } from '@playwright/test'
++
++const text = 'x'.repeat(4001)
++const uploadUrl = '**/api/sessions/current/upload'
++
++async function paste(page: Page, value: string) {
++    await page.evaluate((clipboardText) => navigator.clipboard.writeText(clipboardText), value)
++    await page.keyboard.press('ControlOrMeta+v')
++}
++
++for (const richMentions of ['0', '1']) {
++    test.describe(`long paste (richMentions=${richMentions})`, () => {
++        const fixture = `/e2e-fixtures/mention-groups-fixture.html?richMentions=${richMentions}`
++        const input = (page: Page) => page.getByRole('textbox')
++        const read = (page: Page) => input(page).evaluate((el) => el instanceof HTMLTextAreaElement ? el.value : el.textContent)
++        const offer = (page: Page) => page.getByRole('button', { name: 'Attach as .txt instead' })
++
++        test.use({ permissions: ['clipboard-read', 'clipboard-write'], serviceWorkers: 'block' })
++        for (const outcome of ['success', 'rejected', 'edited', 'storage-abort']) {
++            test(`keeps the draft until the upload settles (${outcome})`, async ({ page }) => {
++                if (outcome === 'storage-abort') await page.addInitScript(() => {
++                    const put = IDBObjectStore.prototype.put
++                    IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
++                        const request = put.apply(this, args)
++                        const transaction = this.transaction
++                        if (transaction.db.name === 'hapi-composer-drafts' && this.name === 'attachments') {
++                            transaction.addEventListener('abort', () => sessionStorage.setItem('draft-write-aborted', '1'))
++                            request.addEventListener('success', () => transaction.abort())
++                        }
++                        return request
++                    }
++                })
++                let finishUpload!: () => void
++                const pendingUpload = new Promise<void>((resolve) => { finishUpload = resolve })
++                await page.route(uploadUrl, async (route) => {
++                    await pendingUpload
++                    await route.fulfill({ json: outcome === 'rejected'
++                        ? { success: false, code: 'upload_too_large' }
++                        : { success: true, path: '/tmp/pasted-text.txt' } })
++                })
++                await page.route('**/api/sessions/current/upload/delete', (route) => route.fulfill({ json: { success: true } }))
++
++                await page.goto(fixture)
++                await input(page).click()
++                const original = `Earlier: ${text} Later: `
++                await paste(page, original)
++                await expect.poll(() => read(page)).toBe(original)
++                await paste(page, text)
++                await expect.poll(() => read(page)).toBe(original + text)
++
++                const attachment = page.getByText('pasted-text.txt', { exact: true })
++                try {
++                    const [upload] = await Promise.all([page.waitForRequest(uploadUrl), offer(page).click()])
++                    const { filename, mimeType, content } = upload.postDataJSON()
++                    expect({ filename, mimeType }).toEqual({ filename: 'pasted-text.txt', mimeType: 'text/plain' })
++                    expect(Buffer.from(content, 'base64').toString('utf8')).toBe(text)
++                    await expect(attachment).toBeVisible()
++                    await expect.poll(() => read(page)).toBe(original + text)
++                    if (outcome === 'edited') {
++                        await input(page).press('ControlOrMeta+End')
++                        await input(page).pressSequentially(' edited')
++                        await expect.poll(() => read(page)).toBe(original + text + ' edited')
++                    }
++                } finally {
++                    finishUpload()
++                }
++
++                if (outcome === 'success') {
++                    await expect.poll(() => read(page)).toBe(original)
++                    await expect(attachment).toBeVisible()
++                    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
++                } else {
++                    await expect(attachment).toHaveCount(0)
++                    await expect.poll(() => read(page)).toBe(original + text + (outcome === 'edited' ? ' edited' : ''))
++                    if (outcome === 'storage-abort') {
++                        await expect.poll(() => page.evaluate(() => sessionStorage.getItem('draft-write-aborted'))).toBe('1')
++                        await page.reload()
++                        await expect.poll(() => read(page)).toBe(original + text)
++                    }
++                }
++            })
++        }
++
++        test('keeps a long paste inline in an inactive session', async ({ page }) => {
++            await page.goto(`${fixture}&inactive`)
++            await input(page).click()
++            await paste(page, text)
++            await expect.poll(() => read(page)).toBe(text)
++            await expect(offer(page)).toBeHidden()
++        })
++    })
++}
+diff --git a/web/e2e-fixtures/mention-groups-fixture.tsx b/web/e2e-fixtures/mention-groups-fixture.tsx
+index 62b0a2526..367feaea8 100644
+--- a/web/e2e-fixtures/mention-groups-fixture.tsx
++++ b/web/e2e-fixtures/mention-groups-fixture.tsx
+@@ -1,17 +1,21 @@
+ import { useCallback, useMemo } from 'react'
+ import { createRoot } from 'react-dom/client'
+ import { AssistantRuntimeProvider } from '@assistant-ui/react'
++import { ApiClient } from '../src/api/client'
+ import { HappyComposer } from '../src/components/AssistantChat/HappyComposer'
+ import { useMentionInactiveCollapsed } from '../src/hooks/useMentionInactiveCollapsed'
+ import type { SuggestionRequestContext } from '../src/hooks/useActiveSuggestions'
+ import { useHappyRuntime } from '../src/lib/assistant-runtime'
++import { createAttachmentAdapter } from '../src/lib/attachmentAdapter'
+ import { createDeferredSuggestions } from '../src/lib/deferredSuggestions'
+ import { I18nProvider } from '../src/lib/i18n-context'
+ import { buildSessionMentionSuggestions } from '../src/lib/sessionMentionSuggestions'
+ import type { Session, SessionSummary } from '../src/types/api'
+ import '../src/index.css'
+ 
+-const session = { id: 'current', active: true, thinking: false } as Session
++const active = !new URLSearchParams(location.search).has('inactive')
++const session = { id: 'current', active, thinking: false } as Session
++const attachmentAdapter = createAttachmentAdapter(new ApiClient('fixture'), session.id)
+ const sessions = [
+     { id: 'active-peer', active: true, updatedAt: 100, hasConversationContent: true,
+         metadata: { name: 'Project active', path: '/work/project', lifecycleState: 'running' } },
+@@ -30,10 +34,10 @@ function Fixture() {
+         return deferred(query, local, async () => [{ key: 'file:project.ts', text: '@"project.ts"', label: '@project.ts' }], context)
+     }, [deferred, mentionInactiveCollapsed, setMentionInactiveCollapsed])
+     const runtime = useHappyRuntime({ session, blocks: [], messagesVersion: 0, historyVersion: 0,
+-        isSending: false, isRunning: false, onSendMessage: () => {}, onAbort: async () => {} })
++        isSending: false, isRunning: false, onSendMessage: () => {}, onAbort: async () => {}, attachmentAdapter, allowSendWhenInactive: true })
+     return <AssistantRuntimeProvider runtime={runtime}>
+         <main className="mx-auto max-w-3xl pt-80">
+-            <HappyComposer agentFlavor="codex" active autocompleteSuggestions={suggest} />
++            <HappyComposer sessionId={session.id} agentFlavor="codex" active={active} allowSendWhenInactive autocompleteSuggestions={suggest} />
+         </main>
+     </AssistantRuntimeProvider>
+ }
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index 97f615948..06ccd9b6b 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -4,7 +4,7 @@ import {
+     getPermissionModeOptionsForFlavor,
+     type CopilotAgentMode
+ } from '@hapi/protocol'
+-import { ComposerPrimitive, useAui, useAuiState } from '@assistant-ui/react'
++import { ComposerPrimitive, useAui, useAuiState, type Attachment } from '@assistant-ui/react'
+ import { flushTapSync } from '@assistant-ui/tap'
+ import {
+     type ChangeEvent as ReactChangeEvent,
+@@ -17,11 +17,14 @@ import {
+     useCallback,
+     useEffect,
+     useImperativeHandle,
++    useLayoutEffect,
+     useMemo,
+     useRef,
+     useState
+ } from 'react'
+ import { useNarrowViewport } from '@/hooks/useNarrowViewport'
++import { CloseIcon } from '@/components/icons'
++import { isLongMessage, type LongPaste } from '@/lib/longMessage'
+ import { isDictateHotkeyBlockedTarget, shouldInvokeComposerDictateShortcut } from '@/lib/composerDictateShortcut'
+ import { useChatShortcuts } from '@/hooks/useChatShortcuts'
+ import { formatChatShortcut, isChatShortcutEvent, isGlobalChatShortcutInScope, matchesChatShortcut } from '@/lib/chatShortcuts'
+@@ -46,7 +49,7 @@ import { supportsEffort, supportsModelChange, usesModelReasoningEffort, PI_THINK
+ import type { PiThinkingLevel } from '@hapi/protocol'
+ import { markSkillUsed } from '@/lib/recent-skills'
+ import { useComposerDraft } from '@/hooks/useComposerDraft'
+-import type { AttachmentDraftInput } from '@/lib/composer-attachment-drafts'
++import { saveDraftAttachments, type AttachmentDraftInput } from '@/lib/composer-attachment-drafts'
+ import { persistInactiveComposerAttachments, setComposerDraftSnapshot, updateComposerDraftTextSnapshot, attachmentDraftRevision, resetInactiveComposerAttachmentVisibility } from '@/lib/composer-draft-transfer'
+ import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
+ import { FloatingOverlay } from '@/components/ChatInput/FloatingOverlay'
+@@ -684,6 +687,8 @@ export function HappyComposer(props: {
+     // failed mutation reports back. Keep monotonic interaction generations so
+     // history still wins over a visually identical empty composer.
+     const userEditGenerationRef = useRef(0)
++    const pasteUploadRef = useRef<{ cancelled: boolean } | null>(null)
++    const [isUploadingPaste, setIsUploadingPaste] = useState(false)
+     const userScheduleGenerationRef = useRef(0)
+     const userAttachmentGenerationRef = useRef(0)
+     const observedAttachmentIdsRef = useRef(new Set(attachments.map((attachment) => attachment.id)))
+@@ -730,7 +735,7 @@ export function HappyComposer(props: {
+         onEdit: handleRichEdit,
+     } = useRichComposerBridge(api, setInputState, sendError, onClearSendError, recordUserEdit)
+ 
+-    const attachmentDrafts = orderedAttachments.flatMap((attachment) => {
++    const toAttachmentDrafts = (items: readonly Attachment[]) => items.flatMap((attachment) => {
+         if (!attachment.file) return []
+         const upload = attachment as typeof attachment & { path?: string; previewUrl?: string; uploadSessionId?: string }
+         return [{
+@@ -741,6 +746,7 @@ export function HappyComposer(props: {
+             uploadSessionId: upload.uploadSessionId,
+         }]
+     })
++    const attachmentDrafts = toAttachmentDrafts(orderedAttachments)
+     const attachmentRevision = attachmentDraftRevision(attachmentDrafts)
+     const latestComposerTextRef = useRef(composerText)
+     latestComposerTextRef.current = composerText
+@@ -777,7 +783,7 @@ export function HappyComposer(props: {
+             pendingSchedule,
+             scratchlistMode: props.scratchlistMode ?? false,
+         })
+-    const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled
++    const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled && !isUploadingPaste
+ 
+     useEffect(() => {
+         if (!sessionId) return
+@@ -1232,6 +1238,7 @@ export function HappyComposer(props: {
+     }, [pendingSendIntentRef])
+ 
+     const handleSend = useCallback(async (intent: ComposerSendIntent = 'default') => {
++        if (pasteUploadRef.current) return
+         if (dictationActive && (dictation.status === 'connected' || dictation.status === 'connecting')) {
+             const canDirectSend = dictation.status === 'connected'
+                 && dictationDirectSendEligible({
+@@ -1568,10 +1575,80 @@ export function HappyComposer(props: {
+         }))
+     }, [])
+ 
++    const [longPaste, setLongPaste] = useState<(LongPaste & { generation: number }) | null>(null)
++    const textAttachmentsEnabled = active && !controlsDisabled && pendingSchedule == null && props.attachmentsEnabled !== false
++    const canAttachLongPaste = textAttachmentsEnabled && !isUploadingPaste && longPaste?.draft === composerText
++        && draftHydration.complete && draftHydration.sessionId === sessionId
++        && longPaste.generation === userEditGenerationRef.current
++
++    useLayoutEffect(() => () => {
++        if (pasteUploadRef.current) pasteUploadRef.current.cancelled = true
++    }, [api, sessionId, textAttachmentsEnabled, props.scratchlistMode])
++
++    const handleRichTextPaste = useCallback((paste: LongPaste | null) => {
++        setLongPaste(textAttachmentsEnabled && paste ? { ...paste, generation: userEditGenerationRef.current } : null)
++    }, [textAttachmentsEnabled])
++
++    const handleAttachLongPaste = async () => {
++        if (!canAttachLongPaste || !longPaste || pasteUploadRef.current) return
++        // The reactive store can still show the upload in progress when addAttachment resolves.
++        const composer = api.composer().__internal_getRuntime?.()
++        const { text, draft, start, end, generation } = longPaste
++        if (!composer || composer.getState().text !== draft) return
++
++        const file = new File([text], 'pasted-text.txt', { type: 'text/plain' })
++        const upload = { cancelled: false }
++        pasteUploadRef.current = upload
++        setIsUploadingPaste(true)
++        setLongPaste(null)
++        const unsubscribe = composer.subscribe(() => {
++            if (composer.getState().text !== draft) upload.cancelled = true
++        })
++        const draftUnchanged = () => !upload.cancelled && composer.getState().text === draft
++            && generation === userEditGenerationRef.current
++        try {
++            const uploaded = await composer.addAttachment(file).then(() => true, (error) => {
++                console.error('Error attaching pasted text:', error)
++                return false
++            })
++            const current = composer.getState()
++            const attachment = current.attachments.find((item) => item.file === file)
++            const path = (attachment as { path?: string } | undefined)?.path
++            if (uploaded && attachment?.status.type === 'requires-action' && typeof path === 'string' && path.length > 0 && draftUnchanged()) {
++                // The shortened text is saved separately from attachment drafts.
++                const saved = !sessionId || (typeof indexedDB !== 'undefined' && await saveDraftAttachments(
++                    sessionId, toAttachmentDrafts(orderItemsById(current.attachments, attachmentOrderRef.current)),
++                ).then(() => true, () => false))
++                if (saved && draftUnchanged() && composer.getState().attachments.includes(attachment)) {
++                    composer.setText(draft.slice(0, start) + draft.slice(end))
++                    return
++                }
++            }
++            const index = composer.getState().attachments.findIndex((item) => item.file === file)
++            if (index >= 0) await composer.getAttachmentByIndex(index).remove()
++        } catch (error) {
++            console.error('Error completing pasted text attachment:', error)
++        } finally {
++            unsubscribe()
++            pasteUploadRef.current = null
++            setIsUploadingPaste(false)
++        }
++    }
++
+     const handlePaste = useCallback(async (e: ReactClipboardEvent<HTMLTextAreaElement | HTMLDivElement>) => {
+         const files = Array.from(e.clipboardData?.files || [])
+ 
+-        if (files.length === 0) return
++        if (files.length === 0) {
++            const target = e.currentTarget
++            if (!(target instanceof HTMLTextAreaElement)) return
++            const text = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n')
++            const start = target.selectionStart
++            const draft = target.value.slice(0, start) + text + target.value.slice(target.selectionEnd)
++            setLongPaste(textAttachmentsEnabled && isLongMessage(text)
++                ? { text, draft, start, end: start + text.length, generation: userEditGenerationRef.current + 1 }
++                : null)
++            return
++        }
+ 
+         // The backend rejects scheduledAt + attachments (per-CLI upload dir is
+         // torn down before a mature emit could read the files). The button-based
+@@ -1592,7 +1669,7 @@ export function HappyComposer(props: {
+         } catch (error) {
+             console.error('Error adding pasted file:', error)
+         }
+-    }, [api, pendingSchedule])
++    }, [api, pendingSchedule, textAttachmentsEnabled])
+ 
+     // Opens (or closes) the settings sheet. `section` anchors the sheet to a
+     // single section ('model' / 'effort'); the gear passes nothing = full sheet.
+@@ -2531,6 +2608,25 @@ export function HappyComposer(props: {
+                         <div className={`flex min-w-0 flex-1 flex-col ${
+                             isExpanded ? 'min-h-0' : ''
+                         }`}>
++                            {canAttachLongPaste ? (
++                                <div className="flex items-center justify-end gap-1 px-4 pt-2 text-xs">
++                                    <button
++                                        type="button"
++                                        onClick={handleAttachLongPaste}
++                                        className="rounded-md px-2 py-1 font-medium text-[var(--app-link)] hover:bg-[var(--app-subtle-bg)]"
++                                    >
++                                        {t('composer.longPaste.attach')}
++                                    </button>
++                                    <button
++                                        type="button"
++                                        onClick={() => setLongPaste(null)}
++                                        aria-label={t('composer.longPaste.dismiss')}
++                                        className="rounded-md p-1 text-[var(--app-hint)] hover:bg-[var(--app-subtle-bg)]"
++                                    >
++                                        <CloseIcon className="h-4 w-4" />
++                                    </button>
++                                </div>
++                            ) : null}
+                             {attachments.length > 0 ? (
+                                 <div className={`flex flex-wrap gap-2 px-4 pt-3 ${
+                                     isExpanded ? 'max-h-[35%] shrink-0 overflow-y-auto' : ''
+@@ -2569,6 +2665,7 @@ export function HappyComposer(props: {
+                                             onMirrorChange={handleRichMirrorChange}
+                                             onKeyDown={handleKeyDown}
+                                             onPaste={handlePaste}
++                                            onTextPaste={handleRichTextPaste}
+                                             onFocus={() => engageRichComposerFue()}
+                                             resolveSessionMentionTooltip={resolveSessionMentionTooltip}
+                                             onEdit={handleRichEdit}
+diff --git a/web/src/components/AssistantChat/RichComposerInput.tsx b/web/src/components/AssistantChat/RichComposerInput.tsx
+index 9e1de2e8a..cecaf30ad 100644
+--- a/web/src/components/AssistantChat/RichComposerInput.tsx
++++ b/web/src/components/AssistantChat/RichComposerInput.tsx
+@@ -32,6 +32,7 @@ import {
+     type SessionMentionTooltipModel,
+ } from '@/lib/sessionReference'
+ import { SessionRowSummary } from '@/components/SessionRowSummary'
++import { isLongMessage, type LongPaste } from '@/lib/longMessage'
+ import type { SessionSummary } from '@/types/api'
+ 
+ export type RichComposerInputHandle = {
+@@ -74,6 +75,7 @@ type Props = {
+     onMirrorChange: (state: { text: string; selection: ComposerSelection }) => void
+     onKeyDown?: (e: ReactKeyboardEvent<HTMLDivElement>) => void
+     onPaste?: (e: ReactClipboardEvent<HTMLDivElement>) => void
++    onTextPaste?: (paste: LongPaste | null) => void
+     onFocus?: (e: ReactFocusEvent<HTMLDivElement>) => void
+     onEdit?: () => void
+     /** Live session meta for chip hover / aria-label (from useSessions). */
+@@ -685,6 +687,7 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+         onMirrorChange,
+         onKeyDown,
+         onPaste,
++        onTextPaste,
+         onFocus,
+         onEdit,
+         resolveSessionMentionTooltip,
+@@ -973,12 +976,12 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+ 
+     const handleInput = useCallback((_e: ReactFormEvent<HTMLDivElement>) => {
+         clearMentionTooltip()
++        onEdit?.()
+         if (composingRef.current) {
+             const root = rootRef.current
+             if (root) setDomIsEmpty(editorDomIsEmpty(root))
+             return
+         }
+-        onEdit?.()
+         emitFromDom()
+     }, [clearMentionTooltip, emitFromDom, onEdit])
+ 
+@@ -989,15 +992,19 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+         const selection = getMirrorSelection(root)
+         // Parse wire markdown so `[title](/sessions/<id>)` paste restores chips
+         // (copy/cut put that format on the clipboard). Plain prose stays text.
+-        const result = insertSegmentsInComposerSegments(
+-            segments,
+-            selection,
+-            parseComposerSegments(text),
+-        )
++        const inserted = parseComposerSegments(text)
++        const result = insertSegmentsInComposerSegments(segments, selection, inserted)
+         recordUndo(segments, selection)
+-        commitSegments(root, result.segments, result.selection)
++        const draft = commitSegments(root, result.segments, result.selection)
+         onEdit?.()
+-    }, [commitSegments, onEdit, recordUndo])
++        if (!onTextPaste) return
++        if (!isLongMessage(text)) {
++            onTextPaste(null)
++            return
++        }
++        const start = serializeComposerSelection(segments, { start: 0, end: selection.start })?.length ?? 0
++        onTextPaste({ text, draft, start, end: start + serializeComposerSegments(inserted).length })
++    }, [commitSegments, onEdit, onTextPaste, recordUndo])
+ 
+     const handleCopyOrCut = useCallback((e: ReactClipboardEvent<HTMLDivElement>, cut: boolean) => {
+         const root = rootRef.current
+@@ -1025,7 +1032,7 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+         // Contenteditable default paste inserts HTML; nested blocks collapse in
+         // segmentsFromEditor without depth-aware breaks. Force plain text.
+         e.preventDefault()
+-        insertPlainClipboardText(e.clipboardData?.getData('text/plain') ?? '')
++        insertPlainClipboardText((e.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n'))
+     }, [insertPlainClipboardText, onPaste])
+ 
+     const applyBackwardDelete = useCallback((
+diff --git a/web/src/components/AssistantChat/ShareTurnDialog.test.tsx b/web/src/components/AssistantChat/ShareTurnDialog.test.tsx
+index 32bba9946..942f64775 100644
+--- a/web/src/components/AssistantChat/ShareTurnDialog.test.tsx
++++ b/web/src/components/AssistantChat/ShareTurnDialog.test.tsx
+@@ -14,6 +14,10 @@ vi.mock('html2canvas-pro', () => ({
+ }))
+ 
+ const snapshots = [{
++    html: '<div><div data-hapi-collapsible="true" class="max-h-60 overflow-hidden">long prompt</div></div>',
++    text: 'long prompt',
++    role: 'user' as const,
++}, {
+     html: `
+         <div data-hapi-message-role="assistant">
+             <div data-hapi-generated-media-id="generated-1" data-hapi-generated-media-file-name="fixture.zip">
+@@ -55,6 +59,7 @@ describe('ShareTurnDialog generated-file lifecycle', () => {
+         const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click')
+         const view = renderDialog(getGeneratedMediaBlob)
+ 
++        expect((await screen.findByText('long prompt')).className).toBe('')
+         fireEvent.click(await screen.findByRole('button', { name: 'Prepare download' }))
+         await waitFor(() => expect(getGeneratedMediaBlob).toHaveBeenCalledWith('generated-1'))
+ 
+@@ -81,6 +86,7 @@ describe('ShareTurnDialog generated-file lifecycle', () => {
+         expect(anchorClick).not.toHaveBeenCalled()
+     })
+ })
++
+ describe('inlineBlobImageSources', () => {
+     it('replaces blob sources with data URLs and reuses duplicate conversions', async () => {
+         const root = document.createElement('div')
+diff --git a/web/src/components/AssistantChat/ShareTurnDialog.tsx b/web/src/components/AssistantChat/ShareTurnDialog.tsx
+index 44aa8886b..90e7cfb79 100644
+--- a/web/src/components/AssistantChat/ShareTurnDialog.tsx
++++ b/web/src/components/AssistantChat/ShareTurnDialog.tsx
+@@ -55,6 +55,10 @@ function nextFrame(): Promise<void> {
+ }
+ 
+ function stripCaptureOnlyControls(root: HTMLElement): void {
++    // The shared image has no Show more button, so include the whole prompt.
++    for (const element of Array.from(root.querySelectorAll('[data-hapi-collapsible="true"]'))) {
++        element.classList.remove('max-h-60', 'overflow-hidden')
++    }
+     for (const element of Array.from(root.querySelectorAll(SHARE_HIDDEN_CONTENT_SELECTOR))) {
+         if (!(element instanceof HTMLElement) || !root.contains(element)) continue
+ 
+diff --git a/web/src/components/AssistantChat/messages/UserMessage.test.tsx b/web/src/components/AssistantChat/messages/UserMessage.test.tsx
+index 7f30e9159..ac9596afe 100644
+--- a/web/src/components/AssistantChat/messages/UserMessage.test.tsx
++++ b/web/src/components/AssistantChat/messages/UserMessage.test.tsx
+@@ -278,3 +278,16 @@ describe('translated user prompt', () => {
+         }
+     })
+ })
++
++describe('long user message', () => {
++    it('starts collapsed and toggles with Show more / Show less', () => {
++        state.message = { ...state.message, content: [{ type: 'text', text: 'x'.repeat(4001) }],
++            metadata: { custom: { ...state.message.metadata.custom, kind: 'user', isTranscriptEcho: false } } }
++        mount()
++        const toggle = screen.getByRole('button', { name: 'Show more' })
++        expect(toggle.getAttribute('aria-expanded')).toBe('false')
++        expect(toggle.previousElementSibling?.className).toContain('max-h-60')
++        fireEvent.click(toggle)
++        expect(screen.getByRole('button', { name: 'Show less' }).previousElementSibling?.className ?? '').not.toContain('max-h-60')
++    })
++})
+diff --git a/web/src/components/AssistantChat/messages/UserMessage.tsx b/web/src/components/AssistantChat/messages/UserMessage.tsx
+index c4b4219f4..2208a4db8 100644
+--- a/web/src/components/AssistantChat/messages/UserMessage.tsx
++++ b/web/src/components/AssistantChat/messages/UserMessage.tsx
+@@ -9,6 +9,7 @@ import { CliOutputBlock } from '@/components/CliOutputBlock'
+ import { getConversationMessageAnchorId } from '@/chat/outline'
+ import { MessageActions, isConversationHistoryBlocked } from '@/components/AssistantChat/messages/MessageActions'
+ import { useTranslation } from '@/lib/use-translation'
++import { isLongMessage } from '@/lib/longMessage'
+ import { MessageTimestamp } from '@/components/AssistantChat/messages/MessageTimestamp'
+ 
+ export function HappyUserMessage() {
+@@ -65,6 +66,7 @@ export function HappyUserMessage() {
+         s.message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
+     )?.translationFailed === true)
+     const [showSentText, setShowSentText] = useState(false)
++    const [expanded, setExpanded] = useState(false)
+     const steered = useAuiState(({ message }) => (
+         message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
+     )?.steered === true)
+@@ -157,6 +159,7 @@ export function HappyUserMessage() {
+     const isTranslated = typeof translatedFrom === 'string' && importIndex < 0
+     const visibleText = isTranslated && !showSentText ? translatedFrom : sentText
+     const hasText = visibleText.length > 0
++    const collapsible = isLongMessage(visibleText)
+     const hasAttachments = attachments && attachments.length > 0
+ 
+     return (
+@@ -169,7 +172,21 @@ export function HappyUserMessage() {
+             <div className={getUserBubbleClassName(status)}>
+                 <div className="flex items-start gap-2">
+                     <div className="min-w-0 flex-1">
+-                        {hasText ? <UserBubbleContent text={visibleText} /> : null}
++                        {collapsible ? (
++                            <>
++                                <div data-hapi-collapsible="true" className={expanded ? undefined : 'max-h-60 overflow-hidden'}>
++                                    <UserBubbleContent text={visibleText} />
++                                </div>
++                                <button
++                                    type="button"
++                                    aria-expanded={expanded}
++                                    onClick={() => setExpanded((value) => !value)}
++                                    className="mt-1 text-xs underline underline-offset-2"
++                                >
++                                    {t(expanded ? 'chat.longMessage.showLess' : 'chat.longMessage.showMore')}
++                                </button>
++                            </>
++                        ) : hasText ? <UserBubbleContent text={visibleText} /> : null}
+                         {importedReference ? <details className="mt-2 text-xs">
+                             <summary className="cursor-pointer">{t('branch.importedReference')}</summary>
+                             <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words">{importedReference}</pre>
+diff --git a/web/src/lib/composer-attachment-drafts.ts b/web/src/lib/composer-attachment-drafts.ts
+index 2eea158db..862584a47 100644
+--- a/web/src/lib/composer-attachment-drafts.ts
++++ b/web/src/lib/composer-attachment-drafts.ts
+@@ -129,13 +129,14 @@ async function writeDraft(record: StoredAttachmentDraft | null, sessionId: strin
+     })
+ }
+ 
+-function queueWrite(record: StoredAttachmentDraft | null, sessionId: string): void {
++function queueWrite(record: StoredAttachmentDraft | null, sessionId: string): Promise<void> {
+     const previous = pendingWrites.get(sessionId) ?? Promise.resolve()
+     const next = previous.catch(() => {}).then(() => writeDraft(record, sessionId))
+     pendingWrites.set(sessionId, next)
+     void next.catch(() => {}).finally(() => {
+         if (pendingWrites.get(sessionId) === next) pendingWrites.delete(sessionId)
+     })
++    return next
+ }
+ 
+ async function awaitPendingWrites(...sessionIds: string[]): Promise<void> {
+@@ -188,19 +189,18 @@ export async function getDraftAttachments(
+     }
+ }
+ 
+-export function saveDraftAttachments(sessionId: string, attachments: AttachmentDraftInput[]): void {
++export function saveDraftAttachments(sessionId: string, attachments: AttachmentDraftInput[]): Promise<void> {
+     if (attachments.length === 0) {
+         // Keep an empty cache entry as a tombstone until the queued IndexedDB
+         // delete completes, so a fast remount cannot read and restore stale files.
+         setCachedFiles(sessionId, [])
+-        queueWrite(null, sessionId)
+-        return
++        return queueWrite(null, sessionId)
+     }
+ 
+     const storedFiles = attachments.map(toStoredFile)
+     const copies = storedFiles.map(toFile)
+     setCachedFiles(sessionId, copies)
+-    queueWrite({
++    return queueWrite({
+         sessionId,
+         files: storedFiles,
+         updatedAt: Date.now(),
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index 327ef8501..e52844d4b 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -970,6 +970,10 @@ export default {
+   'composer.terminal': 'Terminal',
+   'composer.abort': 'Abort',
+   'composer.switchRemote': 'Switch to remote mode',
++  'composer.longPaste.attach': 'Attach as .txt instead',
++  'composer.longPaste.dismiss': 'Keep as text',
++  'chat.longMessage.showMore': 'Show more',
++  'chat.longMessage.showLess': 'Show less',
+   'composer.attach': 'Attach file',
+   'composer.attachmentPicker.title': 'Add attachment',
+   'composer.attachmentPicker.description': 'Choose an attachment source.',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index 6ea2e0746..414936eca 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -898,6 +898,10 @@ export default {
+   'composer.terminal': 'ターミナル',
+   'composer.abort': '中止',
+   'composer.switchRemote': 'リモートモードに切り替え',
++  'composer.longPaste.attach': '.txt として添付する',
++  'composer.longPaste.dismiss': 'テキストのままにする',
++  'chat.longMessage.showMore': 'もっと見る',
++  'chat.longMessage.showLess': '折りたたむ',
+   'composer.attach': 'ファイルを添付',
+   'composer.attachmentPicker.title': '添付ファイルを追加',
+   'composer.attachmentPicker.description': '添付ファイルの取得元を選択してください。',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index ee2e96904..d31777c68 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -815,6 +815,10 @@ export default {
+   'composer.terminal': 'Терминал',
+   'composer.abort': 'Прервать',
+   'composer.switchRemote': 'Переключиться в удалённый режим',
++  'composer.longPaste.attach': 'Прикрепить как .txt',
++  'composer.longPaste.dismiss': 'Оставить текстом',
++  'chat.longMessage.showMore': 'Показать больше',
++  'chat.longMessage.showLess': 'Свернуть',
+   'composer.attach': 'Прикрепить файл',
+   'composer.expand': 'Развернуть редактор сообщений',
+   'composer.collapse': 'Свернуть редактор сообщений',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 1b4060572..002b368f8 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -968,6 +968,10 @@ export default {
+   'composer.terminal': '终端',
+   'composer.abort': '中止',
+   'composer.switchRemote': '切换到远程模式',
++  'composer.longPaste.attach': '改为附加 .txt 文件',
++  'composer.longPaste.dismiss': '保留为文本',
++  'chat.longMessage.showMore': '展开',
++  'chat.longMessage.showLess': '收起',
+   'composer.attach': '添加文件',
+   'composer.attachmentPicker.title': '添加附件',
+   'composer.attachmentPicker.description': '选择附件来源。',
+diff --git a/web/src/lib/longMessage.test.ts b/web/src/lib/longMessage.test.ts
+new file mode 100644
+index 000000000..969a96c07
+--- /dev/null
++++ b/web/src/lib/longMessage.test.ts
+@@ -0,0 +1,9 @@
++import { expect, it } from 'vitest'
++import { isLongMessage } from './longMessage'
++
++it('offers conversion above 4,000 characters or 40 lines', () => {
++    expect(isLongMessage('x'.repeat(4000))).toBe(false)
++    expect(isLongMessage('x'.repeat(4001))).toBe(true)
++    expect(isLongMessage(Array(40).fill('x').join('\n'))).toBe(false)
++    expect(isLongMessage(Array(41).fill('x').join('\n'))).toBe(true)
++})
+diff --git a/web/src/lib/longMessage.ts b/web/src/lib/longMessage.ts
+new file mode 100644
+index 000000000..48fec2ac7
+--- /dev/null
++++ b/web/src/lib/longMessage.ts
+@@ -0,0 +1,10 @@
++export function isLongMessage(text: string): boolean {
++    return text.length > 4000 || text.split('\n').length > 40
++}
++
++export type LongPaste = {
++    text: string
++    draft: string
++    start: number
++    end: number
++}
+-- 
+2.54.0 (Apple Git-157)
+

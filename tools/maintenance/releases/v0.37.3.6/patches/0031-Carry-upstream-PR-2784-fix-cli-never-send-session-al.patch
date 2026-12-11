@@ -1,0 +1,139 @@
+From ef0ab44fd6effa12ae44a921c774b2f2fccd6400 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 14:59:29 +0800
+Subject: [PATCH 31/62] Carry upstream PR #2784: fix(cli): never send
+ session-alive after session-end
+
+Source-PR: tiann/hapi#2784 @ 5426c6903ef94053dba85b0d8402c12489a522ee
+---
+ cli/src/api/apiSession.test.ts | 59 ++++++++++++++++++++++++++++++++--
+ cli/src/api/apiSession.ts      | 11 ++++++-
+ 2 files changed, 66 insertions(+), 4 deletions(-)
+
+diff --git a/cli/src/api/apiSession.test.ts b/cli/src/api/apiSession.test.ts
+index 48a6273ae..dff7dae7e 100644
+--- a/cli/src/api/apiSession.test.ts
++++ b/cli/src/api/apiSession.test.ts
+@@ -1,4 +1,4 @@
+-import { describe, expect, it, vi } from 'vitest'
++import { beforeEach, describe, expect, it, vi } from 'vitest'
+ import type { Session } from './types'
+ import { mkdtempSync, readFileSync } from 'node:fs'
+ import { tmpdir } from 'node:os'
+@@ -421,11 +421,12 @@ describe('ApiSessionClient lazy materialization', () => {
+         socket.triggerConnect()
+         await flushTask
+ 
++        // The connect that flushes the queue must not follow session-end
++        // with a session-alive, which would mark the ended session active.
+         expect(socket.emitted.map((entry) => entry.event)).toEqual([
+             'message',
+             'message',
+-            'session-end',
+-            'session-alive'
++            'session-end'
+         ])
+         client.close()
+     })
+@@ -2494,3 +2495,55 @@ describe('ApiSessionClient metadata cancellation and reconnect ordering', () =>
+         }
+     })
+ })
++
++describe('ApiSessionClient after session-end', () => {
++    const lifecycleEvents = (socket: (typeof socketHarness.sockets)[number]) =>
++        socket.emitted.map((entry) => entry.event).filter((event) => event === 'session-end' || event === 'session-alive')
++
++    beforeEach(() => {
++        socketHarness.sockets.length = 0
++        axiosHarness.get.mockReset()
++        axiosHarness.get.mockImplementation(async (url: string) => (
++            String(url).endsWith('/messages')
++                ? { data: { messages: [] } }
++                : { data: { session: { metadataVersion: 0, metadata: null } } }
++        ))
++    })
++
++    it('does not announce the session alive when it reconnects after session-end', () => {
++        const client = new ApiSessionClient('token', createSession())
++        const socket = socketHarness.sockets[0]!
++        client.keepAlive(true, 'remote')
++
++        // Transport drops; socket.io buffers session-end and flushes it before
++        // the reconnect's 'connect' handler runs.
++        socket.connected = false
++        socket.trigger('disconnect', 'transport close')
++        socket.emitted.length = 0
++        client.sendSessionDeath('terminated')
++        socket.triggerConnect()
++
++        try {
++            expect(lifecycleEvents(socket)).toEqual(['session-end'])
++        } finally {
++            client.close()
++        }
++    })
++
++    it('drops a heartbeat sent after session-end', () => {
++        const client = new ApiSessionClient('token', createSession())
++        const socket = socketHarness.sockets[0]!
++        client.keepAlive(true, 'remote')
++        socket.emitted.length = 0
++
++        client.sendSessionDeath('terminated')
++        // A winding-down agent can still report thinking/mode changes.
++        client.keepAlive(false, 'remote')
++
++        try {
++            expect(lifecycleEvents(socket)).toEqual(['session-end'])
++        } finally {
++            client.close()
++        }
++    })
++})
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index ca3f38aae..7f4e3cb4c 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -224,6 +224,13 @@ export class ApiSessionClient extends EventEmitter {
+     private hasConnectedOnce = false
+     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
+     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
++    /**
++     * Set once session-end is sent. The hub marks a session active on every
++     * session-alive, so nothing may send one afterwards: not a late heartbeat,
++     * and not the reconnect handler, which runs right after socket.io flushes
++     * a session-end buffered while offline.
++     */
++    private sessionEnded = false
+     readonly rpcHandlerManager: RpcHandlerManager
+     private readonly terminalManager: TerminalManager
+     private agentTerminalResize: ((cols: number, rows: number) => void) | null = null
+@@ -330,6 +337,7 @@ if (isReconnect) {
+                 if (this.state === 'active' && this.allowReconnect) this.emit('connected')
+             })
+             this.hasConnectedOnce = true
++            if (this.sessionEnded) return
+             this.socket.emit('session-alive', {
+                 sid: this.sessionId,
+                 time: Date.now(),
+@@ -1386,7 +1394,7 @@ if (isReconnect) {
+         }
+     ): void {
+         this.latestKeepAlive = { thinking, mode, ...(runtime ?? {}) }
+-        if (this.state !== 'active' || !this.socket.connected) {
++        if (this.sessionEnded || this.state !== 'active' || !this.socket.connected) {
+             return
+         }
+         this.socket.volatile.emit('session-alive', {
+@@ -1472,6 +1480,7 @@ if (isReconnect) {
+             if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
+             else void cleanupUploadDir(this.sessionId)
+         }
++        this.sessionEnded = true
+         this.emitOrQueue(() => {
+             this.socket.emit('session-end', { sid: this.sessionId, time: Date.now(), reason })
+         })
+-- 
+2.54.0 (Apple Git-157)
+

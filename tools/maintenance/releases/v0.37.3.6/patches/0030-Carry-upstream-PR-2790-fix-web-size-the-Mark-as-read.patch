@@ -1,0 +1,68 @@
+From dc3d63172d0728aefa44b385fbd0f569cbce3815 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 14:59:25 +0800
+Subject: [PATCH 30/62] Carry upstream PR #2790: fix(web): size the Mark as
+ read icon like the other session menu icons
+
+Source-PR: tiann/hapi#2790 @ a3586a14ca60a9be2c8942e2c7d7418e30db80d1
+---
+ web/src/components/SessionActionMenu.test.tsx | 32 +++++++++++++++++++
+ web/src/components/SessionActionMenu.tsx      |  2 +-
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/web/src/components/SessionActionMenu.test.tsx b/web/src/components/SessionActionMenu.test.tsx
+index 337afc58b..851e4199e 100644
+--- a/web/src/components/SessionActionMenu.test.tsx
++++ b/web/src/components/SessionActionMenu.test.tsx
+@@ -438,3 +438,35 @@ describe('SessionActionMenu - separate window action', () => {
+         expect(screen.queryByRole('menuitem', { name: 'Open in separate window' })).toBeNull()
+     })
+ })
++
++describe('SessionActionMenu - icon sizing', () => {
++    it('declares a fixed size on the leading icon of every menu item', () => {
++        renderMenu({
++            readTarget: { id: 'icon-sizing', contentRevision: 3 },
++            canArchive: true,
++            onLinkPr: vi.fn(),
++            onForkSession: vi.fn(),
++            onSetPinMode: vi.fn(),
++            onExport: vi.fn(),
++            onSyncCodex: vi.fn(),
++            onSyncPi: vi.fn(),
++            onToggleTranslateInput: vi.fn(),
++        })
++
++        expect(screen.getByRole('menuitem', { name: 'Mark as read' })).toBeInTheDocument()
++
++        const items = [...screen.getAllByRole('menuitem'), ...screen.getAllByRole('menuitemcheckbox')]
++        expect(items.length).toBeGreaterThan(0)
++        const unsized = items
++            .filter(item => {
++                const icon = item.querySelector('svg')
++                if (!icon) return true
++                if (icon.getAttribute('width') && icon.getAttribute('height')) return false
++                const classes = icon.getAttribute('class')?.split(/\s+/) ?? []
++                const hasSize = (prefix: string) => classes.some(name => new RegExp(`^${prefix}(\\[|\\d)`).test(name))
++                return !(hasSize('h-') && hasSize('w-'))
++            })
++            .map(item => item.textContent ?? '')
++        expect(unsized).toEqual([])
++    })
++})
+diff --git a/web/src/components/SessionActionMenu.tsx b/web/src/components/SessionActionMenu.tsx
+index 7ddd12db2..e94a0058e 100644
+--- a/web/src/components/SessionActionMenu.tsx
++++ b/web/src/components/SessionActionMenu.tsx
+@@ -42,7 +42,7 @@ function ReadAction({ session, className, onClose }: { session: ReadTarget; clas
+     return (
+         <>
+             {unread && <button ref={actionRef} type="button" role="menuitem" className={className} onClick={markRead}>
+-                <CheckIcon className="text-[var(--app-hint)]" />
++                <CheckIcon className="h-[18px] w-[18px] text-[var(--app-hint)]" />
+                 {t('session.action.markRead')}
+             </button>}
+             {!manual && <button ref={actionRef} type="button" role="menuitem" className={className} onClick={markUnread}>
+-- 
+2.54.0 (Apple Git-157)
+
