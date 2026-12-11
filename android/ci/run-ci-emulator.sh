@@ -66,7 +66,9 @@ cat "$work/hapi-emulator-apk.log"
 
 mkdir -p "$ANDROID_AVD_HOME"
 "$sdk_tools/avdmanager" create avd --force --name "$avd" --package "$sdk_package" <<<"no"
-printf 'hw.cpu.ncore=2\n' >> "$ANDROID_AVD_HOME/$avd.avd/config.ini"
+cores=2
+if [[ "$api" == 36 ]]; then cores=3; fi
+printf 'hw.cpu.ncore=%s\n' "$cores" >> "$ANDROID_AVD_HOME/$avd.avd/config.ini"
 "$adb" start-server
 log_time emulator_boot_start
 "$emulator" -port 5554 -avd "$avd" -no-window -gpu swiftshader \
