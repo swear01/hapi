@@ -55,7 +55,6 @@ if (( ${#packages[@]} > 0 )); then
 fi
 test -s "$image/system.img"
 "$adb" version
-"$emulator" -version
 log_time sdk_image_ready
 
 # Finish Kotlin/Dex compilation before launching QEMU to avoid starving device startup.
