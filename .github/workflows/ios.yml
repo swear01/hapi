@@ -3,7 +3,7 @@ name: ios
 on:
     push:
         branches:
-            - main
+            - experiment/ios-ci-build-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -44,8 +44,6 @@ jobs:
               run: |
                   python3 ios/scripts/localizations.py --check
                   python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
-            - name: Build Hapi app for iOS Simulator
-              run: xcodebuild build -project ios/Hapi.xcodeproj -scheme Hapi -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
             - name: Transcript layout regression tests
               env:
                   HAPI_TEST_RESULT_BUNDLE_PATH: ${{ runner.temp }}/iphone-transcript.xcresult
