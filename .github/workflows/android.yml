@@ -38,7 +38,7 @@ jobs:
             # accepted); AGP auto-installs any missing platform/build-tools.
             - uses: gradle/actions/setup-gradle@v4
               with:
-                  cache-read-only: ${{ github.ref_name != 'experiment/android-fixture-cache-2878' && github.ref_name != github.event.repository.default_branch }}
+                  cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
             - name: Protocol tests (pure JVM, fixtures-driven)
               env:
                   # Robolectric fetches instrumented SDKs outside Gradle's mavenCentral() resolver.
@@ -68,7 +68,7 @@ jobs:
                   java-version: '21'
             - uses: gradle/actions/setup-gradle@v4
               with:
-                  cache-read-only: ${{ github.ref_name != 'experiment/android-fixture-cache-2878' && github.ref_name != github.event.repository.default_branch }}
+                  cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
             - name: Assemble debug APK and lint
               run: ./gradlew --profile :app:assembleDebug :app:lintDebug
             - name: Upload Gradle profile
@@ -94,33 +94,18 @@ jobs:
                   java-version: '21'
             - uses: gradle/actions/setup-gradle@v4
               with:
-                  cache-read-only: ${{ matrix.api-level != 29 || (github.ref_name != 'experiment/android-fixture-cache-2878' && github.ref_name != github.event.repository.default_branch) }}
+                  cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
             - name: Enable KVM
               run: |
                   echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
                   sudo udevadm control --reload-rules
                   sudo udevadm trigger --name-match=kvm
-            - name: Build test APKs while the emulator starts
-              working-directory: android
-              shell: bash
-              run: |
-                  # Finish APK builds before connected tests, without serializing emulator setup.
-                  nohup bash -c '
-                    timeout 8m ./gradlew --console=plain :app:assembleDebug :app:assembleDebugAndroidTest
-                    printf "%s\n" "$?" > "$RUNNER_TEMP/android-prebuild.status.tmp"
-                    mv "$RUNNER_TEMP/android-prebuild.status.tmp" "$RUNNER_TEMP/android-prebuild.status"
-                  ' > "$RUNNER_TEMP/android-prebuild.log" 2>&1 < /dev/null &
             - uses: reactivecircus/android-emulator-runner@v2
               with:
                   api-level: ${{ matrix.api-level }}
                   arch: x86_64
                   disable-animations: true
-                  script: >-
-                      cd android &&
-                      timeout 8m sh -c 'while [ ! -f "$RUNNER_TEMP/android-prebuild.status" ]; do sleep 1; done' &&
-                      cat "$RUNNER_TEMP/android-prebuild.log" &&
-                      test "$(cat "$RUNNER_TEMP/android-prebuild.status")" = 0 &&
-                      ./gradlew :app:connectedDebugAndroidTest
+                  script: cd android && ./gradlew :app:connectedDebugAndroidTest
             - name: Upload instrumentation reports
               if: always()
               uses: actions/upload-artifact@v4
