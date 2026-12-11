@@ -29,10 +29,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-test -x "$adb"
-test -x "$emulator"
-"$adb" version
-"$emulator" -version
+
 # The hosted image provides API 36 for compilation. Do not upgrade unrelated SDK tools.
 test -f "$sdk/platforms/android-36/android.jar"
 log_time apk_build_start
@@ -43,15 +40,21 @@ log_time apk_build_start
 prebuild_pid=$!
 
 log_time sdk_image_start
+packages=()
+if [[ ! -x "$adb" ]]; then packages+=(platform-tools); fi
+if [[ ! -x "$emulator" ]]; then packages+=(emulator); fi
 if [[ ! -s "$image/system.img" || ! -s "$image/package.xml" ]]; then
-    if ! timeout 150s sdkmanager --install "$sdk_package"; then
+    packages+=("$sdk_package")
+fi
+if (( ${#packages[@]} > 0 )); then
+    if ! timeout 150s sdkmanager --install "${packages[@]}"; then
         sleep 2
-        timeout 150s sdkmanager --install "$sdk_package"
+        timeout 150s sdkmanager --install "${packages[@]}"
     fi
-else
-    echo "Using preinstalled ${sdk_package}"
 fi
 test -s "$image/system.img"
+"$adb" version
+"$emulator" -version
 log_time sdk_image_ready
 
 # Finish Kotlin/Dex compilation before launching QEMU to avoid starving device startup.
