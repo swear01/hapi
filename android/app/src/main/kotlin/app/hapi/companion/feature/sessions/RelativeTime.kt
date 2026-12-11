@@ -15,7 +15,7 @@ import app.hapi.companion.R
  */
 fun formatRelativeAge(nowMs: Long, thenMs: Long): String {
     val delta = nowMs - thenMs
-    if (delta < 60_000) return "now"
+    if (delta / 1_000 < 60) return "now"
     val minutes = delta / 60_000
     if (minutes < 60) return "${minutes}m"
     val hours = minutes / 60
