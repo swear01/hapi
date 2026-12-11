@@ -1,0 +1,201 @@
+From e64fbdf20989e0d42b54589ad4f3cfab678a4250 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:06 +0800
+Subject: [PATCH 57/62] Carry upstream PR #2875: refactor(cli): share queued
+ Steer reservation checks
+
+Source-PR: tiann/hapi#2875 @ 1a36d5f4fe76ee06fa75a348932ee79d4a54a9d6
+---
+ cli/src/agy/agyAcpRemoteLauncher.ts           | 17 ++++---------
+ .../claude/claudeRemoteLauncher.steer.test.ts | 18 ++++++++++++++
+ cli/src/claude/claudeRemoteLauncher.ts        | 22 ++++++-----------
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     | 23 +++++-------------
+ .../common/remote/reserveQueuedSteer.ts       | 24 +++++++++++++++++++
+ 5 files changed, 59 insertions(+), 45 deletions(-)
+ create mode 100644 cli/src/modules/common/remote/reserveQueuedSteer.ts
+
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index e222b6921..8220e0e35 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -25,6 +25,7 @@ import {
+     type ListSlashCommandsResponse,
+     type SlashCommand
+ } from '@/modules/common/slashCommands';
++import { reserveQueuedSteer } from '@/modules/common/remote/reserveQueuedSteer';
+ import {
+     RemoteLauncherBase,
+     type RemoteLauncherDisplayContext,
+@@ -1734,19 +1735,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         if (this.permissionHandler?.hasPendingRequests()) {
+             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
+         }
+-        const taken = session.queue.takeByLocalId(localId);
+-        if (!taken) return { steered: false, error: 'Message not in queue' };
+-        if (taken.item.isolate) {
+-            session.queue.restoreReservation(taken);
+-            return { steered: false, error: 'Control commands cannot be steered' };
+-        }
+-        if (agyTurnConfigKey(taken.item.mode) !== turn.steerConfigKey) {
+-            session.queue.restoreReservation(taken);
+-            return { steered: false, error: 'Queued message mode differs from the active turn' };
+-        }
+-        if (!session.queue.beginReservationDispatch(taken)) {
+-            return { steered: false, error: 'Steer cancelled' };
+-        }
++        const reserved = reserveQueuedSteer(session.queue, localId, (item) => agyTurnConfigKey(item.mode) === turn.steerConfigKey);
++        if ('error' in reserved) return reserved;
++        const { reservation: taken } = reserved;
+         if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
+             session.queue.markReservationIndeterminate(taken);
+             session.client.emitSteerIndeterminate([localId]);
+diff --git a/cli/src/claude/claudeRemoteLauncher.steer.test.ts b/cli/src/claude/claudeRemoteLauncher.steer.test.ts
+index 717c531fd..b82c074bf 100644
+--- a/cli/src/claude/claudeRemoteLauncher.steer.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.steer.test.ts
+@@ -207,6 +207,24 @@ describe('claudeRemoteLauncher steer', () => {
+         }
+     })
+ 
++    it('keeps a non-isolated Claude command queued before checking its mode', async () => {
++        const { client, queue, steer, stop } = await startTurn()
++        try {
++            queue.push('Follow up', DEFAULT_MODE, 'before')
++            queue.push('/compact', { permissionMode: 'plan' }, 'command')
++            queue.push('Check the result', DEFAULT_MODE, 'after')
++
++            await expect(steer('command')).resolves.toEqual({
++                steered: false,
++                error: 'Control commands cannot be steered'
++            })
++            expect(queue.pendingLocalIds()).toEqual(['before', 'command', 'after'])
++            expect(client.setSteerDeliveryState).not.toHaveBeenCalled()
++        } finally {
++            await stop()
++        }
++    })
++
+     it('keeps an automatic steer queued when a decision opens before dispatch', async () => {
+         const { client, queue, steer, stop } = await startTurn()
+         try {
+diff --git a/cli/src/claude/claudeRemoteLauncher.ts b/cli/src/claude/claudeRemoteLauncher.ts
+index 037ff8336..bb6a1723e 100644
+--- a/cli/src/claude/claudeRemoteLauncher.ts
++++ b/cli/src/claude/claudeRemoteLauncher.ts
+@@ -23,6 +23,7 @@ import {
+     type RemoteLauncherDisplayContext,
+     type RemoteLauncherExitReason
+ } from "@/modules/common/remote/RemoteLauncherBase";
++import { reserveQueuedSteer } from "@/modules/common/remote/reserveQueuedSteer";
+ 
+ interface PermissionsField {
+     date: number;
+@@ -208,21 +209,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                 if (!active || active.signal.aborted) {
+                     return { steered: false, error: 'No active steerable turn' };
+                 }
+-                const taken = session.queue.takeByLocalId(localId);
+-                if (!taken) {
+-                    return { steered: false, error: 'Message not in queue' };
+-                }
+-                if (taken.item.isolate || parseSpecialCommand(taken.item.message).type !== null) {
+-                    session.queue.restoreReservation(taken);
+-                    return { steered: false, error: 'Control commands cannot be steered' };
+-                }
+-                if (taken.item.modeHash !== active.modeHash) {
+-                    session.queue.restoreReservation(taken);
+-                    return { steered: false, error: 'Queued message mode differs from the active turn' };
+-                }
+-                if (!session.queue.beginReservationDispatch(taken)) {
+-                    return { steered: false, error: 'Steer cancelled' };
+-                }
++                const reserved = reserveQueuedSteer(
++                    session.queue, localId, (item) => item.modeHash === active.modeHash,
++                    (message) => parseSpecialCommand(message).type !== null
++                );
++                if ('error' in reserved) return reserved;
++                const { reservation: taken } = reserved;
+                 const dispatchStatePersisted = await session.client.setSteerDeliveryState([localId], 'dispatching');
+                 if (!dispatchStatePersisted) {
+                     session.queue.markReservationIndeterminate(taken);
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index a7a227b77..89f3197a1 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -15,6 +15,7 @@ import {
+     type RemoteLauncherDisplayContext,
+     type RemoteLauncherExitReason
+ } from '@/modules/common/remote/RemoteLauncherBase';
++import { reserveQueuedSteer } from '@/modules/common/remote/reserveQueuedSteer';
+ import { isSessionSummaryContractEnabled } from '@/modules/common/sessionSummaryInstruction';
+ import { OpencodeDisplay } from '@/ui/ink/OpencodeDisplay';
+ import type { Metadata } from '@/api/types';
+@@ -631,20 +632,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                     return { steered: false, error: 'No active steerable turn' };
+                 }
+                 const targetPromptGeneration = backend.getPromptGeneration();
+-                const taken = session.queue.takeByLocalId(localId);
+-                if (!taken) {
+-                    return { steered: false, error: 'Message not in queue' };
+-                }
+-                const isControlCommand = Boolean(taken.item.isolate)
+-                    || isCursorSlashCommand(taken.item.message);
+-                if (isControlCommand) {
+-                    session.queue.restoreReservation(taken);
+-                    return { steered: false, error: 'Control commands cannot be steered' };
+-                }
+-                if (this.activePromptModeHash !== taken.item.modeHash) {
+-                    session.queue.restoreReservation(taken);
+-                    return { steered: false, error: 'Queued message mode differs from the active turn' };
+-                }
++                const reserved = reserveQueuedSteer(
++                    session.queue, localId, (item) => this.activePromptModeHash === item.modeHash, isCursorSlashCommand
++                );
++                if ('error' in reserved) return reserved;
++                const { reservation: taken } = reserved;
+ 
+                 // Ack the hub once the soft-steer request is kicked off — not when
+                 // the concurrent session/prompt finishes. ACP treats that response as
+@@ -652,9 +644,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 // and report a false failure after the inject already started.
+                 // Keep the launcher busy until that background prompt settles so we
+                 // do not emit ready / start the next backend.prompt() while it runs.
+-                if (!session.queue.beginReservationDispatch(taken)) {
+-                    return { steered: false, error: 'Steer cancelled' };
+-                }
+                 const dispatchStatePersisted = await session.client.setSteerDeliveryState([localId], 'dispatching');
+                 if (!dispatchStatePersisted) {
+                     session.queue.markReservationIndeterminate(taken);
+diff --git a/cli/src/modules/common/remote/reserveQueuedSteer.ts b/cli/src/modules/common/remote/reserveQueuedSteer.ts
+new file mode 100644
+index 000000000..3c9e4e45d
+--- /dev/null
++++ b/cli/src/modules/common/remote/reserveQueuedSteer.ts
+@@ -0,0 +1,24 @@
++import type { MessageQueue2, QueueItem, QueueReservation } from '@/utils/MessageQueue2'
++
++export function reserveQueuedSteer<T>(
++    queue: MessageQueue2<T>,
++    localId: string,
++    matchesActiveMode: (item: QueueItem<T>) => boolean,
++    isControlCommand?: (message: string) => boolean
++): { reservation: QueueReservation<T> } | { steered: false; error: string } {
++    const reservation = queue.takeByLocalId(localId)
++    if (!reservation) return { steered: false, error: 'Message not in queue' }
++
++    if (reservation.item.isolate || isControlCommand?.(reservation.item.message)) {
++        queue.restoreReservation(reservation)
++        return { steered: false, error: 'Control commands cannot be steered' }
++    }
++    if (!matchesActiveMode(reservation.item)) {
++        queue.restoreReservation(reservation)
++        return { steered: false, error: 'Queued message mode differs from the active turn' }
++    }
++    if (!queue.beginReservationDispatch(reservation)) {
++        return { steered: false, error: 'Steer cancelled' }
++    }
++    return { reservation }
++}
+-- 
+2.54.0 (Apple Git-157)
+

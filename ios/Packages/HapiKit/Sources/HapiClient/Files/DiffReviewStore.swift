@@ -58,6 +58,9 @@ public final class DiffReviewStore {
     private let defaults: UserDefaults
     private let storageKey: String
     private var bySession: [String: [DiffReviewComment]] = [:]
+    private var sending: Set<String> = []
+    private var failed: Set<String> = []
+    private var replacements: [String: String] = [:]
 
     public init(scope: String, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -65,8 +68,25 @@ public final class DiffReviewStore {
         self.bySession = Self.load(from: defaults, key: storageKey)
     }
 
+    /// A viewer still on the source route can edit drafts after a resume.
+    public func currentSessionId(for sessionId: String) -> String {
+        var current = sessionId
+        while let replacement = replacements[current] {
+            current = replacement
+        }
+        return current
+    }
+
+    public func isSending(sessionId: String) -> Bool {
+        sending.contains(currentSessionId(for: sessionId))
+    }
+
+    public func sendFailed(sessionId: String) -> Bool {
+        failed.contains(currentSessionId(for: sessionId))
+    }
+
     public func comments(forSession sessionId: String) -> [DiffReviewComment] {
-        bySession[sessionId] ?? []
+        bySession[currentSessionId(for: sessionId)] ?? []
     }
 
     public func comments(forSession sessionId: String, path: String, staged: Bool) -> [DiffReviewComment] {
@@ -92,10 +112,13 @@ public final class DiffReviewStore {
     /// Insert or replace the comment on `(path, staged, lineNumber, lineKind)`.
     /// A blank comment deletes any existing entry for that line.
     public func upsert(_ draft: DiffReviewComment, sessionId: String) {
+        let target = currentSessionId(for: sessionId)
         let trimmed = draft.comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        var list = bySession[sessionId] ?? []
-        let existingIndex = list.firstIndex {
-            $0.path == draft.path
+        var list = bySession[target] ?? []
+        // A stale editor can share a line with a different draft on the replacement.
+        let existingIndex = list.firstIndex { $0.id == draft.id } ?? list.firstIndex {
+            target == sessionId
+                && $0.path == draft.path
                 && $0.staged == draft.staged
                 && $0.lineNumber == draft.lineNumber
                 && $0.lineKind == draft.lineKind
@@ -114,18 +137,20 @@ public final class DiffReviewStore {
             }
         }
         if list.isEmpty {
-            bySession.removeValue(forKey: sessionId)
+            bySession.removeValue(forKey: target)
         } else {
-            bySession[sessionId] = list
+            bySession[target] = list
         }
         save()
     }
 
     public func delete(id: String, sessionId: String) {
+        let sessionId = currentSessionId(for: sessionId)
         guard var list = bySession[sessionId] else { return }
         list.removeAll { $0.id == id }
         if list.isEmpty {
             bySession.removeValue(forKey: sessionId)
+            failed.remove(sessionId)
         } else {
             bySession[sessionId] = list
         }
@@ -133,21 +158,36 @@ public final class DiffReviewStore {
     }
 
     public func clear(sessionId: String) {
+        let sessionId = currentSessionId(for: sessionId)
+        failed.remove(sessionId)
         guard bySession.removeValue(forKey: sessionId) != nil else { return }
         save()
     }
 
-    /// Removes drafts that are still identical to the `sent` snapshot; drafts
-    /// edited after the snapshot was taken stay so their newer text is not lost.
-    public func remove(sent: [DiffReviewComment], sessionId: String) {
-        guard !sent.isEmpty, var list = bySession[sessionId] else { return }
-        let before = list.count
-        list.removeAll { current in sent.contains(current) }
-        guard list.count != before else { return }
-        if list.isEmpty {
-            bySession.removeValue(forKey: sessionId)
-        } else {
-            bySession[sessionId] = list
+    public func send(
+        sessionId: String,
+        deliver: @MainActor (_ prompt: String, _ sessionId: String) async -> (accepted: Bool, sessionId: String)
+    ) async {
+        let source = currentSessionId(for: sessionId)
+        let snapshot = comments(forSession: source)
+        guard !snapshot.isEmpty, sending.insert(source).inserted else { return }
+        failed.remove(source)
+        defer { sending.remove(source) }
+
+        let result = await deliver(Self.formatReviewPrompt(snapshot), source)
+        let target = currentSessionId(for: result.sessionId)
+        var remaining = bySession.removeValue(forKey: source) ?? []
+        if result.accepted {
+            remaining.removeAll { snapshot.contains($0) }
+        }
+        if target != source {
+            replacements[source] = target
+        }
+        if !remaining.isEmpty {
+            bySession[target, default: []].append(contentsOf: remaining)
+        }
+        if !result.accepted, !comments(forSession: target).isEmpty {
+            failed.insert(target)
         }
         save()
     }
@@ -212,65 +252,5 @@ public final class DiffReviewStore {
             return [:]
         }
         return decoded
-    }
-}
-
-public enum DiffReviewSendError: Error, LocalizedError, Equatable, Sendable {
-    case sendInProgress
-
-    public var errorDescription: String? {
-        switch self {
-        case .sendInProgress:
-            return "Failed to send review comments"
-        }
-    }
-}
-
-/// Coordinates sending queued diff review drafts for a session so drafts are
-/// cleared only after delivery succeeds and failures surface with retry intact.
-@MainActor @Observable
-public final class DiffReviewSender {
-    public static let fallbackErrorMessage = "Failed to send review comments"
-
-    private var sendingSessionIds: Set<String> = []
-    private var errorsBySession: [String: String] = [:]
-
-    public init() {}
-
-    public func isSending(sessionId: String) -> Bool {
-        sendingSessionIds.contains(sessionId)
-    }
-
-    public func errorMessage(forSession sessionId: String) -> String? {
-        errorsBySession[sessionId]
-    }
-
-    public func clearError(forSession sessionId: String) {
-        errorsBySession.removeValue(forKey: sessionId)
-    }
-
-    @discardableResult
-    public func send(
-        sessionId: String,
-        store: DiffReviewStore,
-        via deliver: @MainActor (String) async throws -> Void
-    ) async -> Bool {
-        guard !sendingSessionIds.contains(sessionId) else { return false }
-        let comments = store.comments(forSession: sessionId)
-        let prompt = DiffReviewStore.formatReviewPrompt(comments)
-        guard !prompt.isEmpty else { return false }
-
-        sendingSessionIds.insert(sessionId)
-        errorsBySession.removeValue(forKey: sessionId)
-        defer { sendingSessionIds.remove(sessionId) }
-
-        do {
-            try await deliver(prompt)
-            store.remove(sent: comments, sessionId: sessionId)
-            return true
-        } catch {
-            errorsBySession[sessionId] = (error as? LocalizedError)?.errorDescription ?? Self.fallbackErrorMessage
-            return false
-        }
     }
 }

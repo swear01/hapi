@@ -28,11 +28,11 @@ it('adds preferences_json to fcm_devices when upgrading a v37 database', () => {
         const migrated = new Store(path)
         try {
             expect(log.mock.calls).toEqual([
-                ['[Store] Migrating database schema from v37 to v39...'],
-                ['[Store] Database schema migration complete (v37 to v39).']
+                ['[Store] Migrating database schema from v37 to v42...'],
+                ['[Store] Database schema migration complete (v37 to v42).']
             ])
             const internalDb = (migrated as unknown as { db: Database }).db
-            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(39)
+            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(42)
 
             const devices = migrated.fcm.getDevicesByNamespace('default', ['ios'])
             expect(devices).toHaveLength(1)
@@ -98,11 +98,11 @@ it('adds preferences_json to fcm_devices and backfills null session_jobs.run_id 
         const reopened = new Store(path)
         try {
             expect(log.mock.calls).toEqual([
-                ['[Store] Migrating database schema from v38 to v39...'],
-                ['[Store] Database schema migration complete (v38 to v39).']
+                [`[Store] Migrating database schema from v38 to v${SCHEMA_VERSION}...`],
+                [`[Store] Database schema migration complete (v38 to v${SCHEMA_VERSION}).`]
             ])
             const internalDb = (reopened as unknown as { db: Database }).db
-            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(39)
+            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION)
             const jobRow = internalDb.prepare(
                 'SELECT run_id FROM session_jobs WHERE session_id = ? AND job_key = ?'
             ).get('sess-1', 'job-1') as { run_id: string | null }

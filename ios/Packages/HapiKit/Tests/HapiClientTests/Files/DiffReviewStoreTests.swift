@@ -96,97 +96,38 @@ struct DiffReviewStoreTests {
         #expect(r10 < r40)
     }
 
-    @Test func senderKeepsDraftsEditedWhileSendIsInFlight() async {
+    @Test(arguments: [true, false])
+    func reviewSendKeepsUnsentDraftsOnTheReplacementSession(accepted: Bool) async {
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let store = DiffReviewStore(scope: "hub-edit", defaults: defaults)
-        let original = DiffReviewComment(
-            id: "c1",
-            path: "Sources/A.swift",
-            staged: false,
-            lineNumber: 12,
-            lineKind: .addition,
-            snippet: "+ let x = 1",
-            comment: "Rename x"
-        )
-        store.upsert(original, sessionId: "s1")
-
-        let sender = DiffReviewSender()
-        let delivered = await sender.send(sessionId: "s1", store: store) { _ in
-            var edited = original
-            edited.comment = "Rename x to count"
-            store.upsert(edited, sessionId: "s1")
+        let store = DiffReviewStore(scope: "resume", defaults: defaults)
+        func draft(_ line: Int, _ text: String) -> DiffReviewComment {
+            DiffReviewComment(path: "A.swift", staged: false, lineNumber: line, lineKind: .context,
+                              snippet: "", comment: text)
         }
-        #expect(delivered)
-        #expect(store.comments(forSession: "s1").map(\.comment) == ["Rename x to count"])
-    }
+        store.upsert(draft(1, "Submitted"), sessionId: "old")
+        var edited = draft(2, "Old wording")
+        store.upsert(edited, sessionId: "old")
+        store.upsert(draft(2, "Existing target draft"), sessionId: "new")
 
-    @Test func senderPreservesDraftsOnFailureAndClearsSentIdsOnRetrySuccess() async {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let store = DiffReviewStore(scope: "hub-send", defaults: defaults)
-        let first = DiffReviewComment(
-            id: "c1",
-            path: "Sources/A.swift",
-            staged: false,
-            lineNumber: 12,
-            lineKind: .addition,
-            snippet: "+ let x = 1",
-            comment: "Rename x"
-        )
-        store.upsert(first, sessionId: "s1")
-
-        let sender = DiffReviewSender()
-        var attempts = 0
-        let firstAttempt = await sender.send(sessionId: "s1", store: store) { _ in
-            attempts += 1
-            throw APIError(status: 503, code: "CLI is offline")
-        }
-        #expect(!firstAttempt)
-        #expect(attempts == 1)
-        #expect(!sender.isSending(sessionId: "s1"))
-        #expect(sender.errorMessage(forSession: "s1") == "HTTP 503 (CLI is offline)")
-        #expect(store.comments(forSession: "s1").map(\.id) == ["c1"])
-
-        // Non-LocalizedError falls back to the localized notice key.
-        let nonLocalizedAttempt = await sender.send(sessionId: "s1", store: store) { _ in
-            attempts += 1
-            throw URLError(.notConnectedToInternet)
-        }
-        #expect(!nonLocalizedAttempt)
-        #expect(sender.errorMessage(forSession: "s1") == DiffReviewSender.fallbackErrorMessage)
-        #expect(store.comments(forSession: "s1").map(\.id) == ["c1"])
-
-        // Retry succeeds: clears sent draft while preserving any draft added mid-flight,
-        // and blocks overlapping sends for the same session.
-        var deliveredPrompt: String?
-        let secondAttempt = await sender.send(sessionId: "s1", store: store) { prompt in
-            #expect(sender.isSending(sessionId: "s1"))
-            let concurrent = await sender.send(sessionId: "s1", store: store) { _ in
-                Issue.record("Overlapping send must be ignored while in flight")
+        await store.send(sessionId: "old") { prompt, source in
+            #expect(source == "old")
+            #expect(prompt.contains("Old wording"))
+            await store.send(sessionId: "old") { _, _ in
+                Issue.record("A review send is already in progress")
+                return (false, "old")
             }
-            #expect(!concurrent)
-
-            store.upsert(
-                DiffReviewComment(
-                    id: "c2",
-                    path: "Sources/B.swift",
-                    staged: false,
-                    lineNumber: 4,
-                    lineKind: .context,
-                    snippet: "  let y = 2",
-                    comment: "Added while sending"
-                ),
-                sessionId: "s1"
-            )
-            deliveredPrompt = prompt
+            edited.comment = "New wording"
+            store.upsert(edited, sessionId: "old")
+            return (accepted, "new")
         }
-        #expect(secondAttempt)
-        #expect(deliveredPrompt?.contains("Rename x") == true)
-        #expect(sender.errorMessage(forSession: "s1") == nil)
-        #expect(!sender.isSending(sessionId: "s1"))
-        #expect(store.comments(forSession: "s1").map(\.id) == ["c2"])
+        store.upsert(draft(3, "Saved from the open editor"), sessionId: "old")
+
+        let reloaded = DiffReviewStore(scope: "resume", defaults: defaults)
+        #expect(reloaded.comments(forSession: "old").isEmpty)
+        let expected = ["Existing target draft"] + (accepted ? [] : ["Submitted"])
+            + ["New wording", "Saved from the open editor"]
+        #expect(reloaded.comments(forSession: "new").map(\.comment) == expected)
+        #expect(store.sendFailed(sessionId: "new") == !accepted)
     }
 }

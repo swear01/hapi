@@ -14,17 +14,16 @@ import UIKit
 struct FileViewerView: View {
     private let session: HubSession
     private let sessionId: String
-    private let onSendReviewPrompt: ((String) throws -> Void)?
+    private let onSendReviewPrompt: DiffReviewPromptSender?
     @State private var model: FileViewerModel
     @State private var selectedDiffLine: DiffLineSelection?
+    @State private var selectedDiffComment: DiffReviewComment?
     @State private var scrollToFocusTrigger = 0
-    @State private var isViewVisible = false
-    @Environment(\.dismiss) private var dismiss
 
     init(
         session: HubSession,
         route: FileViewerRoute,
-        onSendReviewPrompt: ((String) throws -> Void)? = nil
+        onSendReviewPrompt: DiffReviewPromptSender? = nil
     ) {
         self.session = session
         self.sessionId = route.sessionId
@@ -82,14 +81,7 @@ struct FileViewerView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            SessionDiffReviewBar(
-                session: session,
-                sessionId: sessionId,
-                onSendReviewPrompt: onSendReviewPrompt,
-                onDismiss: {
-                    if isViewVisible { dismiss() }
-                }
-            )
+            DiffReviewBar(session: session, sessionId: sessionId, onSendReviewPrompt: onSendReviewPrompt)
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -111,13 +103,7 @@ struct FileViewerView: View {
         }
         .sheet(item: $selectedDiffLine) { selection in
             let kind = reviewLineKind(for: selection.line.kind)
-            let existing = session.diffReview.comment(
-                forSession: sessionId,
-                path: model.path,
-                staged: model.staged,
-                lineNumber: selection.lineNumber,
-                lineKind: kind
-            )
+            let existing = selectedDiffComment
             DiffReviewCommentSheet(
                 selection: selection,
                 path: model.path,
@@ -146,11 +132,7 @@ struct FileViewerView: View {
             )
         }
         .onAppear {
-            isViewVisible = true
             model.start()
-        }
-        .onDisappear {
-            isViewVisible = false
         }
     }
 
@@ -283,6 +265,13 @@ struct FileViewerView: View {
                     unifiedDiff: unifiedDiff,
                     commentedLineKeys: fileCommentedLineKeys,
                     onSelectLine: { selection in
+                        selectedDiffComment = session.diffReview.comment(
+                            forSession: sessionId,
+                            path: model.path,
+                            staged: model.staged,
+                            lineNumber: selection.lineNumber,
+                            lineKind: reviewLineKind(for: selection.line.kind)
+                        )
                         selectedDiffLine = selection
                     }
                 )

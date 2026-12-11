@@ -1,0 +1,731 @@
+From 1fb527a703b395df18da07e477feb7f6bd75b3fa Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:56:25 +0800
+Subject: [PATCH 04/62] Carry upstream PR #1711: feat(web): make detail headers
+ horizontally scrollable
+
+Source-PR: tiann/hapi#1711 @ 6fc0f99f2116231d3753703883cafd20687fe53c
+---
+ e2e/scrollable-title.spec.ts                  |  57 +++++++++
+ .../scrollable-title-fixture.html             |  12 ++
+ web/e2e-fixtures/scrollable-title-fixture.tsx |  58 +++++++++
+ web/src/components/ScrollableTitle.test.tsx   |  81 ++++++++++++
+ web/src/components/ScrollableTitle.tsx        | 115 ++++++++++++++++++
+ web/src/components/SessionHeader.test.tsx     |  52 +++++++-
+ web/src/components/SessionHeader.tsx          |  73 ++++++++---
+ web/src/index.css                             |  15 +++
+ web/src/lib/locales/en.ts                     |   1 +
+ web/src/lib/locales/zh-CN.ts                  |   1 +
+ .../lib/sessionHeaderMobileMetadata.test.ts   |  24 +++-
+ web/src/lib/sessionHeaderMobileMetadata.ts    |   8 +-
+ web/src/routes/sessions/file.test.tsx         |   2 +
+ web/src/routes/sessions/file.tsx              |  13 +-
+ 14 files changed, 489 insertions(+), 23 deletions(-)
+ create mode 100644 e2e/scrollable-title.spec.ts
+ create mode 100644 web/e2e-fixtures/scrollable-title-fixture.html
+ create mode 100644 web/e2e-fixtures/scrollable-title-fixture.tsx
+ create mode 100644 web/src/components/ScrollableTitle.test.tsx
+ create mode 100644 web/src/components/ScrollableTitle.tsx
+
+diff --git a/e2e/scrollable-title.spec.ts b/e2e/scrollable-title.spec.ts
+new file mode 100644
+index 000000000..5d8359b24
+--- /dev/null
++++ b/e2e/scrollable-title.spec.ts
+@@ -0,0 +1,57 @@
++import { expect, test } from '@playwright/test'
++
++test.use({
++    hasTouch: true,
++    isMobile: true,
++    viewport: { width: 390, height: 844 },
++})
++
++async function scrollToEnd(page: import('@playwright/test').Page, testId: string) {
++    const region = page.getByTestId(testId)
++    await region.hover()
++    await page.mouse.wheel(320, 0)
++    await expect.poll(() => region.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0)
++}
++
++test.describe('scrollable detail and file titles', () => {
++    test.beforeEach(async ({ page }) => {
++        await page.goto('/e2e-fixtures/scrollable-title-fixture.html')
++    })
++
++    test('detects overflow and scrolls the title surface horizontally on mobile', async ({ page }) => {
++        const sessionTitle = page.getByTestId('session-title')
++        await expect(sessionTitle).toHaveAttribute('role', 'region')
++        await expect.poll(async () => sessionTitle.evaluate((element) => (
++            element.scrollWidth > element.clientWidth
++        ))).toBe(true)
++
++        const dimensions = await sessionTitle.evaluate((element) => ({
++            clientWidth: element.clientWidth,
++            scrollWidth: element.scrollWidth,
++        }))
++        expect(dimensions.scrollWidth).toBeGreaterThan(dimensions.clientWidth)
++        const scrollbar = await sessionTitle.evaluate((element) => {
++            const style = getComputedStyle(element, '::-webkit-scrollbar')
++            return {
++                display: style.display,
++                width: style.width,
++                height: style.height,
++            }
++        })
++        expect(scrollbar).toEqual({ display: 'none', width: '0px', height: '0px' })
++
++        await scrollToEnd(page, 'session-title')
++        await expect(page.getByTestId('session-title')).toHaveClass(/overflow-x-auto/)
++        await expect(page.getByTestId('file-title')).toHaveClass(/overflow-x-auto/)
++        await expect(page.getByTestId('metadata')).toHaveAttribute('role', 'region')
++        await expect(page.getByTestId('metadata')).toContainText('codex')
++        await expect(page.getByTestId('metadata')).toContainText('machine: NUC')
++        await expect(page.getByTestId('metadata')).toContainText('model: gpt-5.4')
++        await expect(page.getByTestId('metadata')).toContainText('reasoning xhigh')
++        await expect(page.getByTestId('metadata')).toContainText('fast')
++        await expect(page.getByTestId('metadata')).toContainText('feature/mobile-title-scroll')
++        await expect(page.getByTestId('session-title-end-fade')).toHaveCount(0)
++        await expect(page.getByTestId('session-title-start-fade')).toBeVisible()
++        await expect(page.getByRole('button')).toHaveCount(0)
++    })
++})
+diff --git a/web/e2e-fixtures/scrollable-title-fixture.html b/web/e2e-fixtures/scrollable-title-fixture.html
+new file mode 100644
+index 000000000..078bd116b
+--- /dev/null
++++ b/web/e2e-fixtures/scrollable-title-fixture.html
+@@ -0,0 +1,12 @@
++<!doctype html>
++<html lang="en">
++    <head>
++        <meta charset="UTF-8" />
++        <meta name="viewport" content="width=device-width, initial-scale=1" />
++        <title>HAPI scrollable title fixture</title>
++    </head>
++    <body>
++        <div id="root"></div>
++        <script type="module" src="./scrollable-title-fixture.tsx"></script>
++    </body>
++</html>
+diff --git a/web/e2e-fixtures/scrollable-title-fixture.tsx b/web/e2e-fixtures/scrollable-title-fixture.tsx
+new file mode 100644
+index 000000000..a9c502706
+--- /dev/null
++++ b/web/e2e-fixtures/scrollable-title-fixture.tsx
+@@ -0,0 +1,58 @@
++import React from 'react'
++import ReactDOM from 'react-dom/client'
++import '../src/index.css'
++import { ScrollableSurface, ScrollableTitle } from '../src/components/ScrollableTitle'
++
++const SESSION_TITLE = 'HAPI 状态插件开发 - 移动端详情页完整标题横向查看'
++const FILE_NAME = 'hapi-machine-status.v0.70.0-before-restore-v0.69.0.user.js'
++const FILE_PATH = 'machine-status-widget/userscripts/hapi-machine-status.user.js'
++
++function ScrollableTitleFixture() {
++    return (
++        <main style={{ width: '280px', margin: '0 auto', padding: '16px' }}>
++            <section data-testid="session-title-surface">
++                <ScrollableTitle
++                    text={SESSION_TITLE}
++                    className="font-semibold"
++                    testId="session-title"
++                />
++            </section>
++            <section data-testid="file-title-surface" style={{ marginTop: '24px' }}>
++                <ScrollableTitle
++                    text={FILE_NAME}
++                    className="font-semibold"
++                    testId="file-title"
++                />
++                <ScrollableTitle
++                    text={FILE_PATH}
++                    className="text-xs text-[var(--app-hint)]"
++                    testId="file-path"
++                />
++            </section>
++            <section data-testid="metadata-surface" style={{ marginTop: '24px' }}>
++                <ScrollableSurface
++                    ariaLabel="Session metadata"
++                    contentClassName="flex items-center gap-2"
++                    testId="metadata"
++                    resetKey="codex|machine|model|reasoning|fast|branch"
++                >
++                    <span className="shrink-0">codex</span>
++                    <span className="shrink-0">machine: NUC</span>
++                    <span className="shrink-0">model: gpt-5.4</span>
++                    <span className="shrink-0">reasoning xhigh</span>
++                    <span className="shrink-0 text-[#34C759]">fast</span>
++                    <span className="shrink-0">feature/mobile-title-scroll</span>
++                </ScrollableSurface>
++            </section>
++        </main>
++    )
++}
++
++const rootElement = document.getElementById('root')
++if (rootElement) {
++    ReactDOM.createRoot(rootElement).render(
++        <React.StrictMode>
++            <ScrollableTitleFixture />
++        </React.StrictMode>
++    )
++}
+diff --git a/web/src/components/ScrollableTitle.test.tsx b/web/src/components/ScrollableTitle.test.tsx
+new file mode 100644
+index 000000000..0ae44af6e
+--- /dev/null
++++ b/web/src/components/ScrollableTitle.test.tsx
+@@ -0,0 +1,81 @@
++import { fireEvent, render, screen, waitFor } from '@testing-library/react'
++import { describe, expect, it } from 'vitest'
++import { ScrollableTitle } from './ScrollableTitle'
++
++function renderTitle(text = 'A very long title that needs horizontal scrolling') {
++    return render(
++        <ScrollableTitle
++            text={text}
++            testId="scrollable-title"
++        />
++    )
++}
++
++function setDimensions(element: HTMLElement, clientWidth: number, scrollWidth: number) {
++    Object.defineProperty(element, 'clientWidth', { configurable: true, value: clientWidth })
++    Object.defineProperty(element, 'scrollWidth', { configurable: true, value: scrollWidth })
++}
++
++describe('ScrollableTitle', () => {
++    it('keeps the title as a horizontally scrollable, single-line region', async () => {
++        renderTitle()
++
++        const region = screen.getByTestId('scrollable-title')
++        setDimensions(region, 120, 320)
++        fireEvent.resize(window)
++
++        await waitFor(() => expect(region).toHaveClass('overflow-x-auto', 'whitespace-nowrap'))
++        expect(region).toHaveClass('hapi-scrollable-surface')
++        expect(region).toHaveAttribute('role', 'region')
++        expect(region).toHaveAttribute('tabindex', '0')
++        expect(region).toHaveTextContent('A very long title that needs horizontal scrolling')
++        expect(screen.queryByRole('button')).not.toBeInTheDocument()
++        expect(screen.getByTestId('scrollable-title-end-fade')).toBeInTheDocument()
++    })
++
++    it('moves the edge gradients with the native horizontal scroll position', async () => {
++        renderTitle()
++
++        const region = screen.getByTestId('scrollable-title')
++        setDimensions(region, 120, 320)
++        fireEvent.resize(window)
++        await waitFor(() => expect(region).toHaveAttribute('role', 'region'))
++
++        region.scrollLeft = 200
++        fireEvent.scroll(region)
++
++        await waitFor(() => {
++            expect(screen.getByTestId('scrollable-title-start-fade')).toBeInTheDocument()
++            expect(screen.queryByTestId('scrollable-title-end-fade')).not.toBeInTheDocument()
++        })
++    })
++
++    it('does not add an overflow affordance when the title fits', async () => {
++        renderTitle('Short title')
++
++        const region = screen.getByTestId('scrollable-title')
++        setDimensions(region, 240, 240)
++        fireEvent.resize(window)
++
++        await waitFor(() => expect(region).not.toHaveAttribute('role', 'region'))
++        expect(screen.queryByRole('button')).not.toBeInTheDocument()
++    })
++
++    it('resets the horizontal position when the title changes', async () => {
++        const view = renderTitle()
++        const region = screen.getByTestId('scrollable-title')
++        setDimensions(region, 120, 320)
++        fireEvent.resize(window)
++        await waitFor(() => expect(region).toHaveAttribute('role', 'region'))
++
++        region.scrollLeft = 80
++        view.rerender(
++            <ScrollableTitle
++                text="A replacement title"
++                testId="scrollable-title"
++            />
++        )
++
++        expect(screen.getByTestId('scrollable-title').scrollLeft).toBe(0)
++    })
++})
+diff --git a/web/src/components/ScrollableTitle.tsx b/web/src/components/ScrollableTitle.tsx
+new file mode 100644
+index 000000000..c6fc3883e
+--- /dev/null
++++ b/web/src/components/ScrollableTitle.tsx
+@@ -0,0 +1,115 @@
++import { useCallback, useLayoutEffect, useRef, useState } from 'react'
++import type { ReactNode } from 'react'
++import { cn } from '@/lib/utils'
++
++type ScrollState = {
++    hasOverflow: boolean
++    atStart: boolean
++    atEnd: boolean
++}
++
++export function ScrollableSurface(props: {
++    children: ReactNode
++    ariaLabel?: string
++    className?: string
++    contentClassName?: string
++    resetKey?: string
++    testId?: string
++}) {
++    const scrollRef = useRef<HTMLDivElement | null>(null)
++    const contentRef = useRef<HTMLDivElement | null>(null)
++    const [scrollState, setScrollState] = useState<ScrollState>({
++        hasOverflow: false,
++        atStart: true,
++        atEnd: true,
++    })
++
++    const updateScrollState = useCallback(() => {
++        const element = scrollRef.current
++        if (!element) return
++
++        const maxScrollLeft = Math.max(element.scrollWidth - element.clientWidth, 0)
++        setScrollState({
++            hasOverflow: maxScrollLeft > 1,
++            atStart: element.scrollLeft <= 1,
++            atEnd: maxScrollLeft <= 1 || element.scrollLeft >= maxScrollLeft - 1,
++        })
++    }, [])
++
++    useLayoutEffect(() => {
++        const element = scrollRef.current
++        if (!element) return
++
++        element.scrollLeft = 0
++        updateScrollState()
++        window.addEventListener('resize', updateScrollState)
++
++        if (typeof ResizeObserver === 'undefined') {
++            return () => window.removeEventListener('resize', updateScrollState)
++        }
++
++        const observer = new ResizeObserver(updateScrollState)
++        observer.observe(element)
++        if (contentRef.current) {
++            observer.observe(contentRef.current)
++        }
++        return () => {
++            observer.disconnect()
++            window.removeEventListener('resize', updateScrollState)
++        }
++    }, [props.resetKey, updateScrollState])
++
++    return (
++        <div className="relative min-w-0 flex-1">
++            <div
++                ref={scrollRef}
++                data-testid={props.testId}
++                role={scrollState.hasOverflow ? 'region' : undefined}
++                tabIndex={scrollState.hasOverflow ? 0 : undefined}
++                aria-label={scrollState.hasOverflow ? props.ariaLabel : undefined}
++                onScroll={updateScrollState}
++                className={cn(
++                    // No custom pointer/touch handlers: native horizontal
++                    // scrolling and long-press text selection should coexist.
++                    'hapi-scrollable-surface w-full min-w-0 overflow-x-auto whitespace-nowrap',
++                    props.className
++                )}
++            >
++                <div ref={contentRef} className={cn('w-max min-w-full pr-1', props.contentClassName)}>
++                    {props.children}
++                </div>
++            </div>
++            {scrollState.hasOverflow && !scrollState.atStart ? (
++                <span
++                    data-testid={props.testId ? `${props.testId}-start-fade` : undefined}
++                    className="pointer-events-none absolute inset-y-0 left-0 w-4 bg-gradient-to-r from-[var(--app-bg)] to-transparent"
++                    aria-hidden="true"
++                />
++            ) : null}
++            {scrollState.hasOverflow && !scrollState.atEnd ? (
++                <span
++                    data-testid={props.testId ? `${props.testId}-end-fade` : undefined}
++                    className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-[var(--app-bg)] to-transparent"
++                    aria-hidden="true"
++                />
++            ) : null}
++        </div>
++    )
++}
++
++export function ScrollableTitle(props: {
++    text: string
++    className?: string
++    testId?: string
++}) {
++    return (
++        <ScrollableSurface
++            ariaLabel={props.text}
++            className={props.className}
++            resetKey={props.text}
++            testId={props.testId}
++        >
++            {props.text}
++        </ScrollableSurface>
++    )
++}
+diff --git a/web/src/components/SessionHeader.test.tsx b/web/src/components/SessionHeader.test.tsx
+index b04f73d86..990034b77 100644
+--- a/web/src/components/SessionHeader.test.tsx
++++ b/web/src/components/SessionHeader.test.tsx
+@@ -115,6 +115,53 @@ describe('resolveSessionHeaderMachineLabel', () => {
+ })
+ 
+ describe('SessionHeader', () => {
++    it('renders the session title through the scrollable detail-header surface', () => {
++        const title = '评估移动端标题横向查看与文件预览交互'
++        renderHeader(baseSession({
++            metadata: { flavor: 'codex', path: '/repo', host: 'machine', name: title }
++        }))
++
++        const titleRegion = screen.getByTestId('session-header-title')
++        expect(titleRegion).toHaveClass('overflow-x-auto', 'whitespace-nowrap')
++        expect(titleRegion).toHaveTextContent(title)
++    })
++
++    it('renders all enabled mobile metadata in one horizontally scrollable row', () => {
++        const now = Date.now() - 5 * 60_000
++        localStorage.setItem('hapi-session-header-metadata', JSON.stringify({
++            createdAt: true,
++            updatedAt: true,
++        }))
++        renderHeader(baseSession({
++            activeAt: now,
++            createdAt: now - 60 * 60_000,
++            updatedAt: now,
++            model: 'gpt-5.4',
++            modelReasoningEffort: 'xhigh',
++            metadata: {
++                flavor: 'codex',
++                path: '/repo',
++                host: 'machine',
++                worktree: {
++                    basePath: '/repo',
++                    branch: 'feature/mobile-title-scroll',
++                    name: 'mobile-title-scroll',
++                    worktreePath: '/repo/.worktree',
++                },
++            },
++        }), { serviceTier: 'priority' })
++
++        const metadata = screen.getByTestId('session-header-metadata')
++        expect(metadata).toHaveClass('overflow-x-auto', 'whitespace-nowrap')
++        expect(metadata).toHaveTextContent('codex')
++        expect(metadata).toHaveTextContent('machine')
++        expect(metadata).toHaveTextContent('gpt-5.4')
++        expect(metadata).toHaveTextContent('effort xhigh')
++        expect(metadata).toHaveTextContent('fast')
++        expect(metadata).toHaveTextContent('feature/mobile-title-scroll')
++        expect(metadata.textContent).toMatch(/Created|Updated|创建|更新/)
++    })
++
+     it('does not offer manual Codex sync while the HAPI session is active', () => {
+         const api = {
+             getMachines: vi.fn().mockResolvedValue({ machines: [] }),
+@@ -330,7 +377,8 @@ describe('SessionHeader', () => {
+ 
+     it('shows an inherited catalog-default Fast tier', () => {
+         renderHeader(baseSession(), { serviceTier: 'priority' })
+-        expect(screen.getByText('fast')).toBeInTheDocument()
++        expect(screen.getByTestId('session-header-fast')).toBeInTheDocument()
++        expect(screen.getByTestId('session-header-metadata')).toHaveTextContent('fast')
+         expect(screen.queryByText('effort default')).not.toBeInTheDocument()
+     })
+ 
+@@ -416,7 +464,7 @@ describe('SessionHeader', () => {
+         }))
+ 
+         expect(screen.getByTestId('session-header-project')).toHaveTextContent('project: coding/hapi')
+-        expect(screen.getByText('worktree: fix/resume')).toBeInTheDocument()
++        expect(screen.getAllByText('worktree: fix/resume').length).toBeGreaterThan(0)
+     })
+ 
+     it('hides the project label when its display setting is disabled', () => {
+diff --git a/web/src/components/SessionHeader.tsx b/web/src/components/SessionHeader.tsx
+index 8e870ebae..89260ecfd 100644
+--- a/web/src/components/SessionHeader.tsx
++++ b/web/src/components/SessionHeader.tsx
+@@ -41,8 +41,9 @@ import { useMachineLabels } from '@/hooks/useMachineLabels'
+ import { formatAbsoluteDateTime, formatRelativeTime } from '@/lib/relativeTime'
+ import { useSessionHeaderMetadata } from '@/hooks/useSessionHeaderMetadata'
+ import { formatSessionHeaderTimestamp } from '@/lib/sessionHeaderTimestamp'
+-import { selectMobileSessionHeaderSecondary } from '@/lib/sessionHeaderMobileMetadata'
++import { getMobileSessionHeaderMetadata } from '@/lib/sessionHeaderMobileMetadata'
+ import { useMinuteTick } from '@/hooks/useMinuteTick'
++import { ScrollableSurface, ScrollableTitle } from '@/components/ScrollableTitle'
+ 
+ /** Same preference order as session-list chips: display label → host → short id. */
+ export function resolveSessionHeaderMachineLabel(
+@@ -256,7 +257,7 @@ export function SessionHeader(props: {
+         [headerMetadata.lastActive, lastActiveAt, t, relativeTimeTick]
+     )
+     const ageAbsolute = ageLabel ? formatAbsoluteDateTime(lastActiveAt) : null
+-    const mobileSecondary = selectMobileSessionHeaderSecondary({
++    const mobileMetadata = getMobileSessionHeaderMetadata({
+         project: headerMetadata.project && projectLabel !== null,
+         model: headerMetadata.model && modelLabel !== null,
+         reasoning: headerMetadata.reasoning && reasoningLabel !== null,
+@@ -267,7 +268,12 @@ export function SessionHeader(props: {
+         worktree: headerMetadata.worktree && Boolean(worktreeBranch),
+         fastMode: headerMetadata.fastMode && showFastBadge,
+     })
+-    const showMobileMetadata = (headerMetadata.agent && agentLabel !== null) || mobileSecondary !== null
++    const showMobileMetadata = (headerMetadata.agent && agentLabel !== null) || mobileMetadata.length > 0
++    const mobileMetadataResetKey = [
++        session.id,
++        agentLabel ? 'agent' : '',
++        ...mobileMetadata,
++    ].join('|')
+ 
+     const [menuOpen, setMenuOpen] = useState(false)
+     const [menuAnchorPoint, setMenuAnchorPoint] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+@@ -484,27 +490,60 @@ export function SessionHeader(props: {
+ 
+                     {/* Session info - two lines: title and path */}
+                     <div className="min-w-0 flex-1">
+-                        <div className="truncate font-semibold">
+-                            {title}
+-                        </div>
++                        <ScrollableTitle
++                            text={title}
++                            className="font-semibold"
++                            testId="session-header-title"
++                        />
+                         {showMobileMetadata ? (
+-                            <div className="flex min-w-0 flex-nowrap items-center gap-2 overflow-hidden text-xs text-[var(--app-hint)] sm:hidden">
++                            <ScrollableSurface
++                                ariaLabel={t('session.header.metadata')}
++                                className="text-xs text-[var(--app-hint)] sm:hidden"
++                                contentClassName="flex items-center gap-2"
++                                resetKey={mobileMetadataResetKey}
++                                testId="session-header-metadata"
++                            >
+                                 {headerMetadata.agent && agentLabel ? (
+                                     <span className="inline-flex shrink-0 items-center gap-1">
+                                         <AgentFlavorIcon flavor={session.metadata?.flavor} className="h-3.5 w-3.5 shrink-0 -translate-y-px" />
+                                         {agentLabel}
+                                     </span>
+                                 ) : null}
+-                                {mobileSecondary === 'project' && projectLabel ? <span className="truncate" title={projectPath ?? undefined}>{headerMetadata.showLabels ? `${t('session.item.project')}: ` : ''}{projectLabel}</span> : null}
+-                                {mobileSecondary === 'model' && modelLabel ? <span className="inline-flex truncate items-center gap-1.5">{headerMetadata.showLabels ? `${t(modelLabel.key)}: ` : ''}{modelLabel.value}{isModelChanging ? <ModelChangingStatus /> : null}</span> : null}
+-                                {mobileSecondary === 'reasoning' && reasoningLabel ? <span className="truncate">{reasoningLabel}</span> : null}
+-                                {mobileSecondary === 'machine' && machineLabel ? <span className="truncate">{headerMetadata.showLabels ? `${t('session.item.machine')}: ` : ''}{machineLabel}</span> : null}
+-                                {mobileSecondary === 'lastActive' && ageLabel ? <span className="truncate" title={ageAbsolute ?? undefined}>{ageLabel}</span> : null}
+-                                {mobileSecondary === 'updatedAt' && updatedAtLabel ? <span className="truncate">{headerMetadata.showLabels ? `${t('session.header.updatedAt')}: ` : ''}{updatedAtLabel}</span> : null}
+-                                {mobileSecondary === 'createdAt' && createdAtLabel ? <span className="truncate">{headerMetadata.showLabels ? `${t('session.header.createdAt')}: ` : ''}{createdAtLabel}</span> : null}
+-                                {mobileSecondary === 'worktree' && worktreeBranch ? <span className="truncate">{headerMetadata.showLabels ? `${t('session.item.worktree')}: ` : ''}{worktreeBranch}</span> : null}
+-                                {mobileSecondary === 'fastMode' ? <span className="truncate text-[#34C759]">fast</span> : null}
+-                            </div>
++                                {mobileMetadata.map((key) => {
++                                    if (key === 'project' && projectLabel) {
++                                        return <span key={key} className="shrink-0" title={projectPath ?? undefined}>{headerMetadata.showLabels ? `${t('session.item.project')}: ` : ''}{projectLabel}</span>
++                                    }
++                                    if (key === 'model' && modelLabel) {
++                                        return (
++                                            <span key={key} className="inline-flex shrink-0 items-center gap-1.5">
++                                                {headerMetadata.showLabels ? `${t(modelLabel.key)}: ` : ''}{modelLabel.value}{isModelChanging ? <ModelChangingStatus /> : null}
++                                            </span>
++                                        )
++                                    }
++                                    if (key === 'reasoning' && reasoningLabel) {
++                                        return <span key={key} className="shrink-0">{reasoningLabel}</span>
++                                    }
++                                    if (key === 'machine' && machineLabel) {
++                                        return <span key={key} className="shrink-0">{headerMetadata.showLabels ? `${t('session.item.machine')}: ` : ''}{machineLabel}</span>
++                                    }
++                                    if (key === 'lastActive' && ageLabel) {
++                                        return <span key={key} className="shrink-0" title={ageAbsolute ?? undefined}>{ageLabel}</span>
++                                    }
++                                    if (key === 'updatedAt' && updatedAtLabel) {
++                                        return <span key={key} className="shrink-0">{headerMetadata.showLabels ? `${t('session.header.updatedAt')}: ` : ''}{updatedAtLabel}</span>
++                                    }
++                                    if (key === 'createdAt' && createdAtLabel) {
++                                        return <span key={key} className="shrink-0">{headerMetadata.showLabels ? `${t('session.header.createdAt')}: ` : ''}{createdAtLabel}</span>
++                                    }
++                                    if (key === 'worktree' && worktreeBranch) {
++                                        return <span key={key} className="shrink-0">{headerMetadata.showLabels ? `${t('session.item.worktree')}: ` : ''}{worktreeBranch}</span>
++                                    }
++                                    if (key === 'fastMode') {
++                                        return <span key={key} className="shrink-0 text-[#34C759]">fast</span>
++                                    }
++                                    return null
++                                })}
++                            </ScrollableSurface>
+                         ) : null}
+                         <div className="hidden flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--app-hint)] sm:flex">
+                             {headerMetadata.agent && agentLabel ? (
+diff --git a/web/src/index.css b/web/src/index.css
+index 2443101fc..fb911aab8 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -292,6 +292,21 @@ html {
+     background: transparent;
+ }
+ 
++/* Keep title and metadata surfaces horizontally scrollable without adding a
++ * visible desktop scrollbar. The global scrollbar theme above intentionally
++ * styles ordinary scroll regions; these compact header surfaces are the
++ * exception and use gradients as their scroll affordance. */
++.hapi-scrollable-surface {
++    scrollbar-width: none;
++    -ms-overflow-style: none;
++}
++
++.hapi-scrollable-surface::-webkit-scrollbar {
++    width: 0;
++    height: 0;
++    display: none;
++}
++
+ button, [role="button"] {
+     cursor: pointer;
+ }
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index 616a24f21..a2433d40f 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -445,6 +445,7 @@ export default {
+   // Session header
+   'session.title': 'Files',
+   'session.view.returnToChat': 'Return to conversation',
++  'session.header.metadata': 'Session metadata',
+   'session.more': 'More actions',
+   'session.sidebar.show': 'Show session list',
+   'session.outline.open': 'Conversation outline',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index c99b56a75..93e68b69b 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -445,6 +445,7 @@ export default {
+   // Session header
+   'session.title': '文件',
+   'session.view.returnToChat': '返回会话',
++  'session.header.metadata': '会话元数据',
+   'session.more': '更多操作',
+   'session.sidebar.show': '显示会话列表',
+   'session.outline.open': '会话大纲',
+diff --git a/web/src/lib/sessionHeaderMobileMetadata.test.ts b/web/src/lib/sessionHeaderMobileMetadata.test.ts
+index 267899e81..509379ae5 100644
+--- a/web/src/lib/sessionHeaderMobileMetadata.test.ts
++++ b/web/src/lib/sessionHeaderMobileMetadata.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from 'vitest'
+-import { selectMobileSessionHeaderSecondary } from './sessionHeaderMobileMetadata'
++import { getMobileSessionHeaderMetadata, selectMobileSessionHeaderSecondary } from './sessionHeaderMobileMetadata'
+ 
+ describe('selectMobileSessionHeaderSecondary', () => {
+     it('prioritizes the project label when it is available', () => {
+@@ -22,4 +22,26 @@ describe('selectMobileSessionHeaderSecondary', () => {
+     it('returns no secondary detail when none are available', () => {
+         expect(selectMobileSessionHeaderSecondary({})).toBeNull()
+     })
++
++    it('returns every available detail in the mobile display order', () => {
++        expect(getMobileSessionHeaderMetadata({
++            machine: true,
++            lastActive: true,
++            model: true,
++            reasoning: true,
++            fastMode: true,
++            createdAt: true,
++            updatedAt: true,
++            worktree: true,
++        })).toEqual([
++            'machine',
++            'lastActive',
++            'model',
++            'reasoning',
++            'fastMode',
++            'createdAt',
++            'updatedAt',
++            'worktree',
++        ])
++    })
+ })
+diff --git a/web/src/lib/sessionHeaderMobileMetadata.ts b/web/src/lib/sessionHeaderMobileMetadata.ts
+index 06cae9074..03bf9d59d 100644
+--- a/web/src/lib/sessionHeaderMobileMetadata.ts
++++ b/web/src/lib/sessionHeaderMobileMetadata.ts
+@@ -24,5 +24,11 @@ const MOBILE_SECONDARY_PRIORITY: ReadonlyArray<SessionHeaderSecondaryMetadataKey
+ export function selectMobileSessionHeaderSecondary(
+     available: Partial<Record<SessionHeaderSecondaryMetadataKey, boolean>>
+ ): SessionHeaderSecondaryMetadataKey | null {
+-    return MOBILE_SECONDARY_PRIORITY.find((key) => available[key] === true) ?? null
++    return getMobileSessionHeaderMetadata(available)[0] ?? null
++}
++
++export function getMobileSessionHeaderMetadata(
++    available: Partial<Record<SessionHeaderSecondaryMetadataKey, boolean>>
++): SessionHeaderSecondaryMetadataKey[] {
++    return MOBILE_SECONDARY_PRIORITY.filter((key) => available[key] === true)
+ }
+diff --git a/web/src/routes/sessions/file.test.tsx b/web/src/routes/sessions/file.test.tsx
+index e240691f4..cfa8fa176 100644
+--- a/web/src/routes/sessions/file.test.tsx
++++ b/web/src/routes/sessions/file.test.tsx
+@@ -92,6 +92,8 @@ describe('FilePage markdown preview', () => {
+         await waitFor(() => {
+             expect(screen.getByTestId('markdown-preview')).toHaveTextContent('# Heading')
+         })
++        expect(screen.getByTestId('file-page-title')).toHaveTextContent('README.md')
++        expect(screen.getByTestId('file-page-path')).toHaveTextContent(filePath)
+         expect(screen.getByTestId('markdown-preview').closest('.file-preview-scroll-content')).not.toBeNull()
+         expect(screen.getByTestId('markdown-preview').closest('.file-preview-scroll-y')).not.toBeNull()
+         expect(screen.getByText(formatFileMetadata(fileSize, fileModified, 'en')!)).toBeInTheDocument()
+diff --git a/web/src/routes/sessions/file.tsx b/web/src/routes/sessions/file.tsx
+index e5bf8a5c4..6c3c1d6f2 100644
+--- a/web/src/routes/sessions/file.tsx
++++ b/web/src/routes/sessions/file.tsx
+@@ -26,6 +26,7 @@ import {
+     type MarkdownPreviewMode,
+ } from '@/lib/file-markdown-preview'
+ import { downloadBase64File } from '@/lib/file-download'
++import { ScrollableTitle } from '@/components/ScrollableTitle'
+ import { useCodeWrap } from '@/hooks/useCodeWrap'
+ import { useSession } from '@/hooks/queries/useSession'
+ 
+@@ -411,7 +412,11 @@ export default function FilePage() {
+                         <BackIcon />
+                     </button>
+                     <div className="min-w-0 flex-1">
+-                        <div className="truncate font-semibold">{fileName}</div>
++                        <ScrollableTitle
++                            text={fileName}
++                            className="font-semibold"
++                            testId="file-page-title"
++                        />
+                         <div className="truncate text-xs text-[var(--app-hint)]">{fileMetadata ?? (filePath || t('file.page.unknownPath'))}</div>
+                     </div>
+                 </div>
+@@ -420,7 +425,11 @@ export default function FilePage() {
+             <div className="bg-[var(--app-bg)]">
+                 <div className="mx-auto w-full max-w-content px-3 py-2 flex items-center gap-2 border-b border-[var(--app-divider)]">
+                     <FileIcon fileName={fileName} size={20} />
+-                    <span className="min-w-0 flex-1 truncate text-xs text-[var(--app-hint)]">{filePath || t('file.page.unknownPath')}</span>
++                    <ScrollableTitle
++                        text={filePath || t('file.page.unknownPath')}
++                        className="text-xs text-[var(--app-hint)]"
++                        testId="file-page-path"
++                    />
+                     <button
+                         type="button"
+                         onClick={() => copyPath(filePath)}
+-- 
+2.54.0 (Apple Git-157)
+

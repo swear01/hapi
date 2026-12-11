@@ -1,0 +1,633 @@
+From 11e6e5825743e3f0fa59a50f83a4633a7c0d7a98 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:00 +0800
+Subject: [PATCH 49/62] Carry upstream PR #2815: fix(ios): keep diff review
+ drafts until delivery succeeds
+
+Source-PR: tiann/hapi#2815 @ 43b3bf1d2bc23a7bbdb5bc39718803df1aca9784
+---
+ ios/Hapi/Features/Chat/ChatView.swift         | 22 +++---
+ ios/Hapi/Features/Files/DiffReviewViews.swift | 56 ++++++++++++----
+ ios/Hapi/Features/Files/FileViewerView.swift  | 55 ++++-----------
+ ios/Hapi/Features/Files/FilesView.swift       | 34 +---------
+ ios/Hapi/Models/HubSession.swift              | 25 ++++++-
+ .../HapiClient/Chat/ChatInteractor.swift      | 33 +++++----
+ .../HapiClient/Files/DiffReviewStore.swift    | 67 +++++++++++++++++--
+ .../Files/DiffReviewStoreTests.swift          | 35 ++++++++++
+ 8 files changed, 208 insertions(+), 119 deletions(-)
+
+diff --git a/ios/Hapi/Features/Chat/ChatView.swift b/ios/Hapi/Features/Chat/ChatView.swift
+index e144dc6e4..0453e93a3 100644
+--- a/ios/Hapi/Features/Chat/ChatView.swift
++++ b/ios/Hapi/Features/Chat/ChatView.swift
+@@ -48,6 +48,16 @@ struct ChatView: View {
+     private let session: HubSession
+     private let sessionId: String
+ 
++    private var navigableReplacement: String? {
++        // A review can resume the session while its editor still has unsaved text.
++        if filesOpen || viewerRoute != nil,
++           session.diffReview.isSending(sessionId: sessionId)
++            || session.diffReview.currentSessionId(for: sessionId) != sessionId {
++            return nil
++        }
++        return model.supersededSessionId
++    }
++
+     /// The iPhone Duo outer screen: 678pt tall, so chrome is kept minimal.
+     private var isFoldedOuterScreen: Bool {
+         FoldableDevice.shared.hasHinge && horizontalSizeClass == .compact
+@@ -197,9 +207,7 @@ struct ChatView: View {
+         }
+         .navigationDestination(isPresented: $filesOpen) {
+             FilesView(session: session, sessionId: sessionId) { prompt in
+-                model.interactor.sendPromptText(prompt)
+-                filesOpen = false
+-                viewerRoute = nil
++                await model.interactor.sendPromptText(prompt)
+             }
+         }
+         .onChange(of: filesOpen) { _, isOpen in
+@@ -229,9 +237,7 @@ struct ChatView: View {
+             // A replaced route value must rebuild the screen's @State model
+             // (HomeView's chat-push precedent).
+             FileViewerView(session: session, route: route) { prompt in
+-                model.interactor.sendPromptText(prompt)
+-                viewerRoute = nil
+-                filesOpen = false
++                await model.interactor.sendPromptText(prompt)
+             }
+             .id(route)
+         }
+@@ -339,8 +345,8 @@ struct ChatView: View {
+         .environment(\.chatPresentationState, model.presentationState)
+         .environment(\.hapiMarkdownCache, model.markdownCache)
+         .environment(\.chatInteractions, model.interactor)
+-        .onChange(of: model.supersededSessionId) {
+-            if let superseding = model.supersededSessionId {
++        .onChange(of: navigableReplacement) { _, superseding in
++            if let superseding {
+                 onNavigateToSession?(superseding)
+             }
+         }
+diff --git a/ios/Hapi/Features/Files/DiffReviewViews.swift b/ios/Hapi/Features/Files/DiffReviewViews.swift
+index 2ec482cac..9e7339e32 100644
+--- a/ios/Hapi/Features/Files/DiffReviewViews.swift
++++ b/ios/Hapi/Features/Files/DiffReviewViews.swift
+@@ -118,17 +118,32 @@ struct DiffReviewCommentSheet: View {
+ 
+ // MARK: - Floating Review Drafts Bar & Summary Sheet
+ 
++typealias DiffReviewPromptSender = @MainActor (String) async -> (accepted: Bool, sessionId: String)
++
+ /// Sticky bottom bar shown across Files and File Viewer whenever inline diff
+ /// review comments are queued for the session.
+ struct DiffReviewBar: View {
+-    let comments: [DiffReviewComment]
+-    let onSend: () -> Void
+-    let onDelete: (String) -> Void
+-    let onClearAll: () -> Void
++    let session: HubSession
++    let sessionId: String
++    let onSendReviewPrompt: DiffReviewPromptSender?
+ 
+     @State private var summaryOpen = false
+ 
++    private var comments: [DiffReviewComment] {
++        session.diffReview.comments(forSession: sessionId)
++    }
++
++    private var isSending: Bool {
++        session.diffReview.isSending(sessionId: sessionId)
++    }
++
+     var body: some View {
++        if !comments.isEmpty {
++            controls
++        }
++    }
++
++    private var controls: some View {
+         HStack(spacing: 10) {
+             Button {
+                 summaryOpen = true
+@@ -136,9 +151,16 @@ struct DiffReviewBar: View {
+                 HStack(spacing: 6) {
+                     Image(systemName: "text.bubble.fill")
+                         .foregroundStyle(.tint)
+-                    Text("\(comments.count, specifier: "%lld") review comments")
+-                        .font(.subheadline.weight(.medium))
+-                        .foregroundStyle(.primary)
++                    VStack(alignment: .leading, spacing: 2) {
++                        Text("\(comments.count, specifier: "%lld") review comments")
++                            .font(.subheadline.weight(.medium))
++                            .foregroundStyle(.primary)
++                        if session.diffReview.sendFailed(sessionId: sessionId) {
++                            Text("Request failed")
++                                .font(.caption)
++                                .foregroundStyle(.red)
++                        }
++                    }
+                 }
+                 .padding(.vertical, 6)
+                 .contentShape(Rectangle())
+@@ -148,7 +170,7 @@ struct DiffReviewBar: View {
+             Spacer(minLength: 8)
+ 
+             Button {
+-                onSend()
++                send()
+             } label: {
+                 Label("Send", systemImage: "paperplane.fill")
+                     .font(.subheadline.weight(.semibold))
+@@ -158,6 +180,8 @@ struct DiffReviewBar: View {
+                     .background(.tint, in: Capsule())
+             }
+             .buttonStyle(.plain)
++            .disabled(isSending)
++            .opacity(isSending ? 0.5 : 1)
+         }
+         .padding(.horizontal, 16)
+         .padding(.vertical, 10)
+@@ -166,19 +190,27 @@ struct DiffReviewBar: View {
+         .sheet(isPresented: $summaryOpen) {
+             DiffReviewSummarySheet(
+                 comments: comments,
+-                onDelete: onDelete,
+-                onClearAll: onClearAll,
++                isSending: isSending,
++                onDelete: { session.diffReview.delete(id: $0, sessionId: sessionId) },
++                onClearAll: { session.diffReview.clear(sessionId: sessionId) },
+                 onSend: {
+                     summaryOpen = false
+-                    onSend()
++                    send()
+                 }
+             )
+         }
+     }
++
++    private func send() {
++        Task {
++            await session.sendDiffReview(sessionId: sessionId, via: onSendReviewPrompt)
++        }
++    }
+ }
+ 
+ private struct DiffReviewSummarySheet: View {
+     let comments: [DiffReviewComment]
++    let isSending: Bool
+     let onDelete: (String) -> Void
+     let onClearAll: () -> Void
+     let onSend: () -> Void
+@@ -228,7 +260,7 @@ private struct DiffReviewSummarySheet: View {
+                         onSend()
+                     }
+                     .fontWeight(.semibold)
+-                    .disabled(comments.isEmpty)
++                    .disabled(comments.isEmpty || isSending)
+                 }
+             }
+         }
+diff --git a/ios/Hapi/Features/Files/FileViewerView.swift b/ios/Hapi/Features/Files/FileViewerView.swift
+index a64ed69d0..bd869afb5 100644
+--- a/ios/Hapi/Features/Files/FileViewerView.swift
++++ b/ios/Hapi/Features/Files/FileViewerView.swift
+@@ -14,16 +14,16 @@ import UIKit
+ struct FileViewerView: View {
+     private let session: HubSession
+     private let sessionId: String
+-    private let onSendReviewPrompt: ((String) -> Void)?
++    private let onSendReviewPrompt: DiffReviewPromptSender?
+     @State private var model: FileViewerModel
+     @State private var selectedDiffLine: DiffLineSelection?
++    @State private var selectedDiffComment: DiffReviewComment?
+     @State private var scrollToFocusTrigger = 0
+-    @Environment(\.dismiss) private var dismiss
+ 
+     init(
+         session: HubSession,
+         route: FileViewerRoute,
+-        onSendReviewPrompt: ((String) -> Void)? = nil
++        onSendReviewPrompt: DiffReviewPromptSender? = nil
+     ) {
+         self.session = session
+         self.sessionId = route.sessionId
+@@ -39,10 +39,6 @@ struct FileViewerView: View {
+         ))
+     }
+ 
+-    private var sessionReviewComments: [DiffReviewComment] {
+-        session.diffReview.comments(forSession: sessionId)
+-    }
+-
+     private var fileCommentedLineKeys: Set<String> {
+         session.diffReview.commentedLineKeys(
+             forSession: sessionId,
+@@ -85,18 +81,7 @@ struct FileViewerView: View {
+             }
+         }
+         .safeAreaInset(edge: .bottom, spacing: 0) {
+-            if !sessionReviewComments.isEmpty {
+-                DiffReviewBar(
+-                    comments: sessionReviewComments,
+-                    onSend: sendReviewComments,
+-                    onDelete: { id in
+-                        session.diffReview.delete(id: id, sessionId: sessionId)
+-                    },
+-                    onClearAll: {
+-                        session.diffReview.clear(sessionId: sessionId)
+-                    }
+-                )
+-            }
++            DiffReviewBar(session: session, sessionId: sessionId, onSendReviewPrompt: onSendReviewPrompt)
+         }
+         .navigationBarTitleDisplayMode(.inline)
+         .toolbar {
+@@ -118,13 +103,7 @@ struct FileViewerView: View {
+         }
+         .sheet(item: $selectedDiffLine) { selection in
+             let kind = reviewLineKind(for: selection.line.kind)
+-            let existing = session.diffReview.comment(
+-                forSession: sessionId,
+-                path: model.path,
+-                staged: model.staged,
+-                lineNumber: selection.lineNumber,
+-                lineKind: kind
+-            )
++            let existing = selectedDiffComment
+             DiffReviewCommentSheet(
+                 selection: selection,
+                 path: model.path,
+@@ -171,23 +150,6 @@ struct FileViewerView: View {
+         }
+     }
+ 
+-    private func sendReviewComments() {
+-        let comments = sessionReviewComments
+-        let prompt = DiffReviewStore.formatReviewPrompt(comments)
+-        guard !prompt.isEmpty else { return }
+-        session.diffReview.clear(sessionId: sessionId)
+-        if let onSendReviewPrompt {
+-            onSendReviewPrompt(prompt)
+-        } else {
+-            let api = session.api
+-            let sessionId = self.sessionId
+-            Task {
+-                _ = try? await api.sendMessage(sessionId: sessionId, text: prompt)
+-            }
+-            dismiss()
+-        }
+-    }
+-
+     // MARK: - Chrome
+ 
+     private var actionsMenu: some View {
+@@ -303,6 +265,13 @@ struct FileViewerView: View {
+                     unifiedDiff: unifiedDiff,
+                     commentedLineKeys: fileCommentedLineKeys,
+                     onSelectLine: { selection in
++                        selectedDiffComment = session.diffReview.comment(
++                            forSession: sessionId,
++                            path: model.path,
++                            staged: model.staged,
++                            lineNumber: selection.lineNumber,
++                            lineKind: reviewLineKind(for: selection.line.kind)
++                        )
+                         selectedDiffLine = selection
+                     }
+                 )
+diff --git a/ios/Hapi/Features/Files/FilesView.swift b/ios/Hapi/Features/Files/FilesView.swift
+index a5f2180ea..991949d02 100644
+--- a/ios/Hapi/Features/Files/FilesView.swift
++++ b/ios/Hapi/Features/Files/FilesView.swift
+@@ -13,16 +13,15 @@ import SwiftUI
+ struct FilesView: View {
+     private let session: HubSession
+     private let sessionId: String
+-    private let onSendReviewPrompt: ((String) -> Void)?
++    private let onSendReviewPrompt: DiffReviewPromptSender?
+     @State private var model: FilesModel
+     @State private var tab: FilesTab = .changes
+     @State private var viewerRoute: FileViewerRoute?
+-    @Environment(\.dismiss) private var dismiss
+ 
+     init(
+         session: HubSession,
+         sessionId: String,
+-        onSendReviewPrompt: ((String) -> Void)? = nil
++        onSendReviewPrompt: DiffReviewPromptSender? = nil
+     ) {
+         self.session = session
+         self.sessionId = sessionId
+@@ -30,10 +29,6 @@ struct FilesView: View {
+         _model = State(initialValue: FilesModel(sessionId: sessionId, requester: session.api))
+     }
+ 
+-    private var sessionReviewComments: [DiffReviewComment] {
+-        session.diffReview.comments(forSession: sessionId)
+-    }
+-
+     private enum FilesTab: String, CaseIterable, Identifiable {
+         case changes = "Changes"
+         case browse = "Browse"
+@@ -102,30 +97,7 @@ struct FilesView: View {
+             }
+         }
+         .safeAreaInset(edge: .bottom, spacing: 0) {
+-            if !sessionReviewComments.isEmpty {
+-                DiffReviewBar(
+-                    comments: sessionReviewComments,
+-                    onSend: {
+-                        let prompt = DiffReviewStore.formatReviewPrompt(sessionReviewComments)
+-                        guard !prompt.isEmpty else { return }
+-                        session.diffReview.clear(sessionId: sessionId)
+-                        if let onSendReviewPrompt {
+-                            onSendReviewPrompt(prompt)
+-                        } else {
+-                            let api = session.api
+-                            let id = sessionId
+-                            Task { _ = try? await api.sendMessage(sessionId: id, text: prompt) }
+-                            dismiss()
+-                        }
+-                    },
+-                    onDelete: { id in
+-                        session.diffReview.delete(id: id, sessionId: sessionId)
+-                    },
+-                    onClearAll: {
+-                        session.diffReview.clear(sessionId: sessionId)
+-                    }
+-                )
+-            }
++            DiffReviewBar(session: session, sessionId: sessionId, onSendReviewPrompt: onSendReviewPrompt)
+         }
+         .navigationDestination(item: $viewerRoute) { route in
+             // A replaced route value must rebuild the screen's @State model
+diff --git a/ios/Hapi/Models/HubSession.swift b/ios/Hapi/Models/HubSession.swift
+index 2ed68bac9..76720d28c 100644
+--- a/ios/Hapi/Models/HubSession.swift
++++ b/ios/Hapi/Models/HubSession.swift
+@@ -67,6 +67,7 @@ final class HubSession {
+     @ObservationIgnored private var composerHandoff: ComposerHandoff?
+     @ObservationIgnored private var attachmentRecoverySessionIds: Set<String> = []
+     @ObservationIgnored private var deferredAttachmentRemovals: Set<String> = []
++    @ObservationIgnored private var deferredReviewRemovals: Set<String> = []
+ 
+     /// Fired once when the hub terminally rejects the stored credentials
+     /// (access token rotated/revoked). `AppModel` reacts by dropping the hub
+@@ -151,17 +152,37 @@ final class HubSession {
+             guard let self else { return }
+             self.shellTerminalIds.removeValue(forKey: sessionId)
+             if self.composerHandoff?.sourceSessionId == sessionId { return }
++            if self.diffReview.currentSessionId(for: sessionId) != sessionId { return }
+             // A resume may merge/delete the source before its HTTP response
+-            // arrives. Let the upload handoff navigate instead of popping the
+-            // chat and losing the still-pending composer.
++            // arrives. Let the handoff preserve the pending composer or review editor.
+             if self.attachmentRecoverySessionIds.contains(sessionId) {
+                 self.deferredAttachmentRemovals.insert(sessionId)
++            } else if self.diffReview.isSending(sessionId: sessionId) {
++                self.deferredReviewRemovals.insert(sessionId)
+             } else {
+                 self.sessionRemoval = SessionRemoval(sessionId: sessionId)
+             }
+         }
+     }
+ 
++    func sendDiffReview(sessionId: String, via sender: DiffReviewPromptSender?) async {
++        let source = diffReview.currentSessionId(for: sessionId)
++        await diffReview.send(sessionId: source) { prompt, target in
++            if let sender { return await sender(prompt) }
++            do {
++                try await api.sendMessage(sessionId: target, text: prompt)
++                return (true, target)
++            } catch {
++                return (false, target)
++            }
++        }
++        if diffReview.currentSessionId(for: source) != source {
++            deferredReviewRemovals.remove(source)
++        } else if !diffReview.isSending(sessionId: source), deferredReviewRemovals.remove(source) != nil {
++            sessionRemoval = SessionRemoval(sessionId: source)
++        }
++    }
++
+     // MARK: - Per-chat sessions (M2f)
+ 
+     /// Builds the per-session wiring for an opened chat: window controller
+diff --git a/ios/Packages/HapiKit/Sources/HapiClient/Chat/ChatInteractor.swift b/ios/Packages/HapiKit/Sources/HapiClient/Chat/ChatInteractor.swift
+index 6b3408f97..1394e1871 100644
+--- a/ios/Packages/HapiKit/Sources/HapiClient/Chat/ChatInteractor.swift
++++ b/ios/Packages/HapiKit/Sources/HapiClient/Chat/ChatInteractor.swift
+@@ -452,26 +452,25 @@ public final class ChatInteractor {
+ 
+     /// Send an explicit prompt (e.g., formatted diff review comments) through
+     /// the optimistic send pipeline without disturbing any unsent composer draft.
+-    public func sendPromptText(_ rawText: String, as mode: MessageDeliveryMode? = nil) {
+-        guard !isSending, !scratchlistBusy else { return }
++    /// A replacement session remains the draft's destination even if the retry fails.
++    public func sendPromptText(
++        _ rawText: String, as mode: MessageDeliveryMode? = nil
++    ) async -> (accepted: Bool, sessionId: String) {
++        guard !isSending, !scratchlistBusy else { return (false, scratchlistSendTarget ?? sessionId) }
+         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+-        guard !text.isEmpty else { return }
++        guard !text.isEmpty else { return (false, scratchlistSendTarget ?? sessionId) }
+         let deliveryMode = mode ?? (followUpDefault == nil ? .queue : .default)
+         isSending = true
+-        let localId = makeLocalId()
+-        let createdAt = now()
+-        Task { [weak self] in
+-            guard let self else { return }
+-            await self.performSend(
+-                text: text,
+-                localId: localId,
+-                createdAt: createdAt,
+-                deliveryMode: deliveryMode,
+-                attachments: nil,
+-                scheduledAt: nil,
+-                isRetry: false
+-            )
+-        }
++        let acceptedSession = await performSend(
++            text: text,
++            localId: makeLocalId(),
++            createdAt: now(),
++            deliveryMode: deliveryMode,
++            attachments: nil,
++            scheduledAt: nil,
++            isRetry: false
++        )
++        return (acceptedSession != nil, acceptedSession ?? scratchlistSendTarget ?? sessionId)
+     }
+ 
+     /// Screen-level notices (attachment prep failures, mic permission) ride
+diff --git a/ios/Packages/HapiKit/Sources/HapiClient/Files/DiffReviewStore.swift b/ios/Packages/HapiKit/Sources/HapiClient/Files/DiffReviewStore.swift
+index b27b08e2a..a219a97e2 100644
+--- a/ios/Packages/HapiKit/Sources/HapiClient/Files/DiffReviewStore.swift
++++ b/ios/Packages/HapiKit/Sources/HapiClient/Files/DiffReviewStore.swift
+@@ -58,6 +58,9 @@ public final class DiffReviewStore {
+     private let defaults: UserDefaults
+     private let storageKey: String
+     private var bySession: [String: [DiffReviewComment]] = [:]
++    private var sending: Set<String> = []
++    private var failed: Set<String> = []
++    private var replacements: [String: String] = [:]
+ 
+     public init(scope: String, defaults: UserDefaults = .standard) {
+         self.defaults = defaults
+@@ -65,8 +68,25 @@ public final class DiffReviewStore {
+         self.bySession = Self.load(from: defaults, key: storageKey)
+     }
+ 
++    /// A viewer still on the source route can edit drafts after a resume.
++    public func currentSessionId(for sessionId: String) -> String {
++        var current = sessionId
++        while let replacement = replacements[current] {
++            current = replacement
++        }
++        return current
++    }
++
++    public func isSending(sessionId: String) -> Bool {
++        sending.contains(currentSessionId(for: sessionId))
++    }
++
++    public func sendFailed(sessionId: String) -> Bool {
++        failed.contains(currentSessionId(for: sessionId))
++    }
++
+     public func comments(forSession sessionId: String) -> [DiffReviewComment] {
+-        bySession[sessionId] ?? []
++        bySession[currentSessionId(for: sessionId)] ?? []
+     }
+ 
+     public func comments(forSession sessionId: String, path: String, staged: Bool) -> [DiffReviewComment] {
+@@ -92,10 +112,13 @@ public final class DiffReviewStore {
+     /// Insert or replace the comment on `(path, staged, lineNumber, lineKind)`.
+     /// A blank comment deletes any existing entry for that line.
+     public func upsert(_ draft: DiffReviewComment, sessionId: String) {
++        let target = currentSessionId(for: sessionId)
+         let trimmed = draft.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+-        var list = bySession[sessionId] ?? []
+-        let existingIndex = list.firstIndex {
+-            $0.path == draft.path
++        var list = bySession[target] ?? []
++        // A stale editor can share a line with a different draft on the replacement.
++        let existingIndex = list.firstIndex { $0.id == draft.id } ?? list.firstIndex {
++            target == sessionId
++                && $0.path == draft.path
+                 && $0.staged == draft.staged
+                 && $0.lineNumber == draft.lineNumber
+                 && $0.lineKind == draft.lineKind
+@@ -114,18 +137,20 @@ public final class DiffReviewStore {
+             }
+         }
+         if list.isEmpty {
+-            bySession.removeValue(forKey: sessionId)
++            bySession.removeValue(forKey: target)
+         } else {
+-            bySession[sessionId] = list
++            bySession[target] = list
+         }
+         save()
+     }
+ 
+     public func delete(id: String, sessionId: String) {
++        let sessionId = currentSessionId(for: sessionId)
+         guard var list = bySession[sessionId] else { return }
+         list.removeAll { $0.id == id }
+         if list.isEmpty {
+             bySession.removeValue(forKey: sessionId)
++            failed.remove(sessionId)
+         } else {
+             bySession[sessionId] = list
+         }
+@@ -133,10 +158,40 @@ public final class DiffReviewStore {
+     }
+ 
+     public func clear(sessionId: String) {
++        let sessionId = currentSessionId(for: sessionId)
++        failed.remove(sessionId)
+         guard bySession.removeValue(forKey: sessionId) != nil else { return }
+         save()
+     }
+ 
++    public func send(
++        sessionId: String,
++        deliver: @MainActor (_ prompt: String, _ sessionId: String) async -> (accepted: Bool, sessionId: String)
++    ) async {
++        let source = currentSessionId(for: sessionId)
++        let snapshot = comments(forSession: source)
++        guard !snapshot.isEmpty, sending.insert(source).inserted else { return }
++        failed.remove(source)
++        defer { sending.remove(source) }
++
++        let result = await deliver(Self.formatReviewPrompt(snapshot), source)
++        let target = currentSessionId(for: result.sessionId)
++        var remaining = bySession.removeValue(forKey: source) ?? []
++        if result.accepted {
++            remaining.removeAll { snapshot.contains($0) }
++        }
++        if target != source {
++            replacements[source] = target
++        }
++        if !remaining.isEmpty {
++            bySession[target, default: []].append(contentsOf: remaining)
++        }
++        if !result.accepted, !comments(forSession: target).isEmpty {
++            failed.insert(target)
++        }
++        save()
++    }
++
+     /// Formats draft comments grouped by file path into a structured review
+     /// prompt ready to send to the coding agent.
+     public static func formatReviewPrompt(_ comments: [DiffReviewComment]) -> String {
+diff --git a/ios/Packages/HapiKit/Tests/HapiClientTests/Files/DiffReviewStoreTests.swift b/ios/Packages/HapiKit/Tests/HapiClientTests/Files/DiffReviewStoreTests.swift
+index 32da922be..0b390fcae 100644
+--- a/ios/Packages/HapiKit/Tests/HapiClientTests/Files/DiffReviewStoreTests.swift
++++ b/ios/Packages/HapiKit/Tests/HapiClientTests/Files/DiffReviewStoreTests.swift
+@@ -95,4 +95,39 @@ struct DiffReviewStoreTests {
+         let r40 = prompt.range(of: "**Line 40**")!.lowerBound
+         #expect(r10 < r40)
+     }
++
++    @Test(arguments: [true, false])
++    func reviewSendKeepsUnsentDraftsOnTheReplacementSession(accepted: Bool) async {
++        let (defaults, suiteName) = makeIsolatedDefaults()
++        defer { defaults.removePersistentDomain(forName: suiteName) }
++        let store = DiffReviewStore(scope: "resume", defaults: defaults)
++        func draft(_ line: Int, _ text: String) -> DiffReviewComment {
++            DiffReviewComment(path: "A.swift", staged: false, lineNumber: line, lineKind: .context,
++                              snippet: "", comment: text)
++        }
++        store.upsert(draft(1, "Submitted"), sessionId: "old")
++        var edited = draft(2, "Old wording")
++        store.upsert(edited, sessionId: "old")
++        store.upsert(draft(2, "Existing target draft"), sessionId: "new")
++
++        await store.send(sessionId: "old") { prompt, source in
++            #expect(source == "old")
++            #expect(prompt.contains("Old wording"))
++            await store.send(sessionId: "old") { _, _ in
++                Issue.record("A review send is already in progress")
++                return (false, "old")
++            }
++            edited.comment = "New wording"
++            store.upsert(edited, sessionId: "old")
++            return (accepted, "new")
++        }
++        store.upsert(draft(3, "Saved from the open editor"), sessionId: "old")
++
++        let reloaded = DiffReviewStore(scope: "resume", defaults: defaults)
++        #expect(reloaded.comments(forSession: "old").isEmpty)
++        let expected = ["Existing target draft"] + (accepted ? [] : ["Submitted"])
++            + ["New wording", "Saved from the open editor"]
++        #expect(reloaded.comments(forSession: "new").map(\.comment) == expected)
++        #expect(store.sendFailed(sessionId: "new") == !accepted)
++    }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

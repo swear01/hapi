@@ -13,17 +13,15 @@ import SwiftUI
 struct FilesView: View {
     private let session: HubSession
     private let sessionId: String
-    private let onSendReviewPrompt: ((String) throws -> Void)?
+    private let onSendReviewPrompt: DiffReviewPromptSender?
     @State private var model: FilesModel
     @State private var tab: FilesTab = .changes
     @State private var viewerRoute: FileViewerRoute?
-    @State private var isViewVisible = false
-    @Environment(\.dismiss) private var dismiss
 
     init(
         session: HubSession,
         sessionId: String,
-        onSendReviewPrompt: ((String) throws -> Void)? = nil
+        onSendReviewPrompt: DiffReviewPromptSender? = nil
     ) {
         self.session = session
         self.sessionId = sessionId
@@ -99,14 +97,7 @@ struct FilesView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            SessionDiffReviewBar(
-                session: session,
-                sessionId: sessionId,
-                onSendReviewPrompt: onSendReviewPrompt,
-                onDismiss: {
-                    if isViewVisible { dismiss() }
-                }
-            )
+            DiffReviewBar(session: session, sessionId: sessionId, onSendReviewPrompt: onSendReviewPrompt)
         }
         .navigationDestination(item: $viewerRoute) { route in
             // A replaced route value must rebuild the screen's @State model
@@ -119,11 +110,7 @@ struct FilesView: View {
             .id(route)
         }
         .onAppear {
-            isViewVisible = true
             model.start()
-        }
-        .onDisappear {
-            isViewVisible = false
         }
     }
 }

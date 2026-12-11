@@ -15,6 +15,7 @@ import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSession
 import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
 import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
+import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
@@ -24,11 +25,13 @@ import {
     type ListSlashCommandsResponse,
     type SlashCommand
 } from '@/modules/common/slashCommands';
+import { reserveQueuedSteer } from '@/modules/common/remote/reserveQueuedSteer';
 import {
     RemoteLauncherBase,
     type RemoteLauncherDisplayContext,
     type RemoteLauncherExitReason
 } from '@/modules/common/remote/RemoteLauncherBase';
+import { waitForAcpShutdownSettlement } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import type { SessionEffort, SessionModel } from '@/api/types';
 import type { AgySession } from './session';
 import { parseToolCallLifetimeId } from '@/agent/backends/acp/toolCallLifetimes';
@@ -73,8 +76,6 @@ type UsageMessage = Extract<AgentMessage, { type: 'usage' }>;
 
 const STEER_CANCEL_GRACE_MS = 3_000;
 const CANCEL_HARD_STOP_MS = 10_000;
-// Bound on how long a kill waits for the running turn to settle.
-const KILL_SETTLE_MS = 5_000;
 const PROMPT_SEND_POLL_MS = 50;
 const ECHO_BUFFER_LIMIT = 64 * 1024;
 const REACTIVE_POLL_MS = 350;
@@ -182,15 +183,6 @@ const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>(AGY_SAFE_HAPI_MCP_TOOLS);
 const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
     [...AGY_SAFE_HAPI_MCP_TOOL_NAMES].map((tool) => `mcp__hapi__${tool}`)
 );
-
-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
-    return Object.entries(config).map(([name, entry]) => ({
-        name,
-        command: entry.command,
-        args: entry.args,
-        env: []
-    }));
-}
 
 /**
  * Auto-approves only verified safe HAPI MCP tools on the `hapi` server while
@@ -340,7 +332,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private readonly buildMcpBridge: typeof buildHapiMcpBridge;
     private readonly steerCancelGraceMs: number;
     private readonly cancelHardStopMs: number;
-    private readonly killSettleMs: number;
+    private readonly killSettleMs?: number;
     private readonly brainDir: string;
     private readonly reactivePollMs: number;
     private readonly reactiveTimings: AgyReactiveTimingConfig;
@@ -435,7 +427,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.buildMcpBridge = opts.buildMcpBridge ?? buildHapiMcpBridge;
         this.steerCancelGraceMs = opts.steerCancelGraceMs ?? STEER_CANCEL_GRACE_MS;
         this.cancelHardStopMs = opts.cancelHardStopMs ?? CANCEL_HARD_STOP_MS;
-        this.killSettleMs = opts.killSettleMs ?? KILL_SETTLE_MS;
+        this.killSettleMs = opts.killSettleMs;
         this.brainDir = opts.brainDir ?? defaultAgyBrainDir();
         this.reactivePollMs = opts.reactivePollMs ?? REACTIVE_POLL_MS;
         this.reactiveTimings = {
@@ -1743,19 +1735,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (this.permissionHandler?.hasPendingRequests()) {
             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
         }
-        const taken = session.queue.takeByLocalId(localId);
-        if (!taken) return { steered: false, error: 'Message not in queue' };
-        if (taken.item.isolate) {
-            session.queue.restoreReservation(taken);
-            return { steered: false, error: 'Control commands cannot be steered' };
-        }
-        if (agyTurnConfigKey(taken.item.mode) !== turn.steerConfigKey) {
-            session.queue.restoreReservation(taken);
-            return { steered: false, error: 'Queued message mode differs from the active turn' };
-        }
-        if (!session.queue.beginReservationDispatch(taken)) {
-            return { steered: false, error: 'Steer cancelled' };
-        }
+        const reserved = reserveQueuedSteer(session.queue, localId, (item) => agyTurnConfigKey(item.mode) === turn.steerConfigKey);
+        if ('error' in reserved) return reserved;
+        const { reservation: taken } = reserved;
         if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
             session.queue.markReservationIndeterminate(taken);
             session.client.emitSteerIndeterminate([localId]);
@@ -2544,12 +2526,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         // returns, so the turn must put its prompt back or confirm it first;
         // a stuck agy only delays that by the bound.
         if (turnSettled) {
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            await Promise.race([
-                turnSettled,
-                new Promise<void>((resolve) => { timer = setTimeout(resolve, this.killSettleMs); })
-            ]);
-            clearTimeout(timer);
+            await waitForAcpShutdownSettlement(turnSettled, this.killSettleMs);
         }
     }
 

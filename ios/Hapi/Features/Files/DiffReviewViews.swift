@@ -118,145 +118,92 @@ struct DiffReviewCommentSheet: View {
 
 // MARK: - Floating Review Drafts Bar & Summary Sheet
 
-/// Sticky bottom bar wiring `DiffReviewBar` to `HubSession.diffReview` and
-/// `HubSession.diffReviewSender` for both `FilesView` and `FileViewerView`.
-struct SessionDiffReviewBar: View {
+typealias DiffReviewPromptSender = @MainActor (String) async -> (accepted: Bool, sessionId: String)
+
+/// Sticky bottom bar shown across Files and File Viewer whenever inline diff
+/// review comments are queued for the session.
+struct DiffReviewBar: View {
     let session: HubSession
     let sessionId: String
-    let onSendReviewPrompt: ((String) throws -> Void)?
-    let onDismiss: () -> Void
+    let onSendReviewPrompt: DiffReviewPromptSender?
+
+    @State private var summaryOpen = false
 
     private var comments: [DiffReviewComment] {
         session.diffReview.comments(forSession: sessionId)
     }
 
+    private var isSending: Bool {
+        session.diffReview.isSending(sessionId: sessionId)
+    }
+
     var body: some View {
         if !comments.isEmpty {
-            DiffReviewBar(
-                comments: comments,
-                isSending: session.diffReviewSender.isSending(sessionId: sessionId),
-                errorMessage: session.diffReviewSender.errorMessage(forSession: sessionId).map {
-                    LocalizedNoticeMapper.map($0)
-                },
-                onSend: sendComments,
-                onDelete: { id in
-                    session.diffReviewSender.clearError(forSession: sessionId)
-                    session.diffReview.delete(id: id, sessionId: sessionId)
-                },
-                onClearAll: {
-                    session.diffReviewSender.clearError(forSession: sessionId)
-                    session.diffReview.clear(sessionId: sessionId)
-                }
-            )
+            controls
         }
     }
 
-    private func sendComments() {
-        let sender = session.diffReviewSender
-        let store = session.diffReview
-        let sid = sessionId
-        guard !sender.isSending(sessionId: sid) else { return }
-
-        if let onSendReviewPrompt {
-            Task { @MainActor in
-                await sender.send(sessionId: sid, store: store) { prompt in
-                    try onSendReviewPrompt(prompt)
-                }
-            }
-        } else {
-            let api = session.api
-            Task { @MainActor in
-                let sent = await sender.send(sessionId: sid, store: store) { prompt in
-                    try await api.sendMessage(sessionId: sid, text: prompt)
-                }
-                if sent {
-                    onDismiss()
-                }
-            }
-        }
-    }
-}
-
-/// Sticky bottom bar shown across Files and File Viewer whenever inline diff
-/// review comments are queued for the session.
-struct DiffReviewBar: View {
-    let comments: [DiffReviewComment]
-    var isSending: Bool = false
-    var errorMessage: String? = nil
-    let onSend: () -> Void
-    let onDelete: (String) -> Void
-    let onClearAll: () -> Void
-
-    @State private var summaryOpen = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if let errorMessage {
-                Text(verbatim: ConciseErrorSummary.concise(errorMessage, maxLength: 140))
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
-                    .background(.red.opacity(0.12))
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    summaryOpen = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "text.bubble.fill")
-                            .foregroundStyle(.tint)
+    private var controls: some View {
+        HStack(spacing: 10) {
+            Button {
+                summaryOpen = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.bubble.fill")
+                        .foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("\(comments.count, specifier: "%lld") review comments")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
-                    }
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Spacer(minLength: 8)
-
-                Button {
-                    onSend()
-                } label: {
-                    Group {
-                        if isSending {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                        } else {
-                            Label("Send", systemImage: "paperplane.fill")
+                        if session.diffReview.sendFailed(sessionId: sessionId) {
+                            Text("Request failed")
+                                .font(.caption)
+                                .foregroundStyle(.red)
                         }
                     }
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 8)
+
+            Button {
+                send()
+            } label: {
+                Label("Send", systemImage: "paperplane.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(.tint, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSending)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .buttonStyle(.plain)
+            .disabled(isSending)
+            .opacity(isSending ? 0.5 : 1)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
         .background(.regularMaterial)
         .overlay(alignment: .top) { Divider() }
         .sheet(isPresented: $summaryOpen) {
             DiffReviewSummarySheet(
                 comments: comments,
                 isSending: isSending,
-                onDelete: onDelete,
-                onClearAll: onClearAll,
+                onDelete: { session.diffReview.delete(id: $0, sessionId: sessionId) },
+                onClearAll: { session.diffReview.clear(sessionId: sessionId) },
                 onSend: {
                     summaryOpen = false
-                    onSend()
+                    send()
                 }
             )
+        }
+    }
+
+    private func send() {
+        Task {
+            await session.sendDiffReview(sessionId: sessionId, via: onSendReviewPrompt)
         }
     }
 }
@@ -292,10 +239,8 @@ private struct DiffReviewSummarySheet: View {
                     }
                     .padding(.vertical, 2)
                     .swipeActions(edge: .trailing) {
-                        if !isSending {
-                            Button("Delete", role: .destructive) {
-                                onDelete(item.id)
-                            }
+                        Button("Delete", role: .destructive) {
+                            onDelete(item.id)
                         }
                     }
                 }
@@ -308,7 +253,7 @@ private struct DiffReviewSummarySheet: View {
                         onClearAll()
                         dismiss()
                     }
-                    .disabled(comments.isEmpty || isSending)
+                    .disabled(comments.isEmpty)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Send") {
