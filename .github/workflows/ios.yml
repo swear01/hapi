@@ -44,7 +44,8 @@ jobs:
               run: |
                   python3 ios/scripts/localizations.py --check
                   python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
-            - name: Build tests once and prepare both simulators
+            - name: Build tests once and prepare iPhone
+              timeout-minutes: 15
               id: prepare
               shell: bash
               run: |
@@ -60,15 +61,11 @@ jobs:
                   echo "TIMING boot-and-build-start $(date -u +%FT%TZ)"
                   boot iphone "$iphone" &
                   iphone_boot=$!
-                  boot ipad "$ipad" &
-                  ipad_boot=$!
-
                   xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
                       -destination 'generic/platform=iOS Simulator' \
                       -derivedDataPath "$RUNNER_TEMP/hapi-test-build" CODE_SIGNING_ALLOWED=NO
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
                   wait "$iphone_boot"
-                  wait "$ipad_boot"
 
                   shopt -s nullglob
                   plans=("$RUNNER_TEMP"/hapi-test-build/Build/Products/*.xctestrun)
@@ -81,8 +78,16 @@ jobs:
               shell: bash
               env:
                   TEST_DEVICE: ${{ steps.prepare.outputs.iphone }}
+                  IPAD_DEVICE: ${{ steps.prepare.outputs.ipad }}
                   TEST_PLAN: ${{ steps.prepare.outputs.plan }}
               run: |
+                  # Boot iPad alongside the iPhone test, after compilation has finished.
+                  (
+                      xcrun simctl boot "$IPAD_DEVICE" &&
+                          xcrun simctl bootstatus "$IPAD_DEVICE" -b &&
+                          echo "TIMING ipad-ready $(date -u +%FT%TZ)"
+                  ) &
+                  ipad_boot=$!
                   echo "TIMING iphone-test-invoked $(date -u +%FT%TZ)"
                   status=0
                   xcodebuild test-without-building -xctestrun "$TEST_PLAN" \
@@ -90,6 +95,7 @@ jobs:
                       -parallel-testing-enabled NO \
                       -resultBundlePath "$RUNNER_TEMP/iphone-transcript.xcresult" || status=$?
                   echo "TIMING iphone-test-ended $(date -u +%FT%TZ)"
+                  wait "$ipad_boot" || exit 1
                   exit "$status"
             - name: iPad navigation and layout regression tests
               if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
