@@ -62,7 +62,7 @@ jobs:
                   boot iphone "$iphone" &
                   iphone_boot=$!
                   xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
-                      -destination 'generic/platform=iOS Simulator' \
+                      -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
                       -derivedDataPath "$RUNNER_TEMP/hapi-test-build" CODE_SIGNING_ALLOWED=NO
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
                   wait "$iphone_boot"
