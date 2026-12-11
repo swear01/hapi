@@ -70,10 +70,7 @@ final class TranscriptTypographyTests: XCTestCase {
             if let collection = view as? UICollectionView { return collection }
             return view.subviews.lazy.compactMap(find).first
         }
-        let collection = try XCTUnwrap(find(host.view))
-        // Only measure cells mounted for the requested index path.
-        collection.isPrefetchingEnabled = false
-        return (window, collection)
+        return (window, try XCTUnwrap(find(host.view)))
     }
 
     private func settle(_ condition: () -> Bool = { true }, file: StaticString = #filePath, line: UInt = #line) async {
@@ -164,6 +161,7 @@ final class TranscriptTypographyTests: XCTestCase {
         await settle {
             driver.layouts.contains(driver.version)
                 && (driver.typography?.bodySize ?? 0) > 16
+                && view.indexPathsForVisibleItems.contains(index)
                 && (view.cellForItem(at: index)?.frame.height ?? 0) > oldHeight
         }
         view.layoutIfNeeded()
