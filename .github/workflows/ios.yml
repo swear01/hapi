@@ -3,7 +3,7 @@ name: ios
 on:
     push:
         branches:
-            - experiment/ios-ci-small-artifact-2878
+            - experiment/ios-ci-diagnostics-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -47,14 +47,14 @@ jobs:
               uses: actions/cache@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: hapi-ios-2878-small-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+                  key: hapi-ios-2878-diagnostics-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               uses: actions/cache@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: hapi-ios-2878-small-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
+                  key: hapi-ios-2878-diagnostics-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
                   restore-keys: |
-                      hapi-ios-2878-small-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+                      hapi-ios-2878-diagnostics-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
@@ -69,6 +69,7 @@ jobs:
                       -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
                       -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
                       -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
+                      -enableCodeCoverage NO \
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
@@ -102,9 +103,11 @@ jobs:
                     - device: iphone
                       device-type: com.apple.CoreSimulator.SimDeviceType.iPhone-15
                       bundle: iphone-transcript
+                      test-timeout: 18
                     - device: ipad
                       device-type: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
                       bundle: ipad-regression
+                      test-timeout: 15
         steps:
             - uses: actions/checkout@v4
             - name: Show toolchain version and start simulator
@@ -137,6 +140,7 @@ jobs:
                   done
                   exit 1
             - name: Run simulator regression tests
+              timeout-minutes: ${{ matrix.test-timeout }}
               shell: bash
               env:
                   DEVICE: ${{ matrix.device }}
@@ -167,6 +171,10 @@ jobs:
                   xcodebuild test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$DEVICE_ID" \
                       -parallel-testing-enabled NO \
+                      -collect-test-diagnostics never \
+                      -test-timeouts-enabled YES \
+                      -default-test-execution-time-allowance 120 \
+                      -maximum-test-execution-time-allowance 180 \
                       -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
                   echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
                   exit "$status"
