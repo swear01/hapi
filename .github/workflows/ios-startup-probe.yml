@@ -1,15 +1,18 @@
-name: iOS single-invocation startup probe
+name: iOS single-invocation startup probe (Xcode 27.2)
 
 on:
     push:
         branches:
-            - experiment/ios-ci-single-command-2878
+            - experiment/ios-ci-single-command-272-2878
         paths:
             - '.github/workflows/ios-startup-probe.yml'
 
 concurrency:
     group: ios-startup-probe-${{ github.ref }}
     cancel-in-progress: true
+
+env:
+    DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
 jobs:
     iphone-probe:
@@ -22,7 +25,7 @@ jobs:
               shell: bash
               run: |
                   echo "TIMING xcode-resolution-start $(date -u +%FT%TZ)"
-                  xcodebuild_bin="$(xcode-select -p)/usr/bin/xcodebuild"
+                  xcodebuild_bin="$DEVELOPER_DIR/usr/bin/xcodebuild"
                   test -x "$xcodebuild_bin"
                   echo "binary=$xcodebuild_bin" >> "$GITHUB_OUTPUT"
                   echo "TIMING xcode-resolution-end $(date -u +%FT%TZ)"
