@@ -33,7 +33,7 @@ jobs:
         steps:
             - uses: actions/checkout@v4
               with:
-                  fetch-depth: 3
+                  fetch-depth: 4
                   persist-credentials: false
             - name: Select the two test files and identify the actual build inputs
               id: toolchain
@@ -242,13 +242,16 @@ jobs:
                       if status != ("skipped" if name in skips else "passed"):
                           errors.append(f"{name} iteration {active['iteration']} {status}")
                       active = None
-                  if active is not None or len(events) != 150:
-                      errors.append(f"Expected 150 completed repetitions, saw {len(events)} starts")
+                  # XCTest reports a runtime skip once. Every runnable method must complete all six iterations.
+                  expected_total = (len(expected) - len(skips)) * 6 + len(skips)
+                  if active is not None or len(events) != expected_total:
+                      errors.append(f"Expected {expected_total} repetitions, saw {len(events)} starts")
                   for i in range(1, 7):
                       rows = [e for e in events if e["iteration"] == i]
                       print(f"Iteration {i}", dict(Counter(e["status"] for e in rows)))
-                      if [e["id"] for e in rows] != expected:
-                          errors.append(f"Iteration {i} differs from the 25-case prefix of 48935928875/3")
+                      ordered = expected if i == 1 else [name for name in expected if name not in skips]
+                      if [e["id"] for e in rows] != ordered:
+                          errors.append(f"Iteration {i} differs from the expected methods for 48935928875/3")
                   Path("iterations.json").write_text(json.dumps({"events": events, "errors": errors}, indent=2) + "\n")
                   for error in errors:
                       print("::error::" + error)
