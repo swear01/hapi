@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:38:07 +0800
+Subject: [PATCH 64/87] Carry upstream PR #2879: fix(hub): allow explicit DSH
+ spawn-only permission modes
+
+Upstream head: 78915c39de9bf2cef66a8d0a4f514a59c16c8f73
+---
+ cli/src/runner/buildCliArgs.test.ts |  6 ++--
+ hub/src/web/routes/machines.test.ts | 45 +++++++++++++++++++++++++++++
+ hub/src/web/routes/machines.ts      | 19 ++++++++----
+ 3 files changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/cli/src/runner/buildCliArgs.test.ts b/cli/src/runner/buildCliArgs.test.ts
+index 3d1bea018..e38f4387e 100644
+--- a/cli/src/runner/buildCliArgs.test.ts
++++ b/cli/src/runner/buildCliArgs.test.ts
+@@ -445,21 +445,21 @@ describe('buildCliArgs', () => {
+         expect(args).not.toContain('--hapi-session-id')
+     })
+ 
+-    it('builds a remote DSH ACP runner command with the spawn-time policy flag', () => {
++    it.each(['read-only', 'default'] as const)('builds a remote DSH ACP runner command with the %s spawn-time policy flag', (permissionMode) => {
+         // dsh accepts the standard permission flags since the DSH_PERMISSION_MODE
+         // spawn mapping: read-only/yolo pin the server's sandbox preset.
+         const args = buildCliArgs('dsh', {
+             directory: '/tmp',
+             existingSessionId: 'existing-hub-id',
+             startingMode: 'remote',
+-            permissionMode: 'read-only'
++            permissionMode
+         }, true)
+         expect(args).toEqual([
+             'dsh',
+             '--hapi-starting-mode', 'remote',
+             '--started-by', 'runner',
+             '--existing-session-id', 'existing-hub-id',
+-            '--permission-mode', 'read-only'
++            '--permission-mode', permissionMode
+         ])
+     })
+ 
+diff --git a/hub/src/web/routes/machines.test.ts b/hub/src/web/routes/machines.test.ts
+index d2bb91516..2abd61043 100644
+--- a/hub/src/web/routes/machines.test.ts
++++ b/hub/src/web/routes/machines.test.ts
+@@ -491,6 +491,51 @@ describe('machines routes', () => {
+     })
+ 
+ 
++    it('accepts explicit DSH spawn-only modes and preserves its omitted-mode boolean path', async () => {
++        const machine = createMachine()
++        const spawnSession = mock(async (..._args: unknown[]) => ({ type: 'success' as const, sessionId: 'session-1' }))
++        const engine = {
++            getMachine: () => machine,
++            getMachineByNamespace: () => machine,
++            spawnSession
++        } as unknown as Partial<SyncEngine>
++        const app = new Hono<WebAppEnv>()
++        app.use('*', async (c, next) => { c.set('namespace', 'default'); await next() })
++        app.route('/api', createMachinesRoutes(() => engine as SyncEngine, {
++            getPeerSpawnDefaults: () => ({ agent: 'dsh', permissionMode: 'read-only' })
++        }))
++
++        const spawn = (body: Record<string, unknown>) => app.request('/api/machines/machine-1/spawn', {
++            method: 'POST',
++            headers: { 'content-type': 'application/json' },
++            body: JSON.stringify({ directory: '/tmp/project', ...body })
++        })
++
++        for (const agent of ['dsh', undefined]) {
++            for (const permissionMode of ['read-only', 'default']) {
++                expect((await spawn({ agent, permissionMode, yolo: true })).status).toBe(200)
++                const args = spawnSession.mock.calls.at(-1)!
++                expect(args[2]).toBe('dsh')
++                expect(args[10]).toBe(permissionMode)
++            }
++        }
++
++        const accepted = spawnSession.mock.calls.length
++        for (const permissionMode of ['yolo', 'safe-yolo', 'bypassPermissions', 'plan']) {
++            const response = await spawn({ permissionMode })
++            expect(response.status).toBe(400)
++            expect(await response.json()).toMatchObject({ code: 'invalid_permission_mode' })
++        }
++        expect(spawnSession).toHaveBeenCalledTimes(accepted)
++
++        for (const yolo of [undefined, false, true]) {
++            expect((await spawn({ yolo })).status).toBe(200)
++            const args = spawnSession.mock.calls.at(-1)!
++            expect(args[5]).toBe(yolo)
++            expect(args[10]).toBeUndefined()
++        }
++    })
++
+     it('rejects incompatible explicit permissionMode for the resolved agent', async () => {
+         const machine = createMachine()
+         const engine = {
+diff --git a/hub/src/web/routes/machines.ts b/hub/src/web/routes/machines.ts
+index 11d37fd1a..90bc02d8d 100644
+--- a/hub/src/web/routes/machines.ts
++++ b/hub/src/web/routes/machines.ts
+@@ -276,9 +276,13 @@ export function createMachinesRoutes(
+         ) {
+             return c.json({ error: `${effectiveAgent.toUpperCase()} only supports remote mode` }, 400)
+         }
++        // DSH supports explicit spawn-time sandbox modes, not runtime mode switching.
++        const spawnPermissionModes = effectiveAgent === 'dsh'
++            ? ['read-only', 'default']
++            : getPermissionModesForFlavor(effectiveAgent)
+         if (
+             parsed.data.permissionMode !== undefined
+-            && !getPermissionModesForFlavor(effectiveAgent).includes(parsed.data.permissionMode)
++            && !spawnPermissionModes.includes(parsed.data.permissionMode)
+         ) {
+             return c.json({
+                 error: `permission mode ${parsed.data.permissionMode} is not supported by ${effectiveAgent}`,
+@@ -296,13 +300,16 @@ export function createMachinesRoutes(
+         // When the caller supplies an explicit yolo boolean without a native
+         // permissionMode, preserve the runner's boolean path — injecting a hub
+         // mode would override yolo:false (runner prioritizes permissionMode).
+-        // Flavors with an empty launch catalog (dsh) must omit permissionMode.
++        // DSH only forwards an explicitly requested spawn-time mode; keep its
++        // omitted-mode/boolean path rather than injecting a resolved UI default.
+         const permissionModeForSpawn =
+-            parsed.data.permissionMode === undefined && parsed.data.yolo !== undefined
+-                ? undefined
+-                : getPermissionModesForFlavor(resolved.agent).length === 0
++            resolved.agent === 'dsh'
++                ? parsed.data.permissionMode
++                : parsed.data.permissionMode === undefined && parsed.data.yolo !== undefined
+                     ? undefined
+-                    : resolved.permissionMode
++                    : getPermissionModesForFlavor(resolved.agent).length === 0
++                        ? undefined
++                        : resolved.permissionMode
+ 
+         // Apply hub model only when the caller omitted agent+model (full defaults
+         // path). An explicit agent with model omitted means native Default —

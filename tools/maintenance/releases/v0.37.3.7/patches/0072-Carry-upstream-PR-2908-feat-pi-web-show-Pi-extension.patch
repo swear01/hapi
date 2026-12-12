@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:47:59 +0800
+Subject: [PATCH 72/87] Carry upstream PR #2908: feat(pi,web): show Pi
+ extension custom messages in chat
+
+Upstream head: aa3d0ba1043a592d10958fb3de73d60ffb65f2bd
+---
+ cli/src/api/apiSession.ts                     |  2 ++
+ cli/src/pi/loop.test.ts                       | 14 ++++++++++
+ cli/src/pi/loop.ts                            |  5 +++-
+ cli/src/pi/piEventConverter.test.ts           | 27 ++++++++++++++++++-
+ cli/src/pi/piEventConverter.ts                | 26 ++++++++++++++++++
+ web/src/chat/reducerEvents.ts                 |  2 +-
+ web/src/chat/types.ts                         |  2 +-
+ .../messages/SystemMessage.test.tsx           | 10 +++++++
+ .../AssistantChat/messages/SystemMessage.tsx  | 22 +++++++++++++++
+ 9 files changed, 106 insertions(+), 4 deletions(-)
+
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index 46cbaf9c3..16db02207 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -1275,6 +1275,8 @@ if (isReconnect) {
+     } | {
+         type: 'message'
+         message: string
++        /** Pi extension custom message: web renders a labelled card; older web shows plain text. */
++        customType?: string
+     } | {
+         type: 'error'
+         message: string
+diff --git a/cli/src/pi/loop.test.ts b/cli/src/pi/loop.test.ts
+index 9e9eaef9c..e1d9bace0 100644
+--- a/cli/src/pi/loop.test.ts
++++ b/cli/src/pi/loop.test.ts
+@@ -554,6 +554,20 @@ describe('wireTransportEvents', () => {
+         });
+     });
+ 
++    it('surfaces display:true custom messages outside a turn without touching the FIFO', () => {
++        const transport = createMockTransport();
++        const pendingLocalIds = ['id-1'];
++        wireTransportEvents(transport, session, pendingLocalIds);
++
++        emitEvent({ type: 'message_start', message: { role: 'custom', customType: 'demo', content: 'shown', display: true } });
++        emitEvent({ type: 'message_end', message: { role: 'custom', customType: 'demo', content: 'shown', display: true } });
++        emitEvent({ type: 'message_end', message: { role: 'custom', customType: 'demo', content: 'hidden', display: false } });
++
++        expect(session.client.sendSessionEvent).toHaveBeenCalledTimes(1);
++        expect(session.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: 'shown', customType: 'demo' });
++        expect(pendingLocalIds).toEqual(['id-1']);
++    });
++
+     it('handles agent_start — sets thinking state, does NOT drain pending localId', () => {
+         const transport = createMockTransport();
+         const pendingLocalIds = ['id-1', 'id-2'];
+diff --git a/cli/src/pi/loop.ts b/cli/src/pi/loop.ts
+index 08cf44024..6b6a63a4f 100644
+--- a/cli/src/pi/loop.ts
++++ b/cli/src/pi/loop.ts
+@@ -2,7 +2,7 @@ import { logger } from '@/ui/logger';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+ import { createNativeSessionTitleMetadataSync } from '@/agent/nativeSessionTitle';
+ import { PiTransport } from './piTransport';
+-import { convertPiEvent, convertPiTurnUsage } from './piEventConverter';
++import { convertPiCustomMessage, convertPiEvent, convertPiTurnUsage } from './piEventConverter';
+ import { PiMessageAccumulator } from './piMessageAccumulator';
+ import { PiExtensionUiHandler } from './extensionUiHandler';
+ import { parsePiModels, parsePiCommands, parsePiContextUsage, PiAgentEndEventSchema, PiAgentSettledEventSchema, PiExtensionUiRequestSchema, PiLifecycleEventSchema, PiResponseEventSchema, PiSessionInfoChangedEventSchema, PiStateDataSchema, PiSetModelDataSchema } from './schemas';
+@@ -844,6 +844,9 @@ export function wireTransportEvents(
+         lifecycleTimeline.emit(event, session);
+         sendMessages(assistantMessageAccumulator.handleEvent(event));
+ 
++        const customMessage = convertPiCustomMessage(event);
++        if (customMessage) session.sendSessionEvent({ type: 'message', ...customMessage });
++
+         if (event.type !== 'message_start' && event.type !== 'message_update' && event.type !== 'message_end') {
+             const messages = convertPiEvent(event);
+             for (const message of messages) {
+diff --git a/cli/src/pi/piEventConverter.test.ts b/cli/src/pi/piEventConverter.test.ts
+index 6a448628e..95088c069 100644
+--- a/cli/src/pi/piEventConverter.test.ts
++++ b/cli/src/pi/piEventConverter.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, it, expect } from 'vitest';
+-import { convertPiCompactionUsage, convertPiEvent, convertPiTurnUsage } from './piEventConverter';
++import { convertPiCustomMessage, convertPiCompactionUsage, convertPiEvent, convertPiTurnUsage } from './piEventConverter';
+ import type { PiAgentEvent } from './types';
+ 
+ // 1x1 red PNG.
+@@ -385,3 +385,28 @@ describe('convertPiEvent', () => {
+         expect(convertPiEvent(weird as unknown as PiAgentEvent)).toEqual([]);
+     });
+ });
++
++describe('convertPiCustomMessage', () => {
++    const end = (message: Record<string, unknown>) => ({ type: 'message_end', message } as PiAgentEvent);
++
++    it('accepts string and block-array content, text only', () => {
++        expect(convertPiCustomMessage(end({ role: 'custom', customType: 'demo', content: 'hi', display: true })))
++            .toEqual({ customType: 'demo', message: 'hi' });
++        expect(convertPiCustomMessage(end({ role: 'custom', customType: 'demo', display: true, content: [
++            { type: 'text', text: 'a' }, { type: 'image', data: 'x', mimeType: 'image/png' }, { type: 'text', text: 'b' },
++        ] }))).toEqual({ customType: 'demo', message: 'a\nb' });
++    });
++
++    it('ignores display:false, other roles, message_start and empty content', () => {
++        expect(convertPiCustomMessage(end({ role: 'custom', customType: 'd', content: 'x', display: false }))).toBeNull();
++        expect(convertPiCustomMessage(end({ role: 'assistant', content: 'x', display: true }))).toBeNull();
++        expect(convertPiCustomMessage({ type: 'message_start', message: { role: 'custom', content: 'x', display: true } } as PiAgentEvent)).toBeNull();
++        expect(convertPiCustomMessage(end({ role: 'custom', customType: 'd', content: '  ', display: true }))).toBeNull();
++    });
++
++    it('truncates oversized content', () => {
++        const out = convertPiCustomMessage(end({ role: 'custom', customType: 'd', content: 'x'.repeat(30_000), display: true }));
++        expect(out!.message.length).toBeLessThan(20_100);
++        expect(out!.message.endsWith('(truncated)')).toBe(true);
++    });
++});
+diff --git a/cli/src/pi/piEventConverter.ts b/cli/src/pi/piEventConverter.ts
+index 3d950c212..5d9d4e93d 100644
+--- a/cli/src/pi/piEventConverter.ts
++++ b/cli/src/pi/piEventConverter.ts
+@@ -67,6 +67,32 @@ export function splitPiToolResult(result: unknown): { text: string; images: unkn
+     return { text: text.join('\n'), images };
+ }
+ 
++const PI_CUSTOM_MESSAGE_MAX_CHARS = 20_000;
++
++/**
++ * Extension `pi.sendMessage({ customType, content, display })` arrives as a
++ * `message_end` with role "custom". Only `display: true` is chat-visible
++ * (false is LLM-only context). Text blocks are kept; images are not rendered.
++ * Returns null for anything else, so ordinary Pi traffic is untouched.
++ */
++export function convertPiCustomMessage(event: PiAgentEvent): { message: string; customType: string } | null {
++    if (event.type !== 'message_end' || !('message' in event)) return null;
++    const m = event.message as Record<string, unknown> | null | undefined;
++    if (!m || typeof m !== 'object' || m.role !== 'custom' || m.display !== true) return null;
++    const content = m.content;
++    const text = (typeof content === 'string'
++        ? content
++        : Array.isArray(content)
++            ? content.flatMap((b) => b && typeof b === 'object' && (b as { type?: unknown }).type === 'text'
++                && typeof (b as { text?: unknown }).text === 'string' ? [(b as { text: string }).text] : []).join('\n')
++            : '').trim();
++    if (!text) return null;
++    return {
++        customType: typeof m.customType === 'string' ? m.customType : 'extension',
++        message: text.length > PI_CUSTOM_MESSAGE_MAX_CHARS ? `${text.slice(0, PI_CUSTOM_MESSAGE_MAX_CHARS)}\n…(truncated)` : text,
++    };
++}
++
+ /** Converts validated Pi lifecycle events to HAPI chat messages. */
+ export function convertPiEvent(event: PiAgentEvent): AgentMessage[] {
+     switch (event.type) {
+diff --git a/web/src/chat/reducerEvents.ts b/web/src/chat/reducerEvents.ts
+index 430cda2b7..10661dc4d 100644
+--- a/web/src/chat/reducerEvents.ts
++++ b/web/src/chat/reducerEvents.ts
+@@ -83,7 +83,7 @@ export function dedupeAgentEvents(blocks: ChatBlock[]): ChatBlock[] {
+             continue
+         }
+ 
+-        if (event.type === 'message' && typeof event.message === 'string') {
++        if (event.type === 'message' && typeof event.message === 'string' && !event.customType) {
+             const message = event.message.trim()
+             const key = `message:${message}`
+             if (key === prevEventKey) {
+diff --git a/web/src/chat/types.ts b/web/src/chat/types.ts
+index 9788df421..b0f3db360 100644
+--- a/web/src/chat/types.ts
++++ b/web/src/chat/types.ts
+@@ -40,7 +40,7 @@ export type RoundSummary = {
+ 
+ export type AgentEvent =
+     | { type: 'switch'; mode: 'local' | 'remote' }
+-    | { type: 'message'; message: string }
++    | { type: 'message'; message: string; /** Pi extension custom message label */ customType?: string }
+     | { type: 'error'; message: string }
+     | { type: 'title-changed'; title: string }
+     | { type: 'limit-reached'; endsAt: number; limitType: string }
+diff --git a/web/src/components/AssistantChat/messages/SystemMessage.test.tsx b/web/src/components/AssistantChat/messages/SystemMessage.test.tsx
+index 59dd23e85..ed5d4918a 100644
+--- a/web/src/components/AssistantChat/messages/SystemMessage.test.tsx
++++ b/web/src/components/AssistantChat/messages/SystemMessage.test.tsx
+@@ -106,3 +106,13 @@ describe('common compaction information presentation', () => {
+         expect(screen.getByText('Checkpoint body')).toBeInTheDocument()
+     })
+ })
++
++describe('Pi extension custom messages', () => {
++    it('renders a labelled card for customType messages', () => {
++        message.content = [{ type: 'text', text: 'custom body' }]
++        message.metadata.custom = { kind: 'event', event: { type: 'message', message: 'custom body', customType: 'demo' } }
++        render(<I18nProvider><HappySystemMessage /></I18nProvider>)
++        expect(screen.getByText('demo')).toBeInTheDocument()
++        expect(screen.getByText('custom body')).toBeInTheDocument()
++    })
++})
+diff --git a/web/src/components/AssistantChat/messages/SystemMessage.tsx b/web/src/components/AssistantChat/messages/SystemMessage.tsx
+index 1b76deddc..dcb46c36e 100644
+--- a/web/src/components/AssistantChat/messages/SystemMessage.tsx
++++ b/web/src/components/AssistantChat/messages/SystemMessage.tsx
+@@ -76,6 +76,20 @@ export function CompactSummaryCard({ delta, text }: { delta: string | null; text
+     )
+ }
+ 
++function CustomMessageCard({ label, text }: { label: string; text: string }) {
++    return (
++        <div className="mx-auto max-w-[92%] rounded-lg border border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-3 py-2">
++            <div className="mb-1 flex items-center gap-1.5 text-xs text-[var(--app-hint)]">
++                <span className="font-medium">{label}</span>
++                <MessageTimestamp className="text-[10px]" />
++            </div>
++            <div className="max-h-96 overflow-y-auto pr-1">
++                <MarkdownRenderer standalone content={text} />
++            </div>
++        </div>
++    )
++}
++
+ export function HappySystemMessage() {
+     const { t } = useTranslation()
+     const role = useAuiState((s) => s.message.role)
+@@ -122,6 +136,14 @@ export function HappySystemMessage() {
+         )
+     }
+ 
++    if (event?.type === 'message' && typeof event.customType === 'string' && event.customType && text) {
++        return (
++            <MessagePrimitive.Root id={getConversationMessageAnchorId(messageId)} className="scroll-mt-4 py-1">
++                <CustomMessageCard label={event.customType} text={text} />
++            </MessagePrimitive.Root>
++        )
++    }
++
+     // Available summary/token facts determine the presentation. A boundary
+     // without either remains an ordinary status line.
+     if (compactSummary && compactSummary.type === 'compact-summary') {
