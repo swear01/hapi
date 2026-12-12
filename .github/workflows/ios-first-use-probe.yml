@@ -1,4 +1,4 @@
-name: iOS Xcode startup scheduling A/B
+name: iOS Xcode startup scheduling delta A/B
 
 on:
     push:
@@ -8,7 +8,7 @@ on:
             - '.github/workflows/ios-first-use-probe.yml'
 
 concurrency:
-    group: ios-scheduler-ab-${{ github.ref }}
+    group: ios-scheduler-delta-${{ github.ref }}
     cancel-in-progress: true
 
 jobs:
@@ -25,8 +25,6 @@ jobs:
                     - {round: 1, variant: priority}
                     - {round: 2, variant: priority}
                     - {round: 2, variant: control}
-                    - {round: 3, variant: control}
-                    - {round: 3, variant: priority}
         env:
             VARIANT: ${{ matrix.variant }}
         steps:
@@ -130,12 +128,17 @@ jobs:
                       print(f"TIMING {event} {timestamp}", flush=True)
                       print(f"LOAD {event} {os.getloadavg()}", flush=True)
 
+                  initial = os.getpriority(os.PRIO_PROCESS, 0)
+                  expected = initial
+                  if os.environ["VARIANT"] == "priority":
+                      expected = max(-20, initial - 5)
+                  print(f"PRIORITY initial={initial} expected={expected}", flush=True)
                   mark("boot-start")
                   with subprocess.Popen(["xcrun", "simctl", "bootstatus", device_id, "-b"]) as boot:
                       # bootstatus and its children keep the runner's original priority.
                       # This is an ephemeral wrapper. Only renice is elevated.
                       if os.environ["VARIANT"] == "priority":
-                          subprocess.run(["sudo", "-n", "renice", "-10", "-p", str(os.getpid())], check=True)
+                          subprocess.run(["sudo", "-n", "renice", str(expected), "-p", str(os.getpid())], check=True)
                       print(f"WRAPPER uid={os.getuid()} priority={os.getpriority(os.PRIO_PROCESS, 0)}", flush=True)
                   if boot.returncode != 0:
                       sys.exit(boot.returncode)
@@ -150,7 +153,10 @@ jobs:
                           sys.stdout.buffer.write(line)
                           sys.stdout.buffer.flush()
                   mark("test-end")
-                  sys.exit(client.returncode)
+                  if client.returncode:
+                      sys.exit(client.returncode)
+                  if priority != expected or (os.environ["VARIANT"] == "priority" and priority == initial):
+                      sys.exit("Invalid trial: Xcode process did not receive the target priority")
                   PYTHON
                   kill "$io_pid" 2>/dev/null || true
                   trap - EXIT
@@ -162,7 +168,7 @@ jobs:
               if: ${{ always() }}
               uses: actions/upload-artifact@v4
               with:
-                  name: ios-scheduler-ab-${{ matrix.round }}-${{ matrix.variant }}
+                  name: ios-scheduler-delta-${{ matrix.round }}-${{ matrix.variant }}
                   path: ${{ runner.temp }}/first-use-probe
                   if-no-files-found: error
                   retention-days: 7
