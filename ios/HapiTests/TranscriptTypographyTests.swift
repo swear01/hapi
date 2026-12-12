@@ -138,7 +138,10 @@ final class TranscriptTypographyTests: XCTestCase {
         guard let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .prettyPrinted]) else {
             return
         }
-        print("HAPI_TRANSCRIPT_DIAGNOSTIC \(String(decoding: data, as: UTF8.self))")
+        // Avoid sending thousands of separate log lines through the simulator.
+        // Keep the full, formatted trace in the result bundle.
+        let compact = (try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])) ?? data
+        print("HAPI_TRANSCRIPT_DIAGNOSTIC \(String(decoding: compact, as: UTF8.self))")
         let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
         attachment.name = "growing-text-deep-offset-diagnostics"
         attachment.lifetime = .keepAlways

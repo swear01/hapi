@@ -89,9 +89,9 @@ final class HomeFilterPresentationTests: XCTestCase {
         try await settle()
         let filteredOffset = filtered.contentOffset.y
         navigation.path.append("session-20")
-        try await waitForNavigation(in: window) { navigation.visibleSession == "session-20" }
+        try await waitForSessionListNavigation(in: window) { navigation.visibleSession == "session-20" }
         navigation.path.removeAll()
-        try await waitForNavigation(in: window) {
+        try await waitForSessionListNavigation(in: window) {
             navigation.visibleSession == nil && self.findCollection(window)?.window === window
         }
         XCTAssertEqual(model.activeMachineFilter, "mac")
@@ -297,28 +297,6 @@ final class HomeFilterPresentationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
     }
 
-    // A path change can finish before UIKit has attached the incoming view.
-    // Wait for the actual destination and transition, never for the expected offset.
-    private func waitForNavigation(
-        in window: UIWindow, file: StaticString = #filePath, line: UInt = #line, shown: () -> Bool
-    ) async throws {
-        func transitioning(_ controller: UIViewController) -> Bool {
-            guard controller.viewIfLoaded?.window === window else { return false }
-            return controller.transitionCoordinator != nil || controller.children.contains { transitioning($0) }
-        }
-        let root = try XCTUnwrap(window.rootViewController, file: file, line: line)
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(3))
-        while !shown() || transitioning(root) {
-            guard clock.now < deadline else {
-                XCTFail("Home navigation did not finish. Destination shown: \(shown()), transitioning: \(transitioning(root))",
-                        file: file, line: line)
-                return
-            }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-    }
-
     private func capture(_ window: UIWindow, name: String) throws {
         guard let path = ProcessInfo.processInfo.environment["HAPI_HOME_CAPTURE"] else { return }
         let directory = URL(fileURLWithPath: path, isDirectory: true)
@@ -326,5 +304,32 @@ final class HomeFilterPresentationTests: XCTestCase {
         let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
         let image = renderer.image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
         try XCTUnwrap(image.pngData()).write(to: directory.appendingPathComponent("\(name).png"))
+    }
+}
+
+// A path change can finish before UIKit has attached the incoming view.
+// Wait for the actual destination and transition, never for the expected offset.
+@MainActor
+func waitForSessionListNavigation(
+    in window: UIWindow, file: StaticString = #filePath, line: UInt = #line, shown: () -> Bool
+) async throws {
+    func transitioning(_ controller: UIViewController) -> Bool {
+        guard controller.viewIfLoaded?.window === window else { return false }
+        return controller.transitionCoordinator != nil || controller.children.contains { transitioning($0) }
+    }
+    let root = try XCTUnwrap(window.rootViewController, file: file, line: line)
+    let clock = ContinuousClock()
+    let start = clock.now
+    let deadline = start.advanced(by: .seconds(3))
+    while !shown() || transitioning(root) {
+        guard clock.now < deadline else {
+            XCTFail("Home navigation did not finish. Destination shown: \(shown()), transitioning: \(transitioning(root))",
+                    file: file, line: line)
+            return
+        }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    if start.duration(to: clock.now) > .milliseconds(600) {
+        print("Session list navigation took over 600 ms at \(file):\(line)")
     }
 }

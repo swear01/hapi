@@ -33,7 +33,20 @@ jobs:
                   xcodebuild -version
                   swift --version
             - name: Run HapiKit package tests
-              run: swift test --package-path ios/Packages/HapiKit
+              shell: bash
+              run: |
+                  swift test --package-path ios/Packages/HapiKit --xunit-output "$RUNNER_TEMP/hapikit.xml" \
+                      2>&1 | tee "$RUNNER_TEMP/hapikit.log"
+            - name: Archive HapiKit test reports
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: hapikit-test-reports-attempt-${{ github.run_attempt }}
+                  path: |
+                      ${{ runner.temp }}/hapikit*.xml
+                      ${{ runner.temp }}/hapikit.log
+                  if-no-files-found: error
+                  retention-days: 7
             # The test shards build native code only. Keep the original generic
             # build on this runner so the Intel simulator also stays covered.
             - name: Build Hapi app for iOS Simulator
@@ -159,8 +172,8 @@ jobs:
                           -only-testing:HapiTests/TranscriptTypographyTests \
                           -only-testing:HapiTests/TranscriptGeometryTests
                   else
-                      # Keep keyboard-heavy tests on the prebooted device, together
-                      # with their usual openers and the home navigation tests.
+                      # Start the keyboard and media services on the prebooted
+                      # device and keep the home navigation tests on this shard.
                       # The other shard includes every new suite by default.
                       shard_a=(
                           AttachmentUploadPresentationTests
@@ -168,6 +181,7 @@ jobs:
                           CodexPlanActionPresentationTests
                           CompactionPresentationTests
                           ComposerMentionPresentationTests
+                          GeneratedMediaTests
                           HomeFilterPresentationTests
                           ManualEntryPresentationTests
                           ScratchlistPresentationTests
