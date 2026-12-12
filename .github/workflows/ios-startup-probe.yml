@@ -96,3 +96,5 @@ jobs:
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
                   key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
+
+# Repeat the measurement with the same compiler and source cache keys.
