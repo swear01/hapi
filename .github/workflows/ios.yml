@@ -97,6 +97,7 @@ jobs:
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
             - name: Boot simulator and run regression tests
+              id: regression
               timeout-minutes: ${{ matrix.test-timeout }}
               shell: bash
               env:
@@ -123,17 +124,70 @@ jobs:
                   device_id=$(ios/scripts/test-transcript.sh --reuse-device)
                   echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
                   xcrun simctl bootstatus "$device_id" -b
+                  echo "device-id=$device_id" >> "$GITHUB_OUTPUT"
                   echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
+                  if [[ $DEVICE == iphone ]]; then
+                      echo "TIMING $DEVICE-preinstall-start $(date -u +%FT%TZ)"
+                      host_info=$(python3 - "${plans[0]}" <<'PY'
+                  import plistlib
+                  from pathlib import Path
+                  import sys
+
+                  plan = Path(sys.argv[1])
+                  settings = plistlib.loads(plan.read_bytes())
+                  (target,) = [
+                      test_target
+                      for config in settings["TestConfigurations"]
+                      for test_target in config["TestTargets"]
+                      if test_target["BlueprintName"] == "HapiTests"
+                  ]
+                  host = Path(target["TestHostPath"].replace("__TESTROOT__", str(plan.parent))).resolve()
+                  bundle = Path(target["TestBundlePath"].replace("__TESTHOST__", str(host))).resolve()
+                  assert host.is_relative_to(plan.parent.resolve()) and bundle.is_relative_to(host)
+                  info = plistlib.loads((host / "Info.plist").read_bytes())
+                  bundle_id = info["CFBundleIdentifier"]
+                  assert bundle_id == target["TestHostBundleIdentifier"]
+                  assert (host / info["CFBundleExecutable"]).is_file()
+                  assert (bundle / "Info.plist").is_file()
+                  print(f"{bundle_id}\t{host}")
+                  PY
+                      )
+                      IFS=$'\t' read -r bundle_id host <<< "$host_info"
+                      xcrun simctl install "$device_id" "$host"
+                      installed_app=$(xcrun simctl get_app_container "$device_id" "$bundle_id" app)
+                      test -f "$installed_app/PlugIns/HapiTests.xctest/Info.plist"
+                      echo "TIMING $DEVICE-preinstall-end $(date -u +%FT%TZ)"
+                  fi
                   echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
                   status=0
-                  "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
+                  command=("$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$device_id" \
                       -parallel-testing-enabled NO \
                       -collect-test-diagnostics never \
                       -test-timeouts-enabled YES \
                       -default-test-execution-time-allowance 120 \
                       -maximum-test-execution-time-allowance 180 \
-                      -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
+                      -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@")
+                  if [[ $DEVICE == iphone ]]; then
+                      mkdir -p "$RUNNER_TEMP/xcode-startup-probe"
+                      "${command[@]}" &
+                      xcode_pid=$!
+                      (
+                          for wait_seconds in 30 60; do
+                              sleep "$wait_seconds"
+                              kill -0 "$xcode_pid" 2>/dev/null || break
+                              stamp=$(date -u +%Y%m%dT%H%M%SZ)
+                              ps -p "$xcode_pid" -o pid,stat,etime,pcpu,args
+                              /usr/bin/sample "$xcode_pid" 1 10 -file "$RUNNER_TEMP/xcode-startup-probe/$stamp.txt" || true
+                          done
+                      ) > "$RUNNER_TEMP/xcode-startup-probe/process.log" 2>&1 &
+                      sampler_pid=$!
+                      wait "$xcode_pid" || status=$?
+                      kill "$sampler_pid" 2>/dev/null || true
+                      wait "$sampler_pid" 2>/dev/null || true
+                  else
+                      "${command[@]}" || status=$?
+                  fi
                   echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
                   exit "$status"
             - name: Upload regression test results
@@ -143,6 +197,43 @@ jobs:
                   name: ios-simulator-regression-test-results-${{ matrix.device }}-attempt-${{ github.run_attempt }}
                   path: ${{ runner.temp }}/${{ matrix.bundle }}.xcresult
                   if-no-files-found: error
+                  retention-days: 7
+            - name: Upload Xcode startup probe
+              if: ${{ always() && matrix.device == 'iphone' }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ios-xcode-startup-probe
+                  path: ${{ runner.temp }}/xcode-startup-probe
+                  if-no-files-found: ignore
+                  retention-days: 7
+            - name: Repeat collapsed composer focus test for diagnosis
+              if: ${{ !cancelled() && matrix.device == 'iphone' }}
+              timeout-minutes: 8
+              shell: bash
+              env:
+                  DEVICE_ID: ${{ steps.regression.outputs.device-id }}
+                  XCODEBUILD: ${{ steps.toolchain.outputs.binary }}
+              run: |
+                  test -n "$DEVICE_ID"
+                  shopt -s nullglob
+                  plans=("$RUNNER_TEMP/hapi-test-build/Build/Products"/*.xctestrun)
+                  [[ ${#plans[@]} -eq 1 ]]
+                  "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
+                      -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+                      -parallel-testing-enabled NO -collect-test-diagnostics never \
+                      -test-timeouts-enabled YES \
+                      -default-test-execution-time-allowance 120 \
+                      -maximum-test-execution-time-allowance 180 \
+                      -only-testing:HapiTests/CodexPlanActionPresentationTests/testFocusingTheCollapsedComposerKeepsFocusWhileItExpands \
+                      -test-iterations 8 \
+                      -resultBundlePath "$RUNNER_TEMP/composer-focus-iterations.xcresult"
+            - name: Upload composer focus repeat results
+              if: ${{ always() && matrix.device == 'iphone' }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ios-composer-focus-iterations
+                  path: ${{ runner.temp }}/composer-focus-iterations.xcresult
+                  if-no-files-found: ignore
                   retention-days: 7
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
