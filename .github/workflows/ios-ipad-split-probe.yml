@@ -1,4 +1,4 @@
-name: iPad split navigation baseline probe
+name: iPad split navigation A/B
 
 on:
     push:
@@ -8,12 +8,35 @@ on:
             - '.github/workflows/ios-ipad-split-probe.yml'
             - 'ios/HapiTests/SessionSplitPresentationTests.swift'
 
+permissions:
+    contents: read
+
 jobs:
     ios-simulator:
         runs-on: xcode-27
         timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            max-parallel: 1
+            matrix:
+                include:
+                    - variant: pre-integration
+                      ref: fe00ecf9ec12ff3f25a35f29f63aa41fc1171fea
+                    - variant: integrated
+                      ref: f18d59d5ed05a9f1c53d4039921fe7ae8e6c798a
         steps:
             - uses: actions/checkout@v4
+              with:
+                  ref: ${{ matrix.ref }}
+            - name: Install the same failure-only diagnostics
+              shell: bash
+              run: |
+                  file=ios/HapiTests/SessionSplitPresentationTests.swift
+                  echo "TEST_SOURCE $(git rev-parse HEAD)"
+                  # Verify that both pinned sources start with the identical test.
+                  test "$(git hash-object "$file")" = e9aa75f2f7e37c0c68e078ec95e900bfa54c785f
+                  git fetch --no-tags --depth=1 origin 5fcb4824c9b0ce4d164cf709a868875596457c52
+                  git show "FETCH_HEAD:$file" > "$file"
             - name: Identify Xcode and runner image
               id: toolchain
               shell: bash
@@ -33,15 +56,13 @@ jobs:
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: hapi-ios-local-combined-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+                  key: hapi-ipad-split-ab-2878-v1-${{ matrix.variant }}-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               id: xcode-cache
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: hapi-ios-local-combined-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
-                  restore-keys: |
-                      hapi-ios-local-combined-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+                  key: hapi-ipad-split-ab-2878-v1-${{ matrix.variant }}-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
@@ -61,6 +82,18 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
+            - name: Save SwiftPM sources
+              if: ${{ steps.spm-cache.outputs.cache-hit != 'true' }}
+              uses: actions/cache/save@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
+                  key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+            - name: Save Xcode compilation outputs
+              if: ${{ steps.xcode-cache.outputs.cache-hit != 'true' }}
+              uses: actions/cache/save@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
+                  key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
             - name: Boot simulator and run regression tests
               timeout-minutes: 18
               shell: bash
@@ -101,7 +134,7 @@ jobs:
               if: ${{ always() }}
               uses: actions/upload-artifact@v4
               with:
-                  name: ios-simulator-regression-test-results-ipad-attempt-${{ github.run_attempt }}
+                  name: ipad-split-${{ matrix.variant }}-attempt-${{ github.run_attempt }}
                   path: ${{ runner.temp }}/ipad-regression.xcresult
                   if-no-files-found: error
                   retention-days: 7
