@@ -4,7 +4,7 @@ on:
     push:
         branches:
             - main
-            - experiment/ios-ipad-adoption-2878
+            - experiment/ios-sim-snapshot-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -21,6 +21,8 @@ concurrency:
 
 env:
     DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    # Experiment only: odd attempts from 3 on are the interleaved control.
+    SIM_SNAPSHOT: ${{ !contains(fromJSON('["3","5","7","9","11","13"]'), github.run_attempt) }}
 
 jobs:
     # Xcode 27.1+ is required: the app uses iOS 27.1 SDK APIs (e.g. UIHingeInteraction).
@@ -102,6 +104,16 @@ jobs:
                   if [[ -n ${ImageVersion:-} && -n $build && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]; then
                       echo "snapshot=hapi-ios-sim-products-v1-$RUNNER_OS-$RUNNER_ARCH-$ImageVersion-$build-$GITHUB_SHA-$inputs" >> "$GITHUB_OUTPUT"
                   fi
+            # A simulator that already finished its first boot, keyed by image,
+            # Xcode and device type. It never contains the app or test data.
+            - name: Restore the once-booted simulator
+              id: device
+              if: ${{ steps.toolchain.outputs.snapshot != '' && env.SIM_SNAPSHOT == 'true' }}
+              continue-on-error: true
+              uses: actions/cache/restore@v4
+              with:
+                  key: hapi-ios-sim-device-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ matrix.device-type }}
+                  path: ${{ runner.temp }}/hapi-sim-device
             - name: Look up the exact native build for this commit
               id: snapshot
               if: ${{ steps.toolchain.outputs.snapshot != '' }}
@@ -197,6 +209,7 @@ jobs:
                       wait "$preread" || echo "::warning::Could not prefetch all simulator metadata"
                   fi
             - name: Run simulator regression tests
+              id: test
               timeout-minutes: ${{ matrix.test-timeout }}
               shell: bash
               env:
@@ -204,6 +217,7 @@ jobs:
                   HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
                   RESULT_BUNDLE: ${{ matrix.bundle }}
                   XCODE_FIRST: 'false'
+                  SNAPSHOT_HIT: ${{ steps.device.outputs.cache-hit }}
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
                   shopt -s nullglob
@@ -241,7 +255,28 @@ jobs:
                           set -- "$@" "-$selector:HapiTests/$suite"
                       done
                   fi
+                  devices=~/Library/Developer/CoreSimulator/Devices
+                  snapshot=("$RUNNER_TEMP"/hapi-sim-device/*/device.plist)
+                  if [[ $SIM_SNAPSHOT == true && ${#snapshot[@]} -eq 1 ]]; then
+                      # Same volume: a rename, not a copy.
+                      mv "${snapshot[0]%/device.plist}" "$devices/" &&
+                          echo "TIMING $DEVICE-snapshot-restored $(date -u +%FT%TZ)" ||
+                          echo "::warning::Could not restore the simulator snapshot"
+                  fi
                   DEVICE_ID=$(ios/scripts/test-transcript.sh --reuse-device)
+                  if [[ $SIM_SNAPSHOT == true && $SNAPSHOT_HIT != true && $DEVICE != iphone-b ]]; then
+                      # Seed once per image: finish first boot on the pristine device,
+                      # shut it down and clone it before anything is installed.
+                      echo "TIMING $DEVICE-seed-start $(date -u +%FT%TZ)"
+                      if xcrun simctl bootstatus "$DEVICE_ID" -b > /dev/null && xcrun simctl shutdown "$DEVICE_ID" &&
+                          mkdir -p "$RUNNER_TEMP/hapi-sim-device" &&
+                          cp -cR "$devices/$DEVICE_ID" "$RUNNER_TEMP/hapi-sim-device/"; then
+                          echo "seeded=true" >> "$GITHUB_OUTPUT"
+                      else
+                          echo "::warning::Could not seed the simulator snapshot"
+                      fi
+                      echo "TIMING $DEVICE-seed-end $(date -u +%FT%TZ)"
+                  fi
                   status=0
                   python3 ios/scripts/boot-and-test.py "$DEVICE_ID" "$DEVELOPER_DIR/usr/bin/xcodebuild" test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$DEVICE_ID" \
@@ -271,6 +306,13 @@ jobs:
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
+            - name: Save the once-booted simulator
+              if: ${{ !cancelled() && steps.test.outputs.seeded == 'true' }}
+              continue-on-error: true
+              uses: actions/cache/save@v4
+              with:
+                  key: hapi-ios-sim-device-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ matrix.device-type }}
+                  path: ${{ runner.temp }}/hapi-sim-device
             - name: Save SwiftPM sources
               if: ${{ !cancelled() && steps.build.outputs.local == 'true' && matrix.device == 'iphone-a' && steps.spm-cache.outputs.cache-hit != 'true' }}
               uses: actions/cache/save@v4
