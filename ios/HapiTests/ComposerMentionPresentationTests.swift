@@ -291,7 +291,7 @@ final class ComposerMentionPresentationTests: XCTestCase {
     private func textView(in view: UIView) throws -> UITextView {
         func find(_ view: UIView) -> UITextView? {
             if let input = view as? UITextView, input.accessibilityIdentifier == "composer.text" { return input }
-            return view.subviews.lazy.compactMap(find).first
+            return view.subviews.firstMatchResult(find)
         }
         return try XCTUnwrap(find(view))
     }

@@ -65,7 +65,7 @@ jobs:
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
-    # The iPad always rebuilds locally. Phones can reuse its tested, same-commit products.
+    # The iPad rebuilds locally. Phones can reuse its tested, same-commit products.
     ios-simulator:
         runs-on: xcode-27
         timeout-minutes: 30
@@ -104,9 +104,7 @@ jobs:
                   fi
             - name: Look up the exact native build for this commit
               id: snapshot
-              # Only on the fork benchmark, alternate three full local controls
-              # (attempts 3, 5, 7) with exact-product restores (attempts 2, 4, 6).
-              if: ${{ steps.toolchain.outputs.snapshot != '' && (matrix.device == 'ipad' || github.ref_name != 'experiment/ios-ci-iphone-shards-2878' || !contains(fromJSON('["3","5","7"]'), github.run_attempt)) }}
+              if: ${{ steps.toolchain.outputs.snapshot != '' }}
               continue-on-error: true
               uses: actions/cache/restore@v4
               with:
@@ -154,7 +152,9 @@ jobs:
               if: ${{ matrix.device == 'ipad' }}
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
-              run: python3 -m unittest discover -s ios/scripts/tests -p 'test_simulator_products.py'
+              run: |
+                  python3 -m unittest discover -s ios/scripts/tests -p 'test_simulator_products.py'
+                  python3 -m unittest discover -s ios/scripts/tests -p 'test_boot_and_test.py'
             - name: Warm simulator metadata and build tests if needed
               id: build
               shell: bash
@@ -201,6 +201,8 @@ jobs:
                   DEVICE: ${{ matrix.device }}
                   HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
                   RESULT_BUNDLE: ${{ matrix.bundle }}
+                  # The experimental branch alternates identical warm runs, changing only boot order.
+                  EARLY_BOOT: ${{ github.ref_name != 'experiment/ios-ci-iphone-shards-2878' || !contains(fromJSON('["1","3","5","7"]'), github.run_attempt) }}
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
                   shopt -s nullglob
@@ -239,14 +241,19 @@ jobs:
                       done
                   fi
                   DEVICE_ID=$(ios/scripts/test-transcript.sh --reuse-device)
-                  if [[ $DEVICE == iphone-a ]]; then
+                  if [[ $DEVICE == iphone-a && $EARLY_BOOT != true ]]; then
                       echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
                       xcrun simctl bootstatus "$DEVICE_ID" -b
                       echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
                   fi
-                  echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
+                  command=("$DEVELOPER_DIR/usr/bin/xcodebuild")
+                  if [[ $EARLY_BOOT == true ]]; then
+                      command=(python3 ios/scripts/boot-and-test.py "$DEVICE_ID" "${command[@]}")
+                  else
+                      echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
+                  fi
                   status=0
-                  "$DEVELOPER_DIR/usr/bin/xcodebuild" test-without-building -xctestrun "${plans[0]}" \
+                  "${command[@]}" test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$DEVICE_ID" \
                       -parallel-testing-enabled NO \
                       -collect-test-diagnostics never \
@@ -256,8 +263,7 @@ jobs:
                       -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
                   echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
                   if [[ $DEVICE == iphone-a ]]; then
-                      # Only this shard booted a simulator outside Xcode. Bound
-                      # teardown on the disposable runner and preserve XCTest's status.
+                      # Retain the keyboard shard's bounded shutdown after the tests.
                       echo "TIMING $DEVICE-shutdown-start $(date -u +%FT%TZ)"
                       perl -e 'alarm 30; exec @ARGV' xcrun simctl shutdown "$DEVICE_ID" ||
                           echo "::warning::Could not finish simulator shutdown in 30 seconds"

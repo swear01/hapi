@@ -400,17 +400,17 @@ final class SessionSplitPresentationTests: XCTestCase {
     private func findView(_ id: String, in view: UIView) -> UIView? {
         guard !view.isHidden else { return nil }
         if view.accessibilityIdentifier == id { return view }
-        return view.subviews.lazy.compactMap { self.findView(id, in: $0) }.first
+        return view.subviews.firstMatchResult { self.findView(id, in: $0) }
     }
 
     private func findCollection(in view: UIView) -> UICollectionView? {
         if let result = view as? UICollectionView { return result }
-        return view.subviews.lazy.compactMap { self.findCollection(in: $0) }.first
+        return view.subviews.firstMatchResult { self.findCollection(in: $0) }
     }
 
     private func findController<T: UIViewController>(_ type: T.Type, in controller: UIViewController) -> T? {
         if let result = controller as? T { return result }
-        return controller.children.lazy.compactMap { self.findController(type, in: $0) }.first
+        return controller.children.firstMatchResult { self.findController(type, in: $0) }
     }
 
     // The incoming marker can be in the window while UIKit is still pushing
