@@ -98,7 +98,7 @@ jobs:
                               ps -p "$child_pid" -o pid,ppid,stat,etime,pcpu,comm
                               /usr/bin/sample "$child_pid" 1 10 -file "$output/$label-$stamp.txt" || true
                               for service in CoreSimulatorService testmanagerd; do
-                                  service_pid=$(pgrep -nx "$service" || true)
+                                  service_pid=$(pgrep -nf "[./ ]$service([[:space:]]|$)" || true)
                                   if [[ -n "$service_pid" ]]; then
                                       ps -p "$service_pid" -o pid,ppid,stat,etime,pcpu,comm
                                       /usr/bin/sample "$service_pid" 1 10 -file "$output/$label-$service-$stamp.txt" || true
@@ -134,7 +134,7 @@ jobs:
               run: |
                   mkdir -p "$RUNNER_TEMP/first-use-probe"
                   /usr/bin/log show --last 16m --style compact --info \
-                      --predicate 'process == "CoreSimulatorService" OR process == "testmanagerd" OR process == "SimLaunchHostService" OR process == "simdiskimaged"' |
+                      --predicate 'process CONTAINS "CoreSimulatorService" OR process == "testmanagerd" OR process == "SimLaunchHostService" OR process == "simdiskimaged"' |
                       tail -n 2000 > "$RUNNER_TEMP/first-use-probe/simulator-events.log"
             - name: Upload first-use traces and result bundle
               if: ${{ always() }}
