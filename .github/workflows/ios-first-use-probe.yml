@@ -98,7 +98,7 @@ jobs:
                   # Delete only disk-image UUIDs positively matched to a different listed runtime.
                   candidates = [
                       key for key, image in images.items()
-                      if isinstance(image, dict) and image.get("build") in available_by_build
+                      if image["state"] == "Ready" and image["deletable"] and image["build"] in available_by_build
                       and available_by_build[image["build"]] != selected["identifier"]
                   ]
                   (root / "runtime-removal-plan").write_text("".join(key + "\n" for key in candidates))
