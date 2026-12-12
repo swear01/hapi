@@ -19,7 +19,7 @@ jobs:
         steps:
             - uses: actions/checkout@v4
               with:
-                  fetch-depth: 2
+                  fetch-depth: 3
                   persist-credentials: false
             - name: Verify the original inputs and the single changed test
               shell: bash
@@ -33,6 +33,19 @@ jobs:
                   echo "OUT=$RUNNER_TEMP/sse" >> "$GITHUB_ENV"
                   mkdir -p "$RUNNER_TEMP/sse"
                   git diff "$base" HEAD -- ios shared/fixtures > "$RUNNER_TEMP/sse/test.patch"
+            - name: Measure recursive first matches on identical Swift trees
+              shell: bash
+              run: |
+                  xcrun swiftc -version
+                  for mode in Onone O; do
+                      xcrun swiftc -swift-version 6 -strict-concurrency=complete "-$mode" \
+                          .github/diagnostics/ArrayFirstMatchResult.swift \
+                          .github/diagnostics/FirstMatchEquivalence.swift \
+                          -o "$RUNNER_TEMP/tree-$mode"
+                      for i in 1 2 3; do
+                          "$RUNNER_TEMP/tree-$mode" | tee "$OUT/view-search-$mode-$i.csv"
+                      done
+                  done
             - name: Run the entire package without the diagnostic code
               id: full
               shell: bash
