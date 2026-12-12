@@ -11,6 +11,7 @@ on:
 permissions:
     contents: read
 
+# Final independent warm diagnostic sample.
 jobs:
     ios-simulator:
         runs-on: xcode-27
