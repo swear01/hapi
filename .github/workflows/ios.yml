@@ -65,7 +65,7 @@ jobs:
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
-    # Build locally. Xcode opens its own simulator except on the keyboard shard.
+    # The iPad always rebuilds locally. Phones can reuse its tested, same-commit products.
     ios-simulator:
         runs-on: xcode-27
         timeout-minutes: 30
@@ -94,17 +94,50 @@ jobs:
                   echo "DEVELOPER_DIR=$DEVELOPER_DIR ImageVersion=$ImageVersion"
                   version=$(xcodebuild -version)
                   echo "$version"
-                  echo "build=$(awk '/Build version/ {print $3}' <<< "$version")" >> "$GITHUB_OUTPUT"
-                  echo "inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)" >> "$GITHUB_OUTPUT"
+                  build=$(awk '/Build version/ {print $3}' <<< "$version")
+                  inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)
+                  echo "build=$build" >> "$GITHUB_OUTPUT"
+                  echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
                   echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
+                  if [[ -n ${ImageVersion:-} && -n $build && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]; then
+                      echo "snapshot=hapi-ios-products-v1-$RUNNER_OS-$RUNNER_ARCH-$ImageVersion-$build-$GITHUB_SHA-$inputs" >> "$GITHUB_OUTPUT"
+                  fi
+            - name: Look up the exact native build for this commit
+              id: snapshot
+              # Only on the fork benchmark, alternate three full local controls
+              # (attempts 3, 5, 7) with exact-product restores (attempts 2, 4, 6).
+              if: ${{ steps.toolchain.outputs.snapshot != '' && (matrix.device == 'ipad' || github.ref_name != 'experiment/ios-ci-iphone-shards-2878' || !contains(fromJSON('["3","5","7"]'), github.run_attempt)) }}
+              continue-on-error: true
+              uses: actions/cache/restore@v4
+              with:
+                  key: ${{ steps.toolchain.outputs.snapshot }}
+                  path: ${{ runner.temp }}/hapi-simulator-snapshot
+                  lookup-only: ${{ matrix.device == 'ipad' }}
+            - name: Verify and install cached products before simulator boot
+              id: products
+              if: >-
+                  matrix.device != 'ipad' && steps.snapshot.outcome == 'success' &&
+                  steps.snapshot.outputs.cache-hit == 'true' &&
+                  steps.snapshot.outputs.cache-matched-key == steps.toolchain.outputs.snapshot
+              shell: bash
+              env:
+                  KEY: ${{ steps.toolchain.outputs.snapshot }}
+              run: |
+                  if python3 ios/scripts/simulator-products.py restore "$KEY"; then
+                      echo "ready=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "::warning::Invalid product cache. Building tests locally."
+                  fi
             - name: Cache SwiftPM sources
               id: spm-cache
+              if: ${{ steps.products.outputs.ready != 'true' }}
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
                   key: hapi-ios-iphone-shards-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               id: xcode-cache
+              if: ${{ steps.products.outputs.ready != 'true' }}
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
@@ -117,14 +150,20 @@ jobs:
               run: |
                   python3 ios/scripts/localizations.py --check
                   python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
-            - name: Build tests on simulator runner
+            - name: Check native product validation and fallback
+              if: ${{ matrix.device == 'ipad' }}
+              env:
+                  PYTHONDONTWRITEBYTECODE: '1'
+              run: python3 -m unittest discover -s ios/scripts/tests -p 'test_simulator_products.py'
+            - name: Warm simulator metadata and build tests if needed
               id: build
               shell: bash
               env:
                   DEVICE: ${{ matrix.device }}
+                  REUSED: ${{ steps.products.outputs.ready }}
               run: |
                   if [[ $DEVICE == iphone-a ]]; then
-                      # Read metadata at low priority while Xcode builds. No devices
+                      # Read metadata at low priority before simulator boot. No devices
                       # or runtimes are changed. A missing prefetch is non-fatal.
                       (
                           set -eo pipefail
@@ -138,15 +177,20 @@ jobs:
                       ) &
                       preread=$!
                   fi
-                  echo "TIMING build-start $(date -u +%FT%TZ)"
-                  xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
-                      -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
-                      -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
-                      -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
-                      -enableCodeCoverage NO \
-                      CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
-                      COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
-                  echo "TIMING build-complete $(date -u +%FT%TZ)"
+                  if [[ $DEVICE == ipad || $REUSED != true ]]; then
+                      echo "TIMING build-start $(date -u +%FT%TZ)"
+                      xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
+                          -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
+                          -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
+                          -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
+                          -enableCodeCoverage NO \
+                          CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
+                          COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
+                      echo "TIMING build-complete $(date -u +%FT%TZ)"
+                      echo "local=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "TIMING products-restored $(date -u +%FT%TZ)"
+                  fi
                   if [[ -n ${preread:-} ]]; then
                       wait "$preread" || echo "::warning::Could not prefetch all simulator metadata"
                   fi
@@ -232,17 +276,38 @@ jobs:
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
             - name: Save SwiftPM sources
-              if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.device == 'iphone-a' && steps.spm-cache.outputs.cache-hit != 'true' }}
+              if: ${{ !cancelled() && steps.build.outputs.local == 'true' && matrix.device == 'iphone-a' && steps.spm-cache.outputs.cache-hit != 'true' }}
               uses: actions/cache/save@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
                   key: ${{ steps.spm-cache.outputs.cache-primary-key }}
             - name: Save Xcode compilation outputs
-              if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.device == 'iphone-a' && steps.xcode-cache.outputs.cache-hit != 'true' }}
+              if: ${{ !cancelled() && steps.build.outputs.local == 'true' && matrix.device == 'iphone-a' && steps.xcode-cache.outputs.cache-hit != 'true' }}
               uses: actions/cache/save@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
                   key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
+
+            # Publish only after this iPad run built, tested, archived and checked localization.
+            - name: Stage the complete iPad-tested simulator products
+              id: stage
+              if: >-
+                  success() && matrix.device == 'ipad' && steps.build.outputs.local == 'true' &&
+                  steps.toolchain.outputs.snapshot != '' && steps.snapshot.outputs.cache-hit != 'true'
+              continue-on-error: true
+              env:
+                  KEY: ${{ steps.toolchain.outputs.snapshot }}
+              shell: bash
+              run: |
+                  git diff --exit-code HEAD -- ':(glob)ios/**/Package.resolved'
+                  python3 ios/scripts/simulator-products.py stage "$KEY"
+            - name: Save the immutable native build for reruns
+              if: ${{ success() && steps.stage.outcome == 'success' }}
+              continue-on-error: true
+              uses: actions/cache/save@v4
+              with:
+                  key: ${{ steps.toolchain.outputs.snapshot }}
+                  path: ${{ runner.temp }}/hapi-simulator-snapshot
 
     mac-catalyst:
         runs-on: xcode-27
