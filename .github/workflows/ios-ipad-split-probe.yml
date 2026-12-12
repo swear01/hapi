@@ -88,6 +88,7 @@ jobs:
                   xcrun simctl bootstatus "$device_id" -b
                   echo "TIMING ipad-ready $(date -u +%FT%TZ)"
             - name: Run simulator regression tests
+              id: regression
               timeout-minutes: 15
               shell: bash
               env:
@@ -104,6 +105,7 @@ jobs:
                       -only-testing:HapiTests/SessionSplitPresentationTests \
                       -only-testing:HapiTests/TranscriptTypographyTests \
                       -only-testing:HapiTests/TranscriptGeometryTests
+                  echo "plan=${plans[0]}" >> "$GITHUB_OUTPUT"
                   echo "TIMING ipad-test-invoked $(date -u +%FT%TZ)"
                   status=0
                   xcodebuild test-without-building -xctestrun "${plans[0]}" \
@@ -123,6 +125,32 @@ jobs:
                   name: ipad-split-trace-attempt-${{ github.run_attempt }}
                   path: ${{ runner.temp }}/ipad-regression.xcresult
                   if-no-files-found: error
+                  retention-days: 7
+            - name: Repeat the compact navigation test on the warm simulator
+              if: ${{ success() && steps.spm-cache.outputs.cache-hit == 'true' && steps.xcode-cache.outputs.cache-hit == 'true' }}
+              id: stress
+              timeout-minutes: 10
+              shell: bash
+              env:
+                  DEVICE_ID: ${{ steps.prepare.outputs.device-id }}
+                  TEST_PLAN: ${{ steps.regression.outputs.plan }}
+              run: |
+                  xcodebuild test-without-building -xctestrun "$TEST_PLAN" \
+                      -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+                      -parallel-testing-enabled NO \
+                      -collect-test-diagnostics never \
+                      -test-timeouts-enabled YES \
+                      -default-test-execution-time-allowance 120 \
+                      -maximum-test-execution-time-allowance 180 \
+                      -resultBundlePath "$RUNNER_TEMP/ipad-navigation-stress.xcresult" \
+                      -only-testing:HapiTests/SessionSplitPresentationTests/testCompactProgrammaticOpenAndBackAfterAFilePush \
+                      -test-iterations 6 -run-tests-until-failure
+            - name: Upload targeted diagnostic results
+              if: ${{ !cancelled() && steps.stress.outcome != 'skipped' }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ipad-split-stress-attempt-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/ipad-navigation-stress.xcresult
                   retention-days: 7
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
