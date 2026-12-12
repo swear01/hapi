@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
+import { basename } from 'node:path';
 import {
     acquireAgentCliSpawnLease,
     releaseAgentCliSpawnLeaseFromAcpRegisterSync
@@ -116,7 +117,8 @@ export class AcpStdioTransport {
         cwd?: string;
         spawnProcess?: typeof spawn;
     }): Promise<AcpStdioTransport> {
-        const shouldGuardAgentCli = options.command === 'agent';
+        // Grok resolves `agent` to an absolute path; it is still the same CLI that needs the lease.
+        const shouldGuardAgentCli = basename(options.command).replace(/\.(exe|cmd)$/i, '') === 'agent';
         if (shouldGuardAgentCli) {
             await acquireAgentCliSpawnLease(resolveHapiHomeDir());
             try {
