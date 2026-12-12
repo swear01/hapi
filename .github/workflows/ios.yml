@@ -34,6 +34,23 @@ jobs:
                   swift --version
             - name: Run HapiKit package tests
               run: swift test --package-path ios/Packages/HapiKit
+            # The test shards build native code only. Keep the original generic
+            # build on this runner so the Intel simulator also stays covered.
+            - name: Build Hapi app for iOS Simulator
+              if: ${{ !cancelled() }}
+              timeout-minutes: 20
+              shell: bash
+              run: |
+                  derived="$RUNNER_TEMP/hapi-universal-simulator"
+                  xcodebuild build -project ios/Hapi.xcodeproj -scheme Hapi \
+                      -destination 'generic/platform=iOS Simulator' \
+                      -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO
+                  binary="$derived/Build/Products/Debug-iphonesimulator/Hapi.app/Hapi"
+                  archs=$(xcrun lipo -archs "$binary")
+                  echo "Simulator app architectures: $archs"
+                  [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
+            - name: Verify localization catalog was not rewritten
+              run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
     # Build locally. Xcode opens its own simulator except on the keyboard shard.
     ios-simulator:
@@ -142,8 +159,8 @@ jobs:
                           -only-testing:HapiTests/TranscriptTypographyTests \
                           -only-testing:HapiTests/TranscriptGeometryTests
                   else
-                      # Keep the four suites that render the system keyboard on
-                      # the already-booted device, together with their usual openers.
+                      # Keep keyboard-heavy tests on the prebooted device, together
+                      # with their usual openers and the home navigation tests.
                       # The other shard includes every new suite by default.
                       shard_a=(
                           AttachmentUploadPresentationTests
@@ -151,6 +168,7 @@ jobs:
                           CodexPlanActionPresentationTests
                           CompactionPresentationTests
                           ComposerMentionPresentationTests
+                          HomeFilterPresentationTests
                           ManualEntryPresentationTests
                           ScratchlistPresentationTests
                       )
@@ -167,23 +185,6 @@ jobs:
                       echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
                       xcrun simctl bootstatus "$DEVICE_ID" -b
                       echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
-                  else
-                      # Passive measurement only. Let test-without-building boot
-                      # the device. Never launch an extra boot or block the test.
-                      (
-                          for ((i=0; i<60; i++)); do
-                              sleep 2
-                              if xcrun simctl list devices | grep -E "\($DEVICE_ID\) \(Boot(ing|ed)\)" >/dev/null; then
-                                  echo "TIMING $DEVICE-boot-observed $(date -u +%FT%TZ)"
-                                  if xcrun simctl bootstatus "$DEVICE_ID"; then
-                                      echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
-                                  fi
-                                  break
-                              fi
-                          done
-                      ) &
-                      observer=$!
-                      trap 'jobs -pr | grep -qx "$observer" && kill "$observer" 2>/dev/null || true' EXIT
                   fi
                   echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
                   status=0
@@ -279,13 +280,13 @@ jobs:
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
-    # Preserve the existing check name and require both platform jobs to pass.
+    # Include the generic simulator build in the existing required check.
     app-build:
-        needs: [ios-simulator, mac-catalyst]
+        needs: [package-tests, ios-simulator, mac-catalyst]
         if: ${{ always() }}
         runs-on: ubuntu-latest
         steps:
-            - name: Require both platform jobs to succeed
+            - name: Require all Apple platform jobs to succeed
               env:
                   PLATFORM_JOBS: ${{ toJSON(needs) }}
               run: |

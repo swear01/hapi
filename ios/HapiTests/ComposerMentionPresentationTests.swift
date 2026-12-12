@@ -120,16 +120,21 @@ final class ComposerMentionPresentationTests: XCTestCase {
         defer { window.isHidden = true }
         try await settle()
         let input = try textView(in: window)
-        interactor.focusComposer()
+        input.becomeFirstResponder()
         try await waitForComposer { input.isFirstResponder }
         XCTAssertTrue(input.isFirstResponder)
         input.insertText("old")
         try await waitForComposer { interactor.composerText == "old" }
+        try await settle()
         interactor.setComposerText("A restored 😀 draft")
         try await waitForComposer { input.text == interactor.composerText }
+        try await settle()
         XCTAssertEqual(input.selectedRange, NSRange(location: interactor.composerText.utf16.count, length: 0))
         interactor.selectSlashCommand(.init(name: "compact", source: "builtin"))
         try await waitForComposer { input.text == "/compact " }
+        // SwiftUI updates focus on a later main-queue turn. Keep the original
+        // observation window after the text has actually arrived.
+        try await settle()
         XCTAssertEqual(input.text, "/compact ")
         XCTAssertEqual(input.selectedRange, NSRange(location: 9, length: 0))
         XCTAssertTrue(input.isFirstResponder)

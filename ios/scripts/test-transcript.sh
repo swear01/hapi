@@ -35,8 +35,6 @@ fi
 device=$(xcrun simctl create "HAPI Transcript Tests" "$device_type" "$runtime")
 if [[ ${1:-} == --reuse-device ]]; then
     printf 'SIMULATOR created %s %s %s\n' "$runtime" "$device_type" "$device" >&2
-fi
-if [[ ${1:-} == --create-device || ${1:-} == --reuse-device ]]; then
     printf '%s\n' "$device"
     exit 0
 fi
