@@ -22,7 +22,6 @@ import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promp
 import { PiSteerDispatcher } from './steerDispatcher';
 import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
-import { isPeerToolsDisabled } from '@/modules/common/peerTools';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
@@ -253,22 +252,32 @@ export async function runPi(opts: {
     const permissionModeFile = join(dirname(extensionPath), `permission-mode-${process.pid}-${randomUUID()}`);
     piSession.currentPermissionMode = opts.permissionMode ?? 'default';
     await writePiPermissionModeFile(permissionModeFile, piSession.currentPermissionMode);
-    const peerMcpServer = isPeerToolsDisabled()
-        ? null
-        : await startHappyServer(apiSession, {
-            enableChangeTitle: false,
-            enabledTools: ['list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
-        });
+    // change_title, display_image and skill_lookup are covered natively or by
+    // the bundled extension. startHappyServer drops peer tools on its own when
+    // HAPI_DISABLE_PEER_TOOLS is set.
+    const hapiMcpServer = await startHappyServer(apiSession, {
+        enableChangeTitle: false,
+        enabledTools: [
+            'display_media',
+            'display_video',
+            'session_job',
+            'session_waiting',
+            'link_pr',
+            'list_peers',
+            'ping_peer',
+            'inspect_peer',
+            'spawn_peer',
+        ],
+    });
     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];
     if (opts.resumeSessionId) {
         transportArgs.push('--session', opts.resumeSessionId);
     }
-    const transportEnv: NodeJS.ProcessEnv = { ...process.env, HAPI_PI_PERMISSION_MODE_FILE: permissionModeFile };
-    if (peerMcpServer) {
-        transportEnv.HAPI_PI_MCP_URL = peerMcpServer.url;
-    } else {
-        delete transportEnv.HAPI_PI_MCP_URL;
-    }
+    const transportEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HAPI_PI_PERMISSION_MODE_FILE: permissionModeFile,
+        HAPI_PI_MCP_URL: hapiMcpServer.url,
+    };
     const transport = new PiTransport({
         command: getAgentLaunchCommand('pi'),
         args: transportArgs,
@@ -337,7 +346,7 @@ export async function runPi(opts: {
         cleanupInitiated = true;
         steerDispatcher?.stop();
         piSession.cancelReadyGate();
-        peerMcpServer?.stop();
+        hapiMcpServer.stop();
         await lifecycle.cleanupAndExit();
     };
 
