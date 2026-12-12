@@ -28,6 +28,7 @@ import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolPermission
 import app.hapi.protocol.wire.HapiJson
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -35,7 +36,9 @@ import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class QuestionDetailsTest {
-    @get:Rule val compose = createComposeRule()
+    // Queue tool-card effects on the Compose test clock when JSON work
+    // resumes from Dispatchers.Default.
+    @get:Rule val compose = createComposeRule(effectContext = StandardTestDispatcher())
     private val input = HapiJson.parseToJsonElement("""{"questions":[{"id":"target","question":"部署到哪里？ **Choose a target**","prefill":"production","options":[{"label":"staging","description":"Safe for testing"},{"label":"production","description":"Live traffic"}]}]}""")
     private fun pending() = ChatToolCall(id = "question", name = "request_user_input", state = "running", input = input,
         createdAt = 0, description = null, permission = ToolPermission(id = "reply", status = "pending", presence = emptySet()))

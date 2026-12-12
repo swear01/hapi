@@ -30,7 +30,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-
 # The hosted image provides API 36 for compilation. Do not upgrade unrelated SDK tools.
 test -f "$sdk/platforms/android-36/android.jar"
 log_time apk_build_start
