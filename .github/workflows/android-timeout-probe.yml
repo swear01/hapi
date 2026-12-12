@@ -1,0 +1,76 @@
+name: Android JVM clean replay and deadline trace
+on:
+    push:
+        branches: [experiment/android-timeout-evidence-2878]
+        paths:
+            - '.github/workflows/android-timeout-probe.yml'
+            - '.github/diagnostics/RouterTimingProbeTest.kt'
+
+permissions:
+    contents: read
+
+jobs:
+    fresh-jvm:
+        runs-on: ubuntu-latest
+        timeout-minutes: 24
+        defaults:
+            run:
+                working-directory: android
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-java@v4
+              with:
+                  distribution: temurin
+                  java-version: '21'
+            - name: Verify source trees and isolate Gradle state
+              run: |
+                  test "$(git rev-parse HEAD:android)" = 274f09edb37527392c74ba22c7f35500b52c4ba8
+                  test "$(git rev-parse HEAD:shared/fixtures)" = c1f8e3bb68e32935a778de75d4c325613c320bf8
+                  echo "GRADLE_USER_HOME=$RUNNER_TEMP/fresh-gradle" >> "$GITHUB_ENV"
+                  test ! -e "$RUNNER_TEMP/fresh-gradle"
+                  bash ci/prefetch-robolectric-sdk.sh
+            - name: Run all three JVM tasks without build or configuration cache
+              env:
+                  JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2
+              run: |
+                  ./gradlew --no-build-cache --no-configuration-cache --continue --console=plain -PciTestForks=3 \
+                      :core:protocol:test :core:data:testDebugUnitTest :app:testDebugUnitTest
+            - name: Preserve the full unmodified JVM reports
+              if: ${{ !cancelled() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: android-jvm-profile
+                  path: android/**/build/test-results/**/*.xml
+                  if-no-files-found: error
+                  retention-days: 7
+            - name: Rerun the unmodified timeout case on five fresh test workers
+              if: ${{ !cancelled() }}
+              shell: bash
+              run: |
+                  mkdir -p "$RUNNER_TEMP/replays"
+                  status=0
+                  for attempt in {1..5}; do
+                      ./gradlew --no-build-cache --no-configuration-cache --console=plain \
+                          :core:data:testDebugUnitTest --rerun \
+                          --tests 'app.hapi.data.net.HubEndpointRouterTest.callTimeout*' || status=$?
+                      cp core/data/build/test-results/testDebugUnitTest/TEST-app.hapi.data.net.HubEndpointRouterTest.xml \
+                          "$RUNNER_TEMP/replays/original-$attempt.xml"
+                  done
+                  exit "$status"
+            - name: Compare real call timeouts with and without a 25 ms pre-interceptor delay
+              if: ${{ !cancelled() }}
+              run: |
+                  cp ../.github/diagnostics/RouterTimingProbeTest.kt core/data/src/test/kotlin/app/hapi/data/net/
+                  ./gradlew --no-build-cache --no-configuration-cache --console=plain \
+                      :core:data:testDebugUnitTest --rerun --tests 'app.hapi.data.net.RouterTimingProbeTest'
+                  cp core/data/build/test-results/testDebugUnitTest/TEST-app.hapi.data.net.RouterTimingProbeTest.xml \
+                      "$RUNNER_TEMP/replays/trace.xml"
+                  grep -E 'ROUTER_(RESULT|TRACE)' "$RUNNER_TEMP/replays/trace.xml"
+            - name: Upload supplemental XML separately
+              if: ${{ !cancelled() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: router-replays
+                  path: ${{ runner.temp }}/replays
+                  if-no-files-found: error
+                  retention-days: 7
