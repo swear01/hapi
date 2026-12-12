@@ -83,7 +83,7 @@ jobs:
                   if [[ "$VARIANT" == read-only ]]; then
                       (
                           echo "TIMING preread-start $(date -u +%FT%TZ)"
-                          /usr/bin/nice -n 10 /usr/bin/taskpolicy -b /bin/bash -e -c '
+                          /usr/bin/nice -n 10 /bin/bash -e -c '
                               xcrun simctl list devicetypes -j > "$1/preread-devicetypes.json"
                               xcrun simctl list runtimes -j > "$1/preread-runtimes.json"
                           ' bash "$output"
