@@ -1,0 +1,268 @@
+name: iOS composer replay
+
+on:
+    push:
+        branches: [experiment/ios-ci-iphone-shards-2878]
+        paths: ['.github/workflows/ios-composer-replay.yml']
+
+permissions:
+    contents: read
+
+env:
+    DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    BASE: 242acf619f3948f22a5b49e808cce27f93f1d7f8
+
+jobs:
+    replay:
+        name: keyboard (${{ matrix.round }}, ${{ matrix.variant }})
+        runs-on: xcode-27
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            max-parallel: 4
+            matrix:
+                include:
+                    - {round: 1, variant: control}
+                    - {round: 1, variant: candidate}
+                    - {round: 2, variant: candidate}
+                    - {round: 2, variant: control}
+        env:
+            VARIANT: ${{ matrix.variant }}
+            DEVICE: iphone-a
+            HAPI_TEST_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPhone-15
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 3
+                  persist-credentials: false
+            - name: Select the two test files and identify the actual build inputs
+              id: toolchain
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  report="$RUNNER_TEMP/composer-replay"
+                  mkdir -p "$report"
+                  [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+                  if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+                      git fetch --no-tags --depth=1 origin "$BASE"
+                  fi
+                  files=(ios/HapiTests/CodexPlanActionPresentationTests.swift
+                         ios/HapiTests/ComposerMentionPresentationTests.swift)
+                  # Both arms share the candidate checkout. Only these test files may differ.
+                  printf '%s\n' "${files[@]}" > "$report/expected-files.txt"
+                  git diff --name-only "$BASE" HEAD -- ios shared/fixtures > "$report/changed-files.txt"
+                  diff -u "$report/expected-files.txt" "$report/changed-files.txt"
+                  source="$GITHUB_SHA"
+                  if [[ $VARIANT == control ]]; then
+                      git restore --source="$BASE" --staged --worktree -- "${files[@]}"
+                      source="$BASE"
+                  fi
+                  git diff --exit-code -- ios shared/fixtures
+                  tree=$(git write-tree)
+                  ios=$(git rev-parse "$tree:ios")
+                  fixtures=$(git rev-parse "$tree:shared/fixtures")
+                  [[ $ios == "$(git rev-parse "$source:ios")" ]]
+                  [[ $fixtures == "$(git rev-parse "$BASE:shared/fixtures")" ]]
+                  version=$(xcodebuild -version)
+                  build=$(awk '/Build version/ {print $3}' <<< "$version")
+                  image=${ImageVersion:-$(sw_vers -buildVersion)}
+                  [[ -n $build && -n $image ]]
+                  {
+                      echo "variant=$VARIANT checkout=$GITHUB_SHA testSource=$source"
+                      echo "DEVELOPER_DIR=$DEVELOPER_DIR ImageVersion=$image"
+                      echo "$version"
+                      echo "tree=$tree ios=$ios fixtures=$fixtures"
+                  } | tee "$report/inputs.txt"
+                  printf 'build=%s\nimage=%s\ninputs=%s-%s\n' "$build" "$image" "$ios" "$fixtures" >> "$GITHUB_OUTPUT"
+            - name: Cache SwiftPM sources
+              id: spm-cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
+                  key: hapi-ios-iphone-shards-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+            - name: Cache Xcode compilation outputs
+              id: xcode-cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
+                  key: hapi-ios-iphone-shards-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
+                  restore-keys: |
+                      hapi-ios-iphone-shards-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+            - name: Check manual localization catalog
+              env:
+                  PYTHONDONTWRITEBYTECODE: '1'
+              run: |
+                  python3 ios/scripts/localizations.py --check
+                  python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
+            - name: Build the original native simulator test bundle
+              shell: bash
+              env:
+                  SPM_HIT: ${{ steps.spm-cache.outputs.cache-hit }}
+                  SPM_KEY: ${{ steps.spm-cache.outputs.cache-matched-key }}
+                  CAS_KEY: ${{ steps.xcode-cache.outputs.cache-matched-key }}
+                  CAS_EXACT: ${{ steps.xcode-cache.outputs.cache-hit }}
+              run: |
+                  set -eo pipefail
+                  report="$RUNNER_TEMP/composer-replay"
+                  printf 'spm=%s\ncas=%s\ncas-exact=%s\n' "$SPM_KEY" "$CAS_KEY" "$CAS_EXACT" | tee -a "$report/inputs.txt"
+                  [[ $SPM_HIT == true && $CAS_EXACT == true ]]
+                  (
+                      echo "TIMING preread-start $(date -u +%FT%TZ)"
+                      nice -n 10 find /Library/Developer/CoreSimulator/Profiles/DeviceTypes \
+                          "$DEVELOPER_DIR"/../{PlugIns,Frameworks,SharedFrameworks} \
+                          -type f -name '*.plist' -print0 > "$RUNNER_TEMP/profile-files"
+                      test -s "$RUNNER_TEMP/profile-files"
+                      nice -n 10 xargs -0 /bin/cat < "$RUNNER_TEMP/profile-files" > /dev/null
+                      echo "TIMING preread-end $(date -u +%FT%TZ)"
+                  ) &
+                  preread=$!
+                  echo "TIMING build-start $(date -u +%FT%TZ)"
+                  xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
+                      -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
+                      -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
+                      -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
+                      -enableCodeCoverage NO \
+                      CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
+                      COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES 2>&1 | tee "$report/build.log"
+                  echo "TIMING build-complete $(date -u +%FT%TZ)"
+                  wait "$preread" || echo "::warning::Could not prefetch all simulator metadata"
+            - name: Repeat the five original iPhone A suites six times per test
+              id: replay
+              timeout-minutes: 18
+              shell: bash
+              run: |
+                  set -eo pipefail
+                  report="$RUNNER_TEMP/composer-replay"
+                  shopt -s nullglob
+                  plans=("$RUNNER_TEMP/hapi-test-build/Build/Products"/*.xctestrun)
+                  if [[ ${#plans[@]} -ne 1 ]]; then
+                      echo "::error::Expected one simulator .xctestrun, found ${#plans[@]}"
+                      exit 1
+                  fi
+                  # 48935928875 attempt 3, iPhone A, cases 1–25 inclusive.
+                  suites=(AttachmentUploadPresentationTests ChatHistoryPumpTests
+                          CodexPlanActionPresentationTests CompactionPresentationTests
+                          ComposerMentionPresentationTests)
+                  set --
+                  for suite in "${suites[@]}"; do
+                      set -- "$@" "-only-testing:HapiTests/$suite"
+                  done
+                  DEVICE_ID=$(ios/scripts/test-transcript.sh --reuse-device 2> >(tee "$report/device.log" >&2))
+                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
+                  xcrun simctl bootstatus "$DEVICE_ID" -b
+                  echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
+                  echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
+                  set +e
+                  "$DEVELOPER_DIR/usr/bin/xcodebuild" test-without-building -xctestrun "${plans[0]}" \
+                      -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+                      -parallel-testing-enabled NO -collect-test-diagnostics never \
+                      -test-timeouts-enabled YES \
+                      -default-test-execution-time-allowance 120 \
+                      -maximum-test-execution-time-allowance 180 \
+                      -test-iterations 6 \
+                      -resultBundlePath "$report/replay.xcresult" "$@" 2>&1 | tee "$report/tests.log"
+                  statuses=("${PIPESTATUS[@]}")
+                  set -e
+                  echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
+                  echo "TIMING $DEVICE-shutdown-start $(date -u +%FT%TZ)"
+                  perl -e 'alarm 30; exec @ARGV' xcrun simctl shutdown "$DEVICE_ID" ||
+                      echo "::warning::Could not finish simulator shutdown in 30 seconds"
+                  echo "TIMING $DEVICE-shutdown-end $(date -u +%FT%TZ)"
+                  printf 'xcodebuild=%s\ntee=%s\n' "${statuses[@]}" | tee "$report/exit-status.txt"
+                  if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
+                  exit "${statuses[1]}"
+            - name: Check each repetition against the original identities and skips
+              if: ${{ always() && steps.replay.outcome != 'skipped' }}
+              shell: bash
+              run: |
+                  cd "$RUNNER_TEMP/composer-replay"
+                  python3 - <<'PY'
+                  from collections import Counter
+                  import json
+                  from pathlib import Path
+                  import re
+
+                  # Xcode's summary counts distinct tests. Audit the labelled repetition events.
+                  expected = """AttachmentUploadPresentationTests/testFailedResumeReleasesDeferredRemoval
+                  AttachmentUploadPresentationTests/testFilePreparationAndCameraDelegateJPEGUpload
+                  AttachmentUploadPresentationTests/testInactiveSessionResumesAndUploadsWithoutPermissionChanges
+                  AttachmentUploadPresentationTests/testInteractiveFailureDetailsAndAvailableCamera
+                  AttachmentUploadPresentationTests/testInteractiveSystemPickersOverHTTP
+                  AttachmentUploadPresentationTests/testReplacementSessionKeepsComposerAndDefersMergedSourceRemoval
+                  AttachmentUploadPresentationTests/testUploadFailureKeepsReasonAndRetrySucceeds
+                  ChatHistoryPumpTests/testInspectorSurfaceKeepsLivePipelineAcrossNavigationHandoff
+                  ChatHistoryPumpTests/testInvalidatedOlderResponseRestartsDemandAfterTailSyncFinished
+                  ChatHistoryPumpTests/testLatestVisibilityPreservesHistoryModeAndTrimmedTailRetry
+                  CodexPlanActionPresentationTests/testActionCardSpecimensInLightDarkOLEDAndLargeType
+                  CodexPlanActionPresentationTests/testActionsUseOneCompactRowAndStackWithoutClippingWhenNeeded
+                  CodexPlanActionPresentationTests/testCompletedProposalsHaveClientActionsWithoutInventingPermissions
+                  CodexPlanActionPresentationTests/testContinuePlanningFocusesTheRealComposerWithoutReplacingItsText
+                  CodexPlanActionPresentationTests/testFocusingTheCollapsedComposerKeepsFocusWhileItExpands
+                  CodexPlanActionPresentationTests/testLiveStateAloneWithdrawsAndRestoresActionsWithoutChangingTheTool
+                  CompactionPresentationTests/testActualEventRowShowsCollapsedThenFullMarkdownAndPreservesExpansionDuringEnrichment
+                  CompactionPresentationTests/testExactEstimatedZeroAndInvalidCountsUseOnlyAvailableFacts
+                  CompactionPresentationTests/testTokenOnlyReflowsAvailableValuesWithoutExpandingAndNoFactsUseTheOrdinaryStatusRow
+                  ComposerMentionPresentationTests/testEditorGrowsToSixLinesAndScrollsWithoutLosingTheSelection
+                  ComposerMentionPresentationTests/testMentionEditHonorsTheExplicitMidDraftCaretAndSupportsAnotherMention
+                  ComposerMentionPresentationTests/testMentionListFitsNarrowAndAccessibleLayouts
+                  ComposerMentionPresentationTests/testProgrammaticPrefillAndSlashCommandKeepTheCaretAtTheEnd
+                  ComposerMentionPresentationTests/testSelectedTextMarkedTextBlurAndScratchlistSuppressThePicker
+                  ComposerMentionPresentationTests/testTypingAtShowsThePickerAtTheCaretAndPreservesFocus""".splitlines()
+                  skips = {
+                      "AttachmentUploadPresentationTests/testInteractiveFailureDetailsAndAvailableCamera",
+                      "AttachmentUploadPresentationTests/testInteractiveSystemPickersOverHTTP",
+                  }
+                  events = []
+                  errors = []
+                  active = None
+                  pattern = re.compile(
+                      r"Test Case '-\[HapiTests\.(\w+) (\w+)\]' "
+                      r"(?:(started)(?: \(Iteration (\d+) of (\d+)\))?|"
+                      r"(passed|skipped|failed) \(([\d.]+) seconds\))\."
+                  )
+                  log = Path("tests.log")
+                  if not Path("replay.xcresult/Info.plist").is_file():
+                      errors.append("Missing result bundle")
+                  for line in log.read_text(errors="replace").splitlines() if log.exists() else ():
+                      event = pattern.search(line)
+                      if not event:
+                          continue
+                      suite, method, start, index, limit, status, seconds = event.groups()
+                      name = suite + "/" + method
+                      if start:
+                          if active is not None or limit != "6" or index not in ("1","2","3","4","5","6"):
+                              errors.append("Invalid start: " + line)
+                          active = {"id": name, "iteration": int(index or 0), "status": "unfinished"}
+                          events.append(active)
+                          continue
+                      if active is None or name != active["id"]:
+                          errors.append("Unpaired result: " + line)
+                          continue
+                      active.update(status=status, seconds=float(seconds))
+                      if status != ("skipped" if name in skips else "passed"):
+                          errors.append(f"{name} iteration {active['iteration']} {status}")
+                      active = None
+                  if active is not None or len(events) != 150:
+                      errors.append(f"Expected 150 completed repetitions, saw {len(events)} starts")
+                  for i in range(1, 7):
+                      rows = [e for e in events if e["iteration"] == i]
+                      print(f"Iteration {i}", dict(Counter(e["status"] for e in rows)))
+                      if [e["id"] for e in rows] != expected:
+                          errors.append(f"Iteration {i} differs from the 25-case prefix of 48935928875/3")
+                  Path("iterations.json").write_text(json.dumps({"events": events, "errors": errors}, indent=2) + "\n")
+                  for error in errors:
+                      print("::error::" + error)
+                  if errors:
+                      raise SystemExit(1)
+                  PY
+            - name: Upload test output and the original xcresult including failure attachments
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ios-composer-replay-${{ matrix.round }}-${{ matrix.variant }}-attempt-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/composer-replay
+                  if-no-files-found: error
+                  retention-days: 7
+            - name: Verify localization catalog was not rewritten
+              if: ${{ !cancelled() }}
+              run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
