@@ -1,7 +1,7 @@
 name: ios-probe
 
-# Diagnostic only: does the hosted image lack the simulator dyld shared cache,
-# and which processes hold the CPU while a fresh iPad simulator boots?
+# Diagnostic only: is the first simulator boot and app launch bound by cold
+# disk reads of the runtime image? Compare reading the image up front.
 on:
     push:
         branches:
@@ -19,46 +19,46 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                arm: [control, dyld]
+                arm: [control, readimage]
         steps:
             - uses: actions/checkout@v4
             - name: Probe
               shell: bash
               env:
                   ARM: ${{ matrix.arm }}
-                  HAPI_TEST_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
+                  DT: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
               run: |
-                  t() { echo "TIMING $1 $(python3 -c "import datetime;print(datetime.datetime.utcnow().isoformat())")"; }
-                  echo "ImageVersion=$ImageVersion"; sysctl -n hw.ncpu hw.memsize
-                  xcrun simctl runtime list -v 2>&1 | head -80
-                  ( while true; do echo "=== TOP $(date -u +%T)"; top -l 2 -s 1 -o cpu -n 12 -stats pid,command,cpu,rsize | tail -14; sleep 8; done ) > "$RUNNER_TEMP/top.log" 2>&1 &
-                  sampler=$!
-                  runtime=$(xcrun simctl list runtimes -j | python3 -c '
-                  import json, sys
-                  items=[x for x in json.load(sys.stdin)["runtimes"] if x.get("isAvailable") and x["name"].startswith("iOS") and any(d["identifier"]==sys.argv[1] for d in x.get("supportedDeviceTypes",[]))]
-                  print(max(items,key=lambda x: tuple(map(int,x["version"].split("."))))["identifier"])' "$HAPI_TEST_DEVICE_TYPE")
-                  echo "runtime=$runtime"
-                  if [[ $ARM == dyld ]]; then
-                      t dyld-start
-                      xcrun simctl runtime dyld_shared_cache update "$runtime" || echo "::warning::dyld update rc=$?"
-                      t dyld-end
+                  set +e
+                  t() { echo "TIMING $1 $(python3 -c 'import time;print(f"{time.time():.2f}")')"; }
+                  echo "ImageVersion=$ImageVersion"
+                  iostat -d -w 5 > "$RUNNER_TEMP/iostat.log" 2>&1 &
+                  t start
+                  img=$(xcrun simctl runtime list -v | awk '/^iOS 27.2 \(24B8117\)/{f=1} f&&/Image Path:/{print $3; exit}')
+                  echo "img=$img"; ls -la "$img"; du -sh "$img"
+                  if [[ $ARM == readimage ]]; then
+                      t read-start
+                      find "$img" -type f -print0 | xargs -0 -n1 -P4 dd bs=4m of=/dev/null 2>&1 | grep bytes
+                      t read-end
+                      t read2-start
+                      find "$img" -type f -print0 | xargs -0 -n1 -P4 dd bs=4m of=/dev/null 2>&1 | grep bytes
+                      t read2-end
                   fi
-                  dev=$(xcrun simctl create probe "$HAPI_TEST_DEVICE_TYPE" "$runtime")
+                  runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
+                  dev=$(xcrun simctl create probe "$DT" "$runtime")
                   t boot-start
-                  xcrun simctl bootstatus "$dev" -b | tail -3
+                  xcrun simctl bootstatus "$dev" -b | tail -2
                   t ready
-                  t launch-start
                   xcrun simctl launch "$dev" com.apple.Preferences
-                  t launch-end
-                  sleep 60
-                  t idle-60
-                  xcrun simctl terminate "$dev" com.apple.Preferences || true
-                  t relaunch-start
+                  t launch1-end
                   xcrun simctl launch "$dev" com.apple.mobilesafari
-                  t relaunch-end
-                  sleep 20
-                  kill $sampler || true
-                  cat "$RUNNER_TEMP/top.log"
-                  echo "== dyld caches"
-                  ls -la ~/Library/Developer/CoreSimulator/Caches/dyld 2>&1 | head -20
-                  du -sh ~/Library/Developer/CoreSimulator/Caches/dyld/* 2>&1 | head -20
+                  t launch2-end
+                  t xcversion-start
+                  xcodebuild -version
+                  t xcversion-end
+                  t xcdest-start
+                  xcodebuild -showdestinations -project ios/Hapi.xcodeproj -scheme Hapi 2>&1 | tail -3
+                  t xcdest-end
+                  kill %1
+                  echo "== iostat"; cat "$RUNNER_TEMP/iostat.log"
+                  vm_stat | head -25
+                  df -h / /System/Volumes/Data
