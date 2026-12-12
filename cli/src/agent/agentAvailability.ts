@@ -10,7 +10,7 @@ import { getDefaultClaudeCodePath } from '@/claude/sdk/utils'
 import { resolveCodexCommand } from '@/codex/utils/codexExecutable'
 import { resolveDshAcpCommand } from '@/dsh/utils/dshBackend'
 import { getAgentLaunchCommand, resolveExecutable } from './agentLaunchCommand'
-import { resolveGrokExecutable, resolveNewGrokCommand } from './grokCommand'
+import { isUnifiedGrokCli, resolveGrokExecutable, resolveNewGrokCommand } from './grokCommand'
 
 type LaunchEnvironment = Record<string, string | undefined>
 type LaunchContext = 'runner' | 'terminal'
@@ -109,11 +109,41 @@ export function getAgentAvailability(
     }
 }
 
+/**
+ * Unified Grok Build 2.x replaces Cursor's `agent` in place, so both choices
+ * would start the same CLI. New-session pickers then offer only Grok Build;
+ * the runner still launches Cursor to reopen existing Cursor chats.
+ */
+// The picker RPC must not block on a `--version` spawn each time; re-probe only
+// when the resolved file changes.
+const unifiedCursorProbe = new Map<string, { stamp: string; unified: boolean }>()
+
+export function isNewSessionChoice(agent: AgentFlavor, env: LaunchEnvironment = process.env): boolean {
+    if (agent !== 'cursor') return true
+    const executable = resolveGrokExecutable(getAgentLaunchCommand('cursor', env), env)
+    if (!executable) return true
+    let stamp: string
+    try {
+        const stats = statSync(executable)
+        stamp = `${stats.mtimeMs}:${stats.size}`
+    } catch {
+        return true
+    }
+    let cached = unifiedCursorProbe.get(executable)
+    if (cached?.stamp !== stamp) {
+        cached = { stamp, unified: isUnifiedGrokCli(executable, env) }
+        unifiedCursorProbe.set(executable, cached)
+    }
+    return !cached.unified
+}
+
 export function getAgentAvailabilityResponse(
     env: LaunchEnvironment = process.env,
 ): AgentAvailabilityResponse {
     return {
-        agents: CREATABLE_AGENT_FLAVORS.map((agent) => getAgentAvailability(agent, env)),
+        agents: CREATABLE_AGENT_FLAVORS
+            .filter((agent) => isNewSessionChoice(agent, env))
+            .map((agent) => getAgentAvailability(agent, env)),
     }
 }
 
