@@ -1,4 +1,4 @@
-name: iOS simulator inventory A/B
+name: iOS startup and runner shutdown A/B
 
 on:
     push:
@@ -8,19 +8,21 @@ on:
             - '.github/workflows/ios-first-use-probe.yml'
 
 concurrency:
-    group: ios-first-use-${{ github.ref }}
+    group: ios-startup-ab-${{ github.ref }}
     cancel-in-progress: true
 
 jobs:
     iphone-probe:
         runs-on: xcode-27
-        timeout-minutes: 25
+        timeout-minutes: 30
         strategy:
             fail-fast: false
+            max-parallel: 4
             matrix:
-                inventory: [control, prune]
+                round: [1, 2, 3]
+                variant: [control, read-only, no-test-signing, shutdown]
         env:
-            INVENTORY: ${{ matrix.inventory }}
+            VARIANT: ${{ matrix.variant }}
         steps:
             - uses: actions/checkout@v4
             - name: Identify Xcode and runner image
@@ -28,7 +30,8 @@ jobs:
               shell: bash
               run: |
                   echo "TIMING xcode-resolution-start $(date -u +%FT%TZ)"
-                  DEVELOPER_DIR=$(xcode-select -p)
+                  echo "Global toolchain: $(env -u DEVELOPER_DIR xcode-select -p)"
+                  DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer
                   export DEVELOPER_DIR
                   echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
                   echo "Selected developer directory: $DEVELOPER_DIR"
@@ -41,7 +44,9 @@ jobs:
                   echo "$version"
                   echo "inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)" >> "$GITHUB_OUTPUT"
                   echo "build=$(awk '/Build version/ {print $3}' <<< "$version")" >> "$GITHUB_OUTPUT"
-                  echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
+                  echo "Runner ImageVersion: ${ImageVersion:?}"
+                  sw_vers
+                  echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
             - name: Cache SwiftPM sources
               id: spm-cache
               uses: actions/cache/restore@v4
@@ -62,85 +67,30 @@ jobs:
               run: |
                   python3 ios/scripts/localizations.py --check
                   python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
-            - name: Compare simulator inventories before compilation
-              id: inventory
-              timeout-minutes: 6
-              shell: bash
+            - name: Require both exact warm caches
+              env:
+                  SWIFTPM_HIT: ${{ steps.spm-cache.outputs.cache-hit }}
+                  COMPILER_HIT: ${{ steps.xcode-cache.outputs.cache-hit }}
               run: |
-                  output="$RUNNER_TEMP/first-use-probe"
-                  mkdir -p "$output"
-                  echo "TIMING inventory-start $(date -u +%FT%TZ)"
-                  xcrun simctl list -j > "$output/inventory-before.json"
-                  xcrun simctl runtime list -j > "$output/images-before.json"
-                  xcrun simctl help runtime > "$output/runtime-help.txt" 2>&1 || true
-                  python3 - "$output" <<'PYTHON'
-                  import json
-                  import sys
-                  from pathlib import Path
-
-                  root = Path(sys.argv[1])
-                  inventory = json.loads((root / "inventory-before.json").read_text())
-                  target = "com.apple.CoreSimulator.SimDeviceType.iPhone-15"
-                  compatible = [
-                      runtime for runtime in inventory["runtimes"]
-                      if runtime["isAvailable"] and runtime["name"].startswith("iOS")
-                      and any(device["identifier"] == target for device in runtime.get("supportedDeviceTypes", []))
-                  ]
-                  selected = max(compatible, key=lambda runtime: tuple(map(int, runtime["version"].split("."))))
-                  print(f"Selected runtime: {selected['identifier']} / {selected['buildversion']}")
-                  (root / "runtime-id").write_text(selected["identifier"] + "\n")
-
-                  images = json.loads((root / "images-before.json").read_text())
-                  available_by_build = {
-                      runtime["buildversion"]: runtime["identifier"]
-                      for runtime in inventory["runtimes"] if runtime["isAvailable"]
-                  }
-                  # Delete only disk-image UUIDs positively matched to a different listed runtime.
-                  candidates = [
-                      key for key, image in images.items()
-                      if image["state"] == "Ready" and image["deletable"] and image["build"] in available_by_build
-                      and available_by_build[image["build"]] != selected["identifier"]
-                  ]
-                  (root / "runtime-removal-plan").write_text("".join(key + "\n" for key in candidates))
-                  devices = [
-                      device["udid"] for group in inventory["devices"].values() for device in group
-                      if device["state"] == "Shutdown" and device["isAvailable"]
-                  ]
-                  (root / "device-removal-plan").write_text("".join(key + "\n" for key in devices))
-                  PYTHON
-                  echo "TIMING prune-start $(date -u +%FT%TZ)"
-                  if [[ "$INVENTORY" == prune ]]; then
-                      xcrun simctl delete unavailable
-                      devices=()
-                      while IFS= read -r device; do devices+=("$device"); done < "$output/device-removal-plan"
-                      if (( ${#devices[@]} > 0 )); then xcrun simctl delete "${devices[@]}"; fi
-                      while IFS= read -r image; do
-                          echo "Removing unused runtime image $image"
-                          xcrun simctl runtime delete "$image"
-                      done < "$output/runtime-removal-plan"
-                  fi
-                  echo "TIMING prune-end $(date -u +%FT%TZ)"
-                  xcrun simctl list -j > "$output/inventory-after.json"
-                  xcrun simctl runtime list -j > "$output/images-after.json"
-                  python3 - "$output" <<'PYTHON'
-                  import json
-                  import sys
-                  from pathlib import Path
-
-                  root = Path(sys.argv[1])
-                  target = (root / "runtime-id").read_text().strip()
-                  for stage in ("before", "after"):
-                      inventory = json.loads((root / f"inventory-{stage}.json").read_text())
-                      runtimes = [r["identifier"] for r in inventory["runtimes"] if r["isAvailable"]]
-                      assert target in runtimes, (target, runtimes)
-                      devices = sum(map(len, inventory["devices"].values()))
-                      print(f"{stage}: {devices} devices, {len(inventory['devicetypes'])} device type profiles, available runtimes {runtimes}")
-                  PYTHON
-                  echo "TIMING inventory-end $(date -u +%FT%TZ)"
+                  echo "Exact cache hits: SwiftPM=$SWIFTPM_HIT compiler=$COMPILER_HIT"
+                  [[ "$SWIFTPM_HIT" == true && "$COMPILER_HIT" == true ]]
             - name: Build tests on simulator runner
               id: build
               shell: bash
               run: |
+                  output="$RUNNER_TEMP/first-use-probe"
+                  mkdir -p "$output"
+                  if [[ "$VARIANT" == read-only ]]; then
+                      (
+                          echo "TIMING preread-start $(date -u +%FT%TZ)"
+                          /usr/bin/nice -n 10 /usr/bin/taskpolicy -b /bin/bash -e -c '
+                              xcrun simctl list devicetypes -j > "$1/preread-devicetypes.json"
+                              xcrun simctl list runtimes -j > "$1/preread-runtimes.json"
+                          ' bash "$output"
+                          echo "TIMING preread-end $(date -u +%FT%TZ)"
+                      ) &
+                      preread=$!
+                  fi
                   echo "TIMING build-start $(date -u +%FT%TZ)"
                   xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
                       -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
@@ -150,6 +100,8 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
+                  if [[ "$VARIANT" == read-only ]]; then wait "$preread"; fi
+                  echo "TIMING build-and-preread-complete $(date -u +%FT%TZ)"
             - name: Trace the first simulator operation and XCTest launch
               id: probe
               timeout-minutes: 18
@@ -162,55 +114,55 @@ jobs:
                   shopt -s nullglob
                   plans=("$RUNNER_TEMP/hapi-test-build/Build/Products"/*.xctestrun)
                   [[ ${#plans[@]} -eq 1 ]]
-                  runtime=$(cat "$output/runtime-id")
-                  echo "TIMING device-create-start $(date -u +%FT%TZ)"
-                  device_id=$(xcrun simctl create 'HAPI Transcript Tests' com.apple.CoreSimulator.SimDeviceType.iPhone-15 "$runtime")
-                  echo "TIMING device-create-end $(date -u +%FT%TZ)"
+                  device_id=$(ios/scripts/test-transcript.sh --reuse-device 2> >(tee "$output/selected-device.log" >&2))
                   echo "TIMING boot-start $(date -u +%FT%TZ)"
                   xcrun simctl bootstatus "$device_id" -b
                   echo "TIMING device-ready $(date -u +%FT%TZ)"
 
-                  trace_operation() {
-                      local label=$1
-                      shift
-                      echo "TIMING $label-start $(date -u +%FT%TZ)"
-                      "$@" &
-                      local child_pid=$!
-                      (
-                          for interval in 8 12 25; do
-                              sleep "$interval"
-                              kill -0 "$child_pid" 2>/dev/null || break
-                              stamp=$(date -u +%Y%m%dT%H%M%SZ)
-                              printf '%s %s\n' "$label" "$stamp"
-                              ps -p "$child_pid" -o pid,ppid,stat,etime,pcpu,comm
-                              /usr/bin/sample "$child_pid" 1 10 -file "$output/$label-$stamp.txt" || true
-                              if [[ "$interval" == 12 ]]; then
-                                  for service in CoreSimulatorService testmanagerd; do
-                                      service_pid=$(pgrep -nf "[./ ]$service([[:space:]]|$)" || true)
-                                      if [[ -n "$service_pid" ]]; then
-                                          ps -p "$service_pid" -o pid,ppid,stat,etime,pcpu,comm
-                                          /usr/bin/sample "$service_pid" 1 10 -file "$output/$label-$service-$stamp.txt" || true
-                                      fi
-                                  done
-                              fi
-                          done
-                      ) >> "$output/process.log" 2>&1 &
-                      local sampler_pid=$!
-                      local status=0
-                      wait "$child_pid" || status=$?
-                      kill "$sampler_pid" 2>/dev/null || true
-                      wait "$sampler_pid" 2>/dev/null || true
-                      echo "TIMING $label-end $(date -u +%FT%TZ)"
-                      return "$status"
-                  }
-
-                  trace_operation test "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
+                  /usr/bin/log stream --style compact --level info \
+                      --predicate 'process == "xcodebuild"' > "$output/xcode-events.log" 2>&1 &
+                  log_pid=$!
+                  trap 'kill "$log_pid" 2>/dev/null || true' EXIT
+                  signing=()
+                  if [[ "$VARIANT" == no-test-signing ]]; then signing=(CODE_SIGNING_ALLOWED=NO); fi
+                  echo "TIMING test-start $(date -u +%FT%TZ)"
+                  "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$device_id" \
                       -parallel-testing-enabled NO -collect-test-diagnostics never \
                       -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
                       -maximum-test-execution-time-allowance 180 \
-                      -only-testing:HapiTests/CodexPlanActionPresentationTests/testFocusingTheCollapsedComposerKeepsFocusWhileItExpands \
-                      -resultBundlePath "$output/first-use.xcresult"
+                      -resultBundlePath "$output/first-use.xcresult" "${signing[@]}" &
+                  test_pid=$!
+                  (
+                      for interval in 15 34 44; do
+                          sleep "$interval"
+                          kill -0 "$test_pid" 2>/dev/null || break
+                          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+                          printf 'PID %s at %s\n' "$test_pid" "$stamp"
+                          /usr/sbin/lsof -nP -a -p "$test_pid" -i || true
+                          perl -e 'alarm 5; exec @ARGV' /usr/bin/nettop -P -L 1 -n -p "$test_pid" || true
+                          /usr/bin/sample "$test_pid" 1 10 -file "$output/test-$stamp.txt" || true
+                      done
+                  ) > "$output/network-samples.log" 2>&1 &
+                  sampler_pid=$!
+                  status=0
+                  wait "$test_pid" || status=$?
+                  echo "TIMING test-end $(date -u +%FT%TZ)"
+                  kill "$sampler_pid" "$log_pid" 2>/dev/null || true
+                  wait "$sampler_pid" "$log_pid" 2>/dev/null || true
+                  trap - EXIT
+                  if [[ "$VARIANT" == shutdown ]]; then
+                      echo "TIMING shutdown-start $(date -u +%FT%TZ)"
+                      own_uid=$(id -u)
+                      ps -axo pid,uid,comm | awk -v uid="$own_uid" '$2 == uid && $0 ~ /DTServiceHub|CoreSimulator|SimLaunchHostService/ {print}'
+                      perl -e 'alarm 30; exec @ARGV' xcrun simctl shutdown all || true
+                      for process in DTServiceHub CoreSimulatorSimulatorTrampoline SimLaunchHostService; do
+                          /usr/bin/pkill -TERM -u "$own_uid" -x "$process" || true
+                      done
+                      ps -axo pid,uid,comm | awk -v uid="$own_uid" '$2 == uid && $0 ~ /DTServiceHub|CoreSimulator|SimLaunchHostService/ {print}'
+                      echo "TIMING shutdown-end $(date -u +%FT%TZ)"
+                  fi
+                  exit "$status"
             - name: Collect simulator service events
               if: ${{ always() }}
               timeout-minutes: 2
@@ -225,19 +177,7 @@ jobs:
               if: ${{ always() }}
               uses: actions/upload-artifact@v4
               with:
-                  name: ios-inventory-probe-${{ matrix.inventory }}
+                  name: ios-startup-ab-${{ matrix.round }}-${{ matrix.variant }}
                   path: ${{ runner.temp }}/first-use-probe
                   if-no-files-found: error
                   retention-days: 7
-            - name: Save SwiftPM sources
-              if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
-              uses: actions/cache/save@v4
-              with:
-                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: ${{ steps.spm-cache.outputs.cache-primary-key }}
-            - name: Save Xcode compilation outputs
-              if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.xcode-cache.outputs.cache-hit != 'true' }}
-              uses: actions/cache/save@v4
-              with:
-                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
