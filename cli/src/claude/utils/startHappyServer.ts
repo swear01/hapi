@@ -560,7 +560,9 @@ function createHapiMcpServer(
             .describe('simple or worktree. Default simple (use directory as cwd). worktree creates a new tree from directory, which must be a git repository.'),
         permissionMode: PermissionModeSchema.optional()
             .describe(
-                'Permission mode for the new session. Omit to use hub/stock default (yolo; Pi: default). '
+                'Permission mode for the new session. Omit to inherit hub peerSpawnDefaults, '
+                + 'falling back to stock yolo only when the hub has no override (Pi: always default). '
+                + 'Do not pass "default" — treated as omit (same hub-then-stock chain). '
                 + 'Pass only to tighten or when the operator names a mode — do not clone the parent session. '
                 + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for dsh. '
                 + 'Other modes differ per agent.'
