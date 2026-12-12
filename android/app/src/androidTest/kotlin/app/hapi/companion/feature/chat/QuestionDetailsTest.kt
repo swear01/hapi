@@ -6,6 +6,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -19,16 +20,17 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.printToLog
 import app.hapi.companion.feature.chat.blocks.PendingPermissionFooter
 import app.hapi.companion.feature.chat.blocks.ToolCallBody
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolPermission
 import app.hapi.protocol.wire.HapiJson
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -36,9 +38,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class QuestionDetailsTest {
-    // Queue tool-card effects on the Compose test clock when JSON work
-    // resumes from Dispatchers.Default.
-    @get:Rule val compose = createComposeRule(effectContext = StandardTestDispatcher())
+    @get:Rule val compose = createComposeRule()
     private val input = HapiJson.parseToJsonElement("""{"questions":[{"id":"target","question":"部署到哪里？ **Choose a target**","prefill":"production","options":[{"label":"staging","description":"Safe for testing"},{"label":"production","description":"Live traffic"}]}]}""")
     private fun pending() = ChatToolCall(id = "question", name = "request_user_input", state = "running", input = input,
         createdAt = 0, description = null, permission = ToolPermission(id = "reply", status = "pending", presence = emptySet()))
@@ -132,10 +132,18 @@ class QuestionDetailsTest {
         compose.onNodeWithText("after tests").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("duplicate result").assertDoesNotExist()
         compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
-        compose.onNodeWithText("Input").assertExists()
+        compose.onNodeWithText("Input").assertExists().performScrollTo().assertIsDisplayed()
         // Source JSON prepares off-main; wait for the content above Answers
         // to acquire its final height before checking scroll-to visibility.
-        compose.waitUntil("expanded source JSON appears", 10_000) { compose.onAllNodesWithText("\"questions\"", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        try {
+            compose.waitUntil("expanded source JSON appears", 10_000) { compose.onAllNodesWithText("\"questions\"", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        } catch (timeout: ComposeTimeoutException) {
+            // Capture fixture semantics for diagnosis without using the unmerged
+            // tree to satisfy the assertion or retrying the failed interaction.
+            runCatching { compose.onRoot().printToLog("HapiMerged") }
+            runCatching { compose.onRoot(useUnmergedTree = true).printToLog("HapiRaw") }
+            throw timeout
+        }
         compose.onNodeWithText("Answers").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
         compose.onNodeWithText("Input").assertDoesNotExist()
