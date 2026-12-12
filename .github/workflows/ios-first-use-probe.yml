@@ -1,4 +1,4 @@
-name: iOS startup and runner shutdown A/B
+name: iOS boot order and read-only device profile A/B
 
 on:
     push:
@@ -8,19 +8,28 @@ on:
             - '.github/workflows/ios-first-use-probe.yml'
 
 concurrency:
-    group: ios-startup-ab-${{ github.ref }}
+    group: ios-boot-order-ab-${{ github.ref }}
     cancel-in-progress: true
 
 jobs:
     iphone-probe:
+        name: iphone-probe (${{ matrix.round }}, ${{ matrix.variant }})
         runs-on: xcode-27
         timeout-minutes: 30
         strategy:
             fail-fast: false
-            max-parallel: 4
+            max-parallel: 3
             matrix:
-                round: [1, 2, 3]
-                variant: [control, read-only, no-test-signing, shutdown]
+                include:
+                    - {round: 1, variant: control}
+                    - {round: 1, variant: file-read}
+                    - {round: 1, variant: xcode-first}
+                    - {round: 2, variant: xcode-first}
+                    - {round: 2, variant: control}
+                    - {round: 2, variant: file-read}
+                    - {round: 3, variant: file-read}
+                    - {round: 3, variant: xcode-first}
+                    - {round: 3, variant: control}
         env:
             VARIANT: ${{ matrix.variant }}
         steps:
@@ -80,13 +89,18 @@ jobs:
               run: |
                   output="$RUNNER_TEMP/first-use-probe"
                   mkdir -p "$output"
-                  if [[ "$VARIANT" == read-only ]]; then
+                  if [[ "$VARIANT" == file-read ]]; then
                       (
                           echo "TIMING preread-start $(date -u +%FT%TZ)"
-                          /usr/bin/nice -n 10 /bin/bash -e -c '
-                              xcrun simctl list devicetypes -j > "$1/preread-devicetypes.json"
-                              xcrun simctl list runtimes -j > "$1/preread-runtimes.json"
-                          ' bash "$output"
+                          directories=(/Library/Developer/CoreSimulator/Profiles/DeviceTypes)
+                          for root in PlugIns Frameworks SharedFrameworks; do
+                              if [[ -d "$DEVELOPER_DIR/../$root" ]]; then directories+=("$DEVELOPER_DIR/../$root"); fi
+                          done
+                          /usr/bin/nice -n 10 /usr/bin/find "${directories[@]}" \
+                              -type f -name '*.plist' -print0 > "$output/profile-files"
+                          test -s "$output/profile-files"
+                          tr -cd '\000' < "$output/profile-files" | wc -c
+                          /usr/bin/nice -n 10 xargs -0 /bin/cat < "$output/profile-files" > /dev/null
                           echo "TIMING preread-end $(date -u +%FT%TZ)"
                       ) &
                       preread=$!
@@ -100,84 +114,91 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
-                  if [[ "$VARIANT" == read-only ]]; then wait "$preread"; fi
+                  if [[ "$VARIANT" == file-read ]]; then wait "$preread"; fi
                   echo "TIMING build-and-preread-complete $(date -u +%FT%TZ)"
-            - name: Trace the first simulator operation and XCTest launch
+            - name: Launch the full iPhone suite and observe boot completion
               id: probe
-              timeout-minutes: 18
+              timeout-minutes: 21
               shell: bash
               env:
                   XCODEBUILD: ${{ steps.toolchain.outputs.binary }}
               run: |
                   output="$RUNNER_TEMP/first-use-probe"
-                  mkdir -p "$output"
                   shopt -s nullglob
                   plans=("$RUNNER_TEMP/hapi-test-build/Build/Products"/*.xctestrun)
                   [[ ${#plans[@]} -eq 1 ]]
                   device_id=$(ios/scripts/test-transcript.sh --reuse-device 2> >(tee "$output/selected-device.log" >&2))
-                  echo "TIMING boot-start $(date -u +%FT%TZ)"
-                  xcrun simctl bootstatus "$device_id" -b
-                  echo "TIMING device-ready $(date -u +%FT%TZ)"
-
-                  /usr/bin/log stream --style compact --level info \
-                      --predicate 'process == "xcodebuild"' > "$output/xcode-events.log" 2>&1 &
-                  log_pid=$!
-                  trap 'kill "$log_pid" 2>/dev/null || true' EXIT
-                  signing=()
-                  if [[ "$VARIANT" == no-test-signing ]]; then signing=(CODE_SIGNING_ALLOWED=NO); fi
-                  echo "TIMING test-start $(date -u +%FT%TZ)"
-                  "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
+                  sysctl hw.memsize hw.ncpu vm.swapusage | tee "$output/host-info.log" || true
+                  vm_stat > "$output/vm-before.log" || true
+                  iostat -w 5 > "$output/io-activity.log" 2>&1 &
+                  io_pid=$!
+                  trap 'kill "$io_pid" 2>/dev/null || true' EXIT
+                  python3 - "$device_id" "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$device_id" \
                       -parallel-testing-enabled NO -collect-test-diagnostics never \
                       -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
                       -maximum-test-execution-time-allowance 180 \
-                      -resultBundlePath "$output/first-use.xcresult" "${signing[@]}" &
-                  test_pid=$!
-                  (
-                      for interval in 15 34 44; do
-                          sleep "$interval"
-                          kill -0 "$test_pid" 2>/dev/null || break
-                          stamp=$(date -u +%Y%m%dT%H%M%SZ)
-                          printf 'PID %s at %s\n' "$test_pid" "$stamp"
-                          /usr/sbin/lsof -nP -a -p "$test_pid" -i || true
-                          perl -e 'alarm 5; exec @ARGV' /usr/bin/nettop -P -L 1 -n -p "$test_pid" || true
-                          /usr/bin/sample "$test_pid" 1 10 -file "$output/test-$stamp.txt" || true
-                      done
-                  ) > "$output/network-samples.log" 2>&1 &
-                  sampler_pid=$!
-                  status=0
-                  wait "$test_pid" || status=$?
-                  echo "TIMING test-end $(date -u +%FT%TZ)"
-                  kill "$sampler_pid" "$log_pid" 2>/dev/null || true
-                  wait "$sampler_pid" "$log_pid" 2>/dev/null || true
+                      -resultBundlePath "$output/first-use.xcresult" <<'PYTHON'
+                  from datetime import datetime, timezone
+                  import json
+                  import os
+                  import subprocess
+                  import sys
+                  import threading
+
+                  device_id, *command = sys.argv[1:]
+                  def mark(event):
+                      timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                      print(f"TIMING {event} {timestamp}", flush=True)
+                      print(f"LOAD {event} {os.getloadavg()}", flush=True)
+
+                  def observe_boot():
+                      # Read state only. Xcode owns startup in this arm.
+                      for _ in range(90):
+                          if test_done.wait(1):
+                              return
+                          records = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "-j"]))
+                          state = next(d["state"] for group in records["devices"].values() for d in group if d["udid"] == device_id)
+                          if state in ("Booting", "Booted"):
+                              mark("boot-observed")
+                              result = subprocess.run(["xcrun", "simctl", "bootstatus", device_id])
+                              if result.returncode == 0:
+                                  mark("device-ready")
+                                  return
+
+                  test_done = threading.Event()
+                  observer = None
+                  if os.environ["VARIANT"] != "xcode-first":
+                      mark("boot-start")
+                      subprocess.run(["xcrun", "simctl", "bootstatus", device_id, "-b"], check=True)
+                      mark("device-ready")
+                  mark("test-start")
+                  with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as client:
+                      for index, line in enumerate(client.stdout):
+                          if index == 0:
+                              mark("first-output")
+                              if os.environ["VARIANT"] == "xcode-first":
+                                  observer = threading.Thread(target=observe_boot, daemon=True)
+                                  observer.start()
+                          sys.stdout.buffer.write(line)
+                          sys.stdout.buffer.flush()
+                  mark("test-end")
+                  test_done.set()
+                  if observer is not None:
+                      observer.join(1)
+                  sys.exit(client.returncode)
+                  PYTHON
+                  kill "$io_pid" 2>/dev/null || true
                   trap - EXIT
-                  if [[ "$VARIANT" == shutdown ]]; then
-                      echo "TIMING shutdown-start $(date -u +%FT%TZ)"
-                      own_uid=$(id -u)
-                      ps -axo pid,uid,comm | awk -v uid="$own_uid" '$2 == uid && $0 ~ /DTServiceHub|CoreSimulator|SimLaunchHostService/ {print}'
-                      perl -e 'alarm 30; exec @ARGV' xcrun simctl shutdown all || true
-                      for process in DTServiceHub CoreSimulatorSimulatorTrampoline SimLaunchHostService; do
-                          /usr/bin/pkill -TERM -u "$own_uid" -x "$process" || true
-                      done
-                      ps -axo pid,uid,comm | awk -v uid="$own_uid" '$2 == uid && $0 ~ /DTServiceHub|CoreSimulator|SimLaunchHostService/ {print}'
-                      echo "TIMING shutdown-end $(date -u +%FT%TZ)"
-                  fi
-                  exit "$status"
-            - name: Collect simulator service events
-              if: ${{ always() }}
-              timeout-minutes: 2
-              continue-on-error: true
-              shell: bash
-              run: |
-                  mkdir -p "$RUNNER_TEMP/first-use-probe"
-                  /usr/bin/log show --last 16m --style compact --info \
-                      --predicate 'process CONTAINS "CoreSimulatorService" OR process == "testmanagerd" OR process == "SimLaunchHostService" OR process == "simdiskimaged"' |
-                      tail -n 2000 > "$RUNNER_TEMP/first-use-probe/simulator-events.log"
-            - name: Upload first-use traces and result bundle
+                  vm_stat > "$output/vm-after.log" || true
+                  sysctl vm.swapusage >> "$output/host-info.log" || true
+            - name: Verify that localization is unchanged
+              run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
+            - name: Upload device record and full result bundle
               if: ${{ always() }}
               uses: actions/upload-artifact@v4
               with:
-                  name: ios-startup-ab-${{ matrix.round }}-${{ matrix.variant }}
+                  name: ios-boot-order-ab-${{ matrix.round }}-${{ matrix.variant }}
                   path: ${{ runner.temp }}/first-use-probe
                   if-no-files-found: error
                   retention-days: 7
