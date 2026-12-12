@@ -41,7 +41,7 @@ export function grokSubprocess(executable: string) {
     return crossSpawn
 }
 
-function isUnifiedGrokCli(executable: string, env: NodeJS.ProcessEnv): boolean {
+export function isUnifiedGrokCli(executable: string, env: NodeJS.ProcessEnv): boolean {
     try {
         const result = grokSubprocess(executable).sync(executable, ['--version'], {
             env,

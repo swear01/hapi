@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import spawn from 'cross-spawn'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getAgentAvailability } from './agentAvailability'
+import { getAgentAvailability, getAgentAvailabilityResponse } from './agentAvailability'
 import * as launchCommand from './agentLaunchCommand'
 import { resolveNewGrokCommand } from './grokCommand'
 
@@ -33,6 +33,17 @@ afterEach(async () => {
 })
 
 describe.skipIf(process.platform === 'win32')('new Grok chat command', () => {
+    it.each([
+        ['unified', UNIFIED, false],
+        ['legacy Cursor', '2026.03.20-abc', true]
+    ])('lists Cursor for new sessions only when agent is not unified (%s)', async (_name, version, listed) => {
+        const env = await envWith({ agent: version })
+        const agents = getAgentAvailabilityResponse(env).agents.map(entry => entry.agent)
+        expect(agents.includes('cursor')).toBe(listed)
+        // Existing Cursor chats still pass the runner's launch preflight.
+        expect(getAgentAvailability('cursor', env)).toEqual({ agent: 'cursor', available: true })
+    })
+
     it.each([
         ['unified grok', { grok: UNIFIED, agent: UNIFIED }, undefined],
         ['legacy grok beside a unified agent', { grok: 'grok 0.2.93', agent: UNIFIED }, 'agent'],
