@@ -388,6 +388,25 @@ class SyncFromUpstreamTest(unittest.TestCase):
         self.assertIn('scope-mismatch', result.stderr)
         self.assertIn('behavior-unjustified-change', result.stderr)
 
+    def test_operator_exception_waives_only_ci_bot_and_maintainer_silence(self):
+        self.manifest.write_text(f'0001.patch\tcarry\tpr-1315\t{self.fork_commit}\n')
+        header = 'upstream_ref\tauthor\thead_sha\tdecision\tstatus\tmaintainer_signal\tbot_verdict\tbot_sha\tscope\tbehavior\treason\n'
+        args = (
+            str(SCRIPT), '--repo', str(self.repo), '--patch-dir', str(self.patch_dir),
+            '--manifest', str(self.manifest), '--pr-audit', str(self.pr_audit),
+            '--personal-pr-owner', 'swear01', '--skip-tests',
+        )
+
+        self.pr_audit.write_text(header + f'pr-1315\tcontributor\t{self.fork_commit}\tcarry\tmerge-unstable\tnone\tfindings\t{self.fork_commit}\tproportional\tpreserve\tverified minors; OPERATOR_CARRY_EXCEPTION\n')
+        result = run(*args, check=False)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn('OPERATOR_CARRY_EXCEPTION pr-1315:', result.stdout)
+
+        self.pr_audit.write_text(header + f'pr-1315\tcontributor\t{self.fork_commit}\tcarry\tready\tnegative\tfindings\t{self.fork_commit}\tproportional\tpreserve\tOPERATOR_CARRY_EXCEPTION\n')
+        result = run(*args, check=False)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn('PR_QUALITY_GATE_FAILED pr-1315:', result.stderr)
+
     def test_carries_personal_pr_and_reports_every_quality_exception(self):
         self.manifest.write_text(f'0001.patch\tcarry\tpr-1315\t{self.fork_commit}\n')
         self.pr_audit.write_text(
