@@ -20,6 +20,7 @@ import type { PiImageContent, PiPermissionMode, PiThinkingLevel } from './types'
 import { parsePiSpecialCommand, parseLeadingSlashName, type PiSpecialCommand } from './specialCommands';
 import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promptQueue';
 import { PiSteerDispatcher } from './steerDispatcher';
+import { emitReadyIfIdle } from '@/agent/readyPolicy';
 import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
@@ -563,7 +564,7 @@ export async function runPi(opts: {
             || steerDispatcher?.hasPending
         ) return;
         turnEndPending = false;
-        piSession.sendSessionEvent({ type: 'ready' });
+        emitReadyIfIdle(piSession, () => promptQueue.size > 0);
     };
 
     const pumpPromptQueue = (): void => {
