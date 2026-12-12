@@ -3,6 +3,9 @@ set -euo pipefail
 
 api=${1:?Android API required}
 shard=${2:?shard index required}
+# The Android workflow adds a third shard for the slower API 36 suite.
+shard_count=2
+if [[ "$api" == 36 ]]; then shard_count=3; fi
 sdk=${ANDROID_HOME:?Android SDK required}
 sdk_package="system-images;android-$api;default;x86_64"
 image="$sdk/system-images/android-$api/default/x86_64"
@@ -29,7 +32,6 @@ cleanup() {
     return "$result"
 }
 trap cleanup EXIT
-
 
 # The hosted image provides API 36 for compilation. Do not upgrade unrelated SDK tools.
 test -f "$sdk/platforms/android-36/android.jar"
@@ -91,6 +93,6 @@ done
 [[ "$("$adb" shell getprop ro.build.version.sdk | tr -d '\r')" == "$api" ]]
 log_time emulator_boot_ready
 ./gradlew --console=plain :app:connectedDebugAndroidTest \
-    -Pandroid.testInstrumentationRunnerArguments.numShards=2 \
+    "-Pandroid.testInstrumentationRunnerArguments.numShards=$shard_count" \
     "-Pandroid.testInstrumentationRunnerArguments.shardIndex=$shard"
 log_time device_tests_complete

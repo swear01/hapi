@@ -6,6 +6,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -19,9 +20,11 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.printToLog
 import app.hapi.companion.feature.chat.blocks.PendingPermissionFooter
 import app.hapi.companion.feature.chat.blocks.ToolCallBody
 import app.hapi.companion.ui.theme.HapiTheme
@@ -129,10 +132,18 @@ class QuestionDetailsTest {
         compose.onNodeWithText("after tests").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("duplicate result").assertDoesNotExist()
         compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
-        compose.onNodeWithText("Input").assertExists()
+        compose.onNodeWithText("Input").assertExists().performScrollTo().assertIsDisplayed()
         // Source JSON prepares off-main; wait for the content above Answers
         // to acquire its final height before checking scroll-to visibility.
-        compose.waitUntil("expanded source JSON appears", 10_000) { compose.onAllNodesWithText("\"questions\"", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        try {
+            compose.waitUntil("expanded source JSON appears", 10_000) { compose.onAllNodesWithText("\"questions\"", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        } catch (timeout: ComposeTimeoutException) {
+            // Capture fixture semantics for diagnosis without using the unmerged
+            // tree to satisfy the assertion or retrying the failed interaction.
+            runCatching { compose.onRoot().printToLog("HapiMerged") }
+            runCatching { compose.onRoot(useUnmergedTree = true).printToLog("HapiRaw") }
+            throw timeout
+        }
         compose.onNodeWithText("Answers").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
         compose.onNodeWithText("Input").assertDoesNotExist()
