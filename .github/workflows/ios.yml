@@ -3,7 +3,7 @@ name: ios
 on:
     push:
         branches:
-            - experiment/ios-ci-local-serial-2878
+            - experiment/ios-ci-iphone-shards-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -39,9 +39,13 @@ jobs:
             fail-fast: false
             matrix:
                 include:
-                    - device: iphone
+                    - device: iphone-a
                       device-type: com.apple.CoreSimulator.SimDeviceType.iPhone-15
-                      bundle: iphone-transcript
+                      bundle: iphone-transcript-a
+                      test-timeout: 18
+                    - device: iphone-b
+                      device-type: com.apple.CoreSimulator.SimDeviceType.iPhone-15
+                      bundle: iphone-transcript-b
                       test-timeout: 18
                     - device: ipad
                       device-type: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
@@ -55,21 +59,22 @@ jobs:
               run: |
                   xcodebuild -version
                   echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+                  echo "inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)" >> "$GITHUB_OUTPUT"
                   echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
             - name: Cache SwiftPM sources
               id: spm-cache
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: hapi-ios-local-serial-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+                  key: hapi-ios-iphone-shards-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               id: xcode-cache
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: hapi-ios-local-serial-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ github.sha }}
+                  key: hapi-ios-iphone-shards-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
                   restore-keys: |
-                      hapi-ios-local-serial-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+                      hapi-ios-iphone-shards-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
@@ -116,13 +121,47 @@ jobs:
                       echo "::error::Expected one simulator .xctestrun, found ${#plans[@]}"
                       exit 1
                   fi
-                  # Keep the full iPhone suite and the existing four iPad suites.
                   set --
                   if [[ $DEVICE == ipad ]]; then
                       set -- -only-testing:HapiTests/SessionNavigationTests \
                           -only-testing:HapiTests/SessionSplitPresentationTests \
                           -only-testing:HapiTests/TranscriptTypographyTests \
                           -only-testing:HapiTests/TranscriptGeometryTests
+                  else
+                      # Balance the classes by the median XCTest durations in the
+                      # three unsharded warm runs. New classes run on iPhone B.
+                      shard_a=(
+                          AttachmentUploadPresentationTests
+                          CodexPlanActionPresentationTests
+                          GeneratedMediaTests
+                          ManualPairingFormTests
+                          NewSessionDirectoryTests
+                          NotificationRoutingTests
+                          PermissionActionPresentationTests
+                          PlanProposalPresentationTests
+                          SessionConfigPresentationTests
+                          SessionConfigTests
+                          SessionGroupPresentationTests
+                          SessionListFilterTests
+                          SessionListFrameProfileTests
+                          SessionNavigationTests
+                          ToolContentPresentationTests
+                          ToolInspectionPresentationTests
+                          ToolInspectionTests
+                          ToolTranscriptPresentationTests
+                          TranscriptGeometryTests
+                          TranscriptLayoutTests
+                          TranscriptRefreshTests
+                          TranscriptTypographyTests
+                          TypographySnapshotTests
+                      )
+                      selector=skip-testing
+                      if [[ $DEVICE == iphone-a ]]; then
+                          selector=only-testing
+                      fi
+                      for suite in "${shard_a[@]}"; do
+                          set -- "$@" "-$selector:HapiTests/$suite"
+                      done
                   fi
                   echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
                   status=0
@@ -148,13 +187,13 @@ jobs:
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
             - name: Save SwiftPM sources
-              if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.device == 'iphone' && steps.spm-cache.outputs.cache-hit != 'true' }}
+              if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.device == 'iphone-a' && steps.spm-cache.outputs.cache-hit != 'true' }}
               uses: actions/cache/save@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
                   key: ${{ steps.spm-cache.outputs.cache-primary-key }}
             - name: Save Xcode compilation outputs
-              if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.device == 'iphone' && steps.xcode-cache.outputs.cache-hit != 'true' }}
+              if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.device == 'iphone-a' && steps.xcode-cache.outputs.cache-hit != 'true' }}
               uses: actions/cache/save@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
