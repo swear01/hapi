@@ -259,13 +259,23 @@ describe('runPi startup', () => {
         ]);
     });
 
-    it('starts a peer-only HAPI MCP server and passes its URL to Pi', async () => {
+    it('starts the HAPI MCP server and passes its URL to Pi', async () => {
         await runPi({ workingDirectory: '/work' });
 
         expect(startHappyServer).toHaveBeenCalledWith(harness.session, {
             enableChangeTitle: false,
             enableDisplayLinks: false,
-            enabledTools: ['list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
+            enabledTools: [
+                'display_media',
+                'display_video',
+                'session_job',
+                'session_waiting',
+                'link_pr',
+                'list_peers',
+                'ping_peer',
+                'inspect_peer',
+                'spawn_peer',
+            ],
         });
         expect(harness.transportOptions?.env).toMatchObject({
             HAPI_PI_MCP_URL: 'http://127.0.0.1:45678/',

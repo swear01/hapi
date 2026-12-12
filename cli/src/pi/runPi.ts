@@ -256,7 +256,8 @@ export async function runPi(opts: {
     // Always refresh the dedicated shell listener so a prior peer-tools-off URL
     // cannot strand shell callers after reopen with peer tools enabled.
     // Peer tools off: loopback only (no unauthenticated display_image MCP).
-    // Peer tools on: loopback + HappyServer for peer MCP.
+    // Peer tools on: loopback + HappyServer for peer MCP and the HAPI tools Pi
+    // does not cover natively (change_title, display_image and skill_lookup are).
     const peerToolsDisabled = isPeerToolsDisabled();
     const displayLinksLoopback = await startDisplayLinksLoopback(apiSession);
     const peerMcpServer = peerToolsDisabled
@@ -264,7 +265,17 @@ export async function runPi(opts: {
         : await startHappyServer(apiSession, {
             enableChangeTitle: false,
             enableDisplayLinks: false,
-            enabledTools: ['list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
+            enabledTools: [
+                'display_media',
+                'display_video',
+                'session_job',
+                'session_waiting',
+                'link_pr',
+                'list_peers',
+                'ping_peer',
+                'inspect_peer',
+                'spawn_peer',
+            ],
         });
     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];
     if (opts.resumeSessionId) {
