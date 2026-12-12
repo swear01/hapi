@@ -4409,6 +4409,7 @@ export class SyncEngine {
             childMetadata.opencodeForkPending = true
         } else if (flavor === 'grok') {
             childMetadata.grokSessionId = rpcResult.nativeSessionId
+            childMetadata.grokCommand = source.metadata?.grokCommand
         } else if (flavor === 'cursor') {
             childMetadata.cursorSessionId = rpcResult.nativeSessionId
             childMetadata.cursorSessionProtocol = 'acp'
