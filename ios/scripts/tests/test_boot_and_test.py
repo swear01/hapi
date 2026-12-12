@@ -1,76 +1,138 @@
-import io
+"""Exercise the actual subprocess boundary on macOS or Linux, without Xcode."""
+import json
 import os
 import re
-import runpy
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 
-run = runpy.run_path(str(Path(__file__).resolve().parents[1] / "boot-and-test.py"))["run"]
-START = b"[2026-12-12 01:23:27 +0000] Status=0, isTerminal=NO, Elapsed=00:00.\n"
-DONE = b"[2026-12-12 01:24:27 +0000] Status=4294967295, isTerminal=YES, Elapsed=01:00.\n"
-COMMAND = ["/Xcode 27/xcodebuild", "test-without-building", "-destination", "platform=iOS Simulator,id=abc"]
+HELPER = Path(__file__).resolve().parents[1] / "boot-and-test.py"
+ARGS = ["test-without-building", "-destination", "platform=iOS Simulator,id=abc", "", "$literal *"]
+FAKE = r'''#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+role = "boot" if Path(sys.argv[0]).name == "xcrun" else "xcode"
+first = "xcode" if os.environ["XCODE_FIRST"] == "true" else "boot"
+mode = os.environ["MODE"]
+peer = Path("boot" if role == "xcode" else "xcode")
+with Path(role).open("x") as fp:
+    json.dump(sys.argv[1:], fp)
+if role != first:
+    assert peer.exists()
+start = "[2026-12-12 01:23:27 +0000] Status=0, isTerminal=NO, Elapsed=00:00."
+banner = "  Command line invocation:  "
+if role == "boot":
+    print("Command line invocation:")  # never count the other command's text
+    print("warning: Status=0, isTerminal=NO")
+    print("Status=2, isTerminal=NO" if mode == "already" else "Monitoring boot")
+    if mode not in ("already", "missing-boot"):
+        if mode == "stderr":
+            print(start, file=sys.stderr)
+        else:
+            print(start)
+            print(start)
+else:
+    print("warning: Command line invocation: extra text")
+    if mode != "missing-xcode":
+        if mode == "ansi":
+            print("\x1b[1m  Command line invocation:  \x1b[0m")
+        elif mode == "split":
+            os.write(1, b"Command line invo")
+            os.write(2, b"chunk between pieces\n")
+            os.write(1, b"cation:\n")
+        else:
+            print(banner)  # deliberately no flush
+            print(banner)
+if role == first and mode != "missing-" + role:
+    deadline = time.monotonic() + 3
+    while not peer.exists() and time.monotonic() < deadline:
+        time.sleep(.005)
+    assert peer.exists(), "second process didn't launch on the marker"
+if mode == "pressure":
+    for fd in (2, 1):
+        for index in range(128):
+            os.write(fd, role.encode() + b"\xff" + b"x"*4096 + b"\n")
+if mode == "inherited":
+    subprocess.Popen([sys.executable, "-c",
+        "import sys,time; time.sleep(.15); print(sys.argv[1]+' late', flush=True); "
+        "print(sys.argv[1]+' err late', file=sys.stderr); time.sleep(4)", role])
+if role == "boot":
+    print("Status=4294967295, isTerminal=YES")
+print(role + " complete")
+print(role + " error stream", file=sys.stderr)
+code = int(os.environ[role.upper() + "_RC"])
+if code < 0:
+    signal.raise_signal(-code)
+sys.exit(code)
+'''
 
 
 class BootAndTestTests(unittest.TestCase):
-    def simulate(self, lines, boot_rc=0, test_rc=0, device="ipad"):
-        events = []
-        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
-        boot, tests = MagicMock(), MagicMock()
-        boot.__enter__.return_value = boot
-        boot.__exit__.side_effect = lambda *_: events.append("boot-exit")
-        boot.returncode = boot_rc
-        tests.wait.side_effect = lambda: events.append("wait") or test_rc
-
-        def stream():
-            for i, line in enumerate(lines):
-                events.append(i)
-                yield line
-
-        def launch(command, **kwargs):
-            if not events:
-                self.assertEqual(command, ["xcrun", "simctl", "bootstatus", "abc", "-b"])
-                self.assertEqual(kwargs, {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT})
-                return boot
-            self.assertEqual(command, COMMAND)
-            self.assertEqual(kwargs, {})  # Xcode inherits both output streams.
-            events.append("launch")
-            return tests
-
-        boot.stdout = stream()
-        with patch.dict(os.environ, DEVICE=device), patch("subprocess.Popen", launch), \
-                patch("sys.stdout", output), patch("sys.stderr", new_callable=io.StringIO) as errors:
-            rc = run("abc", COMMAND)
-        data = output.buffer.getvalue()
-        for line in set(lines):
-            self.assertEqual(data.count(line), lines.count(line))
-        text = data.decode(errors="replace")
+    def invoke(self, first, mode="normal", boot=0, xcode=0, device="ipad"):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name in ("xcrun", "Fake Xcode"):
+                f = d / name
+                f.write_text(FAKE)
+                f.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], DEVICE=device,
+                       BOOT_RC=str(boot), XCODE_RC=str(xcode), MODE=mode, XCODE_FIRST=str(first).lower())
+            env.pop("PYTHONUNBUFFERED", None)
+            p = subprocess.run([sys.executable, str(HELPER), "abc", str(d / "Fake Xcode"), *ARGS],
+                               env=env, cwd=d, capture_output=True, timeout=3 if mode == "inherited" else 9)
+            rc = xcode or boot
+            self.assertEqual(p.returncode, 128 - rc if rc < 0 else rc, p.stderr[-900:])
+            self.assertEqual(json.loads((d / "xcode").read_text()), ARGS)
+            self.assertEqual(json.loads((d / "boot").read_text()), ["simctl", "bootstatus", "abc", "-b"])
+        for role in (b"xcode", b"boot"):
+            self.assertEqual(p.stdout.count(role + b" complete\n"), 1)
+            self.assertEqual(p.stderr.count(role + b" error stream\n"), 1)
+        text = p.stdout.decode(errors="replace")
         marks = re.findall(rf"^TIMING {device}-(\S+) \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{{6}}Z$", text, re.M)
         self.assertEqual(len(marks), text.count("TIMING "))
-        self.assertEqual("fallback" in text, boot_rc == 0 and START not in lines)
-        if boot_rc:
-            self.assertIn(f"bootstatus exited {boot_rc}", errors.getvalue())
-            if test_rc:
-                self.assertIn(f"xcodebuild exited {test_rc}", errors.getvalue())
-        return rc, events, marks
+        self.assertEqual(marks.count("test-invoked"), 1)
+        self.assertEqual(marks.count("boot-start"), 1)
+        self.assertEqual(marks.count("ready"), int(not boot))
+        self.assertEqual(marks.count("banner-observed"), int(mode != "missing-xcode"))
+        self.assertEqual(marks[0], "test-invoked" if first else "boot-start")
+        if first and mode != "missing-xcode":
+            self.assertLess(marks.index("banner-observed"), marks.index("boot-start"))
+        self.assertIn(f"boot_rc={boot} xcode_rc={xcode}", text)
+        return p
 
-    def test_launch_once_before_next_line_and_keep_draining(self):
-        result = self.simulate([b"monitor\xff\n", START, START, DONE], device="iphone-b")
-        self.assertEqual(result, (0, [0, 1, "launch", 2, 3, "boot-exit", "wait"],
-                                  ["boot-start", "test-invoked", "ready"]))
+    def test_order_and_real_markers(self):
+        for first in (False, True):
+            for mode in ("normal", "split", "stderr", "ansi"):
+                with self.subTest(first=first, mode=mode):
+                    p = self.invoke(first, mode, device="iphone-a" if first else "iphone-b")
+                    self.assertIn(b"valid=True", p.stdout)
+        self.assertIn(b"status0=False boot_rc=0 xcode_rc=0 valid=True", self.invoke(True, "already").stdout)
 
-    def test_fallback_only_after_success(self):
-        for lines in ([], [DONE], [DONE.rstrip()], [START.replace(b"Status=0", b"Status=2")]):
-            self.assertEqual(self.simulate(lines), (0, [*range(len(lines)), "boot-exit", "launch", "wait"],
-                                                    ["boot-start", "ready", "test-invoked"]))
+    def test_missing_marker_runs_both_commands_but_rejects_measurement(self):
+        for first, mode in ((False, "missing-boot"), (False, "missing-xcode"), (True, "missing-xcode")):
+            self.assertIn(b"valid=False", self.invoke(first, mode).stdout)
 
-    def test_boot_failure_before_marker_does_not_launch(self):
-        self.assertEqual(self.simulate([DONE], 37), (37, [0, "boot-exit"], ["boot-start"]))
+    def test_failures(self):
+        for first in (False, True):
+            for boot, xcode in ((37, 0), (0, 65), (37, 65), (0, -15)):
+                self.assertIn(b"valid=False", self.invoke(first, boot=boot, xcode=xcode).stdout)
 
-    def test_always_wait_and_propagate_failures(self):
-        for boot_rc, test_rc, expected in [(37, 0, 37), (0, 65, 65), (37, 65, 65), (0, -15, 143)]:
-            marks = ["boot-start", "test-invoked"] + ([] if boot_rc else ["ready"])
-            self.assertEqual(self.simulate([START], boot_rc, test_rc),
-                             (expected, [0, "launch", "boot-exit", "wait"], marks))
+        self.assertIn(b"valid=False", self.invoke(True, "missing-xcode", xcode=65).stdout)
+        self.assertIn(b"valid=False", self.invoke(False, "missing-boot", boot=37).stdout)
+
+    def test_drain_stdout_and_stderr(self):
+        for first in (False, True):
+            p = self.invoke(first, "pressure")
+            for role in (b"xcode", b"boot"):
+                for stream in (p.stdout, p.stderr):
+                    self.assertEqual(stream.count(role + b"\xff" + b"x"*4096 + b"\n"), 128)
+
+    def test_inherited_descriptors_do_not_hold_the_runner(self):
+        p = self.invoke(True, "inherited", xcode=65)
+        for role in (b"xcode", b"boot"):
+            self.assertIn(role + b" late\n", p.stdout)
+            self.assertIn(role + b" err late\n", p.stderr)

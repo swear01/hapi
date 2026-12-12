@@ -138,14 +138,20 @@ final class TranscriptTypographyTests: XCTestCase {
         guard let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .prettyPrinted]) else {
             return
         }
-        // Avoid sending thousands of separate log lines through the simulator.
-        // Keep the full, formatted trace in the result bundle.
-        let compact = (try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])) ?? data
-        print("HAPI_TRANSCRIPT_DIAGNOSTIC \(String(decoding: compact, as: UTF8.self))")
+        // Attach the full trace before touching the simulator's console pipe.
+        let name = "growing-text-deep-offset-diagnostics"
         let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
-        attachment.name = "growing-text-deep-offset-diagnostics"
+        attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+
+        let summary: [String: Any] = [
+            "attachment": name, "bytes": data.count, "sampleCount": samples.count,
+            "anchorID": anchorID, "expectedAnchorOffset": Double(expectedOffset),
+        ]
+        if let line = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) {
+            print("HAPI_TRANSCRIPT_DIAGNOSTIC_SUMMARY \(String(decoding: line, as: UTF8.self))")
+        }
     }
 
     func testEqualItemsResizeAtLargeTextAndKeepTheHistoryAnchor() async throws {

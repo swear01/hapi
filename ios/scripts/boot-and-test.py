@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Start Xcode as soon as simctl reports that the simulator is booting."""
+"""Compare simulator-first and Xcode-first startup without changing the test command."""
+import errno
 import os
+import pty
 import re
+import selectors
 import subprocess
 import sys
+import termios
+import time
 from datetime import datetime, timezone
 
 
@@ -12,39 +17,110 @@ def mark(event):
     print(f"TIMING {os.environ['DEVICE']}-{event} {stamp}", flush=True)
 
 
-def start_tests(command):
-    mark("test-invoked")
-    return subprocess.Popen(command)
+def launch(role, command):
+    # Both arms get line-buffered terminal stdout. Disable terminal LF to CRLF rewriting.
+    reader, writer = pty.openpty()
+    try:
+        attrs = termios.tcgetattr(writer)
+        attrs[1] &= ~termios.OPOST
+        termios.tcsetattr(writer, termios.TCSANOW, attrs)
+        mark("test-invoked" if role == "xcode" else "boot-start")
+        process = subprocess.Popen(command, stdout=writer, stderr=subprocess.PIPE)
+        return process, os.fdopen(reader, "rb")
+    except BaseException:
+        os.close(reader)
+        raise
+    finally:
+        os.close(writer)
 
 
 def run(udid, command):
-    tests = None
-    test_rc = 0
-    mark("boot-start")
-    try:
-        with subprocess.Popen(["xcrun", "simctl", "bootstatus", udid, "-b"],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as boot:
-            for line in boot.stdout:
-                sys.stdout.buffer.write(line)
-                if not line.endswith(b"\n"):
-                    sys.stdout.buffer.write(b"\n")
-                sys.stdout.buffer.flush()
-                if tests is None and re.search(rb"\bStatus=0,\s*isTerminal=NO\b", line):
-                    tests = start_tests(command)
+    order = os.getenv("XCODE_FIRST", "false")
+    if order not in ("true", "false"):
+        sys.exit("XCODE_FIRST must be true or false")
+    first, second = ("xcode", "boot") if order == "true" else ("boot", "xcode")
+    commands = {"boot": ["xcrun", "simctl", "bootstatus", udid, "-b"], "xcode": command}
+    processes, codes, tails, deadlines = {}, {}, {}, {}
+    banner = booting = triggered = False
 
-        if boot.returncode == 0:
-            mark("ready")
-            if tests is None:
-                print("bootstatus fallback: no start marker, running tests after ready", flush=True)
-                tests = start_tests(command)
-    finally:
-        if tests is not None:
-            test_rc = tests.wait()
+    def start(role):
+        try:
+            proc, stdout = launch(role, commands[role])
+        except OSError as error:
+            print(f"::error::Cannot start {role}: {error}", file=sys.stderr, flush=True)
+            codes[role] = 127 if isinstance(error, FileNotFoundError) else 126
+            return
+        processes[role] = proc
+        for stream, dest in ((stdout, sys.stdout.buffer), (proc.stderr, sys.stderr.buffer)):
+            streams.register(stream, selectors.EVENT_READ, (role, dest))
+            tails[stream] = b""
 
-    if boot.returncode:
-        detail = f", xcodebuild exited {test_rc}" if tests is not None else ""
-        print(f"bootstatus exited {boot.returncode}{detail}", file=sys.stderr)
-    rc = test_rc or boot.returncode
+    def receive(key, *, final=False):
+        nonlocal banner, booting, triggered
+        role, dest = key.data
+        source = key.fileobj
+        try:
+            block = b"" if final else os.read(key.fd, 65536)
+        except OSError as exc:
+            if exc.errno != errno.EIO or dest is not sys.stdout.buffer:
+                raise
+            block = b""  # Linux PTYs report EIO when the last writer closes.
+        lines = (tails.pop(source) + block).split(b"\n")
+        if block:
+            tails[source] = lines.pop()
+        else:
+            streams.unregister(source)
+            source.close()
+        for line in lines:
+            if not block and not line:
+                continue
+            # End an unterminated stdout tail before printing another timing record.
+            dest.write(line + (b"\n" if block or dest is sys.stdout.buffer else b""))
+            dest.flush()
+            if banner and booting:
+                continue
+            heading = re.sub(rb"\x1b\[[0-9;]*m", b"", line).strip()
+            if role == "xcode" and not banner and heading == b"Command line invocation:":
+                banner = True
+                mark("banner-observed")
+            if role == "boot" and re.match(rb"(?:\[[^]]+\]\s*)?Status=0,\s*isTerminal=NO\b", heading):
+                booting = True
+            if second not in processes and second not in codes and (banner if first == "xcode" else booting):
+                triggered = processes[first].poll() is None
+                start(second)
+
+    with selectors.DefaultSelector() as streams:
+        start(first)
+        if first in codes:
+            start(second)
+        while len(codes) < 2 or streams.get_map():
+            for key, _ in streams.select(timeout=0.05):
+                receive(key)
+            now = time.monotonic()
+            for role, proc in list(processes.items()):
+                if role in codes or proc.poll() is None:
+                    continue
+                codes[role] = proc.returncode
+                deadlines[role] = now + 1.0
+                if role == "boot" and proc.returncode == 0:
+                    mark("ready")
+                if second not in processes and second not in codes:
+                    start(second)  # Missing marker: still run both commands; exclude the measurement.
+
+            # A service may retain a descriptor after the CLI exits. Drain late output
+            # for at most one second, without treating an inherited open FD as a live CLI.
+            for key in list(streams.get_map().values()):
+                role = key.data[0]
+                if role in deadlines and now >= deadlines[role]:
+                    receive(key, final=True)
+                    print(f"::warning::{role} output remained open after exit", flush=True)
+
+    valid = triggered and banner and not any(codes.values())
+    if not valid:
+        print("::warning::Startup order unverified or a command failed. Exclude this timing.", flush=True)
+    print(f"LAUNCH_ORDER first={first} triggered={triggered} banner={banner} status0={booting} "
+          f"boot_rc={codes['boot']} xcode_rc={codes['xcode']} valid={valid}", flush=True)
+    rc = codes["xcode"] or codes["boot"]
     return 128 - rc if rc < 0 else rc
 
 
