@@ -162,12 +162,18 @@ final class SessionSplitPresentationTests: XCTestCase {
         try await settle { self.findView("detail-not-in-list", in: window) != nil }
         try nativeBack(in: host)
         try await settle { self.findView("home.sessions", in: window) != nil }
+        try await finishCompactTransition(in: split, before: "opening b")
         navigation.open("b")
         try await settle { self.findView("detail-b", in: window) != nil }
+        try await finishCompactTransition(in: split, before: "removing b")
         XCTAssertEqual(navigation.selectedSessionId, "b")
         XCTAssertTrue(navigation.detailPath.isEmpty)
         navigation.remove("b")
+        let failuresBeforeSidebar = testRun?.failureCount ?? 0
         try await settle { self.findView("home.sessions", in: window) != nil }
+        if (testRun?.failureCount ?? 0) > failuresBeforeSidebar {
+            recordCompactNavigationState(navigation, split: split, window: window)
+        }
         XCTAssertNil(navigation.selectedSessionId)
 #endif
     }
@@ -405,6 +411,42 @@ final class SessionSplitPresentationTests: XCTestCase {
     private func findController<T: UIViewController>(_ type: T.Type, in controller: UIViewController) -> T? {
         if let result = controller as? T { return result }
         return controller.children.lazy.compactMap { self.findController(type, in: $0) }.first
+    }
+
+    // The incoming marker can be in the window while UIKit is still pushing
+    // or popping that column. Only wait if the original settle ended mid-transition.
+    private func finishCompactTransition(
+        in split: UISplitViewController, before action: String, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        func transitioning(_ controller: UIViewController) -> Bool {
+            guard controller.viewIfLoaded?.window != nil else { return false }
+            return controller.transitionCoordinator != nil || controller.children.contains { transitioning($0) }
+        }
+        guard transitioning(split) else { return }
+        print("Compact navigation transition still active before \(action)")
+        try await settle({ !transitioning(split) }, file: file, line: line)
+    }
+
+    private func recordCompactNavigationState(
+        _ navigation: SessionNavigationState, split: UISplitViewController, window: UIWindow
+    ) {
+        func controllers(_ controller: UIViewController, depth: Int = 0) -> [String] {
+            let view = controller.viewIfLoaded
+            let summary = "\(type(of: controller)) attached=\(view?.window === window) hidden=\(view?.isHidden.description ?? "nil") frame=\(String(describing: view?.frame))"
+            return [String(repeating: " ", count: depth) + summary]
+                + controller.children.flatMap { controllers($0, depth: depth + 1) }
+        }
+        func identifiers(_ view: UIView) -> [String] {
+            let current = view.accessibilityIdentifier.map { ["\($0) hidden=\(view.isHidden) alpha=\(view.alpha) frame=\(view.frame)"] } ?? []
+            return current + view.subviews.flatMap(identifiers)
+        }
+        let state = "selection=\(String(describing: navigation.selectedSessionId)) path=\(navigation.detailPath.count) compact=\(navigation.preferredCompactColumn) visibility=\(navigation.columnVisibility) collapsed=\(split.isCollapsed) displayMode=\(split.displayMode) key=\(window.isKeyWindow)"
+        let report = ([state] + controllers(split) + identifiers(window)).joined(separator: "\n")
+        print("Compact navigation failure state:\n\(report)")
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "compact-navigation-after-removal"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func nativeBack(in controller: UIViewController) throws {
