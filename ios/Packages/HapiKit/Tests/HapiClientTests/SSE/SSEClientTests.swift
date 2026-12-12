@@ -380,7 +380,16 @@ struct SSEClientTests {
         #expect(!moved)
         connection.sendEvent("{\"type\":\"messages-invalidated\",\"sessionId\":\"s-2\"}", id: "good-2")
         #expect(await waitUntil { await h.client.lastEventId == "good-2" })
-        #expect(h.box.syncEvents.count == 2)
+        // The client updates its cursor after yielding. The stream collector
+        // runs in a separate task and may not have appended that event yet.
+        let second = SyncEvent.messagesInvalidated(namespace: nil, sessionId: "s-2")
+        #expect(await waitUntil { h.box.syncEvents.last == second })
+        let events = h.box.syncEvents
+        #expect(events.count == 2)
+        #expect(events == [
+            .sessionRemoved(namespace: "ns", sessionId: "s-1"),
+            second,
+        ])
         #expect(await h.client.state == .connected)
         await h.client.stop()
     }

@@ -1,0 +1,101 @@
+name: HapiKit SSE replay
+
+on:
+    push:
+        branches: [experiment/ios-ci-sse-2878]
+
+permissions:
+    contents: read
+
+jobs:
+    replay:
+        if: github.repository == 'swear01/hapi'
+        runs-on: xcode-27
+        timeout-minutes: 20
+        env:
+            DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+            PACKAGE: ios/Packages/HapiKit
+            CASE: malformedKnownEventIsSkippedWithoutAdvancingCursor
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 2
+                  persist-credentials: false
+            - name: Verify the original inputs and the single changed test
+              shell: bash
+              run: |
+                  echo "ImageVersion=$ImageVersion"
+                  xcodebuild -version
+                  swift --version
+                  base=3c448285fe6759a25fd72ebde445883cd5bea562
+                  [[ $(git diff --name-only "$base" HEAD -- ios shared/fixtures) == "$PACKAGE/Tests/HapiClientTests/SSE/SSEClientTests.swift" ]]
+                  echo "test source $(git rev-parse "HEAD:$PACKAGE/Tests/HapiClientTests/SSE/SSEClientTests.swift")"
+                  echo "OUT=$RUNNER_TEMP/sse" >> "$GITHUB_ENV"
+                  mkdir -p "$RUNNER_TEMP/sse"
+                  git diff "$base" HEAD -- ios shared/fixtures > "$RUNNER_TEMP/sse/test.patch"
+            - name: Run the entire package without the diagnostic code
+              id: full
+              shell: bash
+              run: |
+                  swift test --package-path "$PACKAGE" --xunit-output "$OUT/full.xml" \
+                      2>&1 | tee "$OUT/full.log"
+            - name: Run the corrected regression in 12 fresh processes
+              if: ${{ !cancelled() && steps.full.outcome != 'skipped' }}
+              shell: bash
+              run: |
+                  status=0
+                  for i in {1..12}; do
+                      swift test --package-path "$PACKAGE" --skip-build --filter "$CASE" \
+                          --xunit-output "$OUT/case-$i.xml" > "$OUT/case-$i.log" 2>&1 || status=$?
+                      grep -F "$CASE" "$OUT/case-$i.log" || status=1
+                  done
+                  exit "$status"
+            - name: Observe the original count and the final event in 32 interleaved pairs
+              if: ${{ !cancelled() && steps.full.outcome != 'skipped' }}
+              shell: bash
+              run: |
+                  cp .github/diagnostics/SSEDeliveryProbeTests.swift "$PACKAGE/Tests/HapiClientTests/SSE/"
+                  swift test --package-path "$PACKAGE" --filter SSEDeliveryProbeTests \
+                      --xunit-output "$OUT/probe.xml" 2>&1 | tee "$OUT/probe.log"
+            - name: Require all original identities, repetitions and observer samples
+              if: ${{ !cancelled() && steps.full.outcome != 'skipped' }}
+              shell: bash
+              run: |
+                  python3 - <<'PY'
+                  import os,re
+                  from pathlib import Path
+                  from xml.etree import ElementTree as ET
+                  folder=Path(os.environ['OUT'])
+                  case=os.environ['CASE']
+                  def tests(prefix):
+                      reports=list(folder.glob(prefix+'*.xml'))
+                      assert reports
+                      rows=[]
+                      for report in reports:
+                          if prefix.startswith('case-') and not re.fullmatch(re.escape(prefix)+r'(?:-swift-testing)?\.xml',report.name):
+                              continue
+                          data=ET.parse(report)
+                          assert not any(list(data.iter(k)) for k in ('error','failure','skipped')),report
+                          rows.extend((x.attrib['classname'],x.attrib['name']) for x in data.iter('testcase') if '.' in x.attrib.get('classname','') and x.attrib['name'].endswith(')'))
+                      return rows
+                  ident=('HapiClientTests.SSEClientTests',case+'()')
+                  suite=tests('full')
+                  assert len(suite)==len(set(suite))==976 and suite.count(ident)==1,len(suite)
+                  assert len(re.findall(r"(?m)^Test Case '.*?' passed \(",(folder/'full.log').read_text()))==9
+                  for i in range(1,13):
+                      assert tests('case-'+str(i))==[ident],i
+                  assert len(tests('probe'))==1
+                  results=re.findall(r'SSE_PROBE sample=(\d+) delay_ms=(\d+) old_count=(\d+) cursor=good-2 state=connected moved=false delivered_count=2 drained=true final_count=2',(folder/'probe.log').read_text())
+                  assert sorted(int(x[0]) for x in results)==list(range(64)),len(results)
+                  assert all(int(delay)==(int(i)%2)*25 for i,delay,_ in results)
+                  for delay in ('0','25'):
+                      counts=[int(c) for _,d,c in results if d==delay]
+                      print('Collector delay',delay,'ms. Original observation count:',counts)
+                  PY
+            - uses: actions/upload-artifact@v4
+              if: ${{ always() }}
+              with:
+                  name: hapi-sse-observer-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/sse
+                  retention-days: 7
+                  if-no-files-found: error
