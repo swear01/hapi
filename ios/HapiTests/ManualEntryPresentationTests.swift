@@ -335,7 +335,7 @@ final class ManualEntryPresentationTests: XCTestCase {
         let identifier = field == .address ? "pairing.address" : "pairing.accessToken"
         func find(_ view: UIView) -> UITextField? {
             if let field = view as? UITextField, field.accessibilityIdentifier == identifier { return field }
-            return view.subviews.lazy.compactMap(find).first
+            return view.subviews.firstMatchResult(find)
         }
         return try XCTUnwrap(find(window), identifier)
     }

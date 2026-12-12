@@ -69,7 +69,7 @@ final class TranscriptLayoutTests: XCTestCase {
         host.view.layoutIfNeeded()
         func find(_ view: UIView) -> UICollectionView? {
             if let collection = view as? UICollectionView { return collection }
-            return view.subviews.lazy.compactMap(find).first
+            return view.subviews.firstMatchResult(find)
         }
         return (window, find(host.view)!)
     }

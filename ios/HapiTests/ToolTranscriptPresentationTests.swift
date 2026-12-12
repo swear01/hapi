@@ -292,12 +292,12 @@ final class ToolTranscriptPresentationTests: XCTestCase {
 
     private func findCollection(_ view: UIView) -> UICollectionView? {
         if let collection = view as? UICollectionView { return collection }
-        return view.subviews.lazy.compactMap(findCollection).first
+        return view.subviews.firstMatchResult(findCollection)
     }
 
     private func findTranscriptController(_ controller: UIViewController) -> TranscriptCollectionController<TranscriptRow>? {
         if let transcript = controller as? TranscriptCollectionController<TranscriptRow> { return transcript }
-        return controller.children.lazy.compactMap(findTranscriptController).first
+        return controller.children.firstMatchResult(findTranscriptController)
     }
 
     private func capture(_ window: UIWindow, name: String) throws {

@@ -187,12 +187,12 @@ final class ToolInspectionPresentationTests: XCTestCase {
 
     private func findCollection(_ view: UIView) -> UICollectionView? {
         if let list = view as? UICollectionView { return list }
-        return view.subviews.lazy.compactMap(findCollection).first
+        return view.subviews.firstMatchResult(findCollection)
     }
 
     private func findNavigation(_ controller: UIViewController) -> UINavigationController? {
         if let navigation = controller as? UINavigationController { return navigation }
-        return controller.children.lazy.compactMap(findNavigation).first
+        return controller.children.firstMatchResult(findNavigation)
     }
 
     private func tool(_ id: String, name: String, input: [String: JSONValue], result: String) -> ToolCallBlock {

@@ -268,7 +268,7 @@ extension ScratchlistPresentationTests {
         try await Task.sleep(for: .milliseconds(250))
         func find(_ view: UIView) -> UICollectionView? {
             if let collection = view as? UICollectionView { return collection }
-            return view.subviews.lazy.compactMap(find).first
+            return view.subviews.firstMatchResult(find)
         }
         let list = try XCTUnwrap(find(host.view))
         list.delegate?.scrollViewWillBeginDragging?(list)

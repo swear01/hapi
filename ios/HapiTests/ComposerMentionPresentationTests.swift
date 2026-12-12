@@ -58,7 +58,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
         let interactor = try makeInteractor()
         let layout = ComposerLayout()
         let window = try host(ComposerHarness(interactor: interactor, layout: layout))
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
         let input = try textView(in: window)
         input.becomeFirstResponder()
@@ -82,7 +85,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
         let interactor = try makeInteractor()
         let layout = ComposerLayout()
         let window = try host(ComposerHarness(interactor: interactor, layout: layout))
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
         let input = try textView(in: window)
         input.becomeFirstResponder()
@@ -117,20 +123,56 @@ final class ComposerMentionPresentationTests: XCTestCase {
     func testProgrammaticPrefillAndSlashCommandKeepTheCaretAtTheEnd() async throws {
         let interactor = try makeInteractor()
         let window = try host(ChatComposerView(interactor: interactor).hapiTypography())
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
-        let input = try textView(in: window)
+        let input = try XCTUnwrap(try textView(in: window) as? ComposerTextView.NativeTextView)
+        try await waitForComposer { window.isKeyWindow && input.window === window }
+        let start = ProcessInfo.processInfo.systemUptime
+        var events: [String] = []
+        @MainActor func record(_ phase: String) {
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+            let delegate = input.delegate.map { String(describing: ObjectIdentifier($0)) } ?? "none"
+            events.append(
+                "\(elapsed) ms \(phase) original=\(ObjectIdentifier(input)) " +
+                "attached=\(input.window === window) delegate=\(delegate) \(composerFocusSnapshot(in: window))"
+            )
+        }
+        defer {
+            if (testRun?.failureCount ?? 0) > 0 {
+                let attachment = XCTAttachment(string: events.joined(separator: "\n"))
+                attachment.name = "composer-prefill-focus"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
+        record("before editing")
         input.becomeFirstResponder()
+        // Establish both sides of the focus binding before the first edit.
+        // A queued updateFocus() can still see the previous binding value.
+        try await waitForComposer { input.isFirstResponder && input.wantsFocus }
+        XCTAssertTrue(input.isFirstResponder)
+        record("before typing")
         input.insertText("old")
+        try await waitForComposer { interactor.composerText == "old" }
         try await settle()
+        record("before prefill")
         interactor.setComposerText("A restored 😀 draft")
+        try await waitForComposer { input.text == interactor.composerText }
         try await settle()
         XCTAssertEqual(input.selectedRange, NSRange(location: interactor.composerText.utf16.count, length: 0))
+        record("before slash command")
         interactor.selectSlashCommand(.init(name: "compact", source: "builtin"))
+        try await waitForComposer { input.text == "/compact " }
+        record("slash text arrived")
+        // Keep the full observation window, without requesting focus again.
         try await settle()
         XCTAssertEqual(input.text, "/compact ")
         XCTAssertEqual(input.selectedRange, NSRange(location: 9, length: 0))
         XCTAssertTrue(input.isFirstResponder)
+        record("after slash command")
         input.insertText("x")
         interactor.setComposerText("A prefill arriving in the same turn as typing")
         try await settle()
@@ -159,7 +201,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
     func testMentionEditHonorsTheExplicitMidDraftCaretAndSupportsAnotherMention() async throws {
         let driver = TextDriver()
         let window = try host(VStack { EditorHarness(driver: driver); Spacer() })
-        defer { window.isHidden = true }
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
         try await settle()
         let input = try textView(in: window)
         input.becomeFirstResponder()
@@ -231,10 +276,22 @@ final class ComposerMentionPresentationTests: XCTestCase {
 
     private func settle() async throws { try await Task.sleep(for: .milliseconds(600)) }
 
+    private func waitForComposer(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while !condition() {
+            guard clock.now < deadline else {
+                XCTFail("Composer state did not update", file: file, line: line)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     private func textView(in view: UIView) throws -> UITextView {
         func find(_ view: UIView) -> UITextView? {
             if let input = view as? UITextView, input.accessibilityIdentifier == "composer.text" { return input }
-            return view.subviews.lazy.compactMap(find).first
+            return view.subviews.firstMatchResult(find)
         }
         return try XCTUnwrap(find(view))
     }
