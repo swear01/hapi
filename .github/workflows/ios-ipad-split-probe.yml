@@ -1,4 +1,4 @@
-name: iPad compact navigation failure trace
+name: iPad compact navigation and typography validation
 
 on:
     push:
@@ -11,15 +11,12 @@ on:
 permissions:
     contents: read
 
-# Final independent warm diagnostic sample.
 jobs:
     ios-simulator:
         runs-on: xcode-27
         timeout-minutes: 30
         steps:
             - uses: actions/checkout@v4
-              with:
-                  ref: 5fcb4824c9b0ce4d164cf709a868875596457c52
             - name: Identify Xcode and runner image
               id: toolchain
               shell: bash
@@ -46,6 +43,8 @@ jobs:
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
                   key: hapi-ipad-split-trace-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
+                  restore-keys: |
+                      hapi-ipad-split-trace-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
@@ -65,18 +64,6 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
-            - name: Save SwiftPM sources
-              if: ${{ steps.spm-cache.outputs.cache-hit != 'true' }}
-              uses: actions/cache/save@v4
-              with:
-                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: ${{ steps.spm-cache.outputs.cache-primary-key }}
-            - name: Save Xcode compilation outputs
-              if: ${{ steps.xcode-cache.outputs.cache-hit != 'true' }}
-              uses: actions/cache/save@v4
-              with:
-                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
             - name: Start simulator
               id: prepare
               shell: bash
@@ -127,8 +114,7 @@ jobs:
                   path: ${{ runner.temp }}/ipad-regression.xcresult
                   if-no-files-found: error
                   retention-days: 7
-            - name: Repeat the compact navigation test on the warm simulator
-              if: ${{ success() && steps.spm-cache.outputs.cache-hit == 'true' && steps.xcode-cache.outputs.cache-hit == 'true' }}
+            - name: Repeat navigation and anchor checks on the booted simulator
               id: stress
               timeout-minutes: 10
               shell: bash
@@ -145,6 +131,8 @@ jobs:
                       -maximum-test-execution-time-allowance 180 \
                       -resultBundlePath "$RUNNER_TEMP/ipad-navigation-stress.xcresult" \
                       -only-testing:HapiTests/SessionSplitPresentationTests/testCompactProgrammaticOpenAndBackAfterAFilePush \
+                      -only-testing:HapiTests/TranscriptTypographyTests/testEqualItemsResizeAtLargeTextAndKeepTheHistoryAnchor \
+                      -only-testing:HapiTests/TranscriptTypographyTests/testReadingWidthAndBoldTextChangesKeepHistoryInPlace \
                       -test-iterations 6 -run-tests-until-failure
             - name: Upload targeted diagnostic results
               if: ${{ !cancelled() && steps.stress.outcome != 'skipped' }}

@@ -162,8 +162,10 @@ final class SessionSplitPresentationTests: XCTestCase {
         try await settle { self.findView("detail-not-in-list", in: window) != nil }
         try nativeBack(in: host)
         try await settle { self.findView("home.sessions", in: window) != nil }
+        try await finishCompactTransition(in: split, before: "opening b")
         navigation.open("b")
         try await settle { self.findView("detail-b", in: window) != nil }
+        try await finishCompactTransition(in: split, before: "removing b")
         XCTAssertEqual(navigation.selectedSessionId, "b")
         XCTAssertTrue(navigation.detailPath.isEmpty)
         navigation.remove("b")
@@ -409,6 +411,20 @@ final class SessionSplitPresentationTests: XCTestCase {
     private func findController<T: UIViewController>(_ type: T.Type, in controller: UIViewController) -> T? {
         if let result = controller as? T { return result }
         return controller.children.lazy.compactMap { self.findController(type, in: $0) }.first
+    }
+
+    // The incoming marker can be in the window while UIKit is still pushing
+    // or popping that column. Only wait if the original settle ended mid-transition.
+    private func finishCompactTransition(
+        in split: UISplitViewController, before action: String, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        func transitioning(_ controller: UIViewController) -> Bool {
+            guard controller.viewIfLoaded?.window != nil else { return false }
+            return controller.transitionCoordinator != nil || controller.children.contains { transitioning($0) }
+        }
+        guard transitioning(split) else { return }
+        print("Compact navigation transition still active before \(action)")
+        try await settle({ !transitioning(split) }, file: file, line: line)
     }
 
     private func recordCompactNavigationState(
