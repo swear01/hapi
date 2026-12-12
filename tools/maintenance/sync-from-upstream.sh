@@ -229,8 +229,14 @@ with open(manifest_path) as handle:
             else:
                 print("PERSONAL_PR_AUTO_CARRY {}: passes standard gates".format(ref))
         elif violations:
-            print("PR_QUALITY_GATE_FAILED {}: {}".format(ref, ",".join(violations)), file=sys.stderr)
-            failed = True
+            # An operator-reviewed fix may waive CI-state, bot and maintainer-silence gates,
+            # never a negative maintainer signal, a non-carry decision, scope or behavior.
+            waivable = all(v.startswith(("status-", "bot-")) or v == "maintainer-none" for v in violations)
+            if waivable and "OPERATOR_CARRY_EXCEPTION" in row["reason"]:
+                print("OPERATOR_CARRY_EXCEPTION {}: {} | {}".format(ref, ",".join(violations), row["reason"]))
+            else:
+                print("PR_QUALITY_GATE_FAILED {}: {}".format(ref, ",".join(violations)), file=sys.stderr)
+                failed = True
 
 for ref, row in rows.items():
     if row["decision"] == "carry" and ref not in manifest_carries:
