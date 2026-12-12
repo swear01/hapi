@@ -3,7 +3,7 @@ set -euo pipefail
 
 # The APKs are built once on the first VM. The second VM verifies an identical
 # pair against the original SHA-256 manifest before running the reverse order.
-output="${RUNNER_TEMP:?}/question-dispatcher"
+output="${RUNNER_TEMP:?}/question-scroll"
 mkdir -p "$output"
 cd "$RUNNER_TEMP/question-apks"
 sha256sum --check SHA256SUMS
@@ -28,17 +28,17 @@ method='detailsFollowLiveAnswersWithoutActionsAndKeepSourceAndErrorsAccessible'
 "$adb" shell pm list instrumentation | tr -d '\r' | tee "$output/runner.txt"
 grep -Fq "instrumentation:$runner (target=run.hapi.companion)" "$output/runner.txt"
 
-order=(control queued)
-if [[ $1 == reverse ]]; then order=(queued control); fi
+order=(control scroll)
+if [[ $1 == reverse ]]; then order=(scroll control); fi
 failed=0
-for pair in {01..20}; do
+for pair in {01..12}; do
     for variant in "${order[@]}"; do
         stem="$output/$pair-$variant"
         "$adb" logcat -c
         status=0
         started=$(date +%s%3N)
         timeout 45s "$adb" shell am instrument -w -r \
-            -e class "$class#$method" -e hapiDispatcher "$variant" "$runner" \
+            -e class "$class#$method" -e hapiVariant "$variant" "$runner" \
             > "$stem.status" 2>&1 || status=$?
         elapsed=$(( $(date +%s%3N) - started ))
         "$adb" logcat -d -v threadtime > "$stem.logcat"
@@ -52,7 +52,8 @@ for pair in {01..20}; do
             [[ $(grep -cFx 'INSTRUMENTATION_STATUS_CODE: 1' "$stem.txt") != 1 ]] ||
             [[ $(grep -cFx 'INSTRUMENTATION_STATUS_CODE: 0' "$stem.txt") != 1 ]] ||
             grep -Eq '^INSTRUMENTATION_(FAILED|STATUS_CODE: -)' "$stem.txt" ||
-            ! grep -Eq "HapiRule *: dispatcher=$variant$" "$stem.logcat"; then
+            ! grep -Eq "HapiRule *: variant=$variant$" "$stem.logcat" ||
+            [[ $(grep -Ec 'HapiBoundary *: closed cycle=' "$stem.logcat") != 8 ]]; then
             verdict=fail
             failed=$((failed + 1))
             tail -60 "$stem.txt"
@@ -61,5 +62,5 @@ for pair in {01..20}; do
         grep -E 'Hapi(Rule|Source) *:' "$stem.logcat" | tail -8 || true
     done
 done
-[[ $(wc -l < "$output/results.tsv") == 40 ]]
+[[ $(wc -l < "$output/results.tsv") == 24 ]]
 (( failed == 0 ))
