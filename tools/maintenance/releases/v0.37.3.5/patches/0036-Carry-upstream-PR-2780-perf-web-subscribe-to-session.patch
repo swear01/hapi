@@ -1,0 +1,375 @@
+From 72c2ffa4f3764542f55186840dcde74165460fdb Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 14:59:36 +0800
+Subject: [PATCH 36/52] Carry upstream PR #2780: perf(web): subscribe to
+ session quick-action mutations once per list
+
+Source-PR: tiann/hapi#2780 @ 50723c96287c8708caa7a1158d2527e3b20f3167
+---
+ ...essionList.mutation-subscriptions.test.tsx | 198 ++++++++++++++++++
+ web/src/components/SessionList.tsx            |  81 ++++++-
+ 2 files changed, 268 insertions(+), 11 deletions(-)
+ create mode 100644 web/src/components/SessionList.mutation-subscriptions.test.tsx
+
+diff --git a/web/src/components/SessionList.mutation-subscriptions.test.tsx b/web/src/components/SessionList.mutation-subscriptions.test.tsx
+new file mode 100644
+index 000000000..a9e6ef390
+--- /dev/null
++++ b/web/src/components/SessionList.mutation-subscriptions.test.tsx
+@@ -0,0 +1,198 @@
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import type { ApiClient } from '@/api/client'
++import type { SessionSummary } from '@/types/api'
++import { I18nProvider } from '@/lib/i18n-context'
++import { ToastProvider } from '@/lib/toast-context'
++import * as sessionActions from '@/hooks/mutations/useSessionActions'
++import { SessionList } from './SessionList'
++
++afterEach(() => {
++    cleanup()
++    vi.restoreAllMocks()
++})
++
++function makeSession(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
++    return {
++        active: true,
++        thinking: false,
++        activeAt: 0,
++        updatedAt: Date.now(),
++        metadata: { path: '/work/app', name: `Title ${overrides.id}` },
++        metadataVersion: 0,
++        agentStateVersion: 0,
++        todosUpdatedAt: 0,
++        todoProgress: null,
++        pendingRequestsCount: 0,
++        pendingRequestKinds: [],
++        pendingRequests: [],
++        backgroundTaskCount: 0,
++        futureScheduledMessageCount: 0,
++        nextScheduledAt: null,
++        model: null,
++        effort: null,
++        attachedJob: null,
++        attachedJobUpdatedAt: 0,
++        ...overrides,
++    }
++}
++
++function renderList(
++    sessions: SessionSummary[],
++    api: Partial<ApiClient>,
++    client = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
++) {
++    return {
++        client,
++        ...render(
++            <QueryClientProvider client={client}>
++                <ToastProvider>
++                    <I18nProvider>
++                        <SessionList
++                            sessions={sessions}
++                            selectedSessionId={null}
++                            onSelect={vi.fn()}
++                            onNewSession={vi.fn()}
++                            onRefresh={vi.fn()}
++                            isLoading={false}
++                            renderHeader={false}
++                            api={api as ApiClient}
++                        />
++                    </I18nProvider>
++                </ToastProvider>
++            </QueryClientProvider>
++        ),
++    }
++}
++
++describe('session list mutation cache subscriptions', () => {
++    it('subscribes at list level instead of per rendered session row', () => {
++        const singleClient = new QueryClient()
++        const singleSubscribe = vi.spyOn(singleClient.getMutationCache(), 'subscribe')
++        const singleView = renderList([makeSession({ id: 's1' })], {}, singleClient)
++        const singleCount = singleSubscribe.mock.calls.length
++        singleView.unmount()
++
++        const multiClient = new QueryClient()
++        const multiSubscribe = vi.spyOn(multiClient.getMutationCache(), 'subscribe')
++        renderList(
++            [
++                makeSession({ id: 's1', globalPinned: true }),
++                makeSession({ id: 's2', pinned: true }),
++                makeSession({ id: 's3' }),
++                makeSession({ id: 's4' }),
++                makeSession({ id: 's5' }),
++            ],
++            {},
++            multiClient
++        )
++
++        expect(multiSubscribe.mock.calls.length).toBe(singleCount)
++        expect(multiSubscribe.mock.calls.length).toBeLessThanOrEqual(2)
++    })
++
++    it('marks only the unpinning row pending without rerendering sibling rows, then clears on settle', async () => {
++        let finishUnpin: () => void = () => {}
++        const setSessionPinMode = vi.fn(() => new Promise<void>((resolve) => {
++            finishUnpin = resolve
++        }))
++        const actions = vi.spyOn(sessionActions, 'useSessionActions')
++
++        renderList(
++            [
++                makeSession({ id: 'target', pinned: true }),
++                makeSession({ id: 'sibling', pinned: true }),
++            ],
++            { setSessionPinMode }
++        )
++        actions.mockClear()
++
++        const targetRow = screen.getByText('Title target').closest<HTMLElement>('[data-session-row-id]')!
++        const siblingRow = screen.getByText('Title sibling').closest<HTMLElement>('[data-session-row-id]')!
++
++        fireEvent.click(within(targetRow).getByRole('button', { name: 'Unpin' }))
++        await waitFor(() => expect(within(targetRow).getByRole('button', { name: 'Unpin' })).toBeDisabled())
++
++        expect(targetRow).toHaveAttribute('data-quick-action-pending', '')
++        expect(siblingRow).not.toHaveAttribute('data-quick-action-pending')
++        expect(within(siblingRow).getByRole('button', { name: 'Unpin' })).not.toBeDisabled()
++        expect(actions.mock.calls.some(([, id]) => id === 'sibling')).toBe(false)
++
++        await act(async () => finishUnpin())
++        await waitFor(() => expect(targetRow).not.toHaveAttribute('data-quick-action-pending'))
++        expect(within(targetRow).getByRole('button', { name: 'Unpin' })).not.toBeDisabled()
++        expect(actions.mock.calls.some(([, id]) => id === 'sibling')).toBe(false)
++    })
++
++    it('marks only the archiving row pending without rerendering sibling rows, then clears on settle', async () => {
++        let finishArchive: () => void = () => {}
++        const archiveSession = vi.fn(() => new Promise<void>((resolve) => {
++            finishArchive = resolve
++        }))
++        const actions = vi.spyOn(sessionActions, 'useSessionActions')
++
++        renderList(
++            [
++                makeSession({ id: 'target' }),
++                makeSession({ id: 'sibling' }),
++            ],
++            { archiveSession }
++        )
++        actions.mockClear()
++
++        const targetRow = screen.getByText('Title target').closest<HTMLElement>('[data-session-row-id]')!
++        const siblingRow = screen.getByText('Title sibling').closest<HTMLElement>('[data-session-row-id]')!
++
++        fireEvent.click(within(targetRow).getByRole('button', { name: 'Archive' }))
++        await waitFor(() => expect(within(targetRow).getByRole('button', { name: 'Archive' })).toBeDisabled())
++
++        expect(targetRow).toHaveAttribute('data-quick-action-pending', '')
++        expect(siblingRow).not.toHaveAttribute('data-quick-action-pending')
++        expect(within(siblingRow).getByRole('button', { name: 'Archive' })).not.toBeDisabled()
++        expect(actions.mock.calls.some(([, id]) => id === 'sibling')).toBe(false)
++
++        await act(async () => finishArchive())
++        await waitFor(() => expect(targetRow).not.toHaveAttribute('data-quick-action-pending'))
++        expect(within(targetRow).getByRole('button', { name: 'Archive' })).not.toBeDisabled()
++        expect(actions.mock.calls.some(([, id]) => id === 'sibling')).toBe(false)
++    })
++
++    it('does not mark a row pending for non-unpin pin mutations or non-exact mutation keys', async () => {
++        const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
++        renderList([makeSession({ id: 'target', active: true })], {}, client)
++
++        const targetRow = screen.getByText('Title target').closest<HTMLElement>('[data-session-row-id]')!
++        let finishPin: () => void = () => {}
++        let finishExtraArchive: () => void = () => {}
++        const pinMutation = client.getMutationCache().build(client, {
++            mutationKey: sessionActions.sessionPinMutationKey('target'),
++            mutationFn: () => new Promise<void>((resolve) => {
++                finishPin = resolve
++            }),
++        })
++        const extraArchiveMutation = client.getMutationCache().build(client, {
++            mutationKey: [...sessionActions.sessionArchiveMutationKey('target'), 'extra'],
++            mutationFn: () => new Promise<void>((resolve) => {
++                finishExtraArchive = resolve
++            }),
++        })
++
++        const pendingPin = pinMutation.execute('project')
++        const pendingExtraArchive = extraArchiveMutation.execute(undefined)
++        await waitFor(() => {
++            expect(pinMutation.state.status).toBe('pending')
++            expect(extraArchiveMutation.state.status).toBe('pending')
++        })
++
++        expect(targetRow).not.toHaveAttribute('data-quick-action-pending')
++        expect(within(targetRow).queryByRole('button', { name: 'Unpin' })).toBeNull()
++        expect(within(targetRow).getByRole('button', { name: 'Archive' })).not.toBeDisabled()
++
++        await act(async () => {
++            finishPin()
++            finishExtraArchive()
++            await Promise.all([pendingPin, pendingExtraArchive])
++        })
++    })
++})
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index 89d1b500e..9788f70be 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -17,7 +17,7 @@ import { useLongPress } from '@/hooks/useLongPress'
+ import { useLowRateAnimation } from '@/hooks/useLowRateAnimation'
+ import { usePlatform } from '@/hooks/usePlatform'
+ import { sessionArchiveMutationKey, sessionPinMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
+-import { useIsMutating } from '@tanstack/react-query'
++import { useMutationState } from '@tanstack/react-query'
+ import { SessionActionMenu } from '@/components/SessionActionMenu'
+ import { SessionExportDialog } from '@/components/SessionExportDialog'
+ import { RenameSessionDialog } from '@/components/RenameSessionDialog'
+@@ -1436,6 +1436,63 @@ function CollapsiblePanel(props: { open: boolean; children: ReactNode }) {
+     )
+ }
+ 
++const SESSION_PIN_MUTATION_KEY_PREFIX = sessionPinMutationKey(null)[0]
++const SESSION_ARCHIVE_MUTATION_KEY_PREFIX = sessionArchiveMutationKey(null)[0]
++const EMPTY_SESSION_ID_SET: ReadonlySet<string> = new Set()
++
++function extractExactSessionMutationId(
++    mutationKey: readonly unknown[] | undefined,
++    prefix: string
++): string | null {
++    if (!Array.isArray(mutationKey) || mutationKey.length !== 2) {
++        return null
++    }
++    if (mutationKey[0] !== prefix || typeof mutationKey[1] !== 'string') {
++        return null
++    }
++    return mutationKey[1]
++}
++
++// Subscribe at the list level rather than inside each SessionItem row so
++// mutation cache notifications stay O(1) instead of scaling with row count.
++// Reading from the shared mutation cache also preserves spinners when a row
++// remounts across sections (e.g. leaving Pinned or Active) before settling.
++function usePendingSessionQuickActions(): {
++    quickUnpinPendingIds: ReadonlySet<string>
++    quickArchivePendingIds: ReadonlySet<string>
++} {
++    const pendingUnpinIds = useMutationState({
++        filters: {
++            mutationKey: [SESSION_PIN_MUTATION_KEY_PREFIX],
++            status: 'pending',
++            predicate: (mutation) =>
++                extractExactSessionMutationId(mutation.options.mutationKey, SESSION_PIN_MUTATION_KEY_PREFIX) !== null
++                && mutation.state.variables === 'none',
++        },
++        select: (mutation) => mutation.options.mutationKey?.[1] as string,
++    })
++    const pendingArchiveIds = useMutationState({
++        filters: {
++            mutationKey: [SESSION_ARCHIVE_MUTATION_KEY_PREFIX],
++            status: 'pending',
++            predicate: (mutation) =>
++                extractExactSessionMutationId(mutation.options.mutationKey, SESSION_ARCHIVE_MUTATION_KEY_PREFIX) !== null,
++        },
++        select: (mutation) => mutation.options.mutationKey?.[1] as string,
++    })
++
++    const quickUnpinPendingIds = useMemo(
++        () => (pendingUnpinIds.length > 0 ? new Set(pendingUnpinIds) : EMPTY_SESSION_ID_SET),
++        [pendingUnpinIds]
++    )
++    const quickArchivePendingIds = useMemo(
++        () => (pendingArchiveIds.length > 0 ? new Set(pendingArchiveIds) : EMPTY_SESSION_ID_SET),
++        [pendingArchiveIds]
++    )
++
++    return { quickUnpinPendingIds, quickArchivePendingIds }
++}
++
+ type SessionItemProps = {
+     onRequestDelete: (session: SessionSummary) => void
+     session: SessionSummary
+@@ -1462,6 +1519,8 @@ type SessionItemProps = {
+     /** Every member of the group this row leads, for the dissolve action. */
+     groupMembers?: readonly SessionSummary[]
+     onToggleGroup?: (leaderId: string, open: boolean) => void
++    quickUnpinPending: boolean
++    quickArchivePending: boolean
+ }
+ 
+ /**
+@@ -1570,7 +1629,9 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+         showStoppedTime = false,
+         groupSummary,
+         groupMembers,
+-        onToggleGroup
++        onToggleGroup,
++        quickUnpinPending,
++        quickArchivePending
+     } = props
+     const { haptic } = usePlatform()
+     const [menuOpen, setMenuOpen] = useState(false)
+@@ -1664,11 +1725,6 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+         }
+     }
+ 
+-    const quickUnpinPending = useIsMutating({
+-        mutationKey: sessionPinMutationKey(s.id),
+-        exact: true,
+-        predicate: (mutation) => mutation.state.variables === 'none',
+-    }) > 0
+     const isPinned = Boolean(s.pinned || s.globalPinned)
+     // The row can lose its pinned flags before the unpin request settles;
+     // keep the spinner until it does.
+@@ -1722,10 +1778,6 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+     // Hover archive: an idle session archives in one click with a Reopen toast;
+     // one that is replying, waiting on approval or running background work
+     // still goes through the confirmation, since archiving stops its agent.
+-    // Read from the shared mutation cache, not row state: the row remounts when
+-    // an archived session moves between sections (e.g. out of Active), and the
+-    // spinner must survive that until the request settles.
+-    const quickArchivePending = useIsMutating({ mutationKey: sessionArchiveMutationKey(s.id), exact: true }) > 0
+     const archiveNeedsConfirmation = s.thinking || s.pendingRequestsCount > 0 || (s.backgroundTaskCount ?? 0) > 0
+     // The row can turn inactive before the archive request settles (the hub
+     // still confirms cleanup); keep the spinner until it does.
+@@ -2176,6 +2228,7 @@ export function SessionList(props: {
+     const { view: listView, setView: setListView } = useSessionListView()
+     const listComparator = useMemo(() => createSessionComparator(listView), [listView])
+     const lastSeenVersion = useSessionLastSeenVersion()
++    const { quickUnpinPendingIds, quickArchivePendingIds } = usePendingSessionQuickActions()
+ 
+     // Date, scratchlist, active, and working are transient; unread uses the
+     // upstream view store. showActiveOnly is deliberately independent of
+@@ -3026,6 +3079,8 @@ export function SessionList(props: {
+                                             lastSeenVersion={lastSeenVersion}
+                                             showStoppedTime={stoppedTimeShown}
+                                             {...getGroupRowProps(s)}
++                                            quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++                                            quickArchivePending={quickArchivePendingIds.has(s.id)}
+                                         />
+                                         {renderGroupMembers(s)}
+                                         </Fragment>
+@@ -3172,6 +3227,8 @@ export function SessionList(props: {
+             showStoppedTime={stoppedTimeShown}
+             // Labels are passed for nested members only; members never lead here.
+             {...(labels ? {} : getGroupRowProps(s))}
++            quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++            quickArchivePending={quickArchivePendingIds.has(s.id)}
+         />
+     )
+ 
+@@ -4071,6 +4128,8 @@ export function SessionList(props: {
+                                             lastSeenVersion={lastSeenVersion}
+                                             showStoppedTime={stoppedTimeShown}
+                                             {...getGroupRowProps(s)}
++                                            quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++                                            quickArchivePending={quickArchivePendingIds.has(s.id)}
+                                         />
+                                         {renderGroupMembers(s)}
+                                         </Fragment>
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,117 @@
+From 9d1cd9fd8a6c1b584ad57d94b06d0a8e17489ebb Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 19:17:34 +0800
+Subject: [PATCH 22/52] fix(hub): reconcile maintained v38 databases with
+ fcm_devices.preferences_json and run_id backfill
+
+---
+ hub/src/store/index.ts              |  9 +++-
+ hub/src/store/migration-v38.test.ts | 72 +++++++++++++++++++++++++++++
+ 2 files changed, 80 insertions(+), 1 deletion(-)
+
+diff --git a/hub/src/store/index.ts b/hub/src/store/index.ts
+index e5c54db77..5271a0203 100644
+--- a/hub/src/store/index.ts
++++ b/hub/src/store/index.ts
+@@ -432,7 +432,14 @@ export class Store {
+             35: () => this.migrateFromV35ToV36(),
+             36: () => this.migrateFromV36ToV37(),
+             37: () => this.migrateFromV37ToV38(),
+-            38: () => this.migrateFromV38ToV39(),
++            38: () => {
++                // Maintained v0.36.7.3 reached schema v38 using v37/v38 for index/folders instead of
++                // upstream run_id backfill / preferences_json. Both steps are idempotent, so repeat
++                // them before leaving v38.
++                this.migrateFromV36ToV37()
++                this.migrateFromV37ToV38()
++                this.migrateFromV38ToV39()
++            },
+         }
+ 
+         if (currentVersion !== 0 && (currentVersion > SCHEMA_VERSION || !stepMigrations[currentVersion])) {
+diff --git a/hub/src/store/migration-v38.test.ts b/hub/src/store/migration-v38.test.ts
+index 820176c93..2c41fdd78 100644
+--- a/hub/src/store/migration-v38.test.ts
++++ b/hub/src/store/migration-v38.test.ts
+@@ -66,6 +66,78 @@ it('adds preferences_json to fcm_devices when upgrading a v37 database', () => {
+     }
+ })
+ 
++it('adds preferences_json to fcm_devices and backfills null session_jobs.run_id when upgrading a maintained v38 database', () => {
++    const dir = mkdtempSync(join(tmpdir(), 'hapi-maintained-v38-fcm-prefs-'))
++    const log = spyOn(console, 'log').mockImplementation(() => {})
++    try {
++        const path = join(dir, 'hub.db')
++        const seed = new Store(path)
++        const pushKey = Buffer.alloc(32, 9).toString('base64')
++        seed.fcm.upsertDevice('default', {
++            token: 'apns-maintained',
++            platform: 'ios',
++            deviceId: 'iphone-maintained',
++            pushKey
++        })
++        seed.close()
++
++        const maintainedV38 = new Database(path)
++        const now = Date.now()
++        maintainedV38.exec('ALTER TABLE fcm_devices DROP COLUMN preferences_json;')
++        maintainedV38.prepare(
++            `INSERT INTO sessions (id, namespace, tag, created_at, updated_at)
++             VALUES (?, ?, ?, ?, ?)`
++        ).run('sess-1', 'default', 'tag-1', now, now)
++        maintainedV38.prepare(
++            `INSERT INTO session_jobs (session_id, job_key, label, status, heartbeat_at, started_at, updated_at, run_id)
++             VALUES (?, ?, ?, 'running', ?, ?, ?, NULL)`
++        ).run('sess-1', 'job-1', 'Job 1', now, now, now)
++        maintainedV38.exec('PRAGMA user_version = 38;')
++        maintainedV38.close()
++
++        const reopened = new Store(path)
++        try {
++            expect(log.mock.calls).toEqual([
++                ['[Store] Migrating database schema from v38 to v39...'],
++                ['[Store] Database schema migration complete (v38 to v39).']
++            ])
++            const internalDb = (reopened as unknown as { db: Database }).db
++            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(39)
++            const jobRow = internalDb.prepare(
++                'SELECT run_id FROM session_jobs WHERE session_id = ? AND job_key = ?'
++            ).get('sess-1', 'job-1') as { run_id: string | null }
++            expect(jobRow.run_id).toBeTruthy()
++            const devices = reopened.fcm.getDevicesByNamespace('default', ['ios'])
++            expect(devices).toHaveLength(1)
++            expect(devices[0]).toMatchObject({
++                token: 'apns-maintained',
++                deviceId: 'iphone-maintained',
++                pushKey,
++                preferences: null
++            })
++            reopened.fcm.upsertDevice('default', {
++                token: 'apns-maintained',
++                platform: 'ios',
++                deviceId: 'iphone-maintained',
++                pushKey,
++                preferences: { ready: false }
++            })
++            expect(reopened.fcm.getDevicesByNamespace('default', ['ios'])[0].preferences).toEqual({
++                ready: false,
++                permissionRequest: true,
++                inputRequest: true,
++                modelError: true
++            })
++        } finally {
++            reopened.close()
++        }
++    } finally {
++        log.mockRestore()
++        Bun.gc(true)
++        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
++    }
++})
++
+ function planUsesUninvokedLocalIndex(db: Database): boolean {
+     const plan = db.prepare(`
+         EXPLAIN QUERY PLAN
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,415 @@
+From 1095c9b428b976005e518af4443164cdac7c268e Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:33 +0800
+Subject: [PATCH 30/72] Carry upstream PR #2633: fix(cursor): confirm the model
+ parameters applied by ACP
+
+Upstream head: 31d1f93f5b77e8eb62ed10c081bdb967b8e2eac7
+---
+ .../agent/backends/acp/AcpSdkBackend.test.ts  | 15 +++
+ cli/src/agent/backends/acp/AcpSdkBackend.ts   | 11 ++-
+ cli/src/agent/types.ts                        |  6 +-
+ .../cursor/cursorAcpRemoteLauncher.test.ts    | 31 +++++--
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     | 26 +++++-
+ cli/src/cursor/utils/cursorModeConfig.test.ts | 91 ++++++++++++++++++-
+ cli/src/cursor/utils/cursorModeConfig.ts      | 61 +++++++++----
+ 7 files changed, 208 insertions(+), 33 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+index 94098002a..ff2b28b26 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+@@ -339,6 +339,21 @@ describe('AcpSdkBackend', () => {
+         ]);
+     });
+ 
++    it('returns only the state that the set_config_option reply reports', async () => {
++        const backend = new AcpSdkBackend({ command: 'cursor-agent' });
++        const option = { id: 'fast', currentValue: 'false', options: [{ value: 'false' }] };
++        const sendRequest = vi.fn()
++            .mockResolvedValueOnce({ configOptions: [option] })
++            .mockResolvedValueOnce({})
++            .mockResolvedValueOnce({ models: { currentModelId: 'gpt-5.5' } });
++        Object.assign(backend, { transport: { sendRequest } });
++
++        expect(await backend.setConfigOption('session-1', 'fast', 'true')).toMatchObject({ configOptions: [option] });
++        expect(await backend.setConfigOption('session-1', 'fast', 'true')).toEqual({});
++        expect(await backend.setConfigOption('session-1', 'model', 'auto')).toEqual({ currentModelId: 'gpt-5.5' });
++        expect(backend.getSessionConfigOptions('session-1')).toMatchObject([option]);
++    });
++
+     it('uses session/set_config_option when flavor is opencode and captures thought_level', async () => {
+         const backend = new AcpSdkBackend({ command: 'opencode' });
+         const calls: Array<{ method: string; params: unknown }> = [];
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.ts b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+index ad2ade06b..3ad04eb4a 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+@@ -711,7 +711,7 @@ export class AcpSdkBackend implements AgentBackend {
+         sessionId: string,
+         configId: string,
+         value: string
+-    ): Promise<void> {
++    ): Promise<{ configOptions?: AcpConfigOptionDescriptor[]; currentModelId?: string }> {
+         if (!this.transport) {
+             throw new Error('ACP transport not initialized');
+         }
+@@ -723,7 +723,16 @@ export class AcpSdkBackend implements AgentBackend {
+             configId,
+             value
+         });
++        const previous = this.sessionConfigOptions.get(sessionId);
+         this.captureSessionMetadata(sessionId, response);
++        // Only what this reply reported counts as readback; older agents reply empty.
++        const captured = this.sessionConfigOptions.get(sessionId);
++        const reply = isObject(response) ? response : {};
++        const models = isObject(reply.models) ? reply.models : reply;
++        return {
++            configOptions: captured === previous ? undefined : captured,
++            currentModelId: asString(models.currentModelId) ?? undefined
++        };
+     }
+ 
+     /**
+diff --git a/cli/src/agent/types.ts b/cli/src/agent/types.ts
+index 1f177e559..00b2e18a3 100644
+--- a/cli/src/agent/types.ts
++++ b/cli/src/agent/types.ts
+@@ -166,7 +166,11 @@ export interface AgentBackend {
+     initialize(): Promise<void>;
+     newSession(config: AgentSessionConfig): Promise<string>;
+     setModel?(sessionId: string, modelId: string, opts?: { flavor?: AgentFlavor }): Promise<void>;
+-    setConfigOption?(sessionId: string, configId: string, value: string): Promise<void>;
++    /** Resolves with the state the agent's reply reported, if any. */
++    setConfigOption?(sessionId: string, configId: string, value: string): Promise<{
++        configOptions?: AgentSessionConfigOptionDescriptor[];
++        currentModelId?: string;
++    } | undefined>;
+     getSessionModelsMetadata?(sessionId: string): AgentSessionModelsMetadata | undefined;
+     getThoughtLevelConfigOption?(sessionId: string): AgentSessionConfigOptionDescriptor | undefined;
+     prompt(
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index 45383f526..609ca1bfd 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -12,6 +12,8 @@ const harness = vi.hoisted(() => ({
+     loadSessionError: null as Error | null,
+     newSessionError: null as Error | null,
+     failSetConfigOption: false,
++    /** State the ACP reply reports after set_config_option. */
++    setConfigOptionReply: undefined as { configOptions?: unknown[]; currentModelId?: string } | undefined,
+     failFastConfigOption: false,
+     supportsLoadSession: true,
+     loadSessionCalled: false,
+@@ -220,6 +222,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
+                     throw new Error('fast update rejected');
+                 }
+                 harness.setConfigOptionCalls.push({ sessionId, configId, value });
++                return harness.setConfigOptionReply;
+             }),
+             pinSessionModelWireId: vi.fn(),
+             getSessionModelsMetadata: vi.fn(() => ({
+@@ -622,6 +625,7 @@ describe('cursorAcpRemoteLauncher', () => {
+         harness.loadSessionError = null;
+         harness.newSessionError = null;
+         harness.failSetConfigOption = false;
++        harness.setConfigOptionReply = undefined;
+         harness.failFastConfigOption = false;
+         harness.modelOptionValues = [
+             'default[]',
+@@ -4916,9 +4920,16 @@ describe('cursorAcpRemoteLauncher', () => {
+         await runPromise;
+     });
+ 
+-    it('falls back to in-place relaunch when advertised auto cannot be set via ACP', async () => {
++    it.each([
++        ['rejects', undefined],
++        ['reports another model option', { configOptions: [{ id: 'model-opt', currentValue: 'composer-2.5[fast=false]', options: [] }] }],
++        ['reports another current model', { currentModelId: 'composer-2.5[fast=false]' }],
++        ['reports options without the model', { configOptions: [{ id: 'fast', currentValue: 'false', options: [] }] }],
++        ['cannot resume', { currentModelId: 'composer-2.5[fast=false]' }]
++    ])('falls back to in-place relaunch when ACP %s for advertised auto', async (outcome, reply) => {
+         harness.modelOptionValues = ['auto', 'composer-2.5[fast=false]'];
+-        harness.failSetConfigOption = true;
++        harness.failSetConfigOption = outcome === 'rejects';
++        harness.setConfigOptionReply = reply;
+         const queue = new MessageQueue2<EnhancedMode>((mode) => mode.permissionMode);
+         const client = {
+             rpcHandlerManager: { registerHandler: vi.fn() },
+@@ -4953,10 +4964,18 @@ describe('cursorAcpRemoteLauncher', () => {
+         await vi.waitFor(() => expect(harness.newSessionCalled).toBe(true));
+         await vi.waitFor(() => expect(session.canApplyModelConfig()).toBe(true));
+ 
+-        await session.applyModelConfig('auto');
+-        expect(session.model).toBe('auto');
+-        expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'auto', 'acp'] });
+-        expect(harness.loadSessionCalled).toBe(true);
++        if (outcome === 'cannot resume') {
++            // Without session/load the working process is kept instead of relaunched.
++            harness.supportsLoadSession = false;
++            await expect(session.applyModelConfig('auto')).rejects.toThrow(/session\/load is not supported/);
++            expect(harness.backendArgs).not.toEqual({ command: 'agent', args: ['--model', 'auto', 'acp'] });
++            expect(session.canApplyModelConfig()).toBe(true);
++        } else {
++            await session.applyModelConfig('auto');
++            expect(session.model).toBe('auto');
++            expect(harness.backendArgs).toEqual({ command: 'agent', args: ['--model', 'auto', 'acp'] });
++            expect(harness.loadSessionCalled).toBe(true);
++        }
+ 
+         queue.close();
+         await runPromise;
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index 18fb71185..22cf1ee5b 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -2394,9 +2394,19 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             let appliedLive = false;
+             if (modelOption && autoWire && backend.setConfigOption) {
+                 try {
+-                    await backend.setConfigOption(acpSessionId, modelOption.id, autoWire);
+-                    backend.pinSessionModelWireId(acpSessionId, autoWire);
+-                    appliedLive = true;
++                    const reported = await backend.setConfigOption(acpSessionId, modelOption.id, autoWire);
++                    // An empty reply (older agents) is taken at its word; a reply that reports
++                    // state has to show literal auto.
++                    const active = reported?.configOptions?.find((option) => option.id === modelOption.id)?.currentValue
++                        ?? reported?.currentModelId
++                        ?? (reported?.configOptions ? '' : autoWire);
++                    if (active.trim().toLowerCase() === CURSOR_AUTO_MODEL_ID) {
++                        backend.pinSessionModelWireId(acpSessionId, autoWire);
++                        appliedLive = true;
++                    } else {
++                        // Cursor kept another model: fall through to the `--model auto` relaunch.
++                        logger.debug(`[cursor-acp] Cursor reports ${active} after requesting Auto`);
++                    }
+                 } catch (error) {
+                     logger.debug('[cursor-acp] Failed to set auto model via ACP', error);
+                     // Fall through to in-place relaunch with CLI `--model auto`.
+@@ -2443,7 +2453,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             this.spawnedWithCliAuto = false;
+         }
+         if (!result.applied || !result.resolvedWireId) {
+-            const message = `Cursor model is not available via ACP: ${requested}`;
++            const message = `Cursor model is not available via ACP: ${requested}`
++                + (result.partiallyAppliedWireId ? ` (active: ${result.partiallyAppliedWireId})` : '');
+             logger.warn(`[cursor-acp] ${message}`);
+ 
+             if (result.partiallyAppliedWireId) {
+@@ -2538,6 +2549,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         const autoReview = isCursorAutoReviewMode(session.getPermissionMode() as PermissionMode);
+ 
+         const previousBackend = this.backend;
++        // Without session/load neither the replacement nor the restore could resume:
++        // keep the working process instead of disconnecting it.
++        if (previousBackend && !previousBackend.supportsLoadSession()) {
++            throw new Error(
++                'Cursor ACP session/load is not supported by this agent build; cannot relaunch in place'
++            );
++        }
+         if (previousBackend) {
+             await this.disconnectBackend(previousBackend).catch((error) => {
+                 logger.debug('[cursor-acp] Prior ACP disconnect during relaunch', error);
+diff --git a/cli/src/cursor/utils/cursorModeConfig.test.ts b/cli/src/cursor/utils/cursorModeConfig.test.ts
+index 9d5912666..28f272d83 100644
+--- a/cli/src/cursor/utils/cursorModeConfig.test.ts
++++ b/cli/src/cursor/utils/cursorModeConfig.test.ts
+@@ -124,13 +124,13 @@ describe('applyCursorAcpMode', () => {
+ });
+ 
+ describe('wireIdForCursorSessionState', () => {
+-    it('keeps explicit variant wire ids from the user request', () => {
++    it('keeps explicit variant wire ids only when every requested parameter was applied', () => {
+         expect(
+-            wireIdForCursorSessionState(
+-                'composer-2.5[fast=false]',
+-                'composer-2.5[fast=true]'
+-            )
++            wireIdForCursorSessionState('composer-2.5[fast=false]', 'composer-2.5[fast=false,effort=high]')
+         ).toBe('composer-2.5[fast=false]');
++        expect(
++            wireIdForCursorSessionState('composer-2.5[fast=false]', 'composer-2.5[fast=true]')
++        ).toBe('composer-2.5[fast=true]');
+     });
+ 
+     it('stores remapped catalog ids when a legacy wire base was upgraded', () => {
+@@ -549,6 +549,87 @@ describe('applyCursorAcpModel', () => {
+         expect(setConfigOption).not.toHaveBeenCalledWith('s1', 'reasoning', expect.anything());
+     });
+ 
++    describe('separately published dimensions', () => {
++        // Minimal Cursor: every dimension is its own option and each reply reports them all.
++        function dimensionBackend(onSet?: (state: Record<string, string>, id: string) => void, reply = true) {
++            const state: Record<string, string> = { model: 'gpt-5.5', thinking: 'false', context: '272k', fast: 'false', effort: 'low' };
++            const choices: Record<string, string[]> = {
++                model: ['gpt-5.5', 'claude-opus-4-8'], thinking: ['false', 'true'], context: ['272k', '1m'],
++                fast: ['false', 'true'], effort: ['low', 'high']
++            };
++            const options = () => Object.keys(state).map((id) => ({
++                id, category: id, currentValue: state[id], options: choices[id].map((value) => ({ value }))
++            }));
++            const setConfigOption = vi.fn(async (_sessionId: string, id: string, value: string) => {
++                state[id] = value;
++                onSet?.(state, id);
++                return reply ? { configOptions: options() } : undefined;
++            });
++            return mockModelBackend({
++                setConfigOption,
++                getSessionModelsMetadata: vi.fn(() => ({ availableModels: [], currentModelId: state.model })),
++                getConfigOptionByCategory: vi.fn((_sessionId: string, category: string) =>
++                    options().find((option) => option.category === category)),
++                getSessionConfigOptions: vi.fn(options)
++            });
++        }
++        const requested = 'claude-opus-4-8[thinking=true,context=1m,fast=true,effort=high]';
++
++        it.each([true, false])('applies every requested dimension (reply with options=%s)', async (reply) => {
++            const backend = dimensionBackend(undefined, reply);
++            const result = await applyCursorAcpModel(backend, 's1', requested);
++            expect(result).toEqual({
++                applied: true,
++                resolvedWireId: 'claude-opus-4-8[thinking=true,context=1m,fast=true,effort=high]',
++                requestedWireId: requested
++            });
++            expect(wireIdForCursorSessionState(requested, result.resolvedWireId!)).toBe(requested);
++        });
++
++        it('reports what Cursor kept when a later dimension resets an earlier one', async () => {
++            const backend = dimensionBackend((state, id) => {
++                if (id === 'fast') state.context = '272k';
++            });
++            const actual = 'claude-opus-4-8[thinking=true,context=272k,fast=true,effort=high]';
++            await expect(applyCursorAcpModel(backend, 's1', requested)).resolves.toEqual({
++                applied: false,
++                partiallyAppliedWireId: actual
++            });
++            expect(backend.pinSessionModelWireId).toHaveBeenLastCalledWith('s1', actual);
++        });
++
++        it('does not confirm a dimension that a later reply stops reporting', async () => {
++            const backend = dimensionBackend((state, id) => {
++                if (id === 'effort') delete state.context;
++            });
++            await expect(applyCursorAcpModel(backend, 's1', requested)).resolves.toEqual({
++                applied: false,
++                partiallyAppliedWireId: 'claude-opus-4-8[thinking=true,fast=true,effort=high]'
++            });
++        });
++
++        it('stops when Cursor keeps a different base model', async () => {
++            const backend = dimensionBackend((state) => {
++                state.model = 'gpt-5.5';
++            });
++            await expect(applyCursorAcpModel(backend, 's1', requested)).resolves.toEqual({
++                applied: false,
++                partiallyAppliedWireId: 'gpt-5.5'
++            });
++            expect(backend.setConfigOption).toHaveBeenCalledTimes(1);
++        });
++
++        it('stops when the reply names a different model only as currentModelId', async () => {
++            const backend = dimensionBackend();
++            backend.setConfigOption = vi.fn(async () => ({ currentModelId: 'gpt-5.5' }));
++            await expect(applyCursorAcpModel(backend, 's1', requested)).resolves.toEqual({
++                applied: false,
++                partiallyAppliedWireId: 'gpt-5.5'
++            });
++            expect(backend.setConfigOption).toHaveBeenCalledTimes(1);
++        });
++    });
++
+     it('does not fall back to base-only model apply when parameterized fast update fails', async () => {
+         const setConfigOption = vi.fn()
+             .mockResolvedValueOnce(undefined)
+diff --git a/cli/src/cursor/utils/cursorModeConfig.ts b/cli/src/cursor/utils/cursorModeConfig.ts
+index ada07a171..322432bdf 100644
+--- a/cli/src/cursor/utils/cursorModeConfig.ts
++++ b/cli/src/cursor/utils/cursorModeConfig.ts
+@@ -117,7 +117,11 @@ export function wireIdForCursorSessionState(requested: string, resolved: string)
+         if (legacyBase !== cursorModelBaseId(trimmedRequested)) {
+             return trimmedResolved || trimmedRequested;
+         }
+-        return trimmedRequested;
++        // Keep the request only when Cursor confirmed every parameter it names.
++        const actual = parseCursorWireParams(trimmedResolved);
++        const confirmed = cursorModelBaseId(trimmedRequested) === cursorModelBaseId(trimmedResolved)
++            && Object.entries(parseCursorWireParams(trimmedRequested)).every(([key, value]) => actual[key] === value);
++        return confirmed ? trimmedRequested : trimmedResolved || trimmedRequested;
+     }
+ 
+     return trimmedResolved || trimmedRequested;
+@@ -248,34 +252,59 @@ async function applyParameterizedCursorModel(
+ 
+     let partiallyAppliedWireId: string | undefined;
+     try {
+-        await backend.setConfigOption(sessionId, modelOption.id, baseModel);
+-        partiallyAppliedWireId = baseModel;
++        // What Cursor reports for each option set so far. A later set can change an
++        // earlier one; an empty acknowledgement (older agents) is taken at its word.
++        const actual = new Map<string, string>();
++        // Cursor may echo the base in another spelling (`cursor-` prefix, bracketed wire).
++        const onRequestedBase = (): boolean =>
++            cursorModelBaseMatches(cursorModelBaseId(actual.get(modelOption.id) ?? baseModel), baseModel);
++        const set = async (option: ConfigOption, value: string): Promise<void> => {
++            const reply = await backend.setConfigOption(sessionId, option.id, value);
++            const reported = reply?.configOptions;
++            actual.set(option.id, value);
++            // Some replies report the active model only as `currentModelId`.
++            if (reply?.currentModelId) actual.set(modelOption.id, reply.currentModelId);
++            for (const id of reported ? [...actual.keys()] : []) {
++                const entry = reported?.find((candidate) => candidate.id === id);
++                // An option missing from a reported list no longer applies.
++                if (!entry) actual.delete(id);
++                else if (entry.currentValue) actual.set(id, entry.currentValue);
++            }
++            const params = [...actual].filter(([id]) => id !== modelOption.id).map(([id, v]) => `${id}=${v}`);
++            partiallyAppliedWireId = !onRequestedBase()
++                ? actual.get(modelOption.id)
++                : params.length > 0 ? `${baseModel}[${params.join(',')}]` : baseModel;
++        };
++        const wanted = new Map<string, string>();
++        await set(modelOption, baseModel);
+ 
+         // Selecting the base refreshes Cursor's per-model config options. Re-read them so
+         // the parameters are applied against the model that is now active, and skipped
+         // for models that do not expose that axis.
+-        const appliedParams: string[] = [];
+-        const activeFast = findConfigOption(backend, sessionId, 'fast');
+-        if (activeFast && optionHasValue(activeFast, fast)) {
+-            await backend.setConfigOption(sessionId, activeFast.id, fast);
+-            appliedParams.push(`fast=${fast}`);
+-            partiallyAppliedWireId = `${baseModel}[${appliedParams.join(',')}]`;
++        const hints = requested.includes('[') ? parseCursorWireParams(requested) : parseCursorSkuParamHints(requested);
++        for (const [key, value] of [['thinking', hints.thinking], ['context', hints.context], ['fast', fast]]) {
++            const option = findConfigOption(backend, sessionId, key);
++            if (value && option && optionHasValue(option, value) && onRequestedBase()) {
++                wanted.set(option.id, value);
++                await set(option, value);
++            }
+         }
+ 
+         const effortHint = effortHintForCursorSkuOrWire(requested);
+         const effort = effortHint ? findEffortConfigOption(backend, sessionId, effortHint) : null;
+-        if (effort) {
+-            await backend.setConfigOption(sessionId, effort.option.id, effort.value);
+-            appliedParams.push(`${effort.option.id}=${effort.value}`);
+-            partiallyAppliedWireId = `${baseModel}[${appliedParams.join(',')}]`;
++        if (effort && onRequestedBase()) {
++            wanted.set(effort.option.id, effort.value);
++            await set(effort.option, effort.value);
+         }
+ 
+         // Only parameters that were actually applied belong in the pinned wire; a model
+         // that exposes neither axis stays on its bare base.
+-        const resolved = appliedParams.length > 0
+-            ? `${baseModel}[${appliedParams.join(',')}]`
+-            : baseModel;
++        const resolved = partiallyAppliedWireId ?? baseModel;
+         backend.pinSessionModelWireId(sessionId, resolved);
++        if (!onRequestedBase() || [...wanted].some(([id, value]) => actual.get(id) !== value)) {
++            logger.warn(`[cursor-acp] Cursor reports ${resolved} after requesting ${requested}`);
++            return { applied: false, partiallyAppliedWireId: resolved };
++        }
+         return { applied: true, resolvedWireId: resolved, requestedWireId: requested };
+     } catch (error) {
+         logger.debug('[cursor-acp] parameterized model config failed', error);

@@ -1,0 +1,709 @@
+From e0d1b08aaa5ab1db90231f29376210e077a9ec40 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:31 +0800
+Subject: [PATCH 10/72] Carry upstream PR #1637: feat(web): add desktop session
+ sidebar toggle
+
+Upstream head: c5ecedd963a9fadd97060f3dcc5c32ba6750783c
+---
+ .github/workflows/test.yml                    |   1 +
+ e2e/session-sidebar-toggle.spec.ts            | 163 ++++++++++++++++++
+ .../session-sidebar-toggle-fixture.html       |  12 ++
+ .../session-sidebar-toggle-fixture.tsx        |  48 ++++++
+ web/src/components/SidebarToggle.test.tsx     |  50 +++++-
+ web/src/components/SidebarToggle.tsx          |  68 +++++++-
+ web/src/index.css                             | 109 ++++++++++--
+ web/src/lib/locales/en.ts                     |   1 +
+ web/src/lib/locales/ru.ts                     |   1 +
+ web/src/lib/locales/zh-CN.ts                  |   1 +
+ web/src/router.tsx                            |  26 ++-
+ 11 files changed, 456 insertions(+), 24 deletions(-)
+ create mode 100644 e2e/session-sidebar-toggle.spec.ts
+ create mode 100644 web/e2e-fixtures/session-sidebar-toggle-fixture.html
+ create mode 100644 web/e2e-fixtures/session-sidebar-toggle-fixture.tsx
+
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 30396cd54..1f84766c8 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -31,6 +31,7 @@ jobs:
+                   composer-attachment-controls.spec.ts
+                   image-preview-back.spec.ts
+                   opencode-fork-buttons.spec.ts
++                  session-sidebar-toggle.spec.ts
+                   auth-network-recovery.spec.ts
+             # playwright.config.ts already sets `trace: 'retain-on-failure'` and
+             # the html reporter on CI, but nothing collected the output, so every
+diff --git a/e2e/session-sidebar-toggle.spec.ts b/e2e/session-sidebar-toggle.spec.ts
+new file mode 100644
+index 000000000..dd216f3f3
+--- /dev/null
++++ b/e2e/session-sidebar-toggle.spec.ts
+@@ -0,0 +1,163 @@
++import { expect, test, type Page } from '@playwright/test'
++
++const splitViewport = { width: 1024, height: 768 }
++
++async function assertTouchToggle(page: Page) {
++    await page.goto('/e2e-fixtures/session-sidebar-toggle-fixture.html')
++
++    const modes = await page.evaluate(() => ({
++        width: window.innerWidth,
++        hasTouch: navigator.maxTouchPoints > 0,
++        coarsePointer: window.matchMedia('(pointer: coarse)').matches,
++        anyCoarsePointer: window.matchMedia('(any-pointer: coarse)').matches,
++    }))
++    expect(modes).toMatchObject({ width: 1024, hasTouch: true })
++    expect(modes.coarsePointer || modes.anyCoarsePointer).toBe(true)
++
++    const hideButton = page.getByRole('button', { name: 'Hide session list' })
++    await expect(hideButton).toBeVisible()
++    await expect(hideButton).toHaveCSS('pointer-events', 'auto')
++
++    await hideButton.tap()
++    await expect(page.getByRole('button', { name: 'Show session list' })).toBeVisible()
++
++    await page.getByRole('button', { name: 'Show session list' }).tap()
++    await expect(hideButton).toBeVisible()
++}
++
++test.describe('session sidebar toggle', () => {
++    test('leaves the centre of the divider available for dragging', async ({ page }) => {
++        await page.setViewportSize({ width: 1200, height: 800 })
++        await page.goto('/e2e-fixtures/session-sidebar-toggle-fixture.html')
++        const sidebar = page.getByRole('complementary')
++        const previous = (await sidebar.boundingBox())!.width
++        const divider = (await page.locator('.sidebar-resize-handle').boundingBox())!
++        const x = divider.x + divider.width / 2
++        const y = divider.y + divider.height / 2
++        await page.mouse.move(x, y)
++        await expect(page.getByRole('button', { name: 'Hide session list' })).toHaveCSS('opacity', '1')
++        await page.mouse.down()
++        await expect(page.locator('.sidebar-resize-handle')).toHaveAttribute('data-dragging', 'true')
++        const hide = page.getByRole('button', { name: 'Hide session list' })
++        await expect(hide).toBeDisabled()
++        await page.keyboard.press('Tab')
++        await expect(hide).not.toBeFocused()
++        await page.keyboard.press('Enter')
++        await page.keyboard.press('Space')
++        await expect(sidebar).toBeVisible()
++        await page.mouse.move(x + 60, y)
++        await page.mouse.up()
++        await expect.poll(async () => (await sidebar.boundingBox())!.width).toBe(previous + 60)
++        await expect(hide).toBeEnabled()
++    })
++
++    test('transfers keyboard focus to the new toggle in both directions', async ({ page }) => {
++        await page.setViewportSize({ width: 1200, height: 800 })
++        await page.goto('/e2e-fixtures/session-sidebar-toggle-fixture.html')
++        const hide = page.getByRole('button', { name: 'Hide session list' })
++        const show = page.getByRole('button', { name: 'Show session list' })
++        await page.keyboard.press('Tab')
++        await expect(hide).toBeFocused()
++        await page.keyboard.press('Enter')
++        await expect(show).toBeFocused()
++        await page.keyboard.press('Space')
++        await expect(hide).toBeFocused()
++    })
++
++    test.describe('coarse primary pointer', () => {
++        test.use({
++            viewport: splitViewport,
++            isMobile: true,
++            hasTouch: true,
++        })
++
++        test('keeps the hide action visible and tappable on split layouts', async ({ page }) => {
++            await assertTouchToggle(page)
++        })
++
++        test('keeps the touch toggle outside the detail content', async ({ page }) => {
++            await page.goto('/e2e-fixtures/session-sidebar-toggle-fixture.html')
++            const hide = (await page.getByRole('button', { name: 'Hide session list' }).boundingBox())!
++            const divider = (await page.locator('.sidebar-resize-handle').boundingBox())!
++            const detail = (await page.getByRole('main').boundingBox())!
++            expect(divider.width).toBe(4)
++            expect(hide.x).toBeGreaterThanOrEqual(divider.x + divider.width)
++            expect(hide.x + hide.width).toBeLessThanOrEqual(detail.x)
++            await expect(page.getByTestId('terminal-first-column')).toBeVisible()
++            await page.getByTestId('terminal-first-column').tap()
++            await expect(page.getByRole('complementary')).toBeVisible()
++            if (process.env.HAPI_REVIEW_SCREENSHOT_DIR) {
++                await page.screenshot({ path: `${process.env.HAPI_REVIEW_SCREENSHOT_DIR}/sidebar-touch-terminal.png` })
++            }
++        })
++
++        test('keeps the hybrid-pointer override after fine-pointer and before drag-state rules', async ({ page }) => {
++            await page.goto('/e2e-fixtures/session-sidebar-toggle-fixture.html')
++
++            const rule = await page.evaluate(() => {
++                for (const sheet of Array.from(document.styleSheets)) {
++                    let rules: CSSRuleList
++                    try {
++                        rules = sheet.cssRules
++                    } catch {
++                        continue
++                    }
++
++                    const finePointerIndex = Array.from(rules).findIndex((candidate) => (
++                        candidate instanceof CSSMediaRule
++                        && candidate.conditionText === '(hover: hover) and (pointer: fine)'
++                        && Array.from(candidate.cssRules).some((inner) => (
++                            inner instanceof CSSStyleRule
++                            && inner.selectorText.includes('.sidebar-hide-button')
++                        ))
++                    ))
++                    const anyPointerIndex = Array.from(rules).findIndex((candidate) => (
++                        candidate instanceof CSSMediaRule
++                        && candidate.conditionText === '(any-pointer: coarse)'
++                    ))
++                    const dragStateIndex = Array.from(rules).findIndex((candidate) => (
++                        candidate instanceof CSSStyleRule
++                        && candidate.selectorText.includes('[data-dragging] .sidebar-hide-button')
++                    ))
++                    const anyPointerRule = Array.from(rules).find((candidate) => (
++                        candidate instanceof CSSMediaRule
++                        && candidate.conditionText === '(any-pointer: coarse)'
++                    ))
++                    if (!(anyPointerRule instanceof CSSMediaRule)) {
++                        continue
++                    }
++
++                    const hideRule = Array.from(anyPointerRule.cssRules).find((candidate) => (
++                        candidate instanceof CSSStyleRule
++                        && candidate.selectorText === '.sidebar-hide-button'
++                    ))
++                    if (!(hideRule instanceof CSSStyleRule)) {
++                        continue
++                    }
++
++                    return {
++                        finePointerIndex,
++                        anyPointerIndex,
++                        dragStateIndex,
++                        opacity: hideRule.style.opacity,
++                        pointerEvents: hideRule.style.pointerEvents,
++                        transform: hideRule.style.transform,
++                    }
++                }
++                return null
++            })
++
++            expect(rule).toEqual({
++                finePointerIndex: expect.any(Number),
++                anyPointerIndex: expect.any(Number),
++                dragStateIndex: expect.any(Number),
++                opacity: '1',
++                pointerEvents: 'auto',
++                transform: 'translateY(-50%) scale(1)',
++            })
++            expect(rule!.finePointerIndex).toBeGreaterThanOrEqual(0)
++            expect(rule!.finePointerIndex).toBeLessThan(rule!.anyPointerIndex)
++            expect(rule!.anyPointerIndex).toBeLessThan(rule!.dragStateIndex)
++        })
++    })
++})
+diff --git a/web/e2e-fixtures/session-sidebar-toggle-fixture.html b/web/e2e-fixtures/session-sidebar-toggle-fixture.html
+new file mode 100644
+index 000000000..2453c3ebd
+--- /dev/null
++++ b/web/e2e-fixtures/session-sidebar-toggle-fixture.html
+@@ -0,0 +1,12 @@
++<!doctype html>
++<html lang="en">
++    <head>
++        <meta charset="UTF-8" />
++        <meta name="viewport" content="width=device-width, initial-scale=1" />
++        <title>HAPI session sidebar toggle fixture</title>
++    </head>
++    <body>
++        <div id="root"></div>
++        <script type="module" src="./session-sidebar-toggle-fixture.tsx"></script>
++    </body>
++</html>
+diff --git a/web/e2e-fixtures/session-sidebar-toggle-fixture.tsx b/web/e2e-fixtures/session-sidebar-toggle-fixture.tsx
+new file mode 100644
+index 000000000..6255819cd
+--- /dev/null
++++ b/web/e2e-fixtures/session-sidebar-toggle-fixture.tsx
+@@ -0,0 +1,48 @@
++import React, { useState } from 'react'
++import ReactDOM from 'react-dom/client'
++import '../src/index.css'
++import { useSidebarResize } from '../src/hooks/useSidebarResize'
++import { SidebarResizeHandle, SidebarShowButton, useSidebarToggleFocus } from '../src/components/SidebarToggle'
++
++function Harness() {
++    const [sidebarVisible, setSidebarVisible] = useState(true)
++    const sidebar = useSidebarResize()
++    const toggleFocus = useSidebarToggleFocus()
++
++    return (
++        <div className="flex h-screen min-h-0 bg-[var(--app-bg)]">
++            {sidebarVisible ? (
++                <>
++                    <aside style={{ '--sidebar-w': `${sidebar.width}px` } as React.CSSProperties} className="flex shrink-0 items-center justify-center border-r border-[var(--app-border)]">
++                        Session list
++                    </aside>
++                    <SidebarResizeHandle
++                        canHide={true}
++                        hideLabel="Hide session list"
++                        onHide={() => setSidebarVisible(false)}
++                        toggleFocus={toggleFocus}
++                        isDragging={sidebar.isDragging}
++                        onPointerDown={sidebar.onPointerDown}
++                    />
++                </>
++            ) : null}
++            <main className="relative flex min-w-0 flex-1 items-center justify-center">
++                {!sidebarVisible ? (
++                    <SidebarShowButton
++                        showLabel="Show session list"
++                        toggleFocus={toggleFocus}
++                        onShow={() => setSidebarVisible(true)}
++                    />
++                ) : null}
++                <div className="absolute left-3 top-1/2 -translate-y-1/2 font-mono" data-testid="terminal-first-column">$ echo terminal</div>
++                Session detail
++            </main>
++        </div>
++    )
++}
++
++ReactDOM.createRoot(document.getElementById('root')!).render(
++    <React.StrictMode>
++        <Harness />
++    </React.StrictMode>
++)
+diff --git a/web/src/components/SidebarToggle.test.tsx b/web/src/components/SidebarToggle.test.tsx
+index 5b7c18932..43c386ec1 100644
+--- a/web/src/components/SidebarToggle.test.tsx
++++ b/web/src/components/SidebarToggle.test.tsx
+@@ -1,11 +1,51 @@
+ import { fireEvent, render, screen } from '@testing-library/react'
+ import { describe, expect, it, vi } from 'vitest'
+-import { SidebarShowButton } from './SidebarToggle'
++import { SidebarResizeHandle, SidebarShowButton } from './SidebarToggle'
++
++describe('SidebarResizeHandle', () => {
++    it('hides the sidebar without forwarding the button pointer event to resizing', () => {
++        const onHide = vi.fn()
++        const onPointerDown = vi.fn()
++
++        render(
++            <SidebarResizeHandle
++                canHide={true}
++                hideLabel="Hide session list"
++                onHide={onHide}
++                onPointerDown={onPointerDown}
++            />
++        )
++
++        const button = screen.getByRole('button', { name: 'Hide session list' })
++        fireEvent.pointerDown(button)
++        fireEvent.click(button)
++
++        expect(onHide).toHaveBeenCalledOnce()
++        expect(onPointerDown).not.toHaveBeenCalled()
++        expect(button.querySelectorAll('path')).toHaveLength(1)
++        expect(button.querySelector('rect'))
++            .toHaveAttribute('rx', '3')
++        expect(button.querySelector('rect'))
++            .toHaveAttribute('fill', 'var(--app-bg)')
++    })
++
++    it('does not render a hide button on the sessions index', () => {
++        render(
++            <SidebarResizeHandle
++                canHide={false}
++                hideLabel="Hide session list"
++                onHide={vi.fn()}
++                onPointerDown={vi.fn()}
++            />
++        )
++
++        expect(screen.queryByRole('button', { name: 'Hide session list' })).not.toBeInTheDocument()
++    })
++})
+ 
+ describe('SidebarShowButton', () => {
+     it('restores the hidden session list', () => {
+         const onShow = vi.fn()
+-
+         render(<SidebarShowButton showLabel="Show session list" onShow={onShow} />)
+ 
+         const button = screen.getByRole('button', { name: 'Show session list' })
+@@ -13,6 +53,10 @@ describe('SidebarShowButton', () => {
+ 
+         expect(onShow).toHaveBeenCalledOnce()
+         expect(button).toHaveClass('hidden', 'split:flex')
+-        expect(button.querySelector('svg')).toHaveAttribute('viewBox', '0 0 24 40')
++        const svg = button.querySelector('svg')
++        expect(svg).toHaveAttribute('viewBox', '0 0 24 40')
++        expect(svg).not.toHaveAttribute('preserveAspectRatio')
++        expect(svg).toHaveAttribute('shape-rendering', 'geometricPrecision')
++        expect(svg).toHaveAttribute('stroke-width', '2')
+     })
+ })
+diff --git a/web/src/components/SidebarToggle.tsx b/web/src/components/SidebarToggle.tsx
+index 153d6b518..f9287f4c5 100644
+--- a/web/src/components/SidebarToggle.tsx
++++ b/web/src/components/SidebarToggle.tsx
+@@ -1,4 +1,25 @@
+-function SidebarIcon(props: { direction: 'show'; className?: string }) {
++import { useCallback, useRef, type MouseEvent, type PointerEventHandler } from 'react'
++
++export function useSidebarToggleFocus() {
++    const transferPending = useRef(false)
++    const markActivation = (event: MouseEvent<HTMLButtonElement>) => {
++        transferPending.current = event.detail === 0
++    }
++    const focusNewButton = useCallback((button: HTMLButtonElement | null) => {
++        if (!button || !transferPending.current) return
++        transferPending.current = false
++        button.focus({ preventScroll: true })
++    }, [])
++    return { markActivation, focusNewButton }
++}
++
++type SidebarToggleFocus = ReturnType<typeof useSidebarToggleFocus>
++
++function SidebarIcon(props: { direction: 'hide' | 'show'; className?: string }) {
++    const arrowPath = props.direction === 'hide'
++        ? 'M15 12l-6 8 6 8'
++        : 'M9 12l6 8-6 8'
++
+     return (
+         <svg
+             xmlns="http://www.w3.org/2000/svg"
+@@ -13,13 +34,50 @@ function SidebarIcon(props: { direction: 'show'; className?: string }) {
+             aria-hidden="true"
+         >
+             <rect x="3" y="2" width="18" height="36" rx="3" fill="var(--app-bg)" />
+-            <path d="M9 12l6 8-6 8" />
++            <path d={arrowPath} />
+         </svg>
+     )
+ }
+ 
++export function SidebarResizeHandle(props: {
++    canHide: boolean
++    hideLabel: string
++    isDragging?: boolean
++    toggleFocus?: SidebarToggleFocus
++    onHide: () => void
++    onPointerDown: PointerEventHandler<HTMLDivElement>
++}) {
++    return (
++        <div
++            className="sidebar-resize-handle hidden split:block shrink-0"
++            data-can-hide={props.canHide || undefined}
++            data-dragging={props.isDragging || undefined}
++            onPointerDown={props.onPointerDown}
++        >
++            {props.canHide ? (
++                <button
++                    type="button"
++                    className="sidebar-hide-button"
++                    disabled={props.isDragging}
++                    aria-label={props.hideLabel}
++                    title={props.hideLabel}
++                    onPointerDown={(event) => event.stopPropagation()}
++                    ref={props.toggleFocus?.focusNewButton}
++                    onClick={(event) => {
++                        props.toggleFocus?.markActivation(event)
++                        props.onHide()
++                    }}
++                >
++                    <SidebarIcon direction="hide" />
++                </button>
++            ) : null}
++        </div>
++    )
++}
++
+ export function SidebarShowButton(props: {
+     showLabel: string
++    toggleFocus?: SidebarToggleFocus
+     onShow: () => void
+ }) {
+     return (
+@@ -28,7 +86,11 @@ export function SidebarShowButton(props: {
+             className="sidebar-show-button hidden split:flex"
+             aria-label={props.showLabel}
+             title={props.showLabel}
+-            onClick={props.onShow}
++            ref={props.toggleFocus?.focusNewButton}
++            onClick={(event) => {
++                props.toggleFocus?.markActivation(event)
++                props.onShow()
++            }}
+         >
+             <SidebarIcon direction="show" />
+         </button>
+diff --git a/web/src/index.css b/web/src/index.css
+index 0e59d4522..0c722e517 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -585,7 +585,7 @@ html:has(.chat-scroll-y) #root {
+        424px = 420px min detail pane + 4px resize handle, which preserves the
+        previous 1024px worst case (1024 - 600 - 4 = 420) down to 920px. The cap
+        is a no-op on desktop where 100vw - 424px exceeds the stored width. */
+-    div[style*="--sidebar-w"] {
++    [style*="--sidebar-w"] {
+         width: min(var(--sidebar-w), calc(100vw - 424px)) !important;
+     }
+     /* While the session files panel is open beside the chat, also reserve its
+@@ -598,57 +598,138 @@ html:has(.chat-scroll-y) #root {
+ }
+ 
+ /* Sidebar resize handle */
++:root {
++    --sidebar-toggle-width: 36px;
++}
+ .sidebar-resize-handle {
++    position: relative;
+     width: 4px;
+     cursor: col-resize;
+-    background: var(--app-divider);
++    background: transparent;
+     transition: background-color 0.15s;
++    overflow: visible;
++}
++
++.sidebar-resize-handle::before {
++    position: absolute;
++    z-index: 0;
++    inset: 0;
++    content: '';
++    pointer-events: none;
++    background: var(--app-divider);
++    transition: background-color 0.15s, opacity 0.15s;
+ }
+ 
+-.sidebar-resize-handle:hover,
+-.sidebar-resize-handle[data-dragging] {
++.sidebar-resize-handle:hover::before {
+     background: var(--app-link);
+ }
+ 
+-.sidebar-resize-handle[data-dragging] {
++.sidebar-resize-handle[data-dragging]::before {
++    background: var(--app-link);
+     opacity: 0.6;
+ }
+ 
+-.sidebar-show-button {
++/* Keep the divider's 4px drag target unchanged; reveal the separate action on hover. */
++.sidebar-hide-button {
+     position: absolute;
+     top: 50%;
+-    left: 0;
+-    z-index: 20;
+-    width: 36px;
++    left: 100%;
++    transform-origin: left center;
++    z-index: 10;
++    display: flex;
++    width: var(--sidebar-toggle-width);
+     height: 48px;
+     cursor: pointer;
+     align-items: center;
+-    justify-content: flex-start;
+-    padding: 0;
+-    transform: translateY(-50%);
++    justify-content: center;
++    transform: translateY(-50%) scale(1);
+     border: 0;
+     background: transparent;
++    opacity: 1;
++    pointer-events: auto;
+     color: var(--app-hint);
+-    transition: color 0.15s;
++    transition: opacity 0.15s, transform 0.15s, color 0.15s;
+ }
+ 
++.sidebar-hide-button svg,
+ .sidebar-show-button svg {
+-    display: block;
+     width: 24px;
+     height: 40px;
++    display: block;
+     flex-shrink: 0;
+ }
+ 
++@media (hover: hover) and (pointer: fine) {
++    .sidebar-hide-button {
++        transform: translateY(-50%) scale(0.85);
++        opacity: 0;
++        pointer-events: none;
++    }
++
++    .sidebar-resize-handle:hover .sidebar-hide-button,
++    .sidebar-resize-handle:focus-within .sidebar-hide-button,
++    .sidebar-hide-button:focus-visible {
++        transform: translateY(-50%) scale(1);
++        opacity: 1;
++        pointer-events: auto;
++    }
++}
++
++/* Hybrid devices may keep a fine primary pointer while also exposing touch. */
++@media (any-pointer: coarse) {
++    /* Give the touch action its own gutter without widening the drag target. */
++    .sidebar-resize-handle[data-can-hide] {
++        margin-right: var(--sidebar-toggle-width);
++    }
++
++    @media (min-width: 920px) {
++        [style*="--sidebar-w"]:has(+ .sidebar-resize-handle[data-can-hide]) {
++            width: min(var(--sidebar-w), calc(100vw - 424px - var(--sidebar-toggle-width))) !important;
++        }
++    }
++
++    .sidebar-hide-button {
++        transform: translateY(-50%) scale(1);
++        opacity: 1;
++        pointer-events: auto;
++    }
++}
++
++.sidebar-resize-handle[data-dragging] .sidebar-hide-button {
++    transform: translateY(-50%) scale(0.85);
++    opacity: 0;
++    pointer-events: none;
++}
++
++.sidebar-hide-button:hover,
+ .sidebar-show-button:hover {
+     color: var(--app-fg);
+ }
+ 
++.sidebar-hide-button:focus-visible,
+ .sidebar-show-button:focus-visible {
+     color: var(--app-link);
+     outline: 2px solid var(--app-link);
+     outline-offset: 2px;
+ }
+ 
++.sidebar-show-button {
++    position: absolute;
++    top: 50%;
++    left: 0;
++    z-index: 20;
++    width: var(--sidebar-toggle-width);
++    height: 48px;
++    cursor: pointer;
++    align-items: center;
++    justify-content: flex-start;
++    padding: 0;
++    transform: translateY(-50%);
++    border: 0;
++    background: transparent;
++    color: var(--app-hint);
++    transition: color 0.15s;
++}
+ /*
+  * Keep message layout fully realized while scrolling. `content-visibility: auto`
+  * made Chromium replace rough intrinsic heights as older messages entered view,
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index d03a623f9..42f693ff7 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -415,6 +415,7 @@ export default {
+   'session.title': 'Files',
+   'session.view.returnToChat': 'Return to conversation',
+   'session.more': 'More actions',
++  'session.sidebar.hide': 'Hide session list',
+   'session.sidebar.show': 'Show session list',
+   'session.outline.open': 'Conversation outline',
+   'session.outline.close': 'Close outline',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index 807aaa0fc..9203d8b11 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -314,6 +314,7 @@ export default {
+   'session.title': 'Файлы',
+   'session.view.returnToChat': 'Вернуться к диалогу',
+   'session.more': 'Дополнительные действия',
++  'session.sidebar.hide': 'Скрыть список сессий',
+   'session.sidebar.show': 'Показать список сессий',
+   'session.outline.open': 'План диалога',
+   'session.outline.close': 'Закрыть план',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 298dfcdc2..825bb95a5 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -415,6 +415,7 @@ export default {
+   'session.title': '文件',
+   'session.view.returnToChat': '返回会话',
+   'session.more': '更多操作',
++  'session.sidebar.hide': '隐藏会话列表',
+   'session.sidebar.show': '显示会话列表',
+   'session.outline.open': '会话大纲',
+   'session.outline.close': '关闭大纲',
+diff --git a/web/src/router.tsx b/web/src/router.tsx
+index a535c3895..57b4bd56c 100644
+--- a/web/src/router.tsx
++++ b/web/src/router.tsx
+@@ -24,7 +24,7 @@ import {
+ import { App } from '@/App'
+ import { SessionChat } from '@/components/SessionChat'
+ import { SessionList } from '@/components/SessionList'
+-import { SidebarShowButton } from '@/components/SidebarToggle'
++import { SidebarResizeHandle, SidebarShowButton, useSidebarToggleFocus } from '@/components/SidebarToggle'
+ import { NewSession } from '@/components/NewSession'
+ import { WorkspaceBrowser } from '@/components/WorkspaceBrowser'
+ import { LoadingState } from '@/components/LoadingState'
+@@ -245,6 +245,7 @@ function SessionsPage() {
+         )
+     }, [isSessionsIndex, pathname, router, sidebarHidden, sidebarSearch])
+     const sidebar = useSidebarResize()
++    const sidebarToggleFocus = useSidebarToggleFocus()
+     const handleSelectSession = useCallback((
+         sessionId: string,
+         targetMessageId?: string,
+@@ -303,6 +304,19 @@ function SessionsPage() {
+         const nextHref = `${currentPathname}${nextSearch ? `?${nextSearch}` : ''}${hash}`
+         router.history.replace(nextHref, state)
+     }, [router, setIsSidebarVisible, sidebarHidden])
++    const hideSidebar = useCallback(() => {
++        if (sidebarHidden) return
++        setIsSidebarVisible(false)
++        if (isSessionsIndex) return
++        const { pathname: currentPathname, search, hash, state } = router.history.location
++        const searchParams = new URLSearchParams(search)
++        if (searchParams.get('sidebar') === 'hidden') return
++        searchParams.set('sidebar', 'hidden')
++        router.history.replace(
++            `${currentPathname}?${searchParams.toString()}${hash}`,
++            state,
++        )
++    }, [isSessionsIndex, router, sidebarHidden])
+ 
+     return (
+         <>
+@@ -375,9 +389,12 @@ function SessionsPage() {
+             </div>
+ 
+             {shouldShowSidebar ? (
+-                <div
+-                    className="sidebar-resize-handle hidden split:block shrink-0"
+-                    data-dragging={sidebar.isDragging || undefined}
++                <SidebarResizeHandle
++                    canHide={!isSessionsIndex}
++                    hideLabel={t('session.sidebar.hide')}
++                    isDragging={sidebar.isDragging}
++                    toggleFocus={sidebarToggleFocus}
++                    onHide={hideSidebar}
+                     onPointerDown={sidebar.onPointerDown}
+                 />
+             ) : null}
+@@ -391,6 +408,7 @@ function SessionsPage() {
+                 {!shouldShowSidebar ? (
+                     <SidebarShowButton
+                         showLabel={t('session.sidebar.show')}
++                        toggleFocus={sidebarToggleFocus}
+                         onShow={showSidebar}
+                     />
+                 ) : null}
