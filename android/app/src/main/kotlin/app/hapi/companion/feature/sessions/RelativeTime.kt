@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
  */
 fun formatRelativeAge(nowMs: Long, thenMs: Long): String {
     val delta = nowMs - thenMs
-    if (TimeUnit.MILLISECONDS.toSeconds(delta) < 60) return "now"
+    if (TimeUnit.MILLISECONDS.toMinutes(delta) < 1) return "now"
     val minutes = delta / 60_000
     if (minutes < 60) return "${minutes}m"
     val hours = minutes / 60
