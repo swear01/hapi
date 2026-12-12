@@ -271,6 +271,7 @@ describe('bootstrapExistingSession', () => {
         session.metadata = {
             ...existingMetadata,
             codexSessionId: 'codex-thread-1',
+            grokCommand: 'agent',
             cursorSessionId: 'cursor-thread-1',
             cursorSessionProtocol: 'acp',
             piResumeAttempt: {
@@ -317,6 +318,7 @@ describe('bootstrapExistingSession', () => {
         expect(result.metadata).toEqual(expect.objectContaining({
             acpManualTitle: true,
             codexSessionId: 'codex-thread-1',
+            grokCommand: 'agent',
             cursorSessionId: 'cursor-thread-1',
             cursorSessionProtocol: 'acp',
             piResumeAttempt: {
