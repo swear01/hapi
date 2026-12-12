@@ -168,12 +168,12 @@ final class CodexPlanActionPresentationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertFalse(hasFirstResponder(window))
         let start = ProcessInfo.processInfo.systemUptime
-        let before = focusSnapshot(in: window)
+        let before = composerFocusSnapshot(in: window)
         let trace = Task { @MainActor in
             var entries = ["before request: \(before)"]
             var previous = before
             while !Task.isCancelled {
-                let current = self.focusSnapshot(in: window)
+                let current = composerFocusSnapshot(in: window)
                 if current != previous {
                     let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1_000)
                     entries.append("\(elapsed) ms: \(current)")
@@ -187,12 +187,12 @@ final class CodexPlanActionPresentationTests: XCTestCase {
 
         driver.interactor.continueCodexPlan(planId: "proposal")
         try await settle { self.hasFirstResponder(window) }
-        let acquired = focusSnapshot(in: window)
+        let acquired = composerFocusSnapshot(in: window)
         try await Task.sleep(for: .milliseconds(400))
         let retained = hasFirstResponder(window)
         XCTAssertTrue(retained, "The compact → expanded switch must not drop focus")
         if !retained || (testRun?.failureCount ?? 0) > 0 {
-            let after = focusSnapshot(in: window)
+            let after = composerFocusSnapshot(in: window)
             trace.cancel()
             let entries = (await trace.value) + ["after acquisition: \(acquired)", "at assertion: \(after)"]
             let attachment = XCTAttachment(string: entries.joined(separator: "\n"))
@@ -254,25 +254,6 @@ final class CodexPlanActionPresentationTests: XCTestCase {
         view.isFirstResponder || view.subviews.contains { hasFirstResponder($0) }
     }
 
-    private func focusSnapshot(in window: UIWindow) -> String {
-        func find(_ view: UIView, matching matches: (UIView) -> Bool) -> UIView? {
-            if matches(view) { return view }
-            for child in view.subviews {
-                if let match = find(child, matching: matches) { return match }
-            }
-            return nil
-        }
-        let firstResponder = find(window) { $0.isFirstResponder }
-        let composer = find(window) { $0 is UITextView && $0.accessibilityIdentifier == "composer.text" }
-        let native = composer as? ComposerTextView.NativeTextView
-        let focused = firstResponder.map { "\(type(of: $0)) \(ObjectIdentifier($0))" } ?? "none"
-        let input = composer.map { String(describing: ObjectIdentifier($0)) } ?? "none"
-        let frame = composer.map { String(describing: $0.convert($0.bounds, to: window)) } ?? "none"
-        let requested = native.map { String($0.wantsFocus) } ?? "unknown"
-        let scene = window.windowScene.map { String(describing: $0.activationState) } ?? "none"
-        return "key=\(window.isKeyWindow) scene=\(scene) responder=\(focused) composer=\(input) wantsFocus=\(requested) frame=\(frame)"
-    }
-
     private func settle(_ condition: () -> Bool) async throws {
         for _ in 0..<100 {
             if condition() { return }
@@ -280,4 +261,24 @@ final class CodexPlanActionPresentationTests: XCTestCase {
         }
         XCTFail("Plan presentation did not settle")
     }
+}
+
+@MainActor
+func composerFocusSnapshot(in window: UIWindow) -> String {
+    func find(_ view: UIView, matching matches: (UIView) -> Bool) -> UIView? {
+        if matches(view) { return view }
+        for child in view.subviews {
+            if let match = find(child, matching: matches) { return match }
+        }
+        return nil
+    }
+    let firstResponder = find(window) { $0.isFirstResponder }
+    let composer = find(window) { $0 is UITextView && $0.accessibilityIdentifier == "composer.text" }
+    let native = composer as? ComposerTextView.NativeTextView
+    let focused = firstResponder.map { "\(type(of: $0)) \(ObjectIdentifier($0))" } ?? "none"
+    let input = composer.map { String(describing: ObjectIdentifier($0)) } ?? "none"
+    let frame = composer.map { String(describing: $0.convert($0.bounds, to: window)) } ?? "none"
+    let requested = native.map { String($0.wantsFocus) } ?? "unknown"
+    let scene = window.windowScene.map { String(describing: $0.activationState) } ?? "none"
+    return "key=\(window.isKeyWindow) scene=\(scene) responder=\(focused) composer=\(input) wantsFocus=\(requested) frame=\(frame)"
 }
