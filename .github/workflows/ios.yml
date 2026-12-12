@@ -4,7 +4,7 @@ on:
     push:
         branches:
             - main
-            - experiment/ios-ci-iphone-shards-2878
+            - experiment/ios-ipad-stability-2878
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
@@ -161,9 +161,11 @@ jobs:
               env:
                   DEVICE: ${{ matrix.device }}
                   REUSED: ${{ steps.products.outputs.ready }}
-                  PREFETCH_REMAINING: ${{ github.ref_name == 'experiment/ios-ci-iphone-shards-2878' && contains(fromJSON('["3","5","10"]'), github.run_attempt) }}
+                  # The first run is for producing the cache. Alternate three complete pairs.
+                  # 2/4/6 perform no preread on any device. 7 onward holds the same configuration.
+                  PREFETCH_ALL: ${{ github.ref_name != 'experiment/ios-ipad-stability-2878' || !contains(fromJSON('["2","4","6"]'), github.run_attempt) }}
               run: |
-                  if [[ $DEVICE == iphone-a || $PREFETCH_REMAINING == true ]]; then
+                  if [[ $PREFETCH_ALL == true ]]; then
                       # Read metadata at low priority before simulator boot. No devices
                       # or runtimes are changed. A missing prefetch is non-fatal.
                       (
@@ -203,9 +205,7 @@ jobs:
                   DEVICE: ${{ matrix.device }}
                   HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
                   RESULT_BUNDLE: ${{ matrix.bundle }}
-                  # Nine interleaved warm reruns. Change only the startup order or only the read-ahead.
-                  # Xcode first 2/7/9, read-ahead on all devices 3/5/10, control 4/6/8.
-                  XCODE_FIRST: ${{ github.ref_name == 'experiment/ios-ci-iphone-shards-2878' && contains(fromJSON('["2","7","9"]'), github.run_attempt) }}
+                  XCODE_FIRST: 'false'
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
                   shopt -s nullglob
@@ -244,6 +244,14 @@ jobs:
                       done
                   fi
                   DEVICE_ID=$(ios/scripts/test-transcript.sh --reuse-device)
+                  # BEGIN PRESSURE PROBE
+                  if [[ $DEVICE == ipad ]]; then
+                      xcrun --sdk macosx clang -O2 .github/diagnostics/ipad-memory.c -o "$RUNNER_TEMP/ipad-monitor"
+                      "$RUNNER_TEMP/ipad-monitor" > "$RUNNER_TEMP/ipad-memory.csv" &
+                      watcher=$!
+                      trap 'kill -TERM "$watcher" 2>/dev/null || true' EXIT
+                  fi
+                  # END PRESSURE PROBE
                   status=0
                   python3 ios/scripts/boot-and-test.py "$DEVICE_ID" "$DEVELOPER_DIR/usr/bin/xcodebuild" test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$DEVICE_ID" \
@@ -254,6 +262,15 @@ jobs:
                       -maximum-test-execution-time-allowance 180 \
                       -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
                   echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
+                  # BEGIN PRESSURE PROBE
+                  if [[ $DEVICE == ipad ]]; then
+                      kill -TERM "$watcher" 2>/dev/null || true
+                      wait "$watcher" || echo "::warning::iPad resource sampler exited early"
+                      trap - EXIT
+                      sed 's/^/IPAD_VM /' "$RUNNER_TEMP/ipad-memory.csv"
+                      echo "IPAD_VM_DIGEST $(shasum -a 256 "$RUNNER_TEMP/ipad-memory.csv" | cut -d ' ' -f 1)"
+                  fi
+                  # END PRESSURE PROBE
                   if [[ $DEVICE == iphone-a ]]; then
                       # Retain the keyboard shard's bounded shutdown after the tests.
                       echo "TIMING $DEVICE-shutdown-start $(date -u +%FT%TZ)"
