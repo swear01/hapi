@@ -1,4 +1,4 @@
-name: iOS boot order and read-only device profile A/B
+name: iOS Xcode startup scheduling A/B
 
 on:
     push:
@@ -8,7 +8,7 @@ on:
             - '.github/workflows/ios-first-use-probe.yml'
 
 concurrency:
-    group: ios-boot-order-ab-${{ github.ref }}
+    group: ios-scheduler-ab-${{ github.ref }}
     cancel-in-progress: true
 
 jobs:
@@ -18,18 +18,15 @@ jobs:
         timeout-minutes: 30
         strategy:
             fail-fast: false
-            max-parallel: 3
+            max-parallel: 2
             matrix:
                 include:
                     - {round: 1, variant: control}
-                    - {round: 1, variant: file-read}
-                    - {round: 1, variant: xcode-first}
-                    - {round: 2, variant: xcode-first}
+                    - {round: 1, variant: priority}
+                    - {round: 2, variant: priority}
                     - {round: 2, variant: control}
-                    - {round: 2, variant: file-read}
-                    - {round: 3, variant: file-read}
-                    - {round: 3, variant: xcode-first}
                     - {round: 3, variant: control}
+                    - {round: 3, variant: priority}
         env:
             VARIANT: ${{ matrix.variant }}
         steps:
@@ -89,22 +86,6 @@ jobs:
               run: |
                   output="$RUNNER_TEMP/first-use-probe"
                   mkdir -p "$output"
-                  if [[ "$VARIANT" == file-read ]]; then
-                      (
-                          echo "TIMING preread-start $(date -u +%FT%TZ)"
-                          directories=(/Library/Developer/CoreSimulator/Profiles/DeviceTypes)
-                          for root in PlugIns Frameworks SharedFrameworks; do
-                              if [[ -d "$DEVELOPER_DIR/../$root" ]]; then directories+=("$DEVELOPER_DIR/../$root"); fi
-                          done
-                          /usr/bin/nice -n 10 /usr/bin/find "${directories[@]}" \
-                              -type f -name '*.plist' -print0 > "$output/profile-files"
-                          test -s "$output/profile-files"
-                          tr -cd '\000' < "$output/profile-files" | wc -c
-                          /usr/bin/nice -n 10 xargs -0 /bin/cat < "$output/profile-files" > /dev/null
-                          echo "TIMING preread-end $(date -u +%FT%TZ)"
-                      ) &
-                      preread=$!
-                  fi
                   echo "TIMING build-start $(date -u +%FT%TZ)"
                   xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
                       -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
@@ -114,7 +95,6 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
-                  if [[ "$VARIANT" == file-read ]]; then wait "$preread"; fi
                   echo "TIMING build-and-preread-complete $(date -u +%FT%TZ)"
             - name: Launch the full iPhone suite and observe boot completion
               id: probe
@@ -140,11 +120,9 @@ jobs:
                       -maximum-test-execution-time-allowance 180 \
                       -resultBundlePath "$output/first-use.xcresult" <<'PYTHON'
                   from datetime import datetime, timezone
-                  import json
                   import os
                   import subprocess
                   import sys
-                  import threading
 
                   device_id, *command = sys.argv[1:]
                   def mark(event):
@@ -152,40 +130,26 @@ jobs:
                       print(f"TIMING {event} {timestamp}", flush=True)
                       print(f"LOAD {event} {os.getloadavg()}", flush=True)
 
-                  def observe_boot():
-                      # Read state only. Xcode owns startup in this arm.
-                      for _ in range(90):
-                          if test_done.wait(1):
-                              return
-                          records = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "-j"]))
-                          state = next(d["state"] for group in records["devices"].values() for d in group if d["udid"] == device_id)
-                          if state in ("Booting", "Booted"):
-                              mark("boot-observed")
-                              result = subprocess.run(["xcrun", "simctl", "bootstatus", device_id])
-                              if result.returncode == 0:
-                                  mark("device-ready")
-                                  return
-
-                  test_done = threading.Event()
-                  observer = None
-                  if os.environ["VARIANT"] != "xcode-first":
-                      mark("boot-start")
-                      subprocess.run(["xcrun", "simctl", "bootstatus", device_id, "-b"], check=True)
-                      mark("device-ready")
+                  mark("boot-start")
+                  with subprocess.Popen(["xcrun", "simctl", "bootstatus", device_id, "-b"]) as boot:
+                      # bootstatus and its children keep the runner's original priority.
+                      # This is an ephemeral wrapper. Only renice is elevated.
+                      if os.environ["VARIANT"] == "priority":
+                          subprocess.run(["sudo", "-n", "renice", "-10", "-p", str(os.getpid())], check=True)
+                      print(f"WRAPPER uid={os.getuid()} priority={os.getpriority(os.PRIO_PROCESS, 0)}", flush=True)
+                  if boot.returncode != 0:
+                      sys.exit(boot.returncode)
+                  mark("device-ready")
                   mark("test-start")
                   with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as client:
+                      priority = os.getpriority(os.PRIO_PROCESS, client.pid)
+                      print(f"XCODE_PRIORITY {priority}", flush=True)
                       for index, line in enumerate(client.stdout):
                           if index == 0:
                               mark("first-output")
-                              if os.environ["VARIANT"] == "xcode-first":
-                                  observer = threading.Thread(target=observe_boot, daemon=True)
-                                  observer.start()
                           sys.stdout.buffer.write(line)
                           sys.stdout.buffer.flush()
                   mark("test-end")
-                  test_done.set()
-                  if observer is not None:
-                      observer.join(1)
                   sys.exit(client.returncode)
                   PYTHON
                   kill "$io_pid" 2>/dev/null || true
@@ -198,7 +162,7 @@ jobs:
               if: ${{ always() }}
               uses: actions/upload-artifact@v4
               with:
-                  name: ios-boot-order-ab-${{ matrix.round }}-${{ matrix.variant }}
+                  name: ios-scheduler-ab-${{ matrix.round }}-${{ matrix.variant }}
                   path: ${{ runner.temp }}/first-use-probe
                   if-no-files-found: error
                   retention-days: 7
