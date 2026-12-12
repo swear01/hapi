@@ -99,3 +99,5 @@ jobs:
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
                   key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
+
+# Repeat with the same Xcode 27.2 compiler and source cache keys.
