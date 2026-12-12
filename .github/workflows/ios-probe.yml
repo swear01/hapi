@@ -38,10 +38,10 @@ jobs:
                   sudo find "$img" -ls | head -20
                   if [[ $ARM == readimage* ]]; then
                       t read-start
-                      sudo find "$img" -type f -size +1M -print0 | sudo xargs -0 -n1 -P2 dd bs=8m of=/dev/null 2>&1 | grep bytes
+                      f=$(sudo find "$img" -type f -size +100M | head -1); sudo dd if="$f" of=/dev/null bs=8m 2>&1 | tail -1
                       t read-end
                       t read2-start
-                      sudo find "$img" -type f -size +1M -print0 | sudo xargs -0 -n1 -P2 dd bs=8m of=/dev/null 2>&1 | grep bytes
+                      f=$(sudo find "$img" -type f -size +100M | head -1); sudo dd if="$f" of=/dev/null bs=8m 2>&1 | tail -1
                       t read2-end
                   fi
                   runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
