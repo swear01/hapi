@@ -1,20 +1,20 @@
-name: Android API 36 Source visibility probe
+name: Android API 36 full shard Source context
 
 on:
     push:
-        branches: [experiment/android-question-scroll-2878]
+        branches: [experiment/android-question-shard-context-2878]
         paths:
             - '.github/workflows/android-question-dispatcher-probe.yml'
-            - '.github/diagnostics/question-dispatcher.sh'
+            - '.github/diagnostics/question-*'
             - 'android/app/src/androidTest/kotlin/app/hapi/companion/feature/chat/QuestionDetailsTest.kt'
 
 permissions:
     contents: read
 
 jobs:
-    control-first:
+    build:
         runs-on: ubuntu-latest
-        timeout-minutes: 30
+        timeout-minutes: 12
         outputs:
             apk-id: ${{ steps.pair.outputs.artifact-id }}
         steps:
@@ -26,34 +26,8 @@ jobs:
             - uses: gradle/actions/setup-gradle@v4
               with:
                   cache-read-only: true
-            - name: Log input JSON preparation and publication in this disposable checkout
-              run: |
-                  python3 - <<'PYTHON'
-                  from pathlib import Path
-                  path = Path('android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/ToolBodies.kt')
-                  original = path.read_text()
-                  source = original.replace(
-                      'val prepared = withContext(Dispatchers.Default) { prettyJson(input) }',
-                      '''val traceInput = input is JsonObject && "questions" in input
-                                  if (traceInput) android.util.Log.i("HapiSource", "prepare")
-                                  val prepared = withContext(Dispatchers.Default) { prettyJson(input) }''',
-                  ).replace(
-                      'withContext(Dispatchers.Main.immediate) { value = prepared }\n            }\n            text?.let { ToolTextContent(code = it, language = "json") }',
-                      '''withContext(Dispatchers.Main.immediate) {
-                                      value = prepared
-                                      if (traceInput) android.util.Log.i("HapiSource", "published")
-                                  }
-                              }
-                              text?.let {
-                                  ToolTextContent(code = it, language = "json")
-                                  if (input is JsonObject && "questions" in input) {
-                                      androidx.compose.runtime.SideEffect { android.util.Log.i("HapiSource", "composed") }
-                                  }
-                              }''',
-                  )
-                  assert source.count('"HapiSource"') == 3
-                  path.write_text(source)
-                  PYTHON
+            - name: Record JSON stage timestamps in memory on the disposable checkout
+              run: python3 .github/diagnostics/question-shard-trace.py
             - name: Build one debug APK pair for both VMs
               working-directory: android
               run: |
@@ -70,43 +44,34 @@ jobs:
                   compression-level: 0
                   if-no-files-found: error
                   retention-days: 1
-            - name: Enable KVM
-              run: |
-                  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-                  sudo udevadm control --reload-rules
-                  sudo udevadm trigger --name-match=kvm
-            - name: Run 12 pairs on API 36 with control first
-              run: bash .github/diagnostics/question-dispatcher.sh forward
-            - uses: actions/upload-artifact@v4
-              if: ${{ !cancelled() }}
-              with:
-                  name: question-control-first
-                  path: ${{ runner.temp }}/question-scroll
-                  if-no-files-found: error
-                  retention-days: 7
 
-    scroll-first:
-        needs: control-first
-        if: ${{ !cancelled() && needs.control-first.outputs.apk-id != '' }}
+    shard-context:
+        needs: build
         runs-on: ubuntu-latest
         timeout-minutes: 25
+        strategy:
+            fail-fast: false
+            matrix:
+                order: [forward, reverse]
         steps:
             - uses: actions/checkout@v4
             - uses: actions/download-artifact@v4
               with:
-                  name: question-apks
+                  artifact-ids: ${{ needs.build.outputs.apk-id }}
+                  merge-multiple: true
                   path: ${{ runner.temp }}/question-apks
             - name: Enable KVM
               run: |
                   echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
                   sudo udevadm control --reload-rules
                   sudo udevadm trigger --name-match=kvm
-            - name: Run 12 pairs on API 36 with scroll first
-              run: bash .github/diagnostics/question-dispatcher.sh reverse
+            - name: Run six alternating pairs of the full API 36 shard
+              timeout-minutes: 23
+              run: bash .github/diagnostics/question-dispatcher.sh ${{ matrix.order }}
             - uses: actions/upload-artifact@v4
               if: ${{ !cancelled() }}
               with:
-                  name: question-scroll-first
-                  path: ${{ runner.temp }}/question-scroll
+                  name: question-shard-${{ matrix.order }}
+                  path: ${{ runner.temp }}/question-shard
                   if-no-files-found: error
                   retention-days: 7

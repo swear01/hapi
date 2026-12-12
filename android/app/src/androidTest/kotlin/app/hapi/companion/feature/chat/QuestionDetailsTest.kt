@@ -1,13 +1,11 @@
 package app.hapi.companion.feature.chat
 
-import android.util.Log
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -21,12 +19,9 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.printToLog
-import androidx.test.platform.app.InstrumentationRegistry
 import app.hapi.companion.feature.chat.blocks.PendingPermissionFooter
 import app.hapi.companion.feature.chat.blocks.ToolCallBody
 import app.hapi.companion.ui.theme.HapiTheme
@@ -40,7 +35,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class QuestionDetailsTest {
-    private val variant = InstrumentationRegistry.getArguments().getString("hapiVariant") ?: "control"
     @get:Rule val compose = createComposeRule()
     private val input = HapiJson.parseToJsonElement("""{"questions":[{"id":"target","question":"部署到哪里？ **Choose a target**","prefill":"production","options":[{"label":"staging","description":"Safe for testing"},{"label":"production","description":"Live traffic"}]}]}""")
     private fun pending() = ChatToolCall(id = "question", name = "request_user_input", state = "running", input = input,
@@ -117,7 +111,6 @@ class QuestionDetailsTest {
     }
 
     @Test fun detailsFollowLiveAnswersWithoutActionsAndKeepSourceAndErrorsAccessible() {
-        Log.i("HapiRule", "variant=$variant")
         val tool = mutableStateOf(pending())
         compose.setContent {
             HapiTheme { Column(Modifier.verticalScroll(rememberScrollState())) { ToolCallBody(tool.value, basePath = null) } }
@@ -135,29 +128,14 @@ class QuestionDetailsTest {
         compose.onNodeWithTag("question-0-option-1").assertIsNotSelected().assertHasNoClickAction()
         compose.onNodeWithText("after tests").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("duplicate result").assertDoesNotExist()
-        // Exercise identical transitions repeatedly inside a warm composition.
-        // The comparison changes only whether Input is brought into view.
-        repeat(8) { cycle ->
-            Log.i("HapiBoundary", "opening cycle=$cycle")
-            compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
-            val inputSection = compose.onNodeWithText("Input").assertExists()
-            if (variant == "scroll") inputSection.performScrollTo().assertIsDisplayed()
-            Log.i("HapiBoundary", "input cycle=$cycle")
-            // Source JSON prepares off-main; wait for the content above Answers
-            // to acquire its final height before checking scroll-to visibility.
-            try {
-                compose.waitUntil("expanded source JSON appears", 10_000) { compose.onAllNodesWithText("\"questions\"", substring = true).fetchSemanticsNodes().isNotEmpty() }
-            } catch (timeout: ComposeTimeoutException) {
-                runCatching { compose.onRoot().printToLog("HapiMerged") }
-                runCatching { compose.onRoot(useUnmergedTree = true).printToLog("HapiRaw") }
-                throw timeout
-            }
-            Log.i("HapiBoundary", "json cycle=$cycle")
-            compose.onNodeWithText("Answers").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
-            compose.onNodeWithText("Input").assertDoesNotExist()
-            Log.i("HapiBoundary", "closed cycle=$cycle")
-        }
+        compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("Input").assertExists()
+        // Source JSON prepares off-main; wait for the content above Answers
+        // to acquire its final height before checking scroll-to visibility.
+        compose.waitUntil("expanded source JSON appears", 10_000) { compose.onAllNodesWithText("\"questions\"", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Answers").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Source").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("Input").assertDoesNotExist()
         compose.runOnIdle { tool.value = tool.value.copy(state = "error", result = JsonPrimitive("answer delivery failed")) }
         compose.waitUntil("answer delivery error appears", 10_000) { compose.onAllNodesWithText("answer delivery failed", substring = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("answer delivery failed", substring = true).performScrollTo().assertIsDisplayed()
