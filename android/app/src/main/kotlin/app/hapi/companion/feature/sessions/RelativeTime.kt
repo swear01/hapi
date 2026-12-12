@@ -3,6 +3,7 @@ package app.hapi.companion.feature.sessions
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import app.hapi.companion.R
+import java.util.concurrent.TimeUnit
 
 /**
  * Compact relative-age label for list rows ("now", "5m", "3h", "2d").
@@ -15,7 +16,7 @@ import app.hapi.companion.R
  */
 fun formatRelativeAge(nowMs: Long, thenMs: Long): String {
     val delta = nowMs - thenMs
-    if (delta / 1_000 < 60) return "now"
+    if (TimeUnit.MILLISECONDS.toSeconds(delta) < 60) return "now"
     val minutes = delta / 60_000
     if (minutes < 60) return "${minutes}m"
     val hours = minutes / 60
