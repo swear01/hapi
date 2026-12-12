@@ -148,6 +148,7 @@ import { useSessionRowTooltipIds } from '@/components/HoverTooltip'
 import { formatReopenError } from '@/lib/reopenError'
 import { resolveCursorReopenGate } from '@/lib/sessionResume'
 import { getSessionTitle, hasSessionTitleSignal } from '@/lib/sessionTitle'
+import { isMentionableSession, SESSION_MENTION_DRAG_MIME } from '@/lib/sessionReference'
 import { getWorktreeSessionLabel } from '@/lib/sessionWorktreeLabel'
 import {
     disambiguateProjectGroupTitles,
@@ -2109,7 +2110,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
         quickUnpinPending,
         quickArchivePending
     } = props
-    const { haptic } = usePlatform()
+    const { haptic, isTouch } = usePlatform()
     const [menuOpen, setMenuOpen] = useState(false)
     const [menuAnchorPoint, setMenuAnchorPoint] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
     const [renameOpen, setRenameOpen] = useState(false)
@@ -2413,6 +2414,12 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
                     onPointerDownCapture={(event) => {
                         pendingRequestPressedRef.current = event.target instanceof Element
                             && event.target.closest('[data-session-pending-request-id]') !== null
+                    }}
+                    draggable={!isTouch && isMentionableSession(s)}
+                    onDragStart={(event) => {
+                        // Native drag swallows mouseup; stop the long-press menu.
+                        longPressHandlers.onMouseLeave(event)
+                        event.dataTransfer.setData(SESSION_MENTION_DRAG_MIME, JSON.stringify({ id: s.id, title: sessionName }))
                     }}
                     data-session-scroll-anchor
                     data-session-id={s.id}
