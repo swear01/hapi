@@ -92,6 +92,9 @@ jobs:
             matrix:
                 api-level: [29, 36]
                 shard: [0, 1]
+                include:
+                    - api-level: 36
+                      shard: 2
         steps:
             - uses: actions/checkout@v4
             - uses: actions/setup-java@v4
