@@ -1,7 +1,7 @@
 name: ios-probe
 
-# Diagnostic only: is the first simulator boot and app launch bound by cold
-# disk reads of the runtime image? Compare reading the image up front.
+# Diagnostic only: can a simulator that already finished its first boot be
+# cached and restored on a fresh runner, skipping first-boot work?
 on:
     push:
         branches:
@@ -11,55 +11,73 @@ on:
 
 env:
     DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    DT: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
+    RT: com.apple.CoreSimulator.SimRuntime.iOS-27-2
 
 jobs:
-    probe:
+    seed:
+        runs-on: xcode-27
+        timeout-minutes: 30
+        steps:
+            - name: First boot, then save the device
+              shell: bash
+              run: |
+                  set +e
+                  t() { echo "TIMING $1 $(python3 -c 'import time;print(f"{time.time():.2f}")')"; }
+                  dev=$(xcrun simctl create seed "$DT" "$RT")
+                  t boot-start; xcrun simctl bootstatus "$dev" -b | tail -1; t ready
+                  xcrun simctl launch "$dev" com.apple.Preferences; t launch1-end
+                  xcrun simctl launch "$dev" com.apple.mobilesafari; t launch2-end
+                  sleep 30
+                  t shutdown-start; xcrun simctl shutdown "$dev"; t shutdown-end
+                  t boot2-start; xcrun simctl bootstatus "$dev" -b | tail -1; t ready2
+                  xcrun simctl launch "$dev" com.apple.Preferences; t launch3-end
+                  xcrun simctl shutdown "$dev"; t shutdown2-end
+                  d=~/Library/Developer/CoreSimulator/Devices/$dev
+                  du -sh "$d"; du -sh "$d"/data/* 2>/dev/null | sort -h | tail -8
+                  t tar-start
+                  tar -C ~/Library/Developer/CoreSimulator/Devices -cf "$RUNNER_TEMP/device.tar" "$dev"
+                  t tar-end; ls -la "$RUNNER_TEMP/device.tar"
+            - uses: actions/cache/save@v4
+              with:
+                  path: ${{ runner.temp }}/device.tar
+                  key: probe-sim-device-${{ github.run_id }}-${{ github.run_attempt }}
+    restore:
+        needs: seed
         runs-on: xcode-27
         timeout-minutes: 30
         strategy:
             fail-fast: false
             matrix:
-                arm: [control, readimage, readimage2]
+                arm: [restored, fresh]
         steps:
-            - uses: actions/checkout@v4
-            - name: Probe
+            - uses: actions/cache/restore@v4
+              if: ${{ matrix.arm == 'restored' }}
+              with:
+                  path: ${{ runner.temp }}/device.tar
+                  key: probe-sim-device-${{ github.run_id }}-${{ github.run_attempt }}
+                  fail-on-cache-miss: true
+            - name: Boot restored or fresh device
               shell: bash
               env:
                   ARM: ${{ matrix.arm }}
-                  DT: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
               run: |
                   set +e
                   t() { echo "TIMING $1 $(python3 -c 'import time;print(f"{time.time():.2f}")')"; }
-                  echo "ImageVersion=$ImageVersion"
-                  iostat -d -w 5 > "$RUNNER_TEMP/iostat.log" 2>&1 &
                   t start
-                  img=$(xcrun simctl runtime list -v | awk '/^iOS 27.2 \(24B8117\)/{f=1} f&&/Image Path:/{print $3; exit}')
-                  echo "img=$img"; ls -la "$img"; du -sh "$img"
-                  sudo find "$img" -ls | head -20
-                  if [[ $ARM == readimage* ]]; then
-                      t read-start
-                      f=$(sudo find "$img" -type f -size +100M | head -1); sudo dd if="$f" of=/dev/null bs=8m 2>&1 | tail -1
-                      t read-end
-                      t read2-start
-                      f=$(sudo find "$img" -type f -size +100M | head -1); sudo dd if="$f" of=/dev/null bs=8m 2>&1 | tail -1
-                      t read2-end
+                  if [[ $ARM == restored ]]; then
+                      dev=$(tar -tf "$RUNNER_TEMP/device.tar" | head -1 | cut -d/ -f1)
+                      tar -C ~/Library/Developer/CoreSimulator/Devices -xf "$RUNNER_TEMP/device.tar"
+                      t untar-end
+                      if ! xcrun simctl list devices | grep -i "$dev"; then
+                          echo "not visible; restarting CoreSimulatorService"
+                          killall -9 com.apple.CoreSimulator.CoreSimulatorService
+                          sleep 2; xcrun simctl list devices | grep -i "$dev"
+                      fi
+                      t visible
+                  else
+                      dev=$(xcrun simctl create seed "$DT" "$RT")
                   fi
-                  runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
-                  dev=$(xcrun simctl create probe "$DT" "$runtime")
-                  t boot-start
-                  xcrun simctl bootstatus "$dev" -b | tail -2
-                  t ready
-                  xcrun simctl launch "$dev" com.apple.Preferences
-                  t launch1-end
-                  xcrun simctl launch "$dev" com.apple.mobilesafari
-                  t launch2-end
-                  t xcversion-start
-                  xcodebuild -version
-                  t xcversion-end
-                  t xcdest-start
-                  xcodebuild -showdestinations -project ios/Hapi.xcodeproj -scheme Hapi 2>&1 | tail -3
-                  t xcdest-end
-                  kill %1
-                  echo "== iostat"; cat "$RUNNER_TEMP/iostat.log"
-                  vm_stat | head -25
-                  df -h / /System/Volumes/Data
+                  t boot-start; xcrun simctl bootstatus "$dev" -b | tail -1; t ready
+                  xcrun simctl launch "$dev" com.apple.Preferences; t launch1-end
+                  xcrun simctl launch "$dev" com.apple.mobilesafari; t launch2-end
