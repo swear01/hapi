@@ -15,47 +15,20 @@ env:
     RT: com.apple.CoreSimulator.SimRuntime.iOS-27-2
 
 jobs:
-    seed:
-        runs-on: xcode-27
-        timeout-minutes: 30
-        steps:
-            - name: First boot, then save the device
-              shell: bash
-              run: |
-                  set +e
-                  t() { echo "TIMING $1 $(python3 -c 'import time;print(f"{time.time():.2f}")')"; }
-                  dev=$(xcrun simctl create seed "$DT" "$RT")
-                  t boot-start; xcrun simctl bootstatus "$dev" -b | tail -1; t ready
-                  xcrun simctl launch "$dev" com.apple.Preferences; t launch1-end
-                  xcrun simctl launch "$dev" com.apple.mobilesafari; t launch2-end
-                  sleep 30
-                  t shutdown-start; xcrun simctl shutdown "$dev"; t shutdown-end
-                  t boot2-start; xcrun simctl bootstatus "$dev" -b | tail -1; t ready2
-                  xcrun simctl launch "$dev" com.apple.Preferences; t launch3-end
-                  xcrun simctl shutdown "$dev"; t shutdown2-end
-                  d=~/Library/Developer/CoreSimulator/Devices/$dev
-                  du -sh "$d"; du -sh "$d"/data/* 2>/dev/null | sort -h | tail -8
-                  t tar-start
-                  tar -C ~/Library/Developer/CoreSimulator/Devices -cf "$RUNNER_TEMP/device.tar" "$dev"
-                  t tar-end; ls -la "$RUNNER_TEMP/device.tar"
-            - uses: actions/cache/save@v4
-              with:
-                  path: ${{ runner.temp }}/device.tar
-                  key: probe-sim-device-${{ github.run_id }}-${{ github.run_attempt }}
     restore:
-        needs: seed
         runs-on: xcode-27
         timeout-minutes: 30
         strategy:
             fail-fast: false
             matrix:
                 arm: [restored, fresh]
+                rep: [1, 2]
         steps:
             - uses: actions/cache/restore@v4
               if: ${{ matrix.arm == 'restored' }}
               with:
                   path: ${{ runner.temp }}/device.tar
-                  key: probe-sim-device-${{ github.run_id }}-${{ github.run_attempt }}
+                  key: probe-sim-device-49007761430-1
                   fail-on-cache-miss: true
             - name: Boot restored or fresh device
               shell: bash
@@ -65,6 +38,7 @@ jobs:
                   set +e
                   t() { echo "TIMING $1 $(python3 -c 'import time;print(f"{time.time():.2f}")')"; }
                   t start
+                  ( while true; do echo "S $(date +%s) $(sysctl -n vm.swapusage | awk '{print $6}')"; ps -A -o rss=,comm= | sort -rn | head -6 | awk '{n=split($2,a,"/"); printf "P %s %d\n", a[n], $1/1024}'; sleep 3; done ) > "$RUNNER_TEMP/mem.log" 2>&1 &
                   if [[ $ARM == restored ]]; then
                       dev=$(tar -tf "$RUNNER_TEMP/device.tar" | head -1 | cut -d/ -f1)
                       tar -C ~/Library/Developer/CoreSimulator/Devices -xf "$RUNNER_TEMP/device.tar"
@@ -81,3 +55,14 @@ jobs:
                   t boot-start; xcrun simctl bootstatus "$dev" -b | tail -1; t ready
                   xcrun simctl launch "$dev" com.apple.Preferences; t launch1-end
                   xcrun simctl launch "$dev" com.apple.mobilesafari; t launch2-end
+                  sleep 90; t idle-end
+                  kill %1
+                  python3 - "$RUNNER_TEMP/mem.log" <<'PY'
+                  import sys,collections
+                  mx=collections.Counter(); swap=0
+                  for l in open(sys.argv[1]):
+                      f=l.split()
+                      if f[0]=='S' and len(f)>2: swap=max(swap,float(f[2].rstrip('M')))
+                      if f[0]=='P' and len(f)>2: mx[f[1]]=max(mx[f[1]],int(f[2]))
+                  print('MAXSWAP_MB',swap); print('MAXRSS_MB',mx.most_common(8))
+                  PY
