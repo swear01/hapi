@@ -297,6 +297,7 @@ final class TranscriptTypographyTests: XCTestCase {
                 return abs(view.bounds.width - width) < 1
                     && abs(frame.width - HapiReadingLayout.contentWidth(in: width)) < 1
                     && abs(frame.midX - width / 2) < 1
+                    && abs(frame.minY - view.contentOffset.y - offset) < 1
             }
             view.layoutIfNeeded()
             let frame = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0))).frame
