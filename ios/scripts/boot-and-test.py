@@ -41,7 +41,9 @@ def run(udid, command):
     first, second = ("xcode", "boot") if order == "true" else ("boot", "xcode")
     commands = {"boot": ["xcrun", "simctl", "bootstatus", udid, "-b"], "xcode": command}
     processes, codes, tails, deadlines = {}, {}, {}, {}
-    banner = booting = triggered = False
+    banner = booting = triggered = result_path = False
+    measure = os.getenv("DEVICE") == "ipad"
+    writes = {}
 
     def start(role):
         try:
@@ -56,7 +58,7 @@ def run(udid, command):
             tails[stream] = b""
 
     def receive(key, *, final=False):
-        nonlocal banner, booting, triggered
+        nonlocal banner, booting, triggered, result_path
         role, dest = key.data
         source = key.fileobj
         try:
@@ -75,8 +77,23 @@ def run(udid, command):
             if not block and not line:
                 continue
             # End an unterminated stdout tail before printing another timing record.
-            dest.write(line + (b"\n" if block or dest is sys.stdout.buffer else b""))
+            payload = line + (b"\n" if block or dest is sys.stdout.buffer else b"")
+            if measure:
+                began = time.monotonic()
+            dest.write(payload)
             dest.flush()
+            if measure:
+                elapsed = time.monotonic() - began
+                channel = "stdout" if dest is sys.stdout.buffer else "stderr"
+                stat = writes.setdefault((role, channel), [0, 0.0, 0.0, "-"])
+                stat[0] += len(payload)
+                stat[1] += elapsed
+                if elapsed > stat[2]:
+                    stat[2] = elapsed
+                    stat[3] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                if role == "xcode" and not result_path and line.startswith(b"Writing result bundle at path:"):
+                    result_path = True
+                    mark("result-observed")
             if banner and booting:
                 continue
             heading = re.sub(rb"\x1b\[[0-9;]*m", b"", line).strip()
@@ -102,6 +119,8 @@ def run(udid, command):
                     continue
                 codes[role] = proc.returncode
                 deadlines[role] = now + 1.0
+                if measure and role == "xcode":
+                    mark("xcode-exited")
                 if role == "boot" and proc.returncode == 0:
                     mark("ready")
                 if second not in processes and second not in codes:
@@ -120,6 +139,9 @@ def run(udid, command):
         print("::warning::Startup order unverified or a command failed. Exclude this timing.", flush=True)
     print(f"LAUNCH_ORDER first={first} triggered={triggered} banner={banner} status0={booting} "
           f"boot_rc={codes['boot']} xcode_rc={codes['xcode']} valid={valid}", flush=True)
+    for (role, channel), (length, total, longest, end) in sorted(writes.items()):
+        print(f"OUTPUT_WRITE role={role} channel={channel} bytes={length} "
+              f"total_s={total:.6f} longest_s={longest:.6f} longest_end={end}", flush=True)
     rc = codes["xcode"] or codes["boot"]
     return 128 - rc if rc < 0 else rc
 

@@ -1,0 +1,79 @@
+name: iOS iPad resource evidence
+on:
+  push:
+    branches: [experiment/ios-ipad-pressure-2878]
+    paths:
+      - .github/diagnostics/ipad-*
+      - .github/workflows/ios-ipad-pressure.yml
+permissions:
+  contents: read
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+  HAPI_TEST_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
+  DEVICE: ipad
+  XCODE_FIRST: 'false'
+jobs:
+  ipad:
+    runs-on: xcode-27
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: normal, pair: 1}
+          - {variant: detach, pair: 1}
+          - {variant: detach, pair: 2}
+          - {variant: normal, pair: 2}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record host and add operation marks
+        env:
+          ARM: ${{ matrix.variant }}
+        shell: bash
+        run: |
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR ImageVersion=$ImageVersion"
+          xcodebuild -version
+          sysctl hw.memsize hw.ncpu
+          python3 .github/diagnostics/ipad-probe.py "$ARM"
+          xcrun --sdk macosx clang -O2 -Wall .github/diagnostics/ipad-memory.c -o "$RUNNER_TEMP/monitor"
+          git diff -- ios/HapiTests/SessionSplitPresentationTests.swift
+      - name: Build native simulator test bundle
+        shell: bash
+        timeout-minutes: 14
+        run: |
+          xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
+            -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
+            -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
+            -enableCodeCoverage NO CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
+      - name: Run all iPad cases with unchanged assertions
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          shopt -s nullglob
+          plans=("$RUNNER_TEMP"/hapi-test-build/Build/Products/*.xctestrun)
+          [[ ${#plans[@]} -eq 1 ]]
+          DEVICE_ID=$(ios/scripts/test-transcript.sh --reuse-device)
+          "$RUNNER_TEMP/monitor" > "$RUNNER_TEMP/memory.csv" &
+          watcher=$!
+          trap 'kill -TERM "$watcher" 2>/dev/null || true; wait "$watcher" || true' EXIT
+          python3 ios/scripts/boot-and-test.py "$DEVICE_ID" "$DEVELOPER_DIR/usr/bin/xcodebuild" test-without-building -xctestrun "${plans[0]}" \
+              -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+              -parallel-testing-enabled NO -collect-test-diagnostics never \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
+              -maximum-test-execution-time-allowance 180 \
+              -resultBundlePath "$RUNNER_TEMP/ipad.xcresult" \
+              -only-testing:HapiTests/SessionNavigationTests \
+              -only-testing:HapiTests/SessionSplitPresentationTests \
+              -only-testing:HapiTests/TranscriptTypographyTests \
+              -only-testing:HapiTests/TranscriptGeometryTests
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: ipad-${{ matrix.pair }}-${{ matrix.variant }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ipad.xcresult
+            ${{ runner.temp }}/memory.csv
+          retention-days: 7
+          if-no-files-found: error
