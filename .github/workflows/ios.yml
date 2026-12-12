@@ -3,6 +3,7 @@ name: ios
 on:
     push:
         branches:
+            - main
             - experiment/ios-ci-iphone-shards-2878
         paths:
             - 'ios/**'
@@ -18,6 +19,9 @@ concurrency:
     group: ios-${{ github.ref }}
     cancel-in-progress: true
 
+env:
+    DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+
 jobs:
     # Xcode 27.1+ is required: the app uses iOS 27.1 SDK APIs (e.g. UIHingeInteraction).
     package-tests:
@@ -31,7 +35,7 @@ jobs:
             - name: Run HapiKit package tests
               run: swift test --package-path ios/Packages/HapiKit
 
-    # Simulator jobs build and test in the same runner workspace. Warm benchmark run 3.
+    # Build locally. Xcode opens its own simulator except on the keyboard shard.
     ios-simulator:
         runs-on: xcode-27
         timeout-minutes: 30
@@ -57,8 +61,10 @@ jobs:
               id: toolchain
               shell: bash
               run: |
-                  xcodebuild -version
-                  echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+                  echo "DEVELOPER_DIR=$DEVELOPER_DIR ImageVersion=$ImageVersion"
+                  version=$(xcodebuild -version)
+                  echo "$version"
+                  echo "build=$(awk '/Build version/ {print $3}' <<< "$version")" >> "$GITHUB_OUTPUT"
                   echo "inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)" >> "$GITHUB_OUTPUT"
                   echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
             - name: Cache SwiftPM sources
@@ -84,7 +90,24 @@ jobs:
             - name: Build tests on simulator runner
               id: build
               shell: bash
+              env:
+                  DEVICE: ${{ matrix.device }}
               run: |
+                  if [[ $DEVICE == iphone-a ]]; then
+                      # Read metadata at low priority while Xcode builds. No devices
+                      # or runtimes are changed. A missing prefetch is non-fatal.
+                      (
+                          set -eo pipefail
+                          echo "TIMING preread-start $(date -u +%FT%TZ)"
+                          nice -n 10 find /Library/Developer/CoreSimulator/Profiles/DeviceTypes \
+                              "$DEVELOPER_DIR"/../{PlugIns,Frameworks,SharedFrameworks} \
+                              -type f -name '*.plist' -print0 > "$RUNNER_TEMP/profile-files"
+                          test -s "$RUNNER_TEMP/profile-files"
+                          nice -n 10 xargs -0 /bin/cat < "$RUNNER_TEMP/profile-files" > /dev/null
+                          echo "TIMING preread-end $(date -u +%FT%TZ)"
+                      ) &
+                      preread=$!
+                  fi
                   echo "TIMING build-start $(date -u +%FT%TZ)"
                   xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
                       -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
@@ -94,24 +117,15 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
                       COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
                   echo "TIMING build-complete $(date -u +%FT%TZ)"
-            - name: Start simulator
-              id: prepare
-              shell: bash
-              env:
-                  HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
-                  DEVICE: ${{ matrix.device }}
-              run: |
-                  device_id=$(ios/scripts/test-transcript.sh --reuse-device)
-                  echo "device-id=$device_id" >> "$GITHUB_OUTPUT"
-                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
-                  xcrun simctl bootstatus "$device_id" -b
-                  echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
+                  if [[ -n ${preread:-} ]]; then
+                      wait "$preread" || echo "::warning::Could not prefetch all simulator metadata"
+                  fi
             - name: Run simulator regression tests
               timeout-minutes: ${{ matrix.test-timeout }}
               shell: bash
               env:
                   DEVICE: ${{ matrix.device }}
-                  DEVICE_ID: ${{ steps.prepare.outputs.device-id }}
+                  HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
                   RESULT_BUNDLE: ${{ matrix.bundle }}
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
@@ -128,32 +142,17 @@ jobs:
                           -only-testing:HapiTests/TranscriptTypographyTests \
                           -only-testing:HapiTests/TranscriptGeometryTests
                   else
-                      # Balance the classes by the median XCTest durations in the
-                      # three unsharded warm runs. New classes run on iPhone B.
+                      # Keep the four suites that render the system keyboard on
+                      # the already-booted device, together with their usual openers.
+                      # The other shard includes every new suite by default.
                       shard_a=(
                           AttachmentUploadPresentationTests
+                          ChatHistoryPumpTests
                           CodexPlanActionPresentationTests
-                          GeneratedMediaTests
-                          ManualPairingFormTests
-                          NewSessionDirectoryTests
-                          NotificationRoutingTests
-                          PermissionActionPresentationTests
-                          PlanProposalPresentationTests
-                          SessionConfigPresentationTests
-                          SessionConfigTests
-                          SessionGroupPresentationTests
-                          SessionListFilterTests
-                          SessionListFrameProfileTests
-                          SessionNavigationTests
-                          ToolContentPresentationTests
-                          ToolInspectionPresentationTests
-                          ToolInspectionTests
-                          ToolTranscriptPresentationTests
-                          TranscriptGeometryTests
-                          TranscriptLayoutTests
-                          TranscriptRefreshTests
-                          TranscriptTypographyTests
-                          TypographySnapshotTests
+                          CompactionPresentationTests
+                          ComposerMentionPresentationTests
+                          ManualEntryPresentationTests
+                          ScratchlistPresentationTests
                       )
                       selector=skip-testing
                       if [[ $DEVICE == iphone-a ]]; then
@@ -163,9 +162,32 @@ jobs:
                           set -- "$@" "-$selector:HapiTests/$suite"
                       done
                   fi
+                  DEVICE_ID=$(ios/scripts/test-transcript.sh --reuse-device)
+                  if [[ $DEVICE == iphone-a ]]; then
+                      echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
+                      xcrun simctl bootstatus "$DEVICE_ID" -b
+                      echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
+                  else
+                      # Passive measurement only. Let test-without-building boot
+                      # the device. Never launch an extra boot or block the test.
+                      (
+                          for ((i=0; i<60; i++)); do
+                              sleep 2
+                              if xcrun simctl list devices | grep -E "\($DEVICE_ID\) \(Boot(ing|ed)\)" >/dev/null; then
+                                  echo "TIMING $DEVICE-boot-observed $(date -u +%FT%TZ)"
+                                  if xcrun simctl bootstatus "$DEVICE_ID"; then
+                                      echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
+                                  fi
+                                  break
+                              fi
+                          done
+                      ) &
+                      observer=$!
+                      trap 'jobs -pr | grep -qx "$observer" && kill "$observer" 2>/dev/null || true' EXIT
+                  fi
                   echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
                   status=0
-                  xcodebuild test-without-building -xctestrun "${plans[0]}" \
+                  "$DEVELOPER_DIR/usr/bin/xcodebuild" test-without-building -xctestrun "${plans[0]}" \
                       -destination "platform=iOS Simulator,id=$DEVICE_ID" \
                       -parallel-testing-enabled NO \
                       -collect-test-diagnostics never \
@@ -174,6 +196,14 @@ jobs:
                       -maximum-test-execution-time-allowance 180 \
                       -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
                   echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
+                  if [[ $DEVICE == iphone-a ]]; then
+                      # Only this shard booted a simulator outside Xcode. Bound
+                      # teardown on the disposable runner and preserve XCTest's status.
+                      echo "TIMING $DEVICE-shutdown-start $(date -u +%FT%TZ)"
+                      perl -e 'alarm 30; exec @ARGV' xcrun simctl shutdown "$DEVICE_ID" ||
+                          echo "::warning::Could not finish simulator shutdown in 30 seconds"
+                      echo "TIMING $DEVICE-shutdown-end $(date -u +%FT%TZ)"
+                  fi
                   exit "$status"
             - name: Upload regression test results
               if: ${{ always() }}
