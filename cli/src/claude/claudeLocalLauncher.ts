@@ -66,7 +66,8 @@ export async function claudeLocalLauncher(session: Session): Promise<'switch' | 
             stampContextWindow(message, session.localContextModel)
             // Native JSONL from the local scanner — preserve chain ids (#2853).
             toolResultImages.send(session.client, message, { nativeChainIds: true })
-        }
+        },
+        customTitles: session.customTitles
     });
 
     const handleSessionFound = (sessionId: string) => {
