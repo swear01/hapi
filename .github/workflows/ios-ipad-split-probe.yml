@@ -1,4 +1,4 @@
-name: iPad split navigation A/B
+name: iPad compact navigation failure trace
 
 on:
     push:
@@ -15,28 +15,10 @@ jobs:
     ios-simulator:
         runs-on: xcode-27
         timeout-minutes: 30
-        strategy:
-            fail-fast: false
-            max-parallel: 1
-            matrix:
-                include:
-                    - variant: pre-integration
-                      ref: fe00ecf9ec12ff3f25a35f29f63aa41fc1171fea
-                    - variant: integrated
-                      ref: f18d59d5ed05a9f1c53d4039921fe7ae8e6c798a
         steps:
             - uses: actions/checkout@v4
               with:
-                  ref: ${{ matrix.ref }}
-            - name: Install the same failure-only diagnostics
-              shell: bash
-              run: |
-                  file=ios/HapiTests/SessionSplitPresentationTests.swift
-                  echo "TEST_SOURCE $(git rev-parse HEAD)"
-                  # Verify that both pinned sources start with the identical test.
-                  test "$(git hash-object "$file")" = e9aa75f2f7e37c0c68e078ec95e900bfa54c785f
-                  git fetch --no-tags --depth=1 origin 5fcb4824c9b0ce4d164cf709a868875596457c52
-                  git show "FETCH_HEAD:$file" > "$file"
+                  ref: 5fcb4824c9b0ce4d164cf709a868875596457c52
             - name: Identify Xcode and runner image
               id: toolchain
               shell: bash
@@ -56,13 +38,13 @@ jobs:
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/SourcePackages
-                  key: hapi-ipad-split-ab-2878-v1-${{ matrix.variant }}-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+                  key: hapi-ipad-split-trace-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
             - name: Cache Xcode compilation outputs
               id: xcode-cache
               uses: actions/cache/restore@v4
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
-                  key: hapi-ipad-split-ab-2878-v1-${{ matrix.variant }}-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
+                  key: hapi-ipad-split-trace-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
             - name: Check manual localization catalog
               env:
                   PYTHONDONTWRITEBYTECODE: '1'
@@ -94,14 +76,22 @@ jobs:
               with:
                   path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
                   key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
-            - name: Boot simulator and run regression tests
-              timeout-minutes: 18
+            - name: Start simulator
+              id: prepare
               shell: bash
               env:
                   HAPI_TEST_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
-                  DEVICE: ipad
-                  XCODEBUILD: ${{ steps.toolchain.outputs.binary }}
-                  RESULT_BUNDLE: ipad-regression
+              run: |
+                  device_id=$(ios/scripts/test-transcript.sh --reuse-device)
+                  echo "device-id=$device_id" >> "$GITHUB_OUTPUT"
+                  echo "TIMING ipad-boot-start $(date -u +%FT%TZ)"
+                  xcrun simctl bootstatus "$device_id" -b
+                  echo "TIMING ipad-ready $(date -u +%FT%TZ)"
+            - name: Run simulator regression tests
+              timeout-minutes: 15
+              shell: bash
+              env:
+                  DEVICE_ID: ${{ steps.prepare.outputs.device-id }}
               run: |
                   products="$RUNNER_TEMP/hapi-test-build/Build/Products"
                   shopt -s nullglob
@@ -114,27 +104,23 @@ jobs:
                       -only-testing:HapiTests/SessionSplitPresentationTests \
                       -only-testing:HapiTests/TranscriptTypographyTests \
                       -only-testing:HapiTests/TranscriptGeometryTests
-                  device_id=$(ios/scripts/test-transcript.sh --reuse-device)
-                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
-                  xcrun simctl bootstatus "$device_id" -b
-                  echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
-                  echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
+                  echo "TIMING ipad-test-invoked $(date -u +%FT%TZ)"
                   status=0
-                  "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
-                      -destination "platform=iOS Simulator,id=$device_id" \
+                  xcodebuild test-without-building -xctestrun "${plans[0]}" \
+                      -destination "platform=iOS Simulator,id=$DEVICE_ID" \
                       -parallel-testing-enabled NO \
                       -collect-test-diagnostics never \
                       -test-timeouts-enabled YES \
                       -default-test-execution-time-allowance 120 \
                       -maximum-test-execution-time-allowance 180 \
-                      -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
-                  echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
+                      -resultBundlePath "$RUNNER_TEMP/ipad-regression.xcresult" "$@" || status=$?
+                  echo "TIMING ipad-test-ended $(date -u +%FT%TZ)"
                   exit "$status"
             - name: Upload regression test results
               if: ${{ always() }}
               uses: actions/upload-artifact@v4
               with:
-                  name: ipad-split-${{ matrix.variant }}-attempt-${{ github.run_attempt }}
+                  name: ipad-split-trace-attempt-${{ github.run_attempt }}
                   path: ${{ runner.temp }}/ipad-regression.xcresult
                   if-no-files-found: error
                   retention-days: 7
