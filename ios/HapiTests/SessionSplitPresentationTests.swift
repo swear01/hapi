@@ -167,7 +167,11 @@ final class SessionSplitPresentationTests: XCTestCase {
         XCTAssertEqual(navigation.selectedSessionId, "b")
         XCTAssertTrue(navigation.detailPath.isEmpty)
         navigation.remove("b")
+        let failuresBeforeSidebar = testRun?.failureCount ?? 0
         try await settle { self.findView("home.sessions", in: window) != nil }
+        if (testRun?.failureCount ?? 0) > failuresBeforeSidebar {
+            recordCompactNavigationState(navigation, split: split, window: window)
+        }
         XCTAssertNil(navigation.selectedSessionId)
 #endif
     }
@@ -405,6 +409,28 @@ final class SessionSplitPresentationTests: XCTestCase {
     private func findController<T: UIViewController>(_ type: T.Type, in controller: UIViewController) -> T? {
         if let result = controller as? T { return result }
         return controller.children.lazy.compactMap { self.findController(type, in: $0) }.first
+    }
+
+    private func recordCompactNavigationState(
+        _ navigation: SessionNavigationState, split: UISplitViewController, window: UIWindow
+    ) {
+        func controllers(_ controller: UIViewController, depth: Int = 0) -> [String] {
+            let view = controller.viewIfLoaded
+            let summary = "\(type(of: controller)) attached=\(view?.window === window) hidden=\(view?.isHidden.description ?? "nil") frame=\(String(describing: view?.frame))"
+            return [String(repeating: " ", count: depth) + summary]
+                + controller.children.flatMap { controllers($0, depth: depth + 1) }
+        }
+        func identifiers(_ view: UIView) -> [String] {
+            let current = view.accessibilityIdentifier.map { ["\($0) hidden=\(view.isHidden) alpha=\(view.alpha) frame=\(view.frame)"] } ?? []
+            return current + view.subviews.flatMap(identifiers)
+        }
+        let state = "selection=\(String(describing: navigation.selectedSessionId)) path=\(navigation.detailPath.count) compact=\(navigation.preferredCompactColumn) visibility=\(navigation.columnVisibility) collapsed=\(split.isCollapsed) displayMode=\(split.displayMode) key=\(window.isKeyWindow)"
+        let report = ([state] + controllers(split) + identifiers(window)).joined(separator: "\n")
+        print("Compact navigation failure state:\n\(report)")
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "compact-navigation-after-removal"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func nativeBack(in controller: UIViewController) throws {

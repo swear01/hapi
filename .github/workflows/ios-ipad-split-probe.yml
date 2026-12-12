@@ -1,0 +1,109 @@
+name: iPad split navigation baseline probe
+
+on:
+    push:
+        branches:
+            - experiment/ios-ipad-split-probe-2878
+        paths:
+            - '.github/workflows/ios-ipad-split-probe.yml'
+            - 'ios/HapiTests/SessionSplitPresentationTests.swift'
+
+jobs:
+    ios-simulator:
+        runs-on: xcode-27
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v4
+            - name: Identify Xcode and runner image
+              id: toolchain
+              shell: bash
+              run: |
+                  echo "TIMING xcode-resolution-start $(date -u +%FT%TZ)"
+                  xcodebuild_bin="$(xcode-select -p)/usr/bin/xcodebuild"
+                  test -x "$xcodebuild_bin"
+                  echo "binary=$xcodebuild_bin" >> "$GITHUB_OUTPUT"
+                  echo "TIMING xcode-resolution-end $(date -u +%FT%TZ)"
+                  version=$("$xcodebuild_bin" -version)
+                  echo "$version"
+                  echo "inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)" >> "$GITHUB_OUTPUT"
+                  echo "build=$(awk '/Build version/ {print $3}' <<< "$version")" >> "$GITHUB_OUTPUT"
+                  echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
+            - name: Cache SwiftPM sources
+              id: spm-cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
+                  key: hapi-ios-local-combined-2878-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
+            - name: Cache Xcode compilation outputs
+              id: xcode-cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
+                  key: hapi-ios-local-combined-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
+                  restore-keys: |
+                      hapi-ios-local-combined-2878-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+            - name: Check manual localization catalog
+              env:
+                  PYTHONDONTWRITEBYTECODE: '1'
+              run: |
+                  python3 ios/scripts/localizations.py --check
+                  python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
+            - name: Build tests on simulator runner
+              id: build
+              shell: bash
+              run: |
+                  echo "TIMING build-start $(date -u +%FT%TZ)"
+                  xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
+                      -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
+                      -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
+                      -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
+                      -enableCodeCoverage NO \
+                      CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
+                      COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
+                  echo "TIMING build-complete $(date -u +%FT%TZ)"
+            - name: Boot simulator and run regression tests
+              timeout-minutes: 18
+              shell: bash
+              env:
+                  HAPI_TEST_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
+                  DEVICE: ipad
+                  XCODEBUILD: ${{ steps.toolchain.outputs.binary }}
+                  RESULT_BUNDLE: ipad-regression
+              run: |
+                  products="$RUNNER_TEMP/hapi-test-build/Build/Products"
+                  shopt -s nullglob
+                  plans=("$products"/*.xctestrun)
+                  if [[ ${#plans[@]} -ne 1 ]]; then
+                      echo "::error::Expected one simulator .xctestrun, found ${#plans[@]}"
+                      exit 1
+                  fi
+                  set -- -only-testing:HapiTests/SessionNavigationTests \
+                      -only-testing:HapiTests/SessionSplitPresentationTests \
+                      -only-testing:HapiTests/TranscriptTypographyTests \
+                      -only-testing:HapiTests/TranscriptGeometryTests
+                  device_id=$(ios/scripts/test-transcript.sh --reuse-device)
+                  echo "TIMING $DEVICE-boot-start $(date -u +%FT%TZ)"
+                  xcrun simctl bootstatus "$device_id" -b
+                  echo "TIMING $DEVICE-ready $(date -u +%FT%TZ)"
+                  echo "TIMING $DEVICE-test-invoked $(date -u +%FT%TZ)"
+                  status=0
+                  "$XCODEBUILD" test-without-building -xctestrun "${plans[0]}" \
+                      -destination "platform=iOS Simulator,id=$device_id" \
+                      -parallel-testing-enabled NO \
+                      -collect-test-diagnostics never \
+                      -test-timeouts-enabled YES \
+                      -default-test-execution-time-allowance 120 \
+                      -maximum-test-execution-time-allowance 180 \
+                      -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" || status=$?
+                  echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
+                  exit "$status"
+            - name: Upload regression test results
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ios-simulator-regression-test-results-ipad-attempt-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/ipad-regression.xcresult
+                  if-no-files-found: error
+                  retention-days: 7
+            - name: Verify localization catalog was not rewritten
+              run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
