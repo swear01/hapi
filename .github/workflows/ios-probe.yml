@@ -19,7 +19,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                arm: [control, readimage]
+                arm: [control, readimage, readimage2]
         steps:
             - uses: actions/checkout@v4
             - name: Probe
@@ -35,12 +35,13 @@ jobs:
                   t start
                   img=$(xcrun simctl runtime list -v | awk '/^iOS 27.2 \(24B8117\)/{f=1} f&&/Image Path:/{print $3; exit}')
                   echo "img=$img"; ls -la "$img"; du -sh "$img"
-                  if [[ $ARM == readimage ]]; then
+                  sudo find "$img" -ls | head -20
+                  if [[ $ARM == readimage* ]]; then
                       t read-start
-                      find "$img" -type f -print0 | xargs -0 -n1 -P4 dd bs=4m of=/dev/null 2>&1 | grep bytes
+                      sudo find "$img" -type f -size +1M -print0 | sudo xargs -0 -n1 -P2 dd bs=8m of=/dev/null 2>&1 | grep bytes
                       t read-end
                       t read2-start
-                      find "$img" -type f -print0 | xargs -0 -n1 -P4 dd bs=4m of=/dev/null 2>&1 | grep bytes
+                      sudo find "$img" -type f -size +1M -print0 | sudo xargs -0 -n1 -P2 dd bs=8m of=/dev/null 2>&1 | grep bytes
                       t read2-end
                   fi
                   runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
