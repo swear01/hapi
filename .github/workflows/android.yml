@@ -4,7 +4,7 @@ on:
     push:
         branches:
             - main
-            - experiment/android-fixture-cache-2878
+            - experiment/android-warm-three-min-2878
         paths:
             - 'android/**'
             - 'shared/fixtures/**'
@@ -38,7 +38,7 @@ jobs:
             # accepted); AGP auto-installs any missing platform/build-tools.
             - uses: gradle/actions/setup-gradle@v4
               with:
-                  cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
+                  cache-read-only: ${{ github.ref_name != 'experiment/android-warm-three-min-2878' && github.ref_name != github.event.repository.default_branch }}
             - name: Prefetch the Robolectric runtime for the changed-source run
               if: github.event_name == 'pull_request'
               run: bash ci/prefetch-robolectric-sdk.sh
@@ -71,7 +71,7 @@ jobs:
                   java-version: '21'
             - uses: gradle/actions/setup-gradle@v4
               with:
-                  cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
+                  cache-read-only: ${{ github.ref_name != 'experiment/android-warm-three-min-2878' && github.ref_name != github.event.repository.default_branch }}
             - name: Assemble debug APK and lint
               run: ./gradlew --profile :app:assembleDebug :app:lintDebug
             - name: Upload Gradle profile
@@ -98,7 +98,7 @@ jobs:
                   java-version: '21'
             - uses: gradle/actions/setup-gradle@v4
               with:
-                  cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
+                  cache-read-only: ${{ github.ref_name != 'experiment/android-warm-three-min-2878' && github.ref_name != github.event.repository.default_branch }}
             - name: Enable KVM
               run: |
                   echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
