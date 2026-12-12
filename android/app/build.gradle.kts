@@ -158,6 +158,10 @@ android {
         unitTests.isIncludeAndroidResources = true
         unitTests.all { test ->
             test.maxParallelForks = ciTestForks.get()
+            // Keep the three Robolectric workers off the runner during the data module's timing tests.
+            if (test.name == "testDebugUnitTest" && ciTestForks.get() > 1) {
+                test.mustRunAfter(":core:data:testDebugUnitTest")
+            }
             val fixtures = rootDir.parentFile.resolve("shared/fixtures")
             test.inputs.dir(fixtures).withPathSensitivity(PathSensitivity.RELATIVE)
             test.systemProperty("hapi.fixtures.dir", fixtures.absolutePath)
