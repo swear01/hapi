@@ -79,6 +79,15 @@ describe('GroupDialog', () => {
         expect(screen.queryByRole('button', { name: 'Leave group' })).toBeNull()
     })
 
+    it('keeps the loaded group when a later reload fails', () => {
+        const self = session('self', 'Me')
+        const other = session('other', 'Other')
+        renderDialog(self, [self, other], {}, 'Failed to load sessions')
+
+        expect(screen.getByText('Failed to load sessions')).toBeInTheDocument()
+        expect(screen.getByRole('heading', { name: 'Join group' })).toBeInTheDocument()
+    })
+
     it('shows a load error instead of an empty ungrouped group', () => {
         const self = session('self', 'Me')
         renderDialog(self, [], {}, 'Failed to load sessions')
