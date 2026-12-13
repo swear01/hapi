@@ -1,0 +1,66 @@
+From e79ca9bc18bcd4e567f97a0cd4f8d0d5625377b9 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:24:02 +0800
+Subject: [PATCH 59/65] chore(maintenance): let an operator-reviewed fix carry
+ waive CI, bot and maintainer-silence gates
+
+Rows marked OPERATOR_CARRY_EXCEPTION print the waived gates instead of failing. A negative maintainer signal, non-carry decision, broad scope or behavior change still fails.
+---
+ tools/maintenance/sync-from-upstream.sh       | 10 ++++++++--
+ .../tests/test_sync_from_upstream.py          | 19 +++++++++++++++++++
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/tools/maintenance/sync-from-upstream.sh b/tools/maintenance/sync-from-upstream.sh
+index 430f125fd..ea12d0f24 100755
+--- a/tools/maintenance/sync-from-upstream.sh
++++ b/tools/maintenance/sync-from-upstream.sh
+@@ -229,8 +229,14 @@ with open(manifest_path) as handle:
+             else:
+                 print("PERSONAL_PR_AUTO_CARRY {}: passes standard gates".format(ref))
+         elif violations:
+-            print("PR_QUALITY_GATE_FAILED {}: {}".format(ref, ",".join(violations)), file=sys.stderr)
+-            failed = True
++            # An operator-reviewed fix may waive CI-state, bot and maintainer-silence gates,
++            # never a negative maintainer signal, a non-carry decision, scope or behavior.
++            waivable = all(v.startswith(("status-", "bot-")) or v == "maintainer-none" for v in violations)
++            if waivable and "OPERATOR_CARRY_EXCEPTION" in row["reason"]:
++                print("OPERATOR_CARRY_EXCEPTION {}: {} | {}".format(ref, ",".join(violations), row["reason"]))
++            else:
++                print("PR_QUALITY_GATE_FAILED {}: {}".format(ref, ",".join(violations)), file=sys.stderr)
++                failed = True
+ 
+ for ref, row in rows.items():
+     if row["decision"] == "carry" and ref not in manifest_carries:
+diff --git a/tools/maintenance/tests/test_sync_from_upstream.py b/tools/maintenance/tests/test_sync_from_upstream.py
+index 9e4891470..47b4c5902 100644
+--- a/tools/maintenance/tests/test_sync_from_upstream.py
++++ b/tools/maintenance/tests/test_sync_from_upstream.py
+@@ -388,6 +388,25 @@ class SyncFromUpstreamTest(unittest.TestCase):
+         self.assertIn('scope-mismatch', result.stderr)
+         self.assertIn('behavior-unjustified-change', result.stderr)
+ 
++    def test_operator_exception_waives_only_ci_bot_and_maintainer_silence(self):
++        self.manifest.write_text(f'0001.patch\tcarry\tpr-1315\t{self.fork_commit}\n')
++        header = 'upstream_ref\tauthor\thead_sha\tdecision\tstatus\tmaintainer_signal\tbot_verdict\tbot_sha\tscope\tbehavior\treason\n'
++        args = (
++            str(SCRIPT), '--repo', str(self.repo), '--patch-dir', str(self.patch_dir),
++            '--manifest', str(self.manifest), '--pr-audit', str(self.pr_audit),
++            '--personal-pr-owner', 'swear01', '--skip-tests',
++        )
++
++        self.pr_audit.write_text(header + f'pr-1315\tcontributor\t{self.fork_commit}\tcarry\tmerge-unstable\tnone\tfindings\t{self.fork_commit}\tproportional\tpreserve\tverified minors; OPERATOR_CARRY_EXCEPTION\n')
++        result = run(*args, check=False)
++        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
++        self.assertIn('OPERATOR_CARRY_EXCEPTION pr-1315:', result.stdout)
++
++        self.pr_audit.write_text(header + f'pr-1315\tcontributor\t{self.fork_commit}\tcarry\tready\tnegative\tfindings\t{self.fork_commit}\tproportional\tpreserve\tOPERATOR_CARRY_EXCEPTION\n')
++        result = run(*args, check=False)
++        self.assertNotEqual(0, result.returncode)
++        self.assertIn('PR_QUALITY_GATE_FAILED pr-1315:', result.stderr)
++
+     def test_carries_personal_pr_and_reports_every_quality_exception(self):
+         self.manifest.write_text(f'0001.patch\tcarry\tpr-1315\t{self.fork_commit}\n')
+         self.pr_audit.write_text(
+-- 
+2.54.0 (Apple Git-157)
+

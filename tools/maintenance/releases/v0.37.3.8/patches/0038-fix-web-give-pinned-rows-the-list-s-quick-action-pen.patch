@@ -1,0 +1,27 @@
+From 97f70435ad09f0e0bb71a8196272bc32f9b973c8 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:47 +0800
+Subject: [PATCH 38/65] fix(web): give pinned rows the list's quick-action
+ pending state
+
+Upstream #2520 reshaped the Pinned section; the carried #2780 moved quick-action pending state to list-level props, so the pinned SessionItem needs them too.
+---
+ web/src/components/SessionList.tsx | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index f046fe626..d526b960e 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -5379,6 +5379,8 @@ export function SessionList(props: {
+                                             targetMessageQuery={contentSearchActive ? normalizedQuery : undefined}
+                                             lastSeenVersion={lastSeenVersion}
+                                             flashHighlight={s.id === flashBlockedSessionId}
++                                            quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++                                            quickArchivePending={quickArchivePendingIds.has(s.id)}
+                                             showStoppedTime={stoppedTimeShown}
+                                             {...getGroupRowProps(s)}
+                                         />
+-- 
+2.54.0 (Apple Git-157)
+

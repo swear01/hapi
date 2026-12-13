@@ -1,0 +1,117 @@
+From 0e738fcd48978b337f3a8c162420dee9422fd4a6 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 18:48:30 +0800
+Subject: [PATCH 60/65] Carry upstream PR #2915: feat(hub): send the done push
+ for Pi when it stops thinking
+
+Source-PR: tiann/hapi#2915 @ 60f3022517f685f6d3e21728d7f4e6b88428870e
+---
+ hub/src/notifications/notificationHub.test.ts | 32 +++++++++++++++++++
+ hub/src/notifications/notificationHub.ts      | 20 ++++++++++++
+ 2 files changed, 52 insertions(+)
+
+diff --git a/hub/src/notifications/notificationHub.test.ts b/hub/src/notifications/notificationHub.test.ts
+index ce435583a..1bc7ace6c 100644
+--- a/hub/src/notifications/notificationHub.test.ts
++++ b/hub/src/notifications/notificationHub.test.ts
+@@ -170,6 +170,38 @@ describe('NotificationHub', () => {
+         hub.stop()
+     })
+ 
++    it('sends the ready push for a Pi session when it stops thinking', async () => {
++        const engine = new FakeSyncEngine()
++        const channel = new StubChannel()
++        const hub = new NotificationHub(engine as unknown as SyncEngine, [channel], {
++            permissionDebounceMs: 1,
++            readyCooldownMs: 1
++        })
++        const update = (overrides: Partial<Session>) => {
++            engine.setSession(createSession(overrides))
++            engine.emit({ type: 'session-updated', sessionId: 'session-1' })
++        }
++        const pi = { metadata: { path: '/p', host: 'h', flavor: 'pi' } } as Partial<Session>
++
++        update({ ...pi, thinking: false })
++        update({ ...pi, thinking: true })
++        update({ ...pi, thinking: true })
++        await sleep(5)
++        expect(channel.readySessions).toHaveLength(0)
++        update({ ...pi, thinking: false })
++        update({ ...pi, thinking: false })
++        await sleep(5)
++        expect(channel.readySessions).toHaveLength(1)
++
++        // Other flavors post a `ready` row instead; their thinking flag alone sends nothing.
++        update({ id: 'session-1', metadata: { path: '/p', host: 'h', flavor: 'claude' }, thinking: true })
++        update({ id: 'session-1', metadata: { path: '/p', host: 'h', flavor: 'claude' }, thinking: false })
++        await sleep(5)
++        expect(channel.readySessions).toHaveLength(1)
++
++        hub.stop()
++    })
++
+     it('throttles ready notifications per session', async () => {
+         const engine = new FakeSyncEngine()
+         const channel = new StubChannel()
+diff --git a/hub/src/notifications/notificationHub.ts b/hub/src/notifications/notificationHub.ts
+index e0ae4e0e4..f1ac9822e 100644
+--- a/hub/src/notifications/notificationHub.ts
++++ b/hub/src/notifications/notificationHub.ts
+@@ -16,6 +16,7 @@ export class NotificationHub {
+     private readonly lastKnownRequests: Map<string, Set<string>> = new Map()
+     private readonly notificationDebounce: Map<string, NodeJS.Timeout> = new Map()
+     private readonly lastReadyNotificationAt: Map<string, number> = new Map()
++    private readonly piThinking: Map<string, boolean> = new Map()
+     /**
+      * sessionId -> the `eventId` of the last `lastModelError` we already
+      * notified for. Fire ONCE per distinct error event; subsequent
+@@ -80,6 +81,7 @@ export class NotificationHub {
+         this.notificationDebounce.clear()
+         this.lastKnownRequests.clear()
+         this.lastReadyNotificationAt.clear()
++        this.piThinking.clear()
+         this.lastModelErrorNotifiedId.clear()
+         for (const timer of this.modelErrorRetryTimers.values()) {
+             clearTimeout(timer)
+@@ -107,6 +109,7 @@ export class NotificationHub {
+                 return
+             }
+             this.checkForPermissionNotification(session)
++            this.checkForPiTurnEnd(session)
+             // Model-error gating: fire when metadata.lastModelError.eventId
+             // differs from what we last notified for this session.
+             this.checkForModelErrorNotification(session)
+@@ -145,6 +148,7 @@ export class NotificationHub {
+         }
+         this.lastKnownRequests.delete(sessionId)
+         this.lastReadyNotificationAt.delete(sessionId)
++        this.piThinking.delete(sessionId)
+         if (removeModelErrorWatermark) {
+             this.lastModelErrorNotifiedId.delete(sessionId)
+             this.clearModelErrorRetry(sessionId)
+@@ -381,6 +385,22 @@ export class NotificationHub {
+         await this.notifyPermission(session)
+     }
+ 
++    /**
++     * Pi's launcher posts no `ready` row (it cannot tie a lifecycle to the
++     * prompt that started it), but the hub's `thinking` flag for it is
++     * reliable: the same signal its title suggestions and peer receipts use.
++     */
++    private checkForPiTurnEnd(session: Session): void {
++        if (session.metadata?.flavor !== 'pi') return
++        const wasThinking = this.piThinking.get(session.id) === true
++        this.piThinking.set(session.id, session.thinking)
++        if (wasThinking && !session.thinking) {
++            this.sendReadyNotification(session.id).catch((error) => {
++                console.error('[NotificationHub] Failed to send ready notification:', error)
++            })
++        }
++    }
++
+     private async sendReadyNotification(sessionId: string): Promise<void> {
+         const session = this.getNotifiableSession(sessionId)
+         if (!session) {
+-- 
+2.54.0 (Apple Git-157)
+
