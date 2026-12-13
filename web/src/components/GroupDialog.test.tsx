@@ -19,13 +19,19 @@ function session(id: string, name: string, groupLeaderId?: string): SessionSumma
     } as SessionSummary
 }
 
-function renderDialog(self: SessionSummary, sessions: SessionSummary[], api: Partial<ApiClient> | null = {}) {
+function renderDialog(
+    self: SessionSummary,
+    sessions: SessionSummary[],
+    api: Partial<ApiClient> | null = {},
+    sessionsError: string | null = null
+) {
     return render(
         <QueryClientProvider client={new QueryClient()}>
             <I18nProvider>
                 <GroupDialog
                     session={self}
                     sessions={sessions}
+                    sessionsError={sessionsError}
                     api={api as ApiClient | null}
                     onClose={vi.fn()}
                     onDissolve={vi.fn()}
@@ -60,6 +66,15 @@ describe('GroupDialog', () => {
         expect(screen.getByRole('checkbox', { name: 'Member' })).toBeInTheDocument()
         expect(screen.getByRole('checkbox', { name: 'Outside' })).toBeInTheDocument()
         expect(screen.queryByRole('checkbox', { name: 'Alpha' })).toBeNull()
+    })
+
+    it('shows a load error instead of an empty ungrouped group', () => {
+        const self = session('self', 'Me')
+        renderDialog(self, [], {}, 'Failed to load sessions')
+
+        expect(screen.getByText('Failed to load sessions')).toBeInTheDocument()
+        expect(screen.queryByRole('heading', { name: 'Join group' })).toBeNull()
+        expect(screen.queryByRole('heading', { name: 'Add sessions to my group' })).toBeNull()
     })
 
     it('joins the picked session', async () => {

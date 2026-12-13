@@ -273,7 +273,7 @@ export function SessionHeader(props: {
     const [linkPrOpen, setLinkPrOpen] = useState(false)
     const [groupOpen, setGroupOpen] = useState(false)
     const [dissolveOpen, setDissolveOpen] = useState(false)
-    const { sessions: groupSessions, isLoading: groupSessionsLoading } = useSessions(api, { enabled: groupOpen || dissolveOpen })
+    const { sessions: groupSessions, isLoading: groupSessionsLoading, error: groupSessionsError } = useSessions(api, { enabled: groupOpen || dissolveOpen })
     const [exportOpen, setExportOpen] = useState(false)
     const [archiveOpen, setArchiveOpen] = useState(false)
     const [deleteOpen, setDeleteOpen] = useState(false)
@@ -743,6 +743,7 @@ export function SessionHeader(props: {
                     session={session}
                     sessions={groupSessions}
                     sessionsLoading={groupSessionsLoading}
+                    sessionsError={groupSessionsError}
                     api={api}
                     onClose={() => setGroupOpen(false)}
                     onDissolve={() => {
@@ -750,7 +751,16 @@ export function SessionHeader(props: {
                         if (!leader) return
                         const members = collectGroupMembers(groupSessions).get(leader.id) ?? []
                         const targets = getGroupDissolveTargets(leader, members, api?.getReadStateScope?.() ?? null)
-                        if (targets.live.length === 0) return
+                        if (targets.live.length === 0) {
+                            addToast({
+                                title: t('dialog.group.nothingToDissolve'),
+                                body: t('dialog.group.nothingToDissolve'),
+                                sessionId: session.id,
+                                url: `/sessions/${session.id}`
+                            })
+                            setGroupOpen(false)
+                            return
+                        }
                         setGroupOpen(false)
                         setDissolveOpen(true)
                     }}
