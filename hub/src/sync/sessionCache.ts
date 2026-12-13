@@ -4242,7 +4242,8 @@ export class SessionCache {
      */
     private membersFollowNewLeader(memberId: string, oldLeaderId: string, namespace: string, strict: boolean): string[] {
         const refreshed: string[] = []
-        if (this.assignGroupLeader(memberId, null, namespace, strict)) refreshed.push(memberId)
+        if (!this.assignGroupLeader(memberId, null, namespace, strict)) return refreshed
+        refreshed.push(memberId)
         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
             if (session.id !== memberId && ownGroupLeaderId(session.id, session.metadata) === oldLeaderId) {
                 if (this.assignGroupLeader(session.id, memberId, namespace, strict)) refreshed.push(session.id)
