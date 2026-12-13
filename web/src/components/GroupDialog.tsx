@@ -4,7 +4,7 @@ import type { ApiClient } from '@/api/client'
 import { ApiError, apiErrorMessage } from '@/api/client'
 import type { SessionSummary } from '@/types/api'
 import { getSessionTitle } from '@/lib/sessionTitle'
-import { collectGroupMembers } from '@/lib/sessionGroups'
+import { collectGroupMembers, groupLeaderIdOf } from '@/lib/sessionGroups'
 import { useTranslation } from '@/lib/use-translation'
 import { queryKeys } from '@/lib/query-keys'
 import { Button } from '@/components/ui/button'
@@ -18,12 +18,6 @@ import {
 type GroupSubject = {
     id: string
     metadata?: { groupLeaderId?: string } | null
-}
-
-function storedLeaderId(session: GroupSubject): string | undefined {
-    const leaderId = session.metadata?.groupLeaderId
-    if (!leaderId || leaderId === session.id) return undefined
-    return leaderId
 }
 
 function sessionMatches(session: SessionSummary, query: string): boolean {
@@ -113,15 +107,19 @@ export function GroupDialog(props: {
 
     const showRole = !sessionsError && (!sessionsLoading || sessions.length > 0)
     const self = sessions.find(row => row.id === session.id) ?? session
-    const leaderId = storedLeaderId(self)
-    const leader = leaderId ? sessions.find(row => row.id === leaderId) ?? null : null
+    const pointedAt = groupLeaderIdOf(self)
+    const leader = pointedAt ? sessions.find(row => row.id === pointedAt) ?? null : null
+    // A missing leader row is an ordinary session, matching the sidebar.
+    const leaderId = leader ? pointedAt : undefined
     const membersByLeader = collectGroupMembers(sessions)
     const members = membersByLeader.get(self.id) ?? []
-    const role = leaderId ? 'member' as const : members.length > 0 ? 'leader' as const : 'ungrouped' as const
+    let role: 'member' | 'leader' | 'ungrouped' = 'ungrouped'
+    if (leaderId) role = 'member'
+    else if (members.length > 0) role = 'leader'
 
     const others = sessions.filter(row => row.id !== self.id)
     const joinTargets = others.filter(row => {
-        const targetLeader = storedLeaderId(row) ?? row.id
+        const targetLeader = groupLeaderIdOf(row) ?? row.id
         return !leaderId || targetLeader !== leaderId
     })
     // Adding a leader joins that whole group. Offer its members instead.
@@ -268,7 +266,7 @@ export function GroupDialog(props: {
                     ) : null}
 
                     {showRole && role === 'leader' ? (
-                        <Button type="button" variant="destructive" disabled={pending} onClick={onDissolve}>
+                        <Button type="button" variant="destructive" disabled={pending || !api} onClick={onDissolve}>
                             {t('sessions.members.dissolve')}
                         </Button>
                     ) : null}
