@@ -570,6 +570,22 @@ export const SetSessionPinnedRequestSchema = z.object({
 
 export type SetSessionPinnedRequest = z.infer<typeof SetSessionPinnedRequestSchema>
 
+/** Manual session-group edit (`PATCH /api/sessions/:id/group`). Groups stay two levels. */
+export const UpdateSessionGroupRequestSchema = z.discriminatedUnion('action', [
+    z.object({
+        action: z.literal('join'),
+        leaderId: z.string().min(1)
+    }),
+    z.object({
+        action: z.literal('leave')
+    }),
+    z.object({
+        action: z.literal('promoteLeader')
+    })
+])
+
+export type UpdateSessionGroupRequest = z.infer<typeof UpdateSessionGroupRequestSchema>
+
 /** Manual unblock (#1717). Reason is required — see `SessionBlockedAck`. */
 export const SetSessionBlockedAckRequestSchema = z.object({
     reason: z.string().trim().min(1).max(BLOCKED_ACK_REASON_MAX_CHARS),
