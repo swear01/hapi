@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import { ApiError, apiErrorMessage } from '@/api/client'
@@ -127,6 +127,19 @@ export function GroupDialog(props: {
     const addTargets = others.filter(row =>
         row.metadata?.groupLeaderId !== self.id && !leadersWithMembers.has(row.id)
     )
+    const selectableIds = addTargets.map(row => row.id).join('\0')
+    useEffect(() => {
+        const allowed = new Set(selectableIds ? selectableIds.split('\0') : [])
+        setSelected(current => {
+            let changed = false
+            const next = new Set<string>()
+            for (const id of current) {
+                if (allowed.has(id)) next.add(id)
+                else changed = true
+            }
+            return changed ? next : current
+        })
+    }, [selectableIds])
 
     const refresh = async (ids: string[]) => {
         await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
@@ -154,15 +167,19 @@ export function GroupDialog(props: {
     }))
 
     const addSelected = () => run([self.id, ...selected], async () => {
+        const failed = new Set<string>()
+        let firstError: unknown = null
         for (const id of selected) {
             try {
                 await api!.updateSessionGroup(id, { action: 'join', leaderId: self.id })
             } catch (cause) {
                 if (cause instanceof ApiError && cause.code === 'group_join_own') continue
-                throw cause
+                failed.add(id)
+                firstError ??= cause
             }
         }
-        setSelected(new Set())
+        setSelected(failed)
+        if (firstError) throw firstError
     })
 
     return (
@@ -182,9 +199,9 @@ export function GroupDialog(props: {
                         </div>
                     ) : null}
 
-                    {showRole && role === 'member' ? (
+                    {showRole && leader ? (
                         <p className="text-sm text-[var(--app-hint)]">
-                            {t('dialog.group.leader', { name: leader ? getSessionTitle(leader) : leaderId! })}
+                            {t('dialog.group.leader', { name: getSessionTitle(leader) })}
                         </p>
                     ) : null}
 
