@@ -137,14 +137,16 @@ describe('SessionHeader', () => {
         renderHeader(baseSession())
 
         expect(screen.getAllByTestId('session-header-agent-icon')).toHaveLength(2)
-        expect(screen.getAllByText('codex', { exact: true })).toHaveLength(2)
+        for (const icon of screen.getAllByTestId('session-header-agent-icon')) {
+            expect(icon.parentElement?.textContent).toBe(`${icon.textContent}Codex`)
+        }
     })
 
     it('hides only the Agent icon when its preference is disabled', () => {
         renderAgentHeader({ agentIcon: false, agent: true })
 
         expect(screen.queryByTestId('session-header-agent-icon')).not.toBeInTheDocument()
-        expect(screen.getAllByText('codex', { exact: true })).toHaveLength(2)
+        expect(screen.getAllByText('Codex', { exact: true })).toHaveLength(2)
     })
 
     it('shows only the Agent icon when the Agent text preference is disabled', () => {
@@ -154,15 +156,17 @@ describe('SessionHeader', () => {
         expect(agentIcons).toHaveLength(2)
         expect(agentIcons[0]?.parentElement).toHaveClass('-mr-1')
         expect(agentIcons[1]?.parentElement).toHaveClass('-mr-2')
-        expect(screen.getAllByRole('img', { name: 'codex' })).toHaveLength(2)
-        expect(screen.queryAllByText('codex', { exact: true })).toHaveLength(0)
+        expect(screen.getAllByRole('img', { name: 'Codex' })).toHaveLength(2)
+        for (const icon of agentIcons) {
+            expect(icon.parentElement?.textContent).toBe(icon.textContent)
+        }
     })
 
     it('hides both Agent details when both preferences are disabled', () => {
         renderAgentHeader({ agentIcon: false, agent: false })
 
         expect(screen.queryByTestId('session-header-agent-icon')).not.toBeInTheDocument()
-        expect(screen.queryAllByText('codex', { exact: true })).toHaveLength(0)
+        expect(screen.queryAllByText('Codex', { exact: true })).toHaveLength(0)
     })
 
     it('renders the session title through the scrollable detail-header surface', () => {
