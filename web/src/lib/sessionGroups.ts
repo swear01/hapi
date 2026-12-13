@@ -71,7 +71,7 @@ function resolveLeader(
     const leader = knownById.get(leaderId)
     // A deleted or hidden leader leaves the member as an ordinary row. A leader
     // that is itself a member would hide its own members, so it does not count.
-    if (!leader || leader.metadata?.groupLeaderId) return null
+    if (!leader || groupLeaderIdOf(leader)) return null
     return leader
 }
 
