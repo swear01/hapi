@@ -68,6 +68,17 @@ describe('GroupDialog', () => {
         expect(screen.queryByRole('checkbox', { name: 'Alpha' })).toBeNull()
     })
 
+    it('treats a member whose leader row is gone as ungrouped', () => {
+        const self = session('self', 'Me', 'deleted-leader')
+        const other = session('other', 'Other')
+        renderDialog(self, [self, other])
+
+        expect(screen.queryByText(/deleted-leader/)).toBeNull()
+        expect(screen.getByRole('heading', { name: 'Join group' })).toBeInTheDocument()
+        expect(screen.getByRole('heading', { name: 'Add sessions to my group' })).toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Leave group' })).toBeNull()
+    })
+
     it('shows a load error instead of an empty ungrouped group', () => {
         const self = session('self', 'Me')
         renderDialog(self, [], {}, 'Failed to load sessions')

@@ -753,7 +753,7 @@ export function SessionHeader(props: {
                         const targets = getGroupDissolveTargets(leader, members, api?.getReadStateScope?.() ?? null)
                         if (targets.live.length === 0) {
                             addToast({
-                                title: t('dialog.group.nothingToDissolve'),
+                                title: t('sessions.members.dissolve'),
                                 body: t('dialog.group.nothingToDissolve'),
                                 sessionId: session.id,
                                 url: `/sessions/${session.id}`

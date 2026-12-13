@@ -4212,21 +4212,24 @@ export class SessionCache {
         const newLeader = ownGroupLeaderId(newSessionId, stored(newSessionId)?.metadata)
         if (newLeader === oldSessionId) {
             // A member takes over from its leader and leads the group itself.
-            return this.membersFollowNewLeader(newSessionId, oldSessionId, namespace)
+            return this.membersFollowNewLeader(newSessionId, oldSessionId, namespace, false)
         }
         const refreshedSessionIds: string[] = []
         let leader = newLeader
         if (!leader && oldLeader && oldLeader !== newSessionId) {
-            this.requireGroupLeader(newSessionId, oldLeader, namespace)
-            refreshedSessionIds.push(newSessionId)
-            leader = oldLeader
+            if (this.assignGroupLeader(newSessionId, oldLeader, namespace, false)) {
+                refreshedSessionIds.push(newSessionId)
+            }
+            // The surviving row joined the old group, so it does not take members along.
+            return refreshedSessionIds
         }
         // Groups are two levels, so a member cannot take members along.
         if (leader) return refreshedSessionIds
         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
             if (session.id !== newSessionId && ownGroupLeaderId(session.id, session.metadata) === oldSessionId) {
-                this.requireGroupLeader(session.id, newSessionId, namespace)
-                refreshedSessionIds.push(session.id)
+                if (this.assignGroupLeader(session.id, newSessionId, namespace, false)) {
+                    refreshedSessionIds.push(session.id)
+                }
             }
         }
         return refreshedSessionIds
@@ -4235,14 +4238,14 @@ export class SessionCache {
     /**
      * Clear `memberId` and point every session that named `oldLeaderId` at it.
      * The old leader row is left alone: merge deletes it, promote rewrites it.
+     * Merge is not transactional, so a failed write is skipped. The group route throws.
      */
-    private membersFollowNewLeader(memberId: string, oldLeaderId: string, namespace: string): string[] {
-        const refreshed = [memberId]
-        this.requireGroupLeader(memberId, null, namespace)
+    private membersFollowNewLeader(memberId: string, oldLeaderId: string, namespace: string, strict: boolean): string[] {
+        const refreshed: string[] = []
+        if (this.assignGroupLeader(memberId, null, namespace, strict)) refreshed.push(memberId)
         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
             if (session.id !== memberId && ownGroupLeaderId(session.id, session.metadata) === oldLeaderId) {
-                this.requireGroupLeader(session.id, memberId, namespace)
-                refreshed.push(session.id)
+                if (this.assignGroupLeader(session.id, memberId, namespace, strict)) refreshed.push(session.id)
             }
         }
         return refreshed
@@ -4267,7 +4270,7 @@ export class SessionCache {
             if (!oldLeaderId) {
                 throw new SessionGroupError(409, 'group_not_member', 'Session is not a group member')
             }
-            const changed = this.membersFollowNewLeader(sessionId, oldLeaderId, namespace)
+            const changed = this.membersFollowNewLeader(sessionId, oldLeaderId, namespace, true)
             if (this.store.sessions.getSessionByNamespace(oldLeaderId, namespace)) {
                 this.requireGroupLeader(oldLeaderId, sessionId, namespace)
                 changed.push(oldLeaderId)
@@ -4314,9 +4317,16 @@ export class SessionCache {
     }
 
     private requireGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string): void {
-        if (!this.setGroupLeader(sessionId, groupLeaderId, namespace)) {
-            throw new SessionGroupError(409, 'group_update_failed', 'Failed to update group membership')
+        this.assignGroupLeader(sessionId, groupLeaderId, namespace, true)
+    }
+
+    private assignGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string, strict: boolean): boolean {
+        if (this.setGroupLeader(sessionId, groupLeaderId, namespace)) return true
+        if (!strict) {
+            console.warn('[SessionCache] Failed to update group membership during merge', { sessionId })
+            return false
         }
+        throw new SessionGroupError(409, 'group_update_failed', 'Failed to update group membership')
     }
 
     private setGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string): boolean {
