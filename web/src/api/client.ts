@@ -1,6 +1,6 @@
 import { HubClock } from '@/lib/hubClock'
 import type { AttachedJob } from '@hapi/protocol'
-import type { BranchConversationRequest, BranchConversationResponse } from '@hapi/protocol/apiTypes'
+import type { BranchConversationRequest, BranchConversationResponse, UpdateSessionGroupRequest } from '@hapi/protocol/apiTypes'
 import { isAuthRejectionStatus } from '@/lib/authConnection'
 import type {
     AttachmentMetadata,
@@ -1746,6 +1746,13 @@ export class ApiClient {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/pin`, {
             method: 'PUT',
             body: JSON.stringify({ mode })
+        })
+    }
+
+    async updateSessionGroup(sessionId: string, body: UpdateSessionGroupRequest): Promise<void> {
+        await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/group`, {
+            method: 'PATCH',
+            body: JSON.stringify(body)
         })
     }
 
