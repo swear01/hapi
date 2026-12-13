@@ -21,6 +21,7 @@ import {
     RenameSessionRequestSchema,
     resolveMaxUploadBytes,
     SetSessionPinnedRequestSchema,
+    UpdateSessionGroupRequestSchema,
     ResumeSessionRequestSchema,
     RewindConversationRequestSchema,
     SCRATCHLIST_MAX_ENTRIES,
@@ -63,7 +64,7 @@ import {
     serializeContentSearchSessionIds
 } from '../../store/messageContentSearch'
 import { ArchiveCleanupError } from '../../sync/archiveCleanupError'
-import { BlockedAckMissingKeyError } from '../../sync/sessionCache'
+import { BlockedAckMissingKeyError, SessionGroupError } from '../../sync/sessionCache'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
 import { normalizeSessionSearchQuery, scoreSessionSearchMatch } from './sessionSearchMatch'
 
@@ -1886,6 +1887,31 @@ export function createSessionsRoutes(
 
         engine.setSessionPinMode(sessionResult.sessionId, parsed.data.mode)
         return c.json({ ok: true })
+    })
+
+    app.patch('/sessions/:id/group', async (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+
+        const sessionResult = requireSessionFromParam(c, engine)
+        if (sessionResult instanceof Response) return sessionResult
+
+        const body = await c.req.json().catch(() => null)
+        const parsed = UpdateSessionGroupRequestSchema.safeParse(body)
+        if (!parsed.success) {
+            return c.json({ error: 'Invalid body: action must be join, leave, or promoteLeader' }, 400)
+        }
+
+        try {
+            engine.updateSessionGroup(sessionResult.sessionId, c.get('namespace'), parsed.data)
+            return c.json({ ok: true })
+        } catch (error) {
+            if (error instanceof SessionGroupError) {
+                return c.json({ error: error.message, code: error.code }, error.status)
+            }
+            const message = error instanceof Error ? error.message : 'Failed to update session group'
+            return c.json({ error: message }, 500)
+        }
     })
 
     // #1717: manual unblock. Reason is required by the schema — a dismissal
