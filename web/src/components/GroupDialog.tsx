@@ -105,7 +105,7 @@ export function GroupDialog(props: {
     const [error, setError] = useState<string | null>(null)
     const [selected, setSelected] = useState<Set<string>>(() => new Set())
 
-    const showRole = !sessionsError && (!sessionsLoading || sessions.length > 0)
+    const showRole = sessions.length > 0 || (!sessionsLoading && !sessionsError)
     const self = sessions.find(row => row.id === session.id) ?? session
     const pointedAt = groupLeaderIdOf(self)
     const leader = pointedAt ? sessions.find(row => row.id === pointedAt) ?? null : null
