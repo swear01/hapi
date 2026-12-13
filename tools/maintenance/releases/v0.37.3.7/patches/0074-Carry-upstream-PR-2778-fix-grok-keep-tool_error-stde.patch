@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:09:41 +0800
+Subject: [PATCH 74/87] Carry upstream PR #2778: fix(grok): keep tool_error
+ stderr diagnostics out of the chat
+
+Upstream head: 7aa2caf629dc80349e08d306500a98898d0b69ca
+---
+ cli/src/grok/grokRemoteLauncher.test.ts | 21 ++++++++++++++++++++-
+ cli/src/grok/grokRemoteLauncher.ts      |  7 ++++++-
+ cli/src/grok/utils/grokBackend.test.ts  | 21 ++++++++++++++++++++-
+ cli/src/grok/utils/grokBackend.ts       |  9 +++++++++
+ 4 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/cli/src/grok/grokRemoteLauncher.test.ts b/cli/src/grok/grokRemoteLauncher.test.ts
+index 5dd7c5846..bdae0fb6b 100644
+--- a/cli/src/grok/grokRemoteLauncher.test.ts
++++ b/cli/src/grok/grokRemoteLauncher.test.ts
+@@ -23,7 +23,8 @@ const harness = vi.hoisted(() => ({
+     newSessionCalls: 0,
+ }))
+ 
+-vi.mock('./utils/grokBackend', () => ({
++vi.mock('./utils/grokBackend', async (importOriginal) => ({
++    isGrokToolErrorDiagnostic: (await importOriginal<typeof import('./utils/grokBackend')>()).isGrokToolErrorDiagnostic,
+     createGrokBackend: vi.fn(() => {
+         const backend = {
+             initialize: vi.fn(async () => {}),
+@@ -334,6 +335,24 @@ describe('grokRemoteLauncher runtime config', () => {
+         expect(await rpcHandlers.get('listGrokReasoningEffortOptions')?.()).toMatchObject({ success: true, currentValue: 'low' })
+     })
+ 
++    it('keeps Grok tool_error stderr diagnostics out of the chat', async () => {
++        const { session } = createSession(true)
++        const running = grokRemoteLauncher(session as never, {})
++        try {
++            await vi.waitFor(() => expect(harness.stderrHandler).not.toBeNull())
++            const diagnostic = '[2m2026-11-27T07:00:00.000000Z[0m [31mERROR[0m tool_error file not_found'
++            // The transport classifies by substring, so the message can differ from the raw line.
++            harness.stderrHandler?.({ message: 'Model not found.', raw: diagnostic })
++            harness.stderrHandler?.({ message: 'ERROR stream failed', raw: 'ERROR stream failed' })
++
++            expect(session.sendSessionEvent).not.toHaveBeenCalledWith({ type: 'message', message: 'Model not found.' })
++            expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: 'ERROR stream failed' })
++        } finally {
++            session.queue.close()
++            await running
++        }
++    })
++
+     it('does not fall back to newSession when a fork child cannot load its native id', async () => {
+         const { session } = createSession()
+         session.sessionId = 'grok-forked-native'
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+index 8eba15dcc..208cec405 100644
+--- a/cli/src/grok/grokRemoteLauncher.ts
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -18,7 +18,8 @@ import type { PermissionMode } from './types'
+ import {
+     createGrokBackend,
+     formatGrokError,
+-    isGrokBuildAuxiliaryQuotaError
++    isGrokBuildAuxiliaryQuotaError,
++    isGrokToolErrorDiagnostic
+ } from './utils/grokBackend'
+ import { GrokPermissionHandler } from './utils/permissionHandler'
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+@@ -117,6 +118,10 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+             })
+         })
+         backend.onStderrError((error) => {
++            if (isGrokToolErrorDiagnostic(error.raw)) {
++                logger.debug('[grok-remote] Tool diagnostic on stderr', error)
++                return
++            }
+             const activeModel = this.currentBackendModel ?? this.opts.model ?? null
+             if (isGrokBuildAuxiliaryQuotaError(`${error.message}\n${error.raw}`, activeModel)) {
+                 logger.debug('[grok-remote] Suppressed non-fatal grok-build session-title quota error', {
+diff --git a/cli/src/grok/utils/grokBackend.test.ts b/cli/src/grok/utils/grokBackend.test.ts
+index 2b769b404..60715f15c 100644
+--- a/cli/src/grok/utils/grokBackend.test.ts
++++ b/cli/src/grok/utils/grokBackend.test.ts
+@@ -16,7 +16,8 @@ import {
+     buildGrokAgentArgs,
+     createGrokBackend,
+     formatGrokError,
+-    isGrokBuildAuxiliaryQuotaError
++    isGrokBuildAuxiliaryQuotaError,
++    isGrokToolErrorDiagnostic
+ } from './grokBackend'
+ 
+ const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+@@ -124,3 +125,21 @@ describe('isGrokBuildAuxiliaryQuotaError', () => {
+         )).toBe(false)
+     })
+ })
++
++describe('isGrokToolErrorDiagnostic', () => {
++    it.each([
++        'ERROR tool_error file not found',
++        '2026-11-27T07:00:00.000000Z ERROR tool_error: command failed',
++        '[31mERROR[0m tool_error file not found'
++    ])('recognizes %j', (line) => {
++        expect(isGrokToolErrorDiagnostic(line)).toBe(true)
++    })
++
++    it.each([
++        'ERROR stream failed',
++        'WARN tool_error retrying',
++        'API request failed after ERROR tool_error'
++    ])('leaves %j visible', (line) => {
++        expect(isGrokToolErrorDiagnostic(line)).toBe(false)
++    })
++})
+diff --git a/cli/src/grok/utils/grokBackend.ts b/cli/src/grok/utils/grokBackend.ts
+index eed32c4f2..2d12754e6 100644
+--- a/cli/src/grok/utils/grokBackend.ts
++++ b/cli/src/grok/utils/grokBackend.ts
+@@ -83,3 +83,12 @@ export function isGrokBuildAuxiliaryQuotaError(
+         && /model_id\s*=\s*grok-build\b/i.test(message)
+         && /(?:spending-limit|run out of credits|need a Grok subscription)/i.test(message)
+ }
++
++/**
++ * Grok logs tool failures to stderr as `ERROR tool_error ...` lines, which can
++ * follow a call that already succeeded (#2619). Tool status reaches the chat
++ * through ACP tool updates, so these lines are log-only.
++ */
++export function isGrokToolErrorDiagnostic(value: string): boolean {
++    return /^(?:\d{4}-\d{2}-\d{2}T\S+\s+)?ERROR\s+tool_error\b/.test(stripAnsi(value).trim())
++}

@@ -1,0 +1,39 @@
+From 2347aeb01a5c440c972254f586a8fbc5e720a05d Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 00:50:47 +0800
+Subject: [PATCH 29/62] docs: describe changes in the 0.37.3.2 maintenance
+ release
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .github/release-notes/v0.37.3.2.md | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.2.md
+
+diff --git a/.github/release-notes/v0.37.3.2.md b/.github/release-notes/v0.37.3.2.md
+new file mode 100644
+index 000000000..eb29ae867
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.2.md
+@@ -0,0 +1,16 @@
++# HAPI v0.37.3.2
++
++## Compared with the previous maintained release
++
++- Cursor: a turn that ends with `Error: RetriableError: Stream ended without turnEnded — connection likely dropped mid-stream` is now retried automatically like other dropped connections, instead of stopping as a non-retryable model error (new carry `#2821`, upstream issue `#2820`).
++- No other source change against `v0.37.3.1`. The hub database schema stays at `39`.
++
++## Compared with the official release
++
++- Builds on official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`) with 14 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#2342`, `#2444`, `#2459`, `#2631`, `#2647`, `#2649`, `#2735`, `#2737`, `#2821`) and reviewed maintenance overlays.
++- Uses four-part version `0.37.3.2` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Upgrading a hub from `v0.37.2.1` or older moves the database schema from `38` to `39` on first start (upstream session receipts table). An older hub cannot open a schema 39 database; take a verified database backup first.
++
++## Fork-only fixes
++
++- Unchanged from `v0.37.3.1`: the per-directory "+" in the session list stays visible on every device, and the iOS shell terminal, diff review draft and chat window cache fixes.
+-- 
+2.54.0 (Apple Git-157)
+

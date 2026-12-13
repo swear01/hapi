@@ -1,0 +1,87 @@
+From a0344136e974a09f74d46711b07995eb054442d9 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 05:14:24 +0800
+Subject: [PATCH 51/52] Set maintenance version to 0.37.3.5
+
+---
+ android/app/build.gradle.kts       | 2 +-
+ cli/package.json                   | 2 +-
+ ios/Hapi.xcodeproj/project.pbxproj | 8 ++++----
+ shared/src/buildInfo.ts            | 2 +-
+ 4 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index 80066d238..d034bc50d 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -101,7 +101,7 @@ android {
+         targetSdk = 36
+         versionCode = gitCommitCount ?: 1
+         // Tracks the hapi CLI/hub release train.
+-        versionName = providers.gradleProperty("hapiVersionName").orElse("0.37.3").get()
++        versionName = providers.gradleProperty("hapiVersionName").orElse("0.37.3.5").get()
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+ 
+diff --git a/cli/package.json b/cli/package.json
+index 2c7e4a518..631166621 100644
+--- a/cli/package.json
++++ b/cli/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@twsxtd/hapi",
+-  "version": "0.37.3",
++  "version": "0.37.3.5",
+   "description": "App for agentic coding - access coding agent anywhere",
+   "author": "Kirill Dubovitskiy & weishu",
+   "license": "AGPL-3.0-only",
+diff --git a/ios/Hapi.xcodeproj/project.pbxproj b/ios/Hapi.xcodeproj/project.pbxproj
+index d1a9d5c3d..b3eb6f726 100644
+--- a/ios/Hapi.xcodeproj/project.pbxproj
++++ b/ios/Hapi.xcodeproj/project.pbxproj
+@@ -412,7 +412,7 @@
+ 					"$(inherited)",
+ 					"@executable_path/Frameworks",
+ 				);
+-				MARKETING_VERSION = 0.37.3;
++				MARKETING_VERSION = 0.37.3.5;
+ 				PRODUCT_BUNDLE_IDENTIFIER = run.hapi.app;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SUPPORTS_MACCATALYST = YES;
+@@ -447,7 +447,7 @@
+ 					"$(inherited)",
+ 					"@executable_path/Frameworks",
+ 				);
+-				MARKETING_VERSION = 0.37.3;
++				MARKETING_VERSION = 0.37.3.5;
+ 				PRODUCT_BUNDLE_IDENTIFIER = run.hapi.app;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SUPPORTS_MACCATALYST = YES;
+@@ -475,7 +475,7 @@
+ 					"@executable_path/Frameworks",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				MARKETING_VERSION = 0.37.3;
++				MARKETING_VERSION = 0.37.3.5;
+ 				PRODUCT_BUNDLE_IDENTIFIER = run.hapi.app.HapiNotificationService;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SKIP_INSTALL = YES;
+@@ -504,7 +504,7 @@
+ 					"@executable_path/Frameworks",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				MARKETING_VERSION = 0.37.3;
++				MARKETING_VERSION = 0.37.3.5;
+ 				PRODUCT_BUNDLE_IDENTIFIER = run.hapi.app.HapiNotificationService;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SKIP_INSTALL = YES;
+diff --git a/shared/src/buildInfo.ts b/shared/src/buildInfo.ts
+index 149bbf566..39b5bc304 100644
+--- a/shared/src/buildInfo.ts
++++ b/shared/src/buildInfo.ts
+@@ -1 +1 @@
+-export const APP_VERSION = '0.37.3'
++export const APP_VERSION = '0.37.3.5'
+-- 
+2.54.0 (Apple Git-157)
+

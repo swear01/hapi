@@ -1,0 +1,50 @@
+From 4e63b2aa3dc07c8bb1219cbc060792f15612904d Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 12:57:33 +0800
+Subject: [PATCH 72/72] fix(codex): apply a fork point inside inherited
+ ancestor history
+
+---
+ cli/src/modules/common/codexSessions.test.ts | 10 ++++++++++
+ cli/src/modules/common/codexSessions.ts      |  7 +++----
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/cli/src/modules/common/codexSessions.test.ts b/cli/src/modules/common/codexSessions.test.ts
+index 092e21887..1567679c5 100644
+--- a/cli/src/modules/common/codexSessions.test.ts
++++ b/cli/src/modules/common/codexSessions.test.ts
+@@ -563,6 +563,16 @@ describe('Codex transcript import parity', () => {
+             expect(userTexts(CHILD)).toEqual(['root 1', 'root 2', 'parent 1', 'child 1'])
+         })
+ 
++        it('applies a fork point that falls inside the parent\'s inherited history', () => {
++            writeChild({ thread_id: PARENT, end_ordinal_exclusive: 2 })
++            const archived = join(codexHome, 'archived_sessions')
++            mkdirSync(archived)
++            writeFileSync(join(archived, `rollout-2026-06-01T12-00-00-${ROOT}.jsonl`), rollout(ROOT, 0, ['root 1', 'root 2', 'root 3']))
++            writeFileSync(join(archived, `rollout-2026-06-02T12-00-00-${PARENT}.jsonl`), rollout(PARENT, 3, ['parent 1'], { thread_id: ROOT, end_ordinal_exclusive: 3 }))
++
++            expect(userTexts(CHILD)).toEqual(['root 1', 'child 1'])
++        })
++
+         it('skips only the fork, instead of importing a partial history, when an ancestor is missing, cyclic or has an invalid fork point', () => {
+             const other = '44444444-4444-4444-8444-444444444444'
+             const imported = () => listLocalCodexSessionsWithMessagesByIds(new Set([CHILD, other])).map((session) => session.id).sort()
+diff --git a/cli/src/modules/common/codexSessions.ts b/cli/src/modules/common/codexSessions.ts
+index 55f22e6c5..ee5d94332 100644
+--- a/cli/src/modules/common/codexSessions.ts
++++ b/cli/src/modules/common/codexSessions.ts
+@@ -311,10 +311,9 @@ function readInheritedCodexRecords(meta: Record<string, unknown> | null, seen =
+     const records = readCodexRolloutById(rolloutId) ?? fail(`missing parent rollout ${rolloutId}`)
+     const parentMeta = findCodexSessionMeta(records)
+     if (parentMeta?.history_mode !== 'paginated') return fail(`parent rollout ${rolloutId} has no ordinals`)
+-    return [
+-        ...readInheritedCodexRecords(parentMeta, seen),
+-        ...records.filter((record) => typeof record.ordinal === 'number' && record.ordinal < end)
+-    ]
++    // Ordinals continue across the lineage, so this fork point also cuts inherited ancestor records.
++    return [...readInheritedCodexRecords(parentMeta, seen), ...records]
++        .filter((record) => typeof record.ordinal === 'number' && record.ordinal < end)
+ }
+ 
+ function parseCodexLocalSession(
