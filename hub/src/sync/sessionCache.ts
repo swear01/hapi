@@ -4208,8 +4208,8 @@ export class SessionCache {
      */
     private transferGroupMembership(oldSessionId: string, newSessionId: string, namespace: string): string[] {
         const stored = (sessionId: string) => this.store.sessions.getSessionByNamespace(sessionId, namespace)
-        const oldLeader = groupLeaderIdOf(stored(oldSessionId)?.metadata)
-        const newLeader = groupLeaderIdOf(stored(newSessionId)?.metadata)
+        const oldLeader = ownGroupLeaderId(oldSessionId, stored(oldSessionId)?.metadata)
+        const newLeader = ownGroupLeaderId(newSessionId, stored(newSessionId)?.metadata)
         if (newLeader === oldSessionId) {
             // A member takes over from its leader and leads the group itself.
             return this.membersFollowNewLeader(newSessionId, oldSessionId, namespace)
@@ -4217,15 +4217,15 @@ export class SessionCache {
         const refreshedSessionIds: string[] = []
         let leader = newLeader
         if (!leader && oldLeader && oldLeader !== newSessionId) {
-            this.setGroupLeader(newSessionId, oldLeader, namespace)
+            this.requireGroupLeader(newSessionId, oldLeader, namespace)
             refreshedSessionIds.push(newSessionId)
             leader = oldLeader
         }
         // Groups are two levels, so a member cannot take members along.
         if (leader) return refreshedSessionIds
         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
-            if (session.id !== newSessionId && groupLeaderIdOf(session.metadata) === oldSessionId) {
-                this.setGroupLeader(session.id, newSessionId, namespace)
+            if (session.id !== newSessionId && ownGroupLeaderId(session.id, session.metadata) === oldSessionId) {
+                this.requireGroupLeader(session.id, newSessionId, namespace)
                 refreshedSessionIds.push(session.id)
             }
         }
@@ -4238,10 +4238,10 @@ export class SessionCache {
      */
     private membersFollowNewLeader(memberId: string, oldLeaderId: string, namespace: string): string[] {
         const refreshed = [memberId]
-        this.setGroupLeader(memberId, null, namespace)
+        this.requireGroupLeader(memberId, null, namespace)
         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
-            if (session.id !== memberId && groupLeaderIdOf(session.metadata) === oldLeaderId) {
-                this.setGroupLeader(session.id, memberId, namespace)
+            if (session.id !== memberId && ownGroupLeaderId(session.id, session.metadata) === oldLeaderId) {
+                this.requireGroupLeader(session.id, memberId, namespace)
                 refreshed.push(session.id)
             }
         }
@@ -4258,7 +4258,7 @@ export class SessionCache {
             throw new SessionGroupError(404, 'not_found', 'Session not found')
         }
         if (request.action === 'leave') {
-            if (!groupLeaderIdOf(self.metadata)) return []
+            if (!ownGroupLeaderId(sessionId, self.metadata)) return []
             this.requireGroupLeader(sessionId, null, namespace)
             return [sessionId]
         }
@@ -4268,14 +4268,6 @@ export class SessionCache {
                 throw new SessionGroupError(409, 'group_not_member', 'Session is not a group member')
             }
             const changed = this.membersFollowNewLeader(sessionId, oldLeaderId, namespace)
-            if (ownGroupLeaderId(sessionId, this.store.sessions.getSessionByNamespace(sessionId, namespace)?.metadata)) {
-                throw new SessionGroupError(409, 'group_update_failed', 'Failed to update group membership')
-            }
-            const stillPointsAtOld = this.store.sessions.getSessionsByNamespace(namespace)
-                .some(session => groupLeaderIdOf(session.metadata) === oldLeaderId)
-            if (stillPointsAtOld) {
-                throw new SessionGroupError(409, 'group_update_failed', 'Failed to update group membership')
-            }
             if (this.store.sessions.getSessionByNamespace(oldLeaderId, namespace)) {
                 this.requireGroupLeader(oldLeaderId, sessionId, namespace)
                 changed.push(oldLeaderId)
@@ -4287,16 +4279,15 @@ export class SessionCache {
         if (!target) {
             throw new SessionGroupError(404, 'group_target_not_found', 'Group target not found')
         }
-        const targetLeader = ownGroupLeaderId(target.id, target.metadata)
-        const resolvedId = targetLeader ?? target.id
-        if (resolvedId === sessionId || ownGroupLeaderId(sessionId, self.metadata) === resolvedId) {
+        const namedLeaderId = ownGroupLeaderId(target.id, target.metadata)
+        const namedLeader = namedLeaderId
+            ? this.store.sessions.getSessionByNamespace(namedLeaderId, namespace)
+            : undefined
+        // A deleted leader leaves the target as its own group. The list already
+        // shows that row on its own, and the dangling pointer is cleared below.
+        const resolved = namedLeader ?? target
+        if (resolved.id === sessionId || ownGroupLeaderId(sessionId, self.metadata) === resolved.id) {
             throw new SessionGroupError(409, 'group_join_own', 'Cannot join your own group')
-        }
-        const resolved = resolvedId === target.id
-            ? target
-            : this.store.sessions.getSessionByNamespace(resolvedId, namespace)
-        if (!resolved) {
-            throw new SessionGroupError(404, 'group_target_not_found', 'Group target not found')
         }
         const moving = [sessionId]
         // A leader brings its members along so the group stays two levels.
@@ -4305,16 +4296,21 @@ export class SessionCache {
                 if (
                     session.id !== sessionId
                     && session.id !== resolved.id
-                    && groupLeaderIdOf(session.metadata) === sessionId
+                    && ownGroupLeaderId(session.id, session.metadata) === sessionId
                 ) {
                     moving.push(session.id)
                 }
             }
         }
+        const changed = [...moving]
+        if (namedLeaderId && !namedLeader) {
+            this.requireGroupLeader(target.id, null, namespace)
+            changed.push(target.id)
+        }
         for (const id of moving) {
             this.requireGroupLeader(id, resolved.id, namespace)
         }
-        return moving
+        return changed
     }
 
     private requireGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string): void {

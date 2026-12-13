@@ -137,6 +137,7 @@ export default {
   'dialog.group.members': 'Участники',
   'dialog.group.remove': 'Убрать',
   'dialog.group.error': 'Не удалось обновить группу.',
+  'dialog.group.nothingToDissolve': 'В этой группе нет запущенных сессий.',
   'sessions.machineFilter.label': 'Фильтр сессий по машине',
   'sessions.machineFilter.all': 'Все',
   'codexSync.tooltip': 'Импортировать сессии из Codex в Hapi',
