@@ -646,6 +646,7 @@ export default {
   'dialog.group.members': 'Members',
   'dialog.group.remove': 'Remove',
   'dialog.group.error': 'Could not update the group.',
+  'dialog.group.nothingToDissolve': 'Nothing in this group is still running.',
   'dialog.reopen.errorTitle': 'Could not reopen session',
   'dialog.sessionFork.title': 'Fork session',
   'dialog.sessionFork.description': 'Create a new session from the latest completed point? The current session will not be changed.',

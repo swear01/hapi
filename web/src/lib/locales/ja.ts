@@ -165,6 +165,7 @@ export default {
   'dialog.group.members': 'メンバー',
   'dialog.group.remove': '外す',
   'dialog.group.error': 'グループを更新できませんでした。',
+  'dialog.group.nothingToDissolve': 'このグループで実行中のセッションはありません。',
   'sessions.group.archiveAll': 'すべてアーカイブ',
   'sessions.machineFilter.label': 'マシンでセッションを絞り込む',
   'sessions.machineFilter.all': 'すべて',

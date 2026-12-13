@@ -4,6 +4,7 @@ import type { ApiClient } from '@/api/client'
 import { ApiError, apiErrorMessage } from '@/api/client'
 import type { SessionSummary } from '@/types/api'
 import { getSessionTitle } from '@/lib/sessionTitle'
+import { collectGroupMembers } from '@/lib/sessionGroups'
 import { useTranslation } from '@/lib/use-translation'
 import { queryKeys } from '@/lib/query-keys'
 import { Button } from '@/components/ui/button'
@@ -98,22 +99,24 @@ export function GroupDialog(props: {
     session: GroupSubject
     sessions: readonly SessionSummary[]
     sessionsLoading?: boolean
+    sessionsError?: string | null
     api: ApiClient | null
     onClose: () => void
     onDissolve: () => void
 }) {
     const { t } = useTranslation()
     const queryClient = useQueryClient()
-    const { session, sessions, sessionsLoading = false, api, onClose, onDissolve } = props
+    const { session, sessions, sessionsLoading = false, sessionsError = null, api, onClose, onDissolve } = props
     const [pending, setPending] = useState(false)
     const [error, setError] = useState<string | null>(null)
     const [selected, setSelected] = useState<Set<string>>(() => new Set())
 
-    const showRole = !sessionsLoading || sessions.length > 0
+    const showRole = !sessionsError && (!sessionsLoading || sessions.length > 0)
     const self = sessions.find(row => row.id === session.id) ?? session
     const leaderId = storedLeaderId(self)
     const leader = leaderId ? sessions.find(row => row.id === leaderId) ?? null : null
-    const members = sessions.filter(row => row.metadata?.groupLeaderId === self.id && row.id !== self.id)
+    const membersByLeader = collectGroupMembers(sessions)
+    const members = membersByLeader.get(self.id) ?? []
     const role = leaderId ? 'member' as const : members.length > 0 ? 'leader' as const : 'ungrouped' as const
 
     const others = sessions.filter(row => row.id !== self.id)
@@ -122,10 +125,7 @@ export function GroupDialog(props: {
         return !leaderId || targetLeader !== leaderId
     })
     // Adding a leader joins that whole group. Offer its members instead.
-    const leadersWithMembers = new Set(sessions.flatMap(row => {
-        const leader = storedLeaderId(row)
-        return leader ? [leader] : []
-    }))
+    const leadersWithMembers = new Set(membersByLeader.keys())
     const addTargets = others.filter(row =>
         row.metadata?.groupLeaderId !== self.id && !leadersWithMembers.has(row.id)
     )
@@ -178,9 +178,9 @@ export function GroupDialog(props: {
                         <p className="text-sm text-[var(--app-hint)]">{t('loading')}</p>
                     ) : null}
 
-                    {error ? (
+                    {sessionsError || error ? (
                         <div className="rounded-md bg-red-50 p-3 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400">
-                            {error}
+                            {sessionsError ?? error}
                         </div>
                     ) : null}
 
