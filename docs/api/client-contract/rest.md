@@ -84,6 +84,7 @@ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiType
 | `PATCH /api/sessions/:id` | `{name?, titleLocked?}` (at least one; name: 1–255 chars; lock: boolean) | `{ok: true}` (rename) |
 | `PATCH /api/sessions/:id/summary` | `{text, titleLocked?}` (text: 1–255 chars; lock: boolean) | `{ok: true}` |
 | `PUT /api/sessions/:id/pin` | `{mode: 'none'\|'project'\|'global'}` | `{ok: true}` |
+| `PATCH /api/sessions/:id/group` | `{action:'join', leaderId}` \| `{action:'leave'}` \| `{action:'promoteLeader'}` (`UpdateSessionGroupRequestSchema`). `leaderId` may be the leader or any member of the target group | `{ok: true}`; 400 invalid body; 404 `not_found` / `group_target_not_found`; 409 `group_join_own` / `group_not_member` / `group_update_failed` |
 | `POST /api/sessions/:id/switch` | `{}` | `{ok: true}` — hands terminal-controlled session over to remote control |
 | `POST /api/sessions/:id/clear` | `{}` | `{sessionId}` — shared sessions only; resume inactive sessions through the Runner first, then create a new root; navigate only the initiating view |
 | `POST /api/sessions/:id/title-suggestion` | — | `{title}`; errors pass through 422/429/500/503 |
@@ -433,9 +434,14 @@ order `name`, `summary`, `promptTitle`, then the path fallback. Because
 `promptTitle` is separate from `summary`, it never blocks generated or native titles.
 
 `metadata.groupLeaderId` is an optional, Hub-owned session id carried on both
-the session and its list summary. It is set once, when the session is created
-through `POST /api/machines/:id/spawn` with a `parentSessionId`, and agent
-metadata writes cannot set or clear it. The session it names is the leader of
-a two-level group and never has a `groupLeaderId` of its own. Clients may nest
-members under the leader; a client that ignores the field lists them as
-ordinary sessions. The leader can be deleted, so the id may not resolve.
+the session and its list summary. Spawn with `parentSessionId` sets it to that
+session's own leader, or to that session when it has none. `PATCH
+/api/sessions/:id/group` changes it later: `join` moves this session under the
+target group's leader and, when this session itself leads a group, moves its
+members too; `leave` clears it; `promoteLeader` makes this member the leader
+and points the previous leader and the other members at it. Joining your own
+group is rejected. Agent metadata writes cannot set or clear it. The session
+it names is the leader of a two-level group and never has a `groupLeaderId` of
+its own. Clients may nest members under the leader; a client that ignores the
+field lists them as ordinary sessions. The leader can be deleted, so the id
+may not resolve.
