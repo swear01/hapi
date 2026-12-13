@@ -11,7 +11,7 @@ import { SessionExportDialog } from '@/components/SessionExportDialog'
 import { RenameSessionDialog } from '@/components/RenameSessionDialog'
 import { LinkPrDialog } from '@/components/LinkPrDialog'
 import { GroupDialog } from '@/components/GroupDialog'
-import { DissolveGroupDialog } from '@/components/DissolveGroupDialog'
+import { DissolveGroupDialog, getGroupDissolveTargets } from '@/components/DissolveGroupDialog'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
 import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
@@ -746,7 +746,11 @@ export function SessionHeader(props: {
                     api={api}
                     onClose={() => setGroupOpen(false)}
                     onDissolve={() => {
-                        if (!groupSessions.some(row => row.id === session.id)) return
+                        const leader = groupSessions.find(row => row.id === session.id)
+                        if (!leader) return
+                        const members = collectGroupMembers(groupSessions).get(leader.id) ?? []
+                        const targets = getGroupDissolveTargets(leader, members, api?.getReadStateScope?.() ?? null)
+                        if (targets.live.length === 0) return
                         setGroupOpen(false)
                         setDissolveOpen(true)
                     }}

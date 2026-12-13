@@ -572,7 +572,8 @@ export const SetSessionPinnedRequestSchema = z.object({
 
 export type SetSessionPinnedRequest = z.infer<typeof SetSessionPinnedRequestSchema>
 
-/** Manual session-group edit (`PATCH /api/sessions/:id/group`). Groups stay two levels. */
+/** Manual session-group edit (`PATCH /api/sessions/:id/group`). Groups stay two levels.
+ *  `join.leaderId` may name any session in the target group; a member resolves to that group's leader. */
 export const UpdateSessionGroupRequestSchema = z.discriminatedUnion('action', [
     z.object({
         action: z.literal('join'),
