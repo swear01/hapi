@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:09:43 +0800
+Subject: [PATCH 77/87] =?UTF-8?q?Carry=20upstream=20PR=20#2796:=20fix(cli)?=
+ =?UTF-8?q?:=20acp=20=E2=80=94=20keep=20framework=20log=20lines=20and=20a?=
+ =?UTF-8?q?=20bare=20"Error:"=20off=20the=20transcript?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Upstream head: ca1a5fa1c489dc75bddb72e6f1c295453f880d6a
+---
+ .../backends/acp/AcpStdioTransport.test.ts    | 106 ++++++++++++++++++
+ .../agent/backends/acp/AcpStdioTransport.ts   |  10 +-
+ .../backends/acp/acpStderrErrors.test.ts      |  63 ++++++++++-
+ cli/src/agent/backends/acp/acpStderrErrors.ts |  35 ++++++
+ 4 files changed, 212 insertions(+), 2 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/AcpStdioTransport.test.ts b/cli/src/agent/backends/acp/AcpStdioTransport.test.ts
+index 87340ac21..7bf713381 100644
+--- a/cli/src/agent/backends/acp/AcpStdioTransport.test.ts
++++ b/cli/src/agent/backends/acp/AcpStdioTransport.test.ts
+@@ -553,6 +553,112 @@ describe('AcpStdioTransport closed stdin writes', () => {
+         expect(seen.map((error) => error.type)).toEqual([type]);
+     });
+ 
++    test('keeps Chromium framework log lines off onStderrError', async () => {
++        // An agent CLI shipped inside an Electron app prints base-logging lines
++        // at every start (codesign checks, console messages). Their message
++        // part carries words the keyword rules classify — read as errors they
++        // landed in DSH conversations, one per child start.
++        const transport = await AcpStdioTransport.create({ command: 'agent' });
++        const seen: Array<{ type: string; message: string; raw: string }> = [];
++        transport.onStderrError((error) => seen.push(error));
++        const proc = (transport as unknown as { process: {
++            stderr: { on: ReturnType<typeof vi.fn> };
++        } }).process;
++        const handlers = (proc.stderr.on as ReturnType<typeof vi.fn>).mock.calls
++            .filter((call) => call[0] === 'data')
++            .map((call) => call[1] as (value: string) => void);
++
++        const codeSign = '[1205/133553.123456:ERROR:electron/shell/common/mac/codesign_util.cc(87)] ' +
++            'SecCodeCheckValidity: Error Domain=NSOSStatusErrorDomain Code=-67054 "(null)" (-67054)';
++        for (const handler of handlers) {
++            handler(`${codeSign}\n`);
++            // the same line arriving in pieces, without its newline yet
++            handler(codeSign.slice(0, 31));
++            handler(`${codeSign.slice(31)}\n`);
++            handler('[1205/133553.123456:INFO:CONSOLE(12)] "Failed to load resource: the server responded with a status of 404"\n');
++            handler('[1205/133553.123456:ERROR:auth.cc(3)] Authentication required\n');
++            // a real report from the agent, right after the noise
++            handler('Error: url is not supported for stdio\n');
++        }
++
++        expect(seen).toEqual([{
++            type: 'unknown',
++            message: 'Error: url is not supported for stdio',
++            raw: 'Error: url is not supported for stdio'
++        }]);
++    });
++
++    test('does not report a newline-free Chromium log line as an error', async () => {
++        const transport = await AcpStdioTransport.create({ command: 'agent' });
++        const seen: Array<{ type: string }> = [];
++        transport.onStderrError((error) => seen.push(error));
++        const proc = (transport as unknown as { process: {
++            stderr: { on: ReturnType<typeof vi.fn> };
++        } }).process;
++        const handlers = (proc.stderr.on as ReturnType<typeof vi.fn>).mock.calls
++            .filter((call) => call[0] === 'data')
++            .map((call) => call[1] as (value: string) => void);
++
++        for (const handler of handlers) {
++            handler('[1205/133553.123456:ERROR:electron/shell/common/mac/codesign_util.cc(87)] ' +
++                'SecCodeCheckValidity: Error Domain=NSOSStatusErrorDomain Code=-67054 "(null)" (-67054)');
++        }
++
++        expect(seen).toEqual([]);
++    });
++
++    test('reports only the real error when noise and reports arrive in one chunk', async () => {
++        const transport = await AcpStdioTransport.create({ command: 'agent' });
++        const seen: Array<{ type: string; message: string; raw: string }> = [];
++        transport.onStderrError((error) => seen.push(error));
++        const proc = (transport as unknown as { process: {
++            stderr: { on: ReturnType<typeof vi.fn> };
++        } }).process;
++        const handlers = (proc.stderr.on as ReturnType<typeof vi.fn>).mock.calls
++            .filter((call) => call[0] === 'data')
++            .map((call) => call[1] as (value: string) => void);
++
++        // framework noise, a real report, more noise — including one whose
++        // message alone would have read as an authentication failure.
++        for (const handler of handlers) {
++            handler('[72341:72343:1205/133553.123456:ERROR:electron/shell/common/mac/codesign_util.cc:149] ' +
++                'SecCodeCheckValidity: Error Domain=NSOSStatusErrorDomain Code=-67054 "(null)" (-67054)\n' +
++                'Error: url is not supported for stdio\n' +
++                '[1205/133553.123456:ERROR:network_service.cc:87] permission denied\n');
++        }
++
++        expect(seen).toEqual([{
++            type: 'unknown',
++            message: 'Error: url is not supported for stdio',
++            raw: 'Error: url is not supported for stdio'
++        }]);
++    });
++
++    test('drops a bare Error: line, and does not report it early while its message is still arriving', async () => {
++        const transport = await AcpStdioTransport.create({ command: 'agent' });
++        const seen: Array<{ type: string; message: string; raw: string }> = [];
++        transport.onStderrError((error) => seen.push(error));
++        const proc = (transport as unknown as { process: {
++            stderr: { on: ReturnType<typeof vi.fn> };
++        } }).process;
++        const handlers = (proc.stderr.on as ReturnType<typeof vi.fn>).mock.calls
++            .filter((call) => call[0] === 'data')
++            .map((call) => call[1] as (value: string) => void);
++
++        for (const handler of handlers) handler('Error:\n');
++        expect(seen).toEqual([]);
++
++        // the same line cut after the word: nothing yet, the full line once
++        for (const handler of handlers) handler('Error:');
++        expect(seen).toEqual([]);
++        for (const handler of handlers) handler(' url is not supported for stdio\n');
++        expect(seen).toEqual([{
++            type: 'unknown',
++            message: 'Error: url is not supported for stdio',
++            raw: 'Error: url is not supported for stdio'
++        }]);
++    });
++
+     test('reports a completed non-HTTP/2 cancellation record', async () => {
+         const transport = await AcpStdioTransport.create({ command: 'agent' });
+         const seen: Array<{ type: string; message: string; raw: string }> = [];
+diff --git a/cli/src/agent/backends/acp/AcpStdioTransport.ts b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+index 15b3ac366..ba348d961 100644
+--- a/cli/src/agent/backends/acp/AcpStdioTransport.ts
++++ b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+@@ -16,7 +16,7 @@ import {
+     registerActiveAcpTransport,
+     unregisterActiveAcpTransport
+ } from './agentCliGuard';
+-import { matchesAcpHttp2Cancel, matchesAcpRetryBackoff } from './acpStderrErrors';
++import { isNoiseStderrLine, matchesAcpHttp2Cancel, matchesAcpRetryBackoff } from './acpStderrErrors';
+ 
+ /** Marks transport-level failures whose request outcome is unknown (unlike an
+  * explicit JSON-RPC error response). */
+@@ -711,6 +711,14 @@ export class AcpStdioTransport {
+ 
+         const lowerText = text.toLowerCase();
+ 
++        // Noise before any keyword rule. Chromium's own log lines carry level
++        // words (ERROR) and status codes in their message part and would read
++        // as an authentication failure or a missing model; a bare `Error:` has
++        // no message at all. Neither says anything about the agent's request.
++        if (isNoiseStderrLine(text)) {
++            return 'none';
++        }
++
+         // Cursor rejects `--model` / config ids with this exact stderr shape.
+         // Require at least one non-space after the colon so a split before the
+         // model id does not emit a partial line and suppress the completed one.
+diff --git a/cli/src/agent/backends/acp/acpStderrErrors.test.ts b/cli/src/agent/backends/acp/acpStderrErrors.test.ts
+index dc272ce98..1e6dc8224 100644
+--- a/cli/src/agent/backends/acp/acpStderrErrors.test.ts
++++ b/cli/src/agent/backends/acp/acpStderrErrors.test.ts
+@@ -1,8 +1,10 @@
+ import { describe, expect, it } from 'vitest';
+ import {
+     isAcpStallStderrError,
++    isNoiseStderrLine,
+     matchesAcpHttp2Cancel,
+-    matchesAcpRetryBackoff
++    matchesAcpRetryBackoff,
++    matchesChromiumLogLine
+ } from './acpStderrErrors';
+ import type { AcpStderrError } from './AcpStdioTransport';
+ 
+@@ -48,4 +50,63 @@ describe('acpStderrErrors', () => {
+             message: 'Authentication failed.'
+         }))).toBe(false);
+     });
++
++    it('recognizes Chromium framework log lines', () => {
++        // What an Electron-bundled agent CLI prints on macOS at every start.
++        const codeSign = '[1205/133553.123456:ERROR:electron/shell/common/mac/codesign_util.cc(87)] ' +
++            'SecCodeCheckValidity: Error Domain=NSOSStatusErrorDomain Code=-67054 "(null)" (-67054)';
++        expect(matchesChromiumLogLine(codeSign)).toBe(true);
++        // Builds that prefix the process and thread id.
++        expect(matchesChromiumLogLine('[72341:72343:1205/133553.123456:WARNING:gpu_init.cc(123)] some warning')).toBe(true);
++        // Console messages and verbose levels.
++        expect(matchesChromiumLogLine('[1205/133553.123456:INFO:CONSOLE(12)] "Failed to load resource", source: x (1)')).toBe(true);
++        expect(matchesChromiumLogLine('[1205/133553.123456:VERBOSE2:foo.cc(9)] hi')).toBe(true);
++        // The same line while it is still being written.
++        expect(matchesChromiumLogLine('[1205/133553.123456:ERRO')).toBe(true);
++        expect(matchesChromiumLogLine('[1205/133553.123456:')).toBe(true);
++        expect(matchesChromiumLogLine('[1205/133553.123456:ERROR:electron/shell/common/mac/codesig')).toBe(true);
++    });
++
++    it('sees noise in Chromium log lines and in a bare Error:, nothing else', () => {
++        const chromium = '[72341:72343:1205/133553.123456:ERROR:electron/shell/common/mac/codesign_util.cc:149] ' +
++            'SecCodeCheckValidity: Error Domain=NSOSStatusErrorDomain Code=-67054 "(null)" (-67054)';
++        expect(isNoiseStderrLine(chromium)).toBe(true);
++        expect(isNoiseStderrLine('[72341:72343:1205/133553.123456:ERRO')).toBe(true);
++        // the word alone, in either case, with or without trailing blanks
++        expect(isNoiseStderrLine('Error:')).toBe(true);
++        expect(isNoiseStderrLine('error: ')).toBe(true);
++        // the same word in terminal colors
++        expect(isNoiseStderrLine('\x1b[31mError:\x1b[0m')).toBe(true);
++        expect(isNoiseStderrLine('\x1b[31mError: \x1b[39m')).toBe(true);
++        // the same word with a message is a report
++        expect(isNoiseStderrLine('Error: url is not supported for stdio')).toBe(false);
++        expect(isNoiseStderrLine('Error: 404 {"type":"error"}')).toBe(false);
++        expect(isNoiseStderrLine('TypeError:')).toBe(false);
++        expect(isNoiseStderrLine('\x1b[31mError: \x1b[39m something went wrong\x1b[0m')).toBe(false);
++    });
++
++    it('does not mistake an agent error for a Chromium log line', () => {
++        for (const text of [
++            'Error: url is not supported for stdio',
++            'Cannot use this model: stale-id',
++            'unexpected error',
++            '[ERROR] model not found',
++            '[dsh] error: authentication failed',
++            'Error: [1205/133553.123456:ERROR:x.cc(1)] quoted inside a real error'
++        ]) {
++            expect(matchesChromiumLogLine(text)).toBe(false);
++        }
++    });
++
++    it('does not take other bracketed lines for Chromium log lines', () => {
++        // wrong digit counts, a date that is not MMDD/HHMMSS.uuuuuu
++        for (const text of [
++            '[13/133553.123456:ERROR:x.cc:1] y',
++            '[1205/1335.123456:ERROR:x.cc:1] y',
++            '[2026/1205133553.123456:ERROR:x.cc:1] y',
++            '[1205/133553:ERROR:x.cc:1] y'
++        ]) {
++            expect(matchesChromiumLogLine(text)).toBe(false);
++        }
++    });
+ });
+diff --git a/cli/src/agent/backends/acp/acpStderrErrors.ts b/cli/src/agent/backends/acp/acpStderrErrors.ts
+index b9f8c45b4..384e7db66 100644
+--- a/cli/src/agent/backends/acp/acpStderrErrors.ts
++++ b/cli/src/agent/backends/acp/acpStderrErrors.ts
+@@ -9,6 +9,41 @@ export function matchesAcpHttp2Cancel(text: string): boolean {
+     return lower.includes('http/2') && (lower.includes('cancel') || lower.includes('0x8'));
+ }
+ 
++/** A Chromium base-logging line, as printed by an agent CLI that ships inside an
++ * Electron app: `[pid:tid:MMDD/HHMMSS.uuuuuu:LEVEL:file.cc(line)] message` (the
++ * pid:tid pair is present in some builds only). On macOS such a CLI prints
++ * `codesign_util.cc … SecCodeCheckValidity: Error Domain=…` every time it starts. */
++const CHROMIUM_LOG_LINE = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:[A-Z0-9]+:[^\]]+\]/;
++/** The same line still arriving: everything up to the level is there, the rest
++ * has not been read yet. */
++const CHROMIUM_LOG_LINE_START = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:[A-Z0-9]*:?[^\]]*$/;
++
++/** A line that is the word and nothing else. Whatever explains it comes on the
++ * next lines, which match no keyword rule — so the line says nothing, and tools
++ * or MCP kernels writing to the inherited stderr leave one in the conversation.
++ * Terminal color sequences around the word do not change that. */
++const BARE_ERROR_LINE = /^error:\s*$/i;
++const COLOR_SEQUENCE = /\x1b\[[0-9;]*m/g;
++
++/**
++ * True for a Chromium framework log line — runtime noise from the agent's own
++ * packaging, not something the agent reports: nothing in the conversation can
++ * act on it, and one arrives at every child start. Fragments of such a line
++ * count as well, or the level word alone would surface as an error.
++ */
++export function matchesChromiumLogLine(text: string): boolean {
++    return CHROMIUM_LOG_LINE.test(text) || CHROMIUM_LOG_LINE_START.test(text);
++}
++
++/**
++ * True for stderr that carries no report from the agent: a Chromium framework
++ * log line, or a bare `Error:`. Judged by the shape of the line only — never by
++ * what it says or by repetition, which has hidden real errors before.
++ */
++export function isNoiseStderrLine(text: string): boolean {
++    return matchesChromiumLogLine(text) || BARE_ERROR_LINE.test(text.replace(COLOR_SEQUENCE, ''));
++}
++
+ export function isAcpStallStderrError(error: AcpStderrError): boolean {
+     if (error.type === 'rate_limit' || error.type === 'quota_exceeded') {
+         return true;

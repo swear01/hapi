@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 23:12:09 +0800
+Subject: [PATCH 27/42] fix(ios): reset shell terminal emulator before
+ reconnect replay
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ .../Features/Terminal/TerminalModel.swift     |  44 +++--
+ ios/HapiTests/TerminalViewTests.swift         | 164 ++++++++++++++++++
+ 2 files changed, 196 insertions(+), 12 deletions(-)
+
+diff --git a/ios/Hapi/Features/Terminal/TerminalModel.swift b/ios/Hapi/Features/Terminal/TerminalModel.swift
+index b7502198f..ae7916273 100644
+--- a/ios/Hapi/Features/Terminal/TerminalModel.swift
++++ b/ios/Hapi/Features/Terminal/TerminalModel.swift
+@@ -86,6 +86,7 @@ final class TerminalModel {
+     @ObservationIgnored private var isAgentSubscribed: Bool = false
+     @ObservationIgnored private var started: Bool = false
+     @ObservationIgnored private var backgroundedAt: Date?
++    @ObservationIgnored private let makeSocketClient: (@MainActor () -> TerminalSocketClient)?
+ 
+     private static let fontSizeDefaultsKey = "settings.terminalFontSize"
+ 
+@@ -94,13 +95,15 @@ final class TerminalModel {
+         sessionId: String,
+         canViewAgentTerminal: Bool,
+         canOpenShellTerminal: Bool,
+-        initialMode: Mode? = nil
++        initialMode: Mode? = nil,
++        makeSocketClient: (@MainActor () -> TerminalSocketClient)? = nil
+     ) {
+         self.hub = hub
+         self.sessionId = sessionId
+         self.canViewAgentTerminal = canViewAgentTerminal
+         self.canOpenShellTerminal = canOpenShellTerminal
+         self.shellTerminalId = hub.shellTerminalId(for: sessionId)
++        self.makeSocketClient = makeSocketClient
+ 
+         if let initialMode {
+             self.mode = initialMode
+@@ -205,18 +208,23 @@ final class TerminalModel {
+     }
+ 
+     private func connectSocket() {
+-        let auth = hub.authManager
+-        let client = TerminalSocketClient(configuration: .init(
+-            baseURL: hub.baseURL,
+-            tokenProvider: { rejectedToken in
+-                if let rejectedToken {
+-                    // Naming the rejected token makes the auth manager refresh
+-                    // past it instead of returning the same cached JWT.
+-                    return try? await auth.refreshAfterUnauthorized(failedToken: rejectedToken)
++        let client: TerminalSocketClient
++        if let makeSocketClient {
++            client = makeSocketClient()
++        } else {
++            let auth = hub.authManager
++            client = TerminalSocketClient(configuration: .init(
++                baseURL: hub.baseURL,
++                tokenProvider: { rejectedToken in
++                    if let rejectedToken {
++                        // Naming the rejected token makes the auth manager refresh
++                        // past it instead of returning the same cached JWT.
++                        return try? await auth.refreshAfterUnauthorized(failedToken: rejectedToken)
++                    }
++                    return try? await auth.validToken()
+                 }
+-                return try? await auth.validToken()
+-            }
+-        ))
++            ))
++        }
+         socketClient = client
+         hasCreatedShellForCurrentConnection = false
+         isAgentSubscribed = false
+@@ -262,6 +270,7 @@ final class TerminalModel {
+         shellEmulator.reset()
+         shellEmulator.resize(cols: currentCols, rows: currentRows)
+         if mode == .shell {
++            scrollOffsetFromBottom = 0
+             renderGeneration = shellEmulator.generation
+         }
+ 
+@@ -471,6 +480,17 @@ final class TerminalModel {
+         case .shell:
+             guard !hasCreatedShellForCurrentConnection else { return }
+             hasCreatedShellForCurrentConnection = true
++            // Every new socket connection's `terminal:create` causes the hub to
++            // replay up to 256 KB of buffered `terminal:output` for the retained
++            // `shellTerminalId`. Reset prior emulator state first so replayed output
++            // replaces rather than duplicates or overlays existing screen content.
++            shellReady = false
++            shellEmulator.reset()
++            shellEmulator.resize(cols: cols, rows: rows)
++            if mode == .shell {
++                scrollOffsetFromBottom = 0
++                renderGeneration = shellEmulator.generation
++            }
+             let tid = shellTerminalId
+             Task {
+                 await client.createShell(sessionId: sid, terminalId: tid, cols: cols, rows: rows)
+diff --git a/ios/HapiTests/TerminalViewTests.swift b/ios/HapiTests/TerminalViewTests.swift
+index 228685c6a..6b0d1d7ef 100644
+--- a/ios/HapiTests/TerminalViewTests.swift
++++ b/ios/HapiTests/TerminalViewTests.swift
+@@ -199,4 +199,168 @@ final class TerminalViewTests: XCTestCase {
+         XCTAssertFalse(inactiveModel.canViewAgentTerminal)
+         XCTAssertFalse(inactiveModel.canOpenTerminal)
+     }
++
++    func testTerminalModelResetsShellEmulatorBeforeReplayOnReconnectButPreservesSameConnectionSwitch() async throws {
++        let firstConn = ScriptedTerminalConnection()
++        let secondConn = ScriptedTerminalConnection()
++        let thirdConn = ScriptedTerminalConnection()
++        let transport = ScriptedTerminalTransport(connections: [firstConn, secondConn, thirdConn])
++
++        let hub = try XCTUnwrap(HubSession(
++            hubUrl: "https://hub.example.com",
++            credentialStore: InMemoryCredentialStore(),
++            performer: StubHTTP()
++        ))
++        defer { hub.shutdown() }
++
++        let terminalId = hub.shellTerminalId(for: "sess-shell")
++        let model = TerminalModel(
++            hub: hub,
++            sessionId: "sess-shell",
++            canViewAgentTerminal: true,
++            canOpenShellTerminal: true,
++            initialMode: .shell,
++            makeSocketClient: {
++                TerminalSocketClient(
++                    configuration: .init(
++                        baseURL: hub.baseURL,
++                        tokenProvider: { _ in "jwt-ok" },
++                        reconnectInitialDelayMs: 50,
++                        reconnectMaxDelayMs: 100
++                    ),
++                    transport: transport
++                )
++            }
++        )
++        defer { model.stop() }
++
++        model.start()
++        firstConn.push(#"0{"sid":"e1","pingInterval":25000,"pingTimeout":20000}"#)
++        firstConn.push(#"40/terminal,{"sid":"s1"}"#)
++        try await waitUntil { firstConn.sentFrames.contains { $0.contains("terminal:create") } }
++
++        firstConn.push(#"42/terminal,["terminal:ready",{"terminalId":"\#(terminalId)"}]"#)
++        firstConn.push(#"42/terminal,["terminal:output",{"terminalId":"\#(terminalId)","data":"$ pwd\r\n/tmp/repo\r\n"}]"#)
++        try await waitUntil { model.visibleScreenText().contains("/tmp/repo") }
++
++        // Switching to agent and back on the SAME socket must keep shell output and NOT re-create.
++        model.selectMode(.agent)
++        model.selectMode(.shell)
++        XCTAssertEqual(model.visibleScreenText().components(separatedBy: "/tmp/repo").count - 1, 1)
++        XCTAssertEqual(firstConn.sentFrames.filter { $0.contains("terminal:create") }.count, 1)
++
++        // Socket drops and TerminalSocketClient auto-reconnects on a new socket;
++        // Hub replays the full buffer on terminal:create.
++        firstConn.fail(URLError(.networkConnectionLost))
++        secondConn.push(#"0{"sid":"e2","pingInterval":25000,"pingTimeout":20000}"#)
++        secondConn.push(#"40/terminal,{"sid":"s2"}"#)
++        try await waitUntil { secondConn.sentFrames.contains { $0.contains("terminal:create") } }
++
++        secondConn.push(#"42/terminal,["terminal:output",{"terminalId":"\#(terminalId)","data":"$ pwd\r\n/tmp/repo\r\n$ ls\r\n"}]"#)
++        try await waitUntil { model.visibleScreenText().contains("$ ls") }
++
++        let afterAutoReconnect = model.visibleScreenText()
++        XCTAssertEqual(afterAutoReconnect.components(separatedBy: "/tmp/repo").count - 1, 1)
++        XCTAssertEqual(afterAutoReconnect.components(separatedBy: "$ pwd").count - 1, 1)
++
++        // Explicit reconnect() (e.g. long background) must likewise reset before replay.
++        model.reconnect()
++        thirdConn.push(#"0{"sid":"e3","pingInterval":25000,"pingTimeout":20000}"#)
++        thirdConn.push(#"40/terminal,{"sid":"s3"}"#)
++        try await waitUntil { thirdConn.sentFrames.contains { $0.contains("terminal:create") } }
++
++        thirdConn.push(#"42/terminal,["terminal:output",{"terminalId":"\#(terminalId)","data":"$ pwd\r\n/tmp/repo\r\n$ ls\r\n$ whoami\r\n"}]"#)
++        try await waitUntil { model.visibleScreenText().contains("$ whoami") }
++
++        let afterExplicitReconnect = model.visibleScreenText()
++        XCTAssertEqual(afterExplicitReconnect.components(separatedBy: "/tmp/repo").count - 1, 1)
++        XCTAssertEqual(afterExplicitReconnect.components(separatedBy: "$ ls").count - 1, 1)
++        XCTAssertEqual(afterExplicitReconnect.components(separatedBy: "$ whoami").count - 1, 1)
++    }
++
++    private func waitUntil(timeoutSeconds: TimeInterval = 3.0, condition: @MainActor () -> Bool) async throws {
++        let deadline = Date().addingTimeInterval(timeoutSeconds)
++        while !condition() {
++            if Date() >= deadline {
++                XCTFail("Timed out waiting for condition")
++                return
++            }
++            try await Task.sleep(for: .milliseconds(20))
++        }
++    }
++}
++
++private final class ScriptedTerminalConnection: TerminalWebSocketConnection, @unchecked Sendable {
++    private let lock = NSLock()
++    private var inboundQueue: [Result<String, Error>] = []
++    private var waiters: [CheckedContinuation<String, Error>] = []
++    private var _sentFrames: [String] = []
++    private var isClosed = false
++
++    var sentFrames: [String] {
++        lock.withLock { _sentFrames }
++    }
++
++    func push(_ frame: String) {
++        let waiter: CheckedContinuation<String, Error>? = lock.withLock {
++            if !waiters.isEmpty { return waiters.removeFirst() }
++            inboundQueue.append(.success(frame))
++            return nil
++        }
++        waiter?.resume(returning: frame)
++    }
++
++    func fail(_ error: Error) {
++        let waiter: CheckedContinuation<String, Error>? = lock.withLock {
++            if !waiters.isEmpty { return waiters.removeFirst() }
++            inboundQueue.append(.failure(error))
++            return nil
++        }
++        waiter?.resume(throwing: error)
++    }
++
++    func send(text: String) async throws {
++        lock.withLock { _sentFrames.append(text) }
++    }
++
++    func receive() async throws -> String {
++        try await withCheckedThrowingContinuation { cont in
++            let immediate: Result<String, Error>? = lock.withLock {
++                if !inboundQueue.isEmpty { return inboundQueue.removeFirst() }
++                if isClosed { return .failure(CancellationError()) }
++                waiters.append(cont)
++                return nil
++            }
++            if let immediate {
++                cont.resume(with: immediate)
++            }
++        }
++    }
++
++    func close() {
++        let pending: [CheckedContinuation<String, Error>] = lock.withLock {
++            isClosed = true
++            let all = waiters
++            waiters.removeAll()
++            return all
++        }
++        for waiter in pending {
++            waiter.resume(throwing: CancellationError())
++        }
++    }
++}
++
++private final class ScriptedTerminalTransport: TerminalWebSocketTransport, @unchecked Sendable {
++    private let lock = NSLock()
++    private var connections: [ScriptedTerminalConnection]
++
++    init(connections: [ScriptedTerminalConnection]) {
++        self.connections = connections
++    }
++
++    func connect(url: URL) async throws -> any TerminalWebSocketConnection {
++        lock.withLock {
++            connections.isEmpty ? ScriptedTerminalConnection() : connections.removeFirst()
++        }
++    }
+ }

@@ -1,0 +1,90 @@
+From da9184dcff935daf155a02d3da91edefd4e98554 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 07:02:06 +0800
+Subject: [PATCH 50/52] fix(grok): list one Grok Build choice in the web picker
+
+The web New Session picker filled in every creatable agent the machine
+left out as "not installed", so Cursor still showed beside Grok Build
+after the CLI hid it. Leave omitted agents out.
+
+Also keep the agent CLI spawn lease when Grok launches `agent` by its
+absolute path, and never let a failed Grok command probe reject the
+runner startup that awaits it.
+---
+ cli/src/agent/backends/acp/AcpStdioTransport.ts | 5 +++--
+ cli/src/agent/grokCommand.ts                    | 3 ++-
+ web/src/components/NewSession/index.test.tsx    | 2 ++
+ web/src/components/NewSession/index.tsx         | 8 ++------
+ 4 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/AcpStdioTransport.ts b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+index 7ae142a1f..f828882a2 100644
+--- a/cli/src/agent/backends/acp/AcpStdioTransport.ts
++++ b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+@@ -1,6 +1,6 @@
+ import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
+ import { existsSync } from 'node:fs';
+-import { isAbsolute } from 'node:path';
++import { basename, isAbsolute } from 'node:path';
+ import crossSpawn from 'cross-spawn';
+ import {
+     acquireAgentCliSpawnLease,
+@@ -127,7 +127,8 @@ export class AcpStdioTransport {
+         env?: Record<string, string>;
+         cwd?: string;
+     }): Promise<AcpStdioTransport> {
+-        const shouldGuardAgentCli = options.command === 'agent';
++        // Grok resolves `agent` to an absolute path; it is still the same CLI that needs the lease.
++        const shouldGuardAgentCli = basename(options.command).replace(/\.(exe|cmd)$/i, '') === 'agent';
+         if (shouldGuardAgentCli) {
+             await acquireAgentCliSpawnLease(resolveHapiHomeDir());
+             try {
+diff --git a/cli/src/agent/grokCommand.ts b/cli/src/agent/grokCommand.ts
+index cdcea42d7..6d630b9d5 100644
+--- a/cli/src/agent/grokCommand.ts
++++ b/cli/src/agent/grokCommand.ts
+@@ -78,7 +78,8 @@ async function classify(command: string, env: NodeJS.ProcessEnv): Promise<void>
+ }
+ 
+ export async function refreshGrokCommandCache(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+-    await Promise.all(['grok', ...ALIASES].map(command => classify(command, env)))
++    // Callers only read the cache, so a failed refresh must never reject (runner startup awaits this).
++    await Promise.all(['grok', ...ALIASES].map(command => classify(command, env).catch(() => {})))
+ }
+ 
+ /** Static: true when `command` has already been classified as unified Grok Build. */
+diff --git a/web/src/components/NewSession/index.test.tsx b/web/src/components/NewSession/index.test.tsx
+index 433d883ab..7409a158d 100644
+--- a/web/src/components/NewSession/index.test.tsx
++++ b/web/src/components/NewSession/index.test.tsx
+@@ -472,6 +472,8 @@ describe('NewSession launch preferences', () => {
+         fireEvent.click(screen.getByRole('button', { name: 'newSession.moreAgents' }))
+         await waitFor(() => expect(screen.getByDisplayValue('agy')).toBeDisabled())
+         expect(screen.getByDisplayValue('agy')).toHaveAccessibleName(/newSession\.agentUnavailableReason\.notFound/)
++        // An Agent the machine leaves out (Cursor hidden behind unified Grok Build) is not listed at all.
++        expect(screen.queryByDisplayValue('cursor')).not.toBeInTheDocument()
+         expect(screen.getByDisplayValue('claude')).toBeEnabled()
+         expect(screen.getByTestId('create')).toBeEnabled()
+     })
+diff --git a/web/src/components/NewSession/index.tsx b/web/src/components/NewSession/index.tsx
+index 3fc860b19..1473594f9 100644
+--- a/web/src/components/NewSession/index.tsx
++++ b/web/src/components/NewSession/index.tsx
+@@ -461,12 +461,8 @@ export function NewSession(props: {
+         const availabilityByAgent = new Map(
+             agentAvailability.agents.map((entry) => [entry.agent, entry])
+         )
+-        return CREATABLE_AGENT_FLAVORS
+-            .map((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? {
+-                agent: agentFlavor,
+-                available: false,
+-                reason: 'not_found' as const,
+-            })
++        // An agent the machine leaves out (Cursor replaced by unified Grok Build) is not offered at all.
++        return CREATABLE_AGENT_FLAVORS.flatMap((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? [])
+     }, [agentAvailability.agents, agentAvailability.error, agentAvailability.isLoading, machineId])
+     const availableAgents = useMemo(
+         () => agentOptions
+-- 
+2.54.0 (Apple Git-157)
+

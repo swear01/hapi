@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:09:40 +0800
+Subject: [PATCH 73/87] Carry upstream PR #2899: fix(cli): stream Claude
+ session summaries so importing a large history doesn't block the runner
+
+Upstream head: ce1c8c4f021043268a3f37657f1e51c341f902ab
+---
+ cli/src/modules/common/claudeSessions.test.ts |  72 ++++++++-
+ cli/src/modules/common/claudeSessions.ts      | 147 +++++++++++++++---
+ 2 files changed, 193 insertions(+), 26 deletions(-)
+
+diff --git a/cli/src/modules/common/claudeSessions.test.ts b/cli/src/modules/common/claudeSessions.test.ts
+index 8fc561aef..4f877c678 100644
+--- a/cli/src/modules/common/claudeSessions.test.ts
++++ b/cli/src/modules/common/claudeSessions.test.ts
+@@ -1,4 +1,4 @@
+-import { afterEach, describe, expect, it } from 'vitest'
++import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+ import { join } from 'node:path'
+ import { tmpdir } from 'node:os'
+@@ -7,6 +7,7 @@ import {
+     listLocalClaudeSessionsWithMessagesByIds,
+     readClaudeSessionEntries
+ } from './claudeSessions'
++import { RawJSONLinesSchema } from '@/claude/types'
+ 
+ const SESSION_ID = '06992c9a-1234-5678-9abc-def012345678'
+ 
+@@ -300,4 +301,71 @@ describe('local Claude session reader', () => {
+         const entries = await readClaudeSessionEntries(join(projectDir, `${SESSION_ID}.jsonl`))
+         expect(entries.map((entry) => ('uuid' in entry ? entry.uuid : '<no-uuid>'))).toEqual(['u1', 'early-1', 'late-1'])
+     })
+-})
+\ No newline at end of file
++
++    it('summarizes a large transcript by streaming it, without the full parser and without starving the event loop', async () => {
++        const projectDir = makeProject()
++        const lines: string[] = [JSON.stringify(userEntry('first', 'Refactor the importer'))]
++        for (let index = 0; index < 40_000; index += 1) {
++            lines.push(JSON.stringify(assistantEntry(`a-${index}`, `step ${index} ${'x'.repeat(120)}`)))
++        }
++        // One row far larger than a read chunk, with multi-byte text.
++        lines.push(JSON.stringify(userEntry('big', `大きな出力 ${'é'.repeat(300_000)}`)))
++        lines.push(JSON.stringify(userEntry('last', 'final question')))
++        lines.push(JSON.stringify({ type: 'ai-title', aiTitle: 'Large history' }))
++        writeFileSync(join(projectDir, `${SESSION_ID}.jsonl`), lines.join('\n'))
++
++        const safeParse = vi.spyOn(RawJSONLinesSchema, 'safeParse')
++        let ticks = 0
++        let scanning = true
++        const tick = (): void => {
++            ticks += 1
++            if (scanning) setImmediate(tick)
++        }
++        setImmediate(tick)
++        let summaries: Awaited<ReturnType<typeof listLocalClaudeSessionSummaries>>
++        try {
++            summaries = await listLocalClaudeSessionSummaries()
++            scanning = false
++            // Listing never runs the per-line Zod schema (it dominated the scan).
++            expect(safeParse).not.toHaveBeenCalled()
++            // Importing the selected session still validates every line.
++            const sessions = await listLocalClaudeSessionsWithMessagesByIds(new Set([SESSION_ID]))
++            expect(safeParse).toHaveBeenCalled()
++            expect(sessions[0]!.messageCount).toBe(summaries[0]!.messageCount)
++        } finally {
++            scanning = false
++            safeParse.mockRestore()
++        }
++
++        expect(summaries).toHaveLength(1)
++        expect(summaries[0]!.title).toBe('Large history')
++        expect(summaries[0]!.cwd).toBe('/tmp/project')
++        expect(summaries[0]!.lastUserMessage).toBe('final question')
++        expect(summaries[0]!.messageCount).toBe(40_003)
++        // The scan hands the event loop back between read chunks (the file is
++        // several MB, i.e. dozens of chunks) so socket heartbeats keep flowing.
++        expect(ticks).toBeGreaterThan(20)
++    })
++
++    it('skips unparseable and invalid lines when summarizing, including a truncated last line', async () => {
++        const projectDir = makeProject()
++        writeFileSync(join(projectDir, `${SESSION_ID}.jsonl`), [
++            'not json at all',
++            '',
++            JSON.stringify(['an', 'array']),
++            JSON.stringify({ type: 'user', message: { role: 'user', content: 'no uuid' } }),
++            JSON.stringify({ type: 'user', uuid: 'no-message' }),
++            JSON.stringify({ type: 'file-history-snapshot', uuid: 'ignored' }),
++            JSON.stringify({ type: 'system', uuid: 'hidden', subtype: 'init' }),
++            JSON.stringify(userEntry('u1', 'kept question')),
++            JSON.stringify(assistantEntry('u2', 'kept answer')),
++            '{"type":"assistant","uuid":"cut-off","mess'
++        ].join('\n'))
++
++        const summaries = await listLocalClaudeSessionSummaries()
++        expect(summaries).toHaveLength(1)
++        expect(summaries[0]!.messageCount).toBe(2)
++        expect(summaries[0]!.title).toBe('kept question')
++        expect(summaries[0]!.lastUserMessage).toBe('kept question')
++    })
++})
+diff --git a/cli/src/modules/common/claudeSessions.ts b/cli/src/modules/common/claudeSessions.ts
+index 3606ad38f..de0707b8b 100644
+--- a/cli/src/modules/common/claudeSessions.ts
++++ b/cli/src/modules/common/claudeSessions.ts
+@@ -1,3 +1,4 @@
++import { createReadStream } from 'node:fs'
+ import { readdir, readFile, stat } from 'node:fs/promises'
+ import { basename, join } from 'node:path'
+ import { RawJSONLinesSchema, type RawJSONLines } from '@/claude/types'
+@@ -218,49 +219,145 @@ function toImportedMessages(rawEntries: RawJSONLines[]): ClaudeLocalSessionWithM
+         .filter((message): message is NonNullable<typeof message> => message !== null)
+ }
+ 
+-function toSummary(
+-    sessionFile: ClaudeSessionFile,
+-    rawEntries: RawJSONLines[],
+-    messages: ClaudeLocalSessionWithMessages['messages']
+-): ClaudeLocalSessionSummary {
+-    const userTexts: string[] = []
+-    let cwd: string | undefined
+-    for (const entry of rawEntries) {
+-        if (!cwd && typeof entry.cwd === 'string' && entry.cwd.trim()) cwd = entry.cwd
+-        if (isExternalUserMessage(entry)) {
+-            userTexts.push(extractRawUserTextContent(entry.message.content) ?? '')
+-        }
++/** The fields a list summary needs, accumulated one entry at a time. */
++type SummaryScan = {
++    aiTitle?: string
++    summaryTitle?: string
++    cwd?: string
++    firstUserText?: string
++    lastUserText?: string
++    messageCount: number
++}
++
++function createSummaryScan(): SummaryScan {
++    return { messageCount: 0 }
++}
++
++/** True for the rows `toImportedMessages` turns into stored messages. */
++function isImportedMessageEntry(entry: RawJSONLines): boolean {
++    if (entry.type !== 'assistant' && entry.type !== 'user' && entry.type !== 'system') return false
++    if (typeof entry.uuid !== 'string' || entry.uuid.trim().length === 0) return false
++    return isImportableEntry(entry)
++}
++
++function scanSummaryEntry(scan: SummaryScan, entry: RawJSONLines): void {
++    if (!scan.cwd && typeof entry.cwd === 'string' && entry.cwd.trim()) scan.cwd = entry.cwd
++    if (entry.type === 'ai-title') {
++        scan.aiTitle ??= entry.aiTitle
++    } else if (entry.type === 'summary') {
++        scan.summaryTitle ??= entry.summary
++    } else if (isExternalUserMessage(entry)) {
++        const text = extractRawUserTextContent(entry.message.content) ?? ''
++        scan.firstUserText ??= text
++        scan.lastUserText = text
+     }
++    if (isImportedMessageEntry(entry)) scan.messageCount += 1
++}
++
++function toSummary(sessionFile: ClaudeSessionFile, scan: SummaryScan, messageCount: number): ClaudeLocalSessionSummary {
+     // The native interactive-CLI title beats the compaction summary line
+     // (summaries narrate a continuation, they do not name the conversation).
+-    const aiTitle = rawEntries.find((entry): entry is Extract<RawJSONLines, { type: 'ai-title' }> => entry.type === 'ai-title')?.aiTitle
+-    const summaryTitle = rawEntries.find((entry): entry is Extract<RawJSONLines, { type: 'summary' }> => entry.type === 'summary')?.summary
+-    const title = aiTitle ?? summaryTitle ?? ''
++    const title = scan.aiTitle ?? scan.summaryTitle ?? ''
+     return {
+         id: sessionFile.sessionId,
+-        title: title || userTexts[0]?.trim().slice(0, 80) || `Claude session ${sessionFile.sessionId.slice(0, 8)}`,
+-        lastUserMessage: userTexts.at(-1) ?? null,
+-        cwd: cwd ?? null,
++        title: title || scan.firstUserText?.trim().slice(0, 80) || `Claude session ${sessionFile.sessionId.slice(0, 8)}`,
++        lastUserMessage: scan.lastUserText ?? null,
++        cwd: scan.cwd ?? null,
+         file: sessionFile.filePath,
+         modifiedAt: sessionFile.modifiedAt,
+-        messageCount: messages.length
++        messageCount
+     }
+ }
+ 
++function isRecord(value: unknown): value is Record<string, unknown> {
++    return typeof value === 'object' && value !== null && !Array.isArray(value)
++}
++
++/**
++ * Cheap stand-in for `parseLine` on the list path: JSON.parse plus the
++ * shallow checks `RawJSONLinesSchema` makes on the fields a summary reads,
++ * without Zod walking every message body. Full validation stays on the
++ * import path, which reads the transcripts of the selected sessions only.
++ */
++function parseSummaryLine(line: string): RawJSONLines | null {
++    let parsed: unknown
++    try {
++        parsed = JSON.parse(line)
++    } catch {
++        return null
++    }
++    if (!isRecord(parsed)) return null
++    switch (parsed.type) {
++        case 'user':
++            return typeof parsed.uuid === 'string' && isRecord(parsed.message) ? parsed as RawJSONLines : null
++        case 'assistant':
++        case 'system':
++            return typeof parsed.uuid === 'string' ? parsed as RawJSONLines : null
++        case 'summary':
++            return typeof parsed.summary === 'string' && typeof parsed.leafUuid === 'string' ? parsed as RawJSONLines : null
++        case 'ai-title':
++            return typeof parsed.aiTitle === 'string' ? parsed as RawJSONLines : null
++        default:
++            return null
++    }
++}
++
++/**
++ * Stream one transcript into `scan` line by line. Reading chunk by chunk hands
++ * the event loop back between chunks, so the runner keeps answering socket
++ * heartbeats while a multi-hundred-MB history is scanned; only one line is
++ * held in memory at a time.
++ */
++async function scanTranscriptFile(filePath: string, scan: SummaryScan): Promise<void> {
++    let pending: string[] = []
++    const visit = (line: string): void => {
++        if (!line.trim()) return
++        const entry = parseSummaryLine(line)
++        if (entry) scanSummaryEntry(scan, entry)
++    }
++    try {
++        for await (const chunk of createReadStream(filePath, { encoding: 'utf-8' })) {
++            const text = chunk as string
++            let start = 0
++            for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', start)) {
++                pending.push(text.slice(start, end))
++                visit(pending.join(''))
++                pending = []
++                start = end + 1
++            }
++            if (start < text.length) pending.push(text.slice(start))
++        }
++    } catch {
++        // An unreadable transcript counts as empty, like the import path.
++    }
++    visit(pending.join(''))
++}
++
++/** Scan a session's main transcript and its subagent transcripts, no assembly. */
++async function scanSessionFile(sessionFile: ClaudeSessionFile): Promise<SummaryScan> {
++    const scan = createSummaryScan()
++    await scanTranscriptFile(sessionFile.filePath, scan)
++    for (const subagentFile of await listClaudeSubagentFiles(sessionFile.filePath)) {
++        await scanTranscriptFile(subagentFile, scan)
++    }
++    return scan
++}
++
+ /**
+  * Summaries of the most recent local Claude conversations, newest first.
+  * Bounded like the Pi, OpenCode and Codex lists: a "Select all" over the
+  * list must stay within the hub's per-request import limit (200).
++ * Each file is streamed once instead of parsed and assembled whole: on a large
++ * history that full read blocked the runner past its heartbeat window.
+  */
+ export async function listLocalClaudeSessionSummaries(limit = DEFAULT_CLAUDE_SESSION_SCAN_LIMIT): Promise<ClaudeLocalSessionSummary[]> {
+     if (limit <= 0) return []
+     const files = await listSessionFiles()
+     const summaries: ClaudeLocalSessionSummary[] = []
+     for (const sessionFile of files) {
+-        const rawEntries = await readAssembledEntries(sessionFile.filePath)
+-        const messages = toImportedMessages(rawEntries)
+-        if (messages.length === 0) continue
+-        summaries.push(toSummary(sessionFile, rawEntries, messages))
++        const scan = await scanSessionFile(sessionFile)
++        if (scan.messageCount === 0) continue
++        summaries.push(toSummary(sessionFile, scan, scan.messageCount))
+         if (summaries.length >= limit) break
+     }
+     return summaries
+@@ -274,8 +371,10 @@ export async function listLocalClaudeSessionsWithMessagesByIds(sessionIds: Set<s
+         const rawEntries = await readAssembledEntries(sessionFile.filePath)
+         const messages = toImportedMessages(rawEntries)
+         if (messages.length === 0) continue
++        const scan = createSummaryScan()
++        for (const entry of rawEntries) scanSummaryEntry(scan, entry)
+         sessions.push({
+-            ...toSummary(sessionFile, rawEntries, messages),
++            ...toSummary(sessionFile, scan, messages.length),
+             messages
+         })
+     }

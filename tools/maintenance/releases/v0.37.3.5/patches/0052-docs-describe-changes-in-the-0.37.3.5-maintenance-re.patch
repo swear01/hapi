@@ -1,0 +1,45 @@
+From 7fbb87c2b6d82089f10765f5717acb6bfca39d7c Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 05:58:17 +0800
+Subject: [PATCH 52/52] docs: describe changes in the 0.37.3.5 maintenance
+ release
+
+---
+ .github/release-notes/v0.37.3.5.md | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.5.md
+
+diff --git a/.github/release-notes/v0.37.3.5.md b/.github/release-notes/v0.37.3.5.md
+new file mode 100644
+index 000000000..638a8d4c5
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.5.md
+@@ -0,0 +1,25 @@
++# HAPI v0.37.3.5
++
++## Compared with the previous maintained release
++
++- New Session: when Cursor's `agent` command is unified Grok Build 2.x, only Grok Build is offered, and new Grok Build sessions start through `agent` or `cursor-agent` if `grok` itself is missing or still legacy. Existing Cursor sessions still reopen and `hapi cursor` still works (fork-only patches from `#2771` and `#2869`; see Fork-only fixes).
++- Web: "Branch with options" accepts Cursor as a source and a target harness (new carry `#2629`).
++- Cursor: a permission mode change is confirmed by Cursor before HAPI shows it as applied (new carry `#2628`).
++- Antigravity: ACP sessions get the HAPI peer tools (`list_peers`, `ping_peer`, `inspect_peer`, `spawn_peer`); agy asks for permission before each MCP call (new carry `#2858`). When no model was requested, the session reports the model `agy acp` actually runs (new carry `#2868`).
++- Claude: projected user prompts keep their native `uuid` and `parentUuid` (new carry `#2854`).
++- Web: a pinned section stays collapsed after you collapse it by hand, while pinned sessions that match the unread view or a sidebar filter still show (new carry `#2855`). Bare filenames such as `README.md` in messages are no longer turned into links (new carry `#2856`).
++- Removed `#2444` (local `file:///` link unwrapping and the on-disk cache for generated images). Its latest upstream head has unresolved review findings, including other sessions on the same account being able to read cached images through the file browser. Generated images again live in memory only and can be missing after a CLI restart, as in the official release.
++- iOS: the Cursor model variant submenu (`#2647`) now ships as a fork-only patch at the head carried in `v0.37.3.4`. The PR's newer head conflicts with upstream `main`.
++- The base is unchanged: upstream `main` at `f19bab0f8`. The hub database schema stays at `39`.
++
++## Compared with the official release
++
++- Builds on upstream `main` at `f19bab0f85221ee270cb8e6f58a9c44f99ac3665`, eleven commits past official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`), with 23 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#2342`, `#2459`, `#2628`, `#2629`, `#2631`, `#2649`, `#2735`, `#2737`, `#2780`, `#2781`, `#2784`, `#2790`, `#2841`, `#2854`, `#2855`, `#2856`, `#2858`, `#2868`) and reviewed maintenance overlays.
++- Uses four-part version `0.37.3.5` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Upgrading a hub from `v0.37.2.1` or older moves the database schema from `38` to `39` on first start (upstream session receipts table). An older hub cannot open a schema 39 database; take a verified database backup first.
++
++## Fork-only fixes
++
++- New: the iOS Cursor model variant submenu, previously carried as `#2647`.
++- New: the single Grok Build choice and alias launch from `#2771` (at `cd4bccf2d`) and `#2869` (at `73910ca6e`). Both PRs are still being revised upstream; the release keeps this tested pair. A follow-up fix leaves Cursor out of the web New Session picker instead of listing it as not installed, keeps the `agent` spawn lease when Grok launches `agent` by absolute path, and keeps a failed Grok command probe from stopping runner startup.
++- Unchanged from `v0.37.3.4`: the per-directory "+" in the session list stays visible on every device, and the iOS shell resize, diff review draft and chat window cache fixes.
+-- 
+2.54.0 (Apple Git-157)
+

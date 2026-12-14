@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:36:58 +0800
+Subject: [PATCH 63/87] Carry upstream PR #2884: perf(web): reuse the reading
+ anchor while scrolling inside a message
+
+Upstream head: edf2506404e3670f3738d0d841055163bf47eff4
+---
+ .../AssistantChat/HappyThread.test.tsx        | 87 ++++++++++++++++++-
+ .../components/AssistantChat/HappyThread.tsx  | 19 ++--
+ 2 files changed, 100 insertions(+), 6 deletions(-)
+
+diff --git a/web/src/components/AssistantChat/HappyThread.test.tsx b/web/src/components/AssistantChat/HappyThread.test.tsx
+index e43e496c2..5e5963e5f 100644
+--- a/web/src/components/AssistantChat/HappyThread.test.tsx
++++ b/web/src/components/AssistantChat/HappyThread.test.tsx
+@@ -1,4 +1,4 @@
+-import { describe, expect, it, vi } from 'vitest'
++import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+ import { useState, type ComponentProps } from 'react'
+ import { I18nProvider } from '@/lib/i18n-context'
+@@ -273,6 +273,91 @@ describe('ConversationOutlinePanel', () => {
+ })
+ 
+ describe('scroll anchor helpers', () => {
++    const anchorViewports: HTMLElement[] = []
++    let anchorFixtureId = 0
++    afterEach(() => {
++        for (const viewport of anchorViewports.splice(0)) viewport.remove()
++    })
++
++    function anchorRows(bounds: Array<[number, number]>, viewportBounds: [number, number] = [100, 500]) {
++        const viewport = document.createElement('div')
++        const messages = document.createElement('div')
++        messages.className = 'happy-thread-messages'
++        const prefix = `anchor-fixture-${anchorFixtureId++}`
++        const rows = bounds.map(([top, bottom], index) => {
++            const row = document.createElement('div')
++            row.id = `${prefix}-${index}`
++            vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(rect({ top, bottom }))
++            messages.append(row)
++            return row
++        })
++        viewport.append(messages)
++        document.body.append(viewport)
++        anchorViewports.push(viewport)
++        vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(rect({ top: viewportBounds[0], bottom: viewportBounds[1] }))
++        return { viewport, rows, query: vi.spyOn(viewport, 'querySelectorAll') }
++    }
++
++    it('captures the same preferred row with constant layout reads in a long thread', () => {
++        const { viewport, rows, query } = anchorRows([
++            ...Array.from({ length: 399 }, (_, index): [number, number] => [index * 22 - 9000, index * 22 - 8980]),
++            [80, 180]
++        ])
++        const preferred = rows[399]!
++        for (let frame = 0; frame < 3; frame++) {
++            expect(captureScrollAnchor(viewport, preferred.id)).toEqual({ id: preferred.id, topOffset: -20 })
++        }
++        expect(query).not.toHaveBeenCalled()
++        expect(viewport.getBoundingClientRect).toHaveBeenCalledTimes(3)
++        expect(preferred.getBoundingClientRect).toHaveBeenCalledTimes(3)
++        for (const earlier of rows.slice(0, -1)) expect(earlier.getBoundingClientRect).not.toHaveBeenCalled()
++    })
++
++    it.each([
++        { bounds: [[80, 110], [120, 180]] as Array<[number, number]>, preferred: 1, expected: 0, offset: -20 },
++        { bounds: [[60, 90], [100, 180]] as Array<[number, number]>, preferred: 0, expected: 1, offset: 0 }
++    ])('falls back to the first visible row after crossing a message boundary ($preferred)', ({ bounds, preferred, expected, offset }) => {
++        const { viewport, rows, query } = anchorRows(bounds)
++        expect(captureScrollAnchor(viewport, rows[preferred]!.id)).toEqual({ id: rows[expected]!.id, topOffset: offset })
++        expect(query).toHaveBeenCalledTimes(1)
++    })
++
++    it('uses the original scan when the viewport top is in a gap between rows', () => {
++        const { viewport, rows, query } = anchorRows([[60, 90], [120, 180]])
++        expect(captureScrollAnchor(viewport, rows[1]!.id)).toEqual({ id: rows[1]!.id, topOffset: 20 })
++        expect(query).toHaveBeenCalledTimes(1)
++        expect(rows[0]!.getBoundingClientRect).toHaveBeenCalledTimes(1)
++    })
++
++    it.each(['missing', 'detached', 'outside', 'nested'] as const)('ignores a preferred ID that is %s', (kind) => {
++        const { viewport, rows, query } = anchorRows([[80, 180]])
++        let preferredId = 'missing-anchor-fixture'
++        if (kind === 'detached') {
++            const detached = document.createElement('div')
++            detached.id = 'detached-anchor-fixture'
++            document.body.append(detached)
++            detached.remove()
++            preferredId = detached.id
++        } else if (kind === 'outside') {
++            preferredId = anchorRows([[90, 190]]).rows[0]!.id
++        } else if (kind === 'nested') {
++            const nested = document.createElement('span')
++            nested.id = 'nested-anchor-fixture'
++            rows[0]!.append(nested)
++            vi.spyOn(nested, 'getBoundingClientRect').mockReturnValue(rect({ top: 90, bottom: 190 }))
++            preferredId = nested.id
++        }
++        expect(captureScrollAnchor(viewport, preferredId)).toEqual({ id: rows[0]!.id, topOffset: -20 })
++        expect(query).toHaveBeenCalledTimes(1)
++    })
++
++    it.each([80, 100])('preserves the original intersection rule for a zero-height viewport and row top %s', (top) => {
++        const { viewport, rows } = anchorRows([[top, 180]], [100, 100])
++        const original = captureScrollAnchor(viewport)
++        expect(captureScrollAnchor(viewport, rows[0]!.id)).toEqual(original)
++        expect(original).toEqual(top === 100 ? null : { id: rows[0]!.id, topOffset: -20 })
++    })
++
+     it('captures the first visible message relative to the viewport', () => {
+         const viewport = document.createElement('div')
+         const first = document.createElement('div')
+diff --git a/web/src/components/AssistantChat/HappyThread.tsx b/web/src/components/AssistantChat/HappyThread.tsx
+index 8ed3d715d..d6e8e344f 100644
+--- a/web/src/components/AssistantChat/HappyThread.tsx
++++ b/web/src/components/AssistantChat/HappyThread.tsx
+@@ -271,8 +271,17 @@ export function anchorMessageIdFromAnchor(anchor: ScrollAnchor | null): string |
+     return parts.length > 1 ? parts[1]! : null
+ }
+ 
+-export function captureScrollAnchor(viewport: HTMLElement): ScrollAnchor | null {
++export function captureScrollAnchor(viewport: HTMLElement, preferredId?: string | null): ScrollAnchor | null {
+     const viewportRect = viewport.getBoundingClientRect()
++    const preferred = preferredId ? document.getElementById(preferredId) : null
++    if (preferred && viewport.contains(preferred) && preferred.matches(MESSAGE_ANCHOR_SELECTOR)) {
++        const rect = preferred.getBoundingClientRect()
++        // Message roots are non-overlapping flex-column rows. A row spanning
++        // the viewport's top edge is therefore still the first visible row.
++        if (rect.top <= viewportRect.top && rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
++            return { id: preferred.id, topOffset: rect.top - viewportRect.top }
++        }
++    }
+     const messages = Array.from(viewport.querySelectorAll<HTMLElement>(MESSAGE_ANCHOR_SELECTOR))
+     for (const message of messages) {
+         const rect = message.getBoundingClientRect()
+@@ -2628,9 +2637,9 @@ export function HappyThread(props: {
+         // Besides the pixel offset, keep how far into the anchored message the
+         // viewport top sits: the message itself rewraps too, so a reader deep
+         // inside a long reply must land at the same relative spot in it.
+-        const captureReadingAnchor = (): (ScrollAnchor & { height: number }) | null => {
++        const captureReadingAnchor = (preferredId?: string | null): (ScrollAnchor & { height: number }) | null => {
+             if (isFollowingTail()) return null
+-            const captured = captureScrollAnchor(viewport)
++            const captured = captureScrollAnchor(viewport, preferredId)
+             const element = captured ? document.getElementById(captured.id) : null
+             return captured && element ? { ...captured, height: element.getBoundingClientRect().height } : null
+         }
+@@ -2644,7 +2653,7 @@ export function HappyThread(props: {
+                 // Mid-drag, the width may already have changed again: leave the
+                 // pre-reflow anchor for the observer to restore first.
+                 if (content.getBoundingClientRect().width !== lastWidth) return
+-                anchor = captureReadingAnchor()
++                anchor = captureReadingAnchor(anchor?.id)
+             })
+         }
+         viewport.addEventListener('scroll', handleScroll, { passive: true })
+@@ -2663,7 +2672,7 @@ export function HappyThread(props: {
+                     : anchor.topOffset
+                 restoreScrollAnchor(viewport, { id: anchor.id, topOffset })
+             }
+-            anchor = captureReadingAnchor()
++            anchor = captureReadingAnchor(anchor?.id)
+         })
+         observer.observe(content)
+         return () => {
