@@ -1391,7 +1391,9 @@ export function HappyThread(props: {
                 clientHeight: viewport.clientHeight,
                 previousScrollTop: lastScrollTopRef.current
             })
-            lastScrollTopRef.current = viewport.scrollTop
+            if (viewport.scrollTop >= lastScrollTopRef.current || intent.isScrollingUp) {
+                lastScrollTopRef.current = viewport.scrollTop
+            }
 
             // A slow older-page request must not restore the position from
             // when it started after the user has already scrolled elsewhere.
@@ -1485,6 +1487,7 @@ export function HappyThread(props: {
                 autoScrollEnabledRef.current
                 && !searchTargetHistoryLockRef.current
                 && !intent.isScrollingUp
+                && !hadExplicitUpwardIntent
                 && !tailScrollInProgressRef.current
                 && !hasBlockingScrollRestore()
             ) {
@@ -1498,7 +1501,8 @@ export function HappyThread(props: {
                 return
             }
 
-            if (intent.isScrollingUp && intent.distanceFromBottom > MANUAL_SCROLL_EPSILON_PX) {
+            if ((intent.isScrollingUp || hadExplicitUpwardIntent) && intent.distanceFromBottom > MANUAL_SCROLL_EPSILON_PX) {
+                lastScrollTopRef.current = viewport.scrollTop
                 if (pending && historyLoaderRef.current.runId === pending.runId) {
                     pending.preserveTail = false
                 }
