@@ -1,0 +1,583 @@
+From 50f5baeabb9ccd4daa2344e90c9dde79c1aab822 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:09:57 +0800
+Subject: [PATCH 48/74] Carry upstream PR #2882: fix(cli): mirror Claude Code
+ /rename into the HAPI session title
+
+Upstream head: 8d0da2e7e837c54b6f77331e1d6515ba8b80da7e
+
+ Integration: kept #2853's nativeChainIds option beside the new customTitles scanner option
+---
+ cli/src/claude/claudeLocalLauncher.ts         |  3 +-
+ cli/src/claude/claudeRemoteLauncher.ts        | 22 ++++--
+ cli/src/claude/session.ts                     |  4 ++
+ cli/src/claude/utils/customTitle.test.ts      | 69 +++++++++++++++++++
+ cli/src/claude/utils/customTitle.ts           | 47 +++++++++++++
+ cli/src/claude/utils/sessionScanner.test.ts   | 49 ++++++++++++-
+ cli/src/claude/utils/sessionScanner.ts        | 54 +++++++++++----
+ .../claude/utils/sessionTitleFallback.test.ts | 17 +++--
+ cli/src/claude/utils/sessionTitleFallback.ts  | 54 ++++++++++++---
+ 9 files changed, 285 insertions(+), 34 deletions(-)
+ create mode 100644 cli/src/claude/utils/customTitle.test.ts
+ create mode 100644 cli/src/claude/utils/customTitle.ts
+
+diff --git a/cli/src/claude/claudeLocalLauncher.ts b/cli/src/claude/claudeLocalLauncher.ts
+index 52c2db419..7b2874661 100644
+--- a/cli/src/claude/claudeLocalLauncher.ts
++++ b/cli/src/claude/claudeLocalLauncher.ts
+@@ -66,7 +66,8 @@ export async function claudeLocalLauncher(session: Session): Promise<'switch' |
+             stampContextWindow(message, session.localContextModel)
+             // Native JSONL from the local scanner — preserve chain ids (#2853).
+             toolResultImages.send(session.client, message, { nativeChainIds: true })
+-        }
++        },
++        customTitles: session.customTitles
+     });
+ 
+     const handleSessionFound = (sessionId: string) => {
+diff --git a/cli/src/claude/claudeRemoteLauncher.ts b/cli/src/claude/claudeRemoteLauncher.ts
+index bb6a1723e..37501a78b 100644
+--- a/cli/src/claude/claudeRemoteLauncher.ts
++++ b/cli/src/claude/claudeRemoteLauncher.ts
+@@ -17,7 +17,7 @@ import { RPC_METHODS } from "@hapi/protocol/rpcMethods";
+ import { getClaudeNativeSlashCommand, parseSpecialCommand } from "@/parsers/specialCommands";
+ import { deriveSpawnArgs, isSessionMaterialized } from './conversationHistory';
+ import { ClaudeToolResultImages } from './utils/toolResultImages';
+-import { applySessionTitleFallback, readNativeSessionTitle, stripAttachmentReferences } from './utils/sessionTitleFallback';
++import { applySessionTitleFallback, readTranscriptTitles, stripAttachmentReferences } from './utils/sessionTitleFallback';
+ import {
+     RemoteLauncherBase,
+     type RemoteLauncherDisplayContext,
+@@ -480,6 +480,18 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+             // the process-affecting fields have no session getter, so they are
+             // re-supplied from here.
+             let lastDeliveredMode: EnhancedMode | null = null;
++            // Mirror Claude Code /rename: seed from the transcript once, then check its tail
++            // after every turn. Chained so the seed lands before the first observe.
++            let customTitleSync: Promise<void> = Promise.resolve();
++            const syncCustomTitle = (apply: (title: string | null) => void, tailBytes?: number) => {
++                const sessionId = session.sessionId;
++                if (!sessionId) return;
++                customTitleSync = customTitleSync
++                    .then(() => readTranscriptTitles(session.path, sessionId, tailBytes))
++                    .then(({ customTitle }) => apply(customTitle))
++                    .catch((error) => logger.debug('[remote]: custom-title sync failed', error));
++            };
++            syncCustomTitle((title) => session.customTitles.seed(title));
+ 
+             let previousSessionId: string | null = null;
+             let immediateFailureCount = 0;
+@@ -789,10 +801,10 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                         onFirstResult: (initialMessage) => {
+                             // SDK streams omit Claude Code's native ai-title; it is only in the transcript.
+                             const sessionId = session.sessionId;
+-                            void (sessionId ? readNativeSessionTitle(session.path, sessionId) : Promise.resolve(null))
+-                                .then((nativeTitle) => applySessionTitleFallback(
++                            void (sessionId ? readTranscriptTitles(session.path, sessionId) : Promise.resolve(null))
++                                .then((titles) => applySessionTitleFallback(
+                                     session.client,
+-                                    nativeTitle ?? stripAttachmentReferences(initialMessage)
++                                    titles?.aiTitle ?? stripAttachmentReferences(initialMessage)
+                                 ));
+                         },
+                         onResultAccepted: (keepClearHookPending = false) => {
+@@ -824,6 +836,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                             inFlightMessage = null;
+                             clearHookSessionId = undefined;
+                             session.consumeStartupResumeSessionAt?.();
++                            // A /rename (local command or not) ends its turn with the custom-title record.
++                            syncCustomTitle((title) => session.customTitles.observe(title), 64 * 1024);
+ 
+                             await messageQueue.flush();
+ 
+diff --git a/cli/src/claude/session.ts b/cli/src/claude/session.ts
+index af986958b..bdf6e87f9 100644
+--- a/cli/src/claude/session.ts
++++ b/cli/src/claude/session.ts
+@@ -1,4 +1,5 @@
+ import { LocalPermissionBridge } from './utils/localPermissionBridge';
++import { CustomTitleSync } from './utils/customTitle';
+ import { ApiClient, ApiSessionClient } from '@/lib';
+ import { MessageQueue2 } from '@/utils/MessageQueue2';
+ import { logger } from '@/ui/logger';
+@@ -24,6 +25,8 @@ export class Session extends AgentSessionBase<EnhancedMode> {
+     /** Interactive TUI hooks: mode tracking and native-dialog permission bridge. */
+     readonly localHookSettingsPath: string;
+     readonly localPermissionBridge: LocalPermissionBridge;
++    // Shared by the local and remote launchers so a mode switch keeps the last seen /rename.
++    readonly customTitles: CustomTitleSync;
+     readonly startedBy: 'runner' | 'terminal';
+     readonly startingMode: 'local' | 'remote';
+     localLaunchFailure: LocalLaunchFailure | null = null;
+@@ -104,6 +107,7 @@ export class Session extends AgentSessionBase<EnhancedMode> {
+         this.hookSettingsPath = opts.hookSettingsPath;
+         this.localHookSettingsPath = opts.localHookSettingsPath ?? opts.hookSettingsPath;
+         this.localPermissionBridge = new LocalPermissionBridge(opts.client);
++        this.customTitles = new CustomTitleSync(opts.client);
+         this.startedBy = opts.startedBy;
+         this.startingMode = opts.startingMode;
+         this.beforeLocalLaunch = opts.beforeLocalLaunch;
+diff --git a/cli/src/claude/utils/customTitle.test.ts b/cli/src/claude/utils/customTitle.test.ts
+new file mode 100644
+index 000000000..6a99368e6
+--- /dev/null
++++ b/cli/src/claude/utils/customTitle.test.ts
+@@ -0,0 +1,69 @@
++import { describe, expect, it, vi } from 'vitest'
++import type { Metadata } from '@/api/types'
++import { CustomTitleSync, customTitleOf } from './customTitle'
++
++function fakeClient(initial: Partial<Metadata> = {}) {
++    let metadata = initial as Metadata
++    const updateMetadata = vi.fn((handler: (m: Metadata) => Metadata) => {
++        metadata = handler(metadata)
++    })
++    return { client: { updateMetadata }, updateMetadata, name: () => metadata.name }
++}
++
++describe('Claude custom-title sync', () => {
++    it('parses /rename transcript records only', () => {
++        expect(customTitleOf({ type: 'custom-title', customTitle: '  my\n title ' })).toBe('my title')
++        expect(customTitleOf({ type: 'custom-title', customTitle: '   ' })).toBeNull()
++        expect(customTitleOf({ type: 'agent-name', agentName: 'x' })).toBeNull()
++        expect(customTitleOf(null)).toBeNull()
++    })
++
++
++    it('renames only when the title changes, so re-appended copies do not undo web renames', () => {
++        const { client, updateMetadata, name } = fakeClient({ name: 'Agent title' })
++        const sync = new CustomTitleSync(client)
++
++        sync.observe('A')
++        expect(name()).toBe('A')
++
++        // Web rename, then Claude Code re-appends the same custom-title record.
++        client.updateMetadata((m) => ({ ...m, name: 'Web title' }))
++        sync.observe('A')
++        expect(name()).toBe('Web title')
++
++        sync.observe('B')
++        sync.observe('A')
++        expect(name()).toBe('A')
++        expect(updateMetadata).toHaveBeenCalledTimes(4)
++    })
++
++    it('seeds a pre-existing title only into an unnamed session', () => {
++        const named = fakeClient({ name: 'Web title' })
++        new CustomTitleSync(named.client).seed('Old rename')
++        expect(named.name()).toBe('Web title')
++
++        const unnamed = fakeClient({})
++        const sync = new CustomTitleSync(unnamed.client)
++        sync.seed('Old rename')
++        expect(unnamed.name()).toBe('Old rename')
++
++        // The seeded value is the baseline: its copies are not renames.
++        unnamed.client.updateMetadata((m) => ({ ...m, name: 'Web title' }))
++        sync.observe('Old rename')
++        expect(unnamed.name()).toBe('Web title')
++    })
++
++    it('treats a seed that differs from a known title as a rename (mode switch)', () => {
++        const { client, name } = fakeClient({ name: 'X' })
++        const sync = new CustomTitleSync(client)
++        sync.observe('A')
++        sync.seed('B')
++        expect(name()).toBe('B')
++    })
++
++    it('respects an active title lock', () => {
++        const { client, name } = fakeClient({ name: 'Locked', titleLocked: true, titleLockSource: 'user' })
++        new CustomTitleSync(client).observe('A')
++        expect(name()).toBe('Locked')
++    })
++})
+diff --git a/cli/src/claude/utils/customTitle.ts b/cli/src/claude/utils/customTitle.ts
+new file mode 100644
+index 000000000..29f0a6ec0
+--- /dev/null
++++ b/cli/src/claude/utils/customTitle.ts
+@@ -0,0 +1,47 @@
++import type { ApiSessionClient } from '@/api/apiSession'
++import { applySessionDisplayRename, normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename'
++
++/** Title from a Claude Code `/rename` transcript record (`{"type":"custom-title","customTitle":…}`), or null. */
++export function customTitleOf(entry: unknown): string | null {
++    if (!entry || typeof entry !== 'object') return null
++    const record = entry as { type?: unknown; customTitle?: unknown }
++    return record.type === 'custom-title' ? normalizeSessionDisplayTitle(record.customTitle) : null
++}
++
++/**
++ * Mirrors Claude Code `/rename` into HAPI's session name.
++ *
++ * Claude Code re-appends the same custom-title record on most turns, so only a
++ * changed value counts as a rename; replaying every copy would undo renames made
++ * in the web UI or via change_title.
++ */
++export class CustomTitleSync {
++    private last: string | null = null
++
++    constructor(private readonly client: Pick<ApiSessionClient, 'updateMetadata'>) {}
++
++    /**
++     * A title that was already in the transcript before HAPI was watching it.
++     * Names the session only if it has no name yet, so a later web rename wins.
++     */
++    seed(title: string | null): void {
++        // Once a title is known (e.g. after a mode switch), a differing one is a rename.
++        if (this.last !== null) {
++            this.observe(title)
++            return
++        }
++        const normalized = normalizeSessionDisplayTitle(title)
++        if (!normalized) return
++        this.last = normalized
++        this.client.updateMetadata((metadata) =>
++            metadata.name?.trim() ? metadata : { ...metadata, name: normalized })
++    }
++
++    /** A title written while HAPI was watching: a rename when it changed. */
++    observe(title: string | null): void {
++        const normalized = normalizeSessionDisplayTitle(title)
++        if (!normalized || normalized === this.last) return
++        this.last = normalized
++        applySessionDisplayRename(this.client, normalized)
++    }
++}
+diff --git a/cli/src/claude/utils/sessionScanner.test.ts b/cli/src/claude/utils/sessionScanner.test.ts
+index bc99f0885..b06aa336f 100644
+--- a/cli/src/claude/utils/sessionScanner.test.ts
++++ b/cli/src/claude/utils/sessionScanner.test.ts
+@@ -293,19 +293,26 @@ describe('sessionScanner', () => {
+     const worktreeFile = join(worktreeDir, `${sessionId}.jsonl`)
+     await mkdir(worktreeDir, { recursive: true })
+     try {
++      const titles: Array<[string | null, boolean]> = []
+       await writeFile(mainFile, line('before'))
+       scanner = await createSessionScanner({
+         sessionId: null,
+         workingDirectory: testDir,
+-        onMessage: (msg) => collectedMessages.push(msg)
++        onMessage: (msg) => collectedMessages.push(msg),
++        customTitles: {
++          seed: (t) => titles.push([t, true]),
++          observe: (t) => titles.push([t, false])
++        }
+       })
+       scanner.onNewSession(sessionId)
+       const uuids = () => collectedMessages.map((m) => m.type === 'user' ? m.uuid : null)
+       await vi.waitFor(() => expect(uuids()).toEqual(['before']), { timeout: 10000 })
+ 
++      // A first /rename landing in the relocated file is live, not historical.
+       await rename(mainFile, worktreeFile)
+-      await appendFile(worktreeFile, line('inside'))
++      await appendFile(worktreeFile, line('inside') + JSON.stringify({ type: 'custom-title', customTitle: 'Moved', sessionId }) + '\n')
+       await vi.waitFor(() => expect(uuids()).toEqual(['before', 'inside']), { timeout: 10000 })
++      expect(titles).toEqual([['Moved', false]])
+ 
+       await rename(worktreeFile, mainFile)
+       await appendFile(mainFile, line('after'))
+@@ -314,4 +321,42 @@ describe('sessionScanner', () => {
+       await rm(worktreeDir, { recursive: true, force: true })
+     }
+   }, 30000)
++
++  it('reports /rename titles separately from messages, only for the active session', async () => {
++    const titles: Array<[string, boolean]> = []
++    const oldId = 'aaaaaaaa-0000-0000-0000-000000000001'
++    const newId = 'aaaaaaaa-0000-0000-0000-000000000002'
++    const oldFile = join(projectDir, `${oldId}.jsonl`)
++    const newFile = join(projectDir, `${newId}.jsonl`)
++    const title = (customTitle: string, sessionId: string) =>
++      JSON.stringify({ type: 'custom-title', customTitle, sessionId }) + '\n'
++    const user = (uuid: string) => JSON.stringify({ type: 'user', uuid, message: { content: uuid } }) + '\n'
++
++    await writeFile(oldFile, user('u1') + title('Before HAPI', oldId))
++    scanner = await createSessionScanner({
++      sessionId: oldId,
++      workingDirectory: testDir,
++      onMessage: (msg) => collectedMessages.push(msg),
++      customTitles: {
++        seed: (t) => titles.push([t!, true]),
++        observe: (t) => titles.push([t!, false])
++      }
++    })
++    expect(titles).toEqual([['Before HAPI', true]])
++
++    await appendFile(oldFile, title('Renamed', oldId) + user('u2'))
++    await vi.waitFor(() => expect(titles).toEqual([['Before HAPI', true], ['Renamed', false]]))
++    expect(collectedMessages.map((m) => m.type)).toEqual(['user'])
++
++    // After rotation the old transcript is still scanned as pending, but its
++    // late titles must not rename the new active session.
++    await writeFile(newFile, user('u3') + title('Copied', newId))
++    scanner.onNewSession(newId)
++    await vi.waitFor(() => expect(titles.at(-1)).toEqual(['Copied', true]))
++    await appendFile(oldFile, title('Stale', oldId))
++    await appendFile(newFile, title('Fresh', newId))
++    await vi.waitFor(() => expect(titles.at(-1)).toEqual(['Fresh', false]))
++    // 'Fresh' was appended after the first read of the new file, so it is a live rename.
++    expect(titles.map(([t]) => t)).not.toContain('Stale')
++  })
+ })
+diff --git a/cli/src/claude/utils/sessionScanner.ts b/cli/src/claude/utils/sessionScanner.ts
+index f77b4b52d..c39bc3045 100644
+--- a/cli/src/claude/utils/sessionScanner.ts
++++ b/cli/src/claude/utils/sessionScanner.ts
+@@ -1,4 +1,5 @@
+ import { RawJSONLines, RawJSONLinesSchema } from "../types";
++import { customTitleOf, type CustomTitleSync } from "./customTitle";
+ import { basename, dirname } from "node:path";
+ import { open, stat } from "node:fs/promises";
+ import { logger } from "@/ui/logger";
+@@ -17,16 +18,16 @@ const INTERNAL_CLAUDE_EVENT_TYPES = new Set([
+     'queue-operation',
+ ]);
+ 
+-export async function createSessionScanner(opts: {
++type SessionScannerOptions = {
+     sessionId: string | null;
+     workingDirectory: string;
+     onMessage: (message: RawJSONLines) => void;
+-}) {
+-    const scanner = new ClaudeSessionScanner({
+-        sessionId: opts.sessionId,
+-        workingDirectory: opts.workingDirectory,
+-        onMessage: opts.onMessage
+-    });
++    /** Receives Claude Code `/rename` titles: seed() for ones already written before the scanner read them. */
++    customTitles?: Pick<CustomTitleSync, 'seed' | 'observe'>;
++};
++
++export async function createSessionScanner(opts: SessionScannerOptions) {
++    const scanner = new ClaudeSessionScanner(opts);
+ 
+     await scanner.start();
+ 
+@@ -46,19 +47,24 @@ export type SessionScanner = ReturnType<typeof createSessionScanner>;
+ class ClaudeSessionScanner extends BaseSessionScanner<RawJSONLines> {
+     private readonly projectDir: string;
+     private readonly onMessage: (message: RawJSONLines) => void;
++    private readonly customTitles?: Pick<CustomTitleSync, 'seed' | 'observe'>;
+     private readonly finishedSessions = new Set<string>();
+     private readonly pendingSessions = new Set<string>();
+     private currentSessionId: string | null;
+     private readonly scannedSessions = new Set<string>();
++    // Sessions whose transcript was read at least once, under any path. Titles on
++    // a session's first read predate HAPI; a relocated file is not a first read.
++    private readonly titleBaselined = new Set<string>();
+     // Subagent transcript path → spawning Agent/Task tool_use id, from its meta.json.
+     private readonly subagentParents = new Map<string, string>();
+     // Session id → transcript path, once Claude Code has relocated it.
+     private readonly sessionFiles = new Map<string, string>();
+ 
+-    constructor(opts: { sessionId: string | null; workingDirectory: string; onMessage: (message: RawJSONLines) => void }) {
++    constructor(opts: SessionScannerOptions) {
+         super({ intervalMs: 3000 });
+         this.projectDir = getProjectPath(opts.workingDirectory);
+         this.onMessage = opts.onMessage;
++        this.customTitles = opts.customTitles;
+         this.currentSessionId = opts.sessionId;
+     }
+ 
+@@ -88,7 +94,11 @@ class ClaudeSessionScanner extends BaseSessionScanner<RawJSONLines> {
+             return;
+         }
+         const sessionFile = await this.resolveSessionFile(this.currentSessionId);
+-        const { events, nextCursor } = await readSessionLog(sessionFile, 0);
++        const { events, nextCursor, customTitle } = await readSessionLog(sessionFile, 0);
++        this.titleBaselined.add(this.currentSessionId);
++        if (customTitle) {
++            this.customTitles?.seed(customTitle);
++        }
+         logger.debug(`[SESSION_SCANNER] Marking ${events.length} existing messages as processed from session ${this.currentSessionId}`);
+         const keys = events.map((entry) => messageKey(entry.event));
+         this.seedProcessedKeys(keys);
+@@ -140,7 +150,16 @@ class ClaudeSessionScanner extends BaseSessionScanner<RawJSONLines> {
+         if (sessionId) {
+             this.scannedSessions.add(sessionId);
+         }
+-        const { events, nextCursor } = await readSessionLog(filePath, cursor);
++        const { events, nextCursor, customTitle } = await readSessionLog(filePath, cursor);
++        const firstRead = sessionId !== null && !this.titleBaselined.has(sessionId);
++        if (sessionId) {
++            this.titleBaselined.add(sessionId);
++        }
++        // Pending (rotated-away) transcripts must not rename the active session.
++        if (customTitle && sessionId === this.currentSessionId) {
++            if (firstRead) this.customTitles?.seed(customTitle);
++            else this.customTitles?.observe(customTitle);
++        }
+         return {
+             events,
+             nextCursor
+@@ -249,7 +268,12 @@ function isCompleteJsonLine(segment: Buffer): boolean {
+  * and the whole file is re-read (dedup by uuid in the base scanner absorbs any
+  * re-sent events).
+  */
+-export async function readSessionLog(filePath: string, startByte: number): Promise<{ events: SessionFileScanEntry<RawJSONLines>[]; nextCursor: number }> {
++export async function readSessionLog(filePath: string, startByte: number): Promise<{
++    events: SessionFileScanEntry<RawJSONLines>[];
++    nextCursor: number;
++    /** Latest `/rename` title in the bytes read; not a conversation event. */
++    customTitle?: string;
++}> {
+     let size: number;
+     try {
+         size = (await stat(filePath)).size;
+@@ -313,12 +337,18 @@ export async function readSessionLog(filePath: string, startByte: number): Promi
+     const text = chunk.subarray(0, readableEnd).toString('utf-8');
+ 
+     const messages: SessionFileScanEntry<RawJSONLines>[] = [];
++    let customTitle: string | undefined;
+     for (const l of text.split('\n')) {
+         if (l.trim() === '') {
+             continue;
+         }
+         try {
+             const message = JSON.parse(l);
++            const title = customTitleOf(message);
++            if (title) {
++                customTitle = title;
++                continue;
++            }
+             // Silently skip known internal Claude Code state/tracking events.
+             if (message.type && INTERNAL_CLAUDE_EVENT_TYPES.has(message.type)) {
+                 continue;
+@@ -334,7 +364,7 @@ export async function readSessionLog(filePath: string, startByte: number): Promi
+             continue;
+         }
+     }
+-    return { events: messages, nextCursor };
++    return { events: messages, nextCursor, customTitle };
+ }
+ 
+ function isSubagentFile(filePath: string): boolean {
+diff --git a/cli/src/claude/utils/sessionTitleFallback.test.ts b/cli/src/claude/utils/sessionTitleFallback.test.ts
+index 80b8c1ac0..a9333e8be 100644
+--- a/cli/src/claude/utils/sessionTitleFallback.test.ts
++++ b/cli/src/claude/utils/sessionTitleFallback.test.ts
+@@ -4,7 +4,7 @@ import { join } from 'node:path'
+ import { getHapiBlobsDir } from '@/constants/uploadPaths'
+ import { describe, expect, it, vi } from 'vitest'
+ import { getProjectPath } from './path'
+-import { applySessionTitleFallback, createSessionTitleFallback, readNativeSessionTitle, stripAttachmentReferences } from './sessionTitleFallback'
++import { applySessionTitleFallback, createSessionTitleFallback, readTranscriptTitles, stripAttachmentReferences } from './sessionTitleFallback'
+ 
+ describe('Claude session title fallback', () => {
+     it('normalizes whitespace and truncates long initial messages', () => {
+@@ -41,7 +41,7 @@ describe('Claude session title fallback', () => {
+         expect(updateMetadata).toHaveReturnedWith(manualMetadata)
+     })
+ 
+-    it('reads the latest native ai-title from the transcript', async () => {
++    it('reads the latest ai-title and custom-title from the transcript', async () => {
+         const configDir = await mkdtemp(join(tmpdir(), 'hapi-title-'))
+         vi.stubEnv('CLAUDE_CONFIG_DIR', configDir)
+         try {
+@@ -50,12 +50,21 @@ describe('Claude session title fallback', () => {
+             await writeFile(join(projectDir, 'abc.jsonl'), [
+                 JSON.stringify({ type: 'user', message: { content: '@/tmp/hapi-blobs/x.png\n\nfix it' } }),
+                 JSON.stringify({ type: 'ai-title', aiTitle: 'Old title' }),
++                JSON.stringify({ type: 'custom-title', customTitle: 'Old rename' }),
++                JSON.stringify({ type: 'user', message: { content: 'mentions "custom-title" in text' } }),
+                 JSON.stringify({ type: 'ai-title', aiTitle: 'Fix route drawing' }),
++                JSON.stringify({ type: 'custom-title', customTitle: 'New rename' }),
+                 '{"type":"ai-title","aiT'
+             ].join('\n'))
+ 
+-            expect(await readNativeSessionTitle('/work/app', 'abc')).toBe('Fix route drawing')
+-            expect(await readNativeSessionTitle('/work/app', 'missing')).toBeNull()
++            expect(await readTranscriptTitles('/work/app', 'abc'))
++                .toEqual({ aiTitle: 'Fix route drawing', customTitle: 'New rename' })
++            // The tail cuts the first line it reaches; only whole lines count.
++            const tail = JSON.stringify({ type: 'custom-title', customTitle: 'New rename' }).length + 30
++            expect(await readTranscriptTitles('/work/app', 'abc', tail))
++                .toEqual({ aiTitle: null, customTitle: 'New rename' })
++            expect(await readTranscriptTitles('/work/app', 'missing'))
++                .toEqual({ aiTitle: null, customTitle: null })
+         } finally {
+             vi.unstubAllEnvs()
+             await rm(configDir, { recursive: true, force: true })
+diff --git a/cli/src/claude/utils/sessionTitleFallback.ts b/cli/src/claude/utils/sessionTitleFallback.ts
+index 92a21f0f6..a3f0e3218 100644
+--- a/cli/src/claude/utils/sessionTitleFallback.ts
++++ b/cli/src/claude/utils/sessionTitleFallback.ts
+@@ -1,8 +1,10 @@
+-import { readFile } from 'node:fs/promises'
+-import { join, sep } from 'node:path'
++import { open, readFile } from 'node:fs/promises'
++import { sep } from 'node:path'
+ import type { ApiSessionClient } from '@/api/apiSession'
+ import { getHapiBlobsDir } from '@/constants/uploadPaths'
++import { customTitleOf } from './customTitle'
+ import { getProjectPath } from './path'
++import { findClaudeSessionFileSync } from './transcriptEntry'
+ 
+ const MAX_FALLBACK_TITLE_LENGTH = 80
+ 
+@@ -41,24 +43,54 @@ export function applySessionTitleFallback(
+     return true
+ }
+ 
+-/** Latest Claude Code ai-title from the session transcript, or null. */
+-export async function readNativeSessionTitle(workingDirectory: string, sessionId: string): Promise<string | null> {
++export type TranscriptTitles = {
++    /** Claude Code's generated title. */
++    aiTitle: string | null
++    /** Latest `/rename` title. */
++    customTitle: string | null
++}
++
++async function readTranscriptText(path: string, tailBytes?: number): Promise<string> {
++    if (tailBytes === undefined) return readFile(path, 'utf8')
++    const file = await open(path, 'r')
++    try {
++        const { size } = await file.stat()
++        const start = Math.max(0, size - tailBytes)
++        const buffer = Buffer.alloc(size - start)
++        const { bytesRead } = await file.read(buffer, 0, buffer.length, start)
++        return buffer.subarray(0, bytesRead).toString('utf8')
++    } finally {
++        await file.close()
++    }
++}
++
++/**
++ * Latest native titles in the session transcript. `tailBytes` reads only the end
++ * of the file; a line cut by the tail boundary fails to parse and is skipped.
++ */
++export async function readTranscriptTitles(
++    workingDirectory: string,
++    sessionId: string,
++    tailBytes?: number
++): Promise<TranscriptTitles> {
++    const titles: TranscriptTitles = { aiTitle: null, customTitle: null }
+     let content: string
+     try {
+-        content = await readFile(join(getProjectPath(workingDirectory), `${sessionId}.jsonl`), 'utf8')
++        const path = findClaudeSessionFileSync(sessionId, { projectDir: getProjectPath(workingDirectory) })
++        content = await readTranscriptText(path, tailBytes)
+     } catch {
+-        return null
++        return titles
+     }
+ 
+-    let title: string | null = null
+     for (const line of content.split('\n')) {
+-        if (!line.includes('"ai-title"')) continue
++        if (!line.includes('"ai-title"') && !line.includes('"custom-title"')) continue
+         try {
+             const entry = JSON.parse(line)
+-            if (entry.type === 'ai-title' && typeof entry.aiTitle === 'string') title = entry.aiTitle
++            if (entry.type === 'ai-title' && typeof entry.aiTitle === 'string') titles.aiTitle = entry.aiTitle
++            titles.customTitle = customTitleOf(entry) ?? titles.customTitle
+         } catch {
+-            // Partial trailing line while Claude is still writing.
++            // Partial line: still being written, or cut by the tail boundary.
+         }
+     }
+-    return title
++    return titles
+ }
