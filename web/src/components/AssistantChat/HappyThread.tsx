@@ -1391,6 +1391,9 @@ export function HappyThread(props: {
                 clientHeight: viewport.clientHeight,
                 previousScrollTop: lastScrollTopRef.current
             })
+            // Keep the high-water mark across sub-epsilon (<=1px) upward steps so
+            // gentle 120Hz trackpad or fractional Retina scrolls accumulate until
+            // they exceed MANUAL_SCROLL_EPSILON_PX.
             if (viewport.scrollTop >= lastScrollTopRef.current || intent.isScrollingUp) {
                 lastScrollTopRef.current = viewport.scrollTop
             }
@@ -1487,7 +1490,6 @@ export function HappyThread(props: {
                 autoScrollEnabledRef.current
                 && !searchTargetHistoryLockRef.current
                 && !intent.isScrollingUp
-                && !hadExplicitUpwardIntent
                 && !tailScrollInProgressRef.current
                 && !hasBlockingScrollRestore()
             ) {
@@ -1501,8 +1503,7 @@ export function HappyThread(props: {
                 return
             }
 
-            if ((intent.isScrollingUp || hadExplicitUpwardIntent) && intent.distanceFromBottom > MANUAL_SCROLL_EPSILON_PX) {
-                lastScrollTopRef.current = viewport.scrollTop
+            if (intent.isScrollingUp && intent.distanceFromBottom > MANUAL_SCROLL_EPSILON_PX) {
                 if (pending && historyLoaderRef.current.runId === pending.runId) {
                     pending.preserveTail = false
                 }

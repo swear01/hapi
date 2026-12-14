@@ -1879,14 +1879,6 @@ describe('cached re-entry tail-sync indicator', () => {
 })
 
 describe('HappyThread gentle upward scroll', () => {
-    beforeEach(() => {
-        vi.useFakeTimers()
-    })
-
-    afterEach(() => {
-        vi.useRealTimers()
-    })
-
     it('does not snap back to bottom when scrolling up in sub-pixel steps', () => {
         searchTargetTestState.extras = { messagesVersion: 1, historyVersion: 0 }
         const queryClient = new QueryClient({
