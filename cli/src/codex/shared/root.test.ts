@@ -2470,89 +2470,41 @@ it('splits queued user messages across a settings-changing slash command', async
     expect(texts[1]).toContain('done');
 });
 
-describe('prompt hook rejection', () => {
+describe('prompt hook block', () => {
     const reason = 'Codex plan allowance at or below 1%. Wait for the limit to reset.';
-    const hookRun = (status: string, eventName = 'userPromptSubmit') => ({
+    const run = (status: string, eventName = 'userPromptSubmit') => ({
         id: 'user-prompt-submit:0:/hooks.json', eventName, handlerType: 'command', executionMode: 'sync', scope: 'turn',
         status, statusMessage: 'Checking Codex quota', entries: status === 'blocked' ? [{ kind: 'feedback', text: reason }] : []
     });
-    /** Codex drains the submission, runs the hook, and finishes the turn: the observed 0.177.3 order. */
-    async function drainIntoTurn(f: Awaited<ReturnType<typeof fixture>>, turnId: string, run?: ReturnType<typeof hookRun>, items: unknown[] = []) {
-        f.native.notify('thread/queue/changed', { threadId: 'thread' });
-        const turn = { id: turnId, status: 'inProgress', items: [] as unknown[] };
-        f.native.notify('turn/started', { threadId: 'thread', turn });
-        if (run) {
-            f.native.notify('hook/started', { threadId: 'thread', turnId, run: { ...run, status: 'running', entries: [] } });
-            f.native.notify('hook/completed', { threadId: 'thread', turnId, run });
-        }
-        for (const item of items) f.native.notify('item/completed', { threadId: 'thread', turnId, item });
-        f.native.notify('turn/completed', { threadId: 'thread', turn: { ...turn, status: 'completed', items } });
-        await f.drain();
-    }
-    async function queued(f: Awaited<ReturnType<typeof fixture>>, text: string, id: string) {
-        f.submit(text, id);
-        await vi.waitFor(async () => expect((await f.ledger()).entries[id]?.state).toBe('queued'));
-    }
-
-    it('marks the drained submission rejected with the hook reason, keeping retry and cancel explicit', async () => {
-        const f = await fixture();
-        await f.root.activate();
-        await queued(f, '結果呢', 'local-a');
-        f.native.queue = [];
-        await drainIntoTurn(f, 't1', hookRun('blocked'));
-
-        expect((await f.ledger()).entries['local-a']).toMatchObject({ state: 'rejected', rejection: { source: 'hook', reason } });
-        expect(f.state().codexHookRejectedMessages).toEqual({ 'local-a': { reason } });
-        expect(f.uncertain).toHaveBeenLastCalledWith(['local-a']);
-        expect(f.consumed).not.toHaveBeenCalled();
-        expect(f.events).toHaveBeenCalledWith({ type: 'ready' });
-
-        await expect(f.cancel('local-a')).resolves.toBe(true);
-        expect(f.state().codexHookRejectedMessages).toEqual({});
-        await expect(f.retry('local-a')).resolves.toBe(true);
-    });
-
-    it('does not touch a submission the turn consumed normally', async () => {
-        const f = await fixture();
-        await f.root.activate();
-        await queued(f, 'A', 'local-a');
-        const native = f.native.queue.pop()!;
-        await drainIntoTurn(f, 't1', hookRun('completed'), [
-            { id: 'input-a', type: 'userMessage', clientId: native.clientUserMessageId, content: native.input }
-        ]);
-        expect((await f.ledger()).entries['local-a'].state).toBe('consumed');
-        expect(f.consumed).toHaveBeenCalledWith(['local-a'], expect.anything());
-        expect(f.state().codexHookRejectedMessages ?? {}).toEqual({});
-    });
-
-    it.each([
-        ['no hook ran', undefined],
-        ['the hook allowed the prompt', 'completed'],
-        ['a different hook blocked', 'blocked-stop']
-    ] as const)('keeps a vanished submission unknown when %s', async (_, outcome) => {
-        const f = await fixture();
-        await f.root.activate();
-        await queued(f, 'A', 'local-a');
-        f.native.queue = [];
-        const run = outcome === undefined ? undefined
-            : outcome === 'blocked-stop' ? hookRun('blocked', 'stop') : hookRun(outcome);
-        await drainIntoTurn(f, 't1', run);
-        expect((await f.ledger()).entries['local-a'].state).toBe('unknown');
-        expect(f.uncertain).toHaveBeenLastCalledWith(['local-a']);
-        expect(f.state().codexHookRejectedMessages ?? {}).toEqual({});
-    });
-
-    it('ignores a block reported for a turn other than the one that drained the input', async () => {
-        const f = await fixture();
-        await f.root.activate();
-        await queued(f, 'A', 'local-a');
+    /** The observed Codex 0.177.3 order for a queued prompt its hook discards. */
+    async function blockedTurn(f: Awaited<ReturnType<typeof fixture>>, hook: ReturnType<typeof run>) {
         f.native.queue = [];
         f.native.notify('thread/queue/changed', { threadId: 'thread' });
         const turn = { id: 't1', status: 'inProgress', items: [] };
         f.native.notify('turn/started', { threadId: 'thread', turn });
-        f.native.notify('hook/completed', { threadId: 'thread', turnId: 'other-turn', run: hookRun('blocked') });
+        f.native.notify('hook/completed', { threadId: 'thread', turnId: 't1', run: hook });
         f.native.notify('turn/completed', { threadId: 'thread', turn: { ...turn, status: 'completed' } });
         await f.drain();
+    }
+
+    it('shows the hook reason as a session notice and keeps the vanished input unresolved', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('A', 'local-a');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['local-a']?.state).toBe('queued'));
+        await blockedTurn(f, run('blocked'));
+        expect(f.events).toHaveBeenCalledWith({ type: 'message', message: `A prompt hook blocked a Codex turn: ${reason}` });
+        // No native evidence ties the turn to this submission: never a guessed outcome.
         expect((await f.ledger()).entries['local-a'].state).toBe('unknown');
+        expect(f.consumed).not.toHaveBeenCalled();
     });
+
+    it.each([['an allowed prompt', run('completed')], ['a block from another hook event', run('blocked', 'stop')]])(
+        'posts nothing for %s', async (_, hook) => {
+            const f = await fixture();
+            await f.root.activate();
+            await blockedTurn(f, hook);
+            expect(f.events.mock.calls.map(([event]) => event).filter(event => String(event.message ?? '').includes('prompt hook'))).toEqual([]);
+        });
 });
+

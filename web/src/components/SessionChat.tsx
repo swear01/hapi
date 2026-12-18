@@ -2605,8 +2605,6 @@ function SessionChatInner(props: SessionChatProps) {
                                 compactionPendingMessageIds={agentFlavor === 'codex' && props.session.active
                                     && props.session.agentState?.steeringActive === true
                                     ? props.session.agentState.codexCompactionPendingMessageIds ?? undefined : undefined}
-                                hookRejectedMessages={agentFlavor === 'codex'
-                                    ? props.session.agentState?.codexHookRejectedMessages ?? undefined : undefined}
                                 api={props.api}
                                 pendingSchedule={pendingSchedule}
                                 pendingScheduleRevision={pendingScheduleRevision}
