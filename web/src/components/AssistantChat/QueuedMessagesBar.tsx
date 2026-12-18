@@ -192,6 +192,19 @@ export function computeCanCancel({
  * Edit = client-side cancel + prefill composer with message text (Codex dialect).
  * Cancel = DELETE /sessions/:id/messages/:messageId with optimistic removal.
  */
+function deliveryStatusText(
+    t: (key: string, params?: Record<string, string | number>) => string,
+    hookRejection: { reason: string | null } | undefined,
+    waitingForCompaction: boolean,
+    deliveryPending: boolean
+): string {
+    if (hookRejection?.reason) return t('queuedMessages.hookBlockedReason', { reason: hookRejection.reason })
+    if (hookRejection) return t('queuedMessages.hookBlocked')
+    if (waitingForCompaction) return t('queuedMessages.compactionPending')
+    if (deliveryPending) return t('queuedMessages.deliveryPending')
+    return t('queuedMessages.steerOutcomeUnknown')
+}
+
 export function QueuedMessagesBar({
     sessionId,
     api,
@@ -542,11 +555,7 @@ export function QueuedMessagesBar({
                                     ) : null}
                                     {msg.deliveryState === 'indeterminate' ? (
                                         <div className={`mt-1 text-xs break-words ${waitingForCompaction ? 'text-[var(--app-hint)]' : 'text-[var(--app-warning-text)]'}`}>
-                                            {hookRejection
-                                                ? (hookRejection.reason
-                                                    ? t('queuedMessages.hookBlockedReason', { reason: hookRejection.reason })
-                                                    : t('queuedMessages.hookBlocked'))
-                                                : t(waitingForCompaction ? 'queuedMessages.compactionPending' : deliveryPending ? 'queuedMessages.deliveryPending' : 'queuedMessages.steerOutcomeUnknown')}
+                                            {deliveryStatusText(t, hookRejection, waitingForCompaction, deliveryPending)}
                                         </div>
                                     ) : null}
                                     {hasAttachments ? (

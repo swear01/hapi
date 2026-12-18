@@ -884,10 +884,11 @@ export class SharedCodexQueue {
             }
             const [nativeId] = natives;
             if (natives.size !== 1 || !nativeId) return [];
-            // Every unresolved member of that submission must be accounted for.
+            // Every unresolved member of that submission must be among `ids` (each
+            // id was checked above to belong to it, so equal counts mean equal sets).
             const members = Object.entries(this.entries).filter(([, entry]) => this.nativeIdFor(entry) === nativeId
                 && (entry.state === 'queued' || entry.state === 'unknown')).map(([id]) => id);
-            if (members.length !== ids.length || members.some(id => !ids.includes(id))) return [];
+            if (members.length !== ids.length) return [];
             const rejection: QueueRejection = { source: 'hook', reason };
             for (const id of ids) this.setEntryState(id, this.entries[id], 'rejected', { rejection });
             for (const batch of Object.values(this.batches)) {

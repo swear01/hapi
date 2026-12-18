@@ -596,7 +596,7 @@ export class SharedCodexRoot {
             if (turnId && run.eventName === 'userPromptSubmit' && run.status === 'blocked') {
                 const reason = hookRunReason(run);
                 const prior = this.blockedTurn?.turnId === turnId ? this.blockedTurn.reason : null;
-                this.blockedTurn = { turnId, reason: [prior, reason].filter(Boolean).join('\n') || null };
+                this.blockedTurn = { turnId, reason: [prior, reason].filter(Boolean).join('\n').slice(0, HOOK_REASON_LIMIT) || null };
             }
         }
         // Decide once per completed turn: hold ready only when this turn completed
@@ -612,7 +612,12 @@ export class SharedCodexRoot {
             if (blocked && blocked.turnId === reportedTurnId) {
                 this.blockedTurn = undefined;
                 // Only this turn's own dequeue window identifies the discarded input.
-                if (reportedTurnId === this.processedActiveTurn) await this.queue.hookBlocked([...this.liveDequeues], blocked.reason);
+                // A failed ledger write keeps the outcome unknown; the turn must still settle.
+                if (reportedTurnId === this.processedActiveTurn) {
+                    await this.queue.hookBlocked([...this.liveDequeues], blocked.reason).catch(error => {
+                        logger.debug('[Codex shared] hook block settlement failed', error);
+                    });
+                }
             }
             // The transport can already have received a later start.
             const turnId = reportedTurnId || this.processedActiveTurn;
