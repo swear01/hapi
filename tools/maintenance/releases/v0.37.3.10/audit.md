@@ -1,0 +1,375 @@
+# HAPI maintained release audit
+
+Previous maintained release: v0.37.3.9
+
+Official release: v0.37.3
+
+Personal PR owner: swear01
+
+Origin main: cd2472cfd0741f1ce536f64b6e40bdf96eb7fde5
+Upstream main: 133b4f53aa03339b6b8be7e4f1c1a598dfc67a22
+
+## Fork-only commits
+
+- cd2472cfd0741f1ce536f64b6e40bdf96eb7fde5 Merge pull request #119 from swear01/fix/web-gentle-scroll-snapback
+- f81010d7f76c21d9c19d0458be59eb21d60f91b1 refactor(web): drop redundant intent guards and clarify high-water mark
+- 3d46bd11449b1a30e52c781482e5cecc50d92898 fix(web): prevent gentle upward scroll from snapping back to bottom
+- cdc71745071b9d479d0b9aa58fc3ee70e044e454 Record the v0.37.3.9 maintained release
+- e374b3d93294f2e135c7f8c42e718e214c7caaaa Retain the pinned previous release records
+- ed91eba341ce427769ac6c83395f1f1391f55827 docs: describe changes in the 0.37.3.9 maintenance release
+- 788b711a83839e2c3f4bcaf2533d88e9a92b69f8 Set maintenance version to 0.37.3.9
+- db6ed8e7ece30c5fd3e5ce26c4586fe87c0bb09e Carry upstream PR #2931: feat(grok): steer a queued message into the running turn
+- aaa24dc02f8e489f80be9b5cffea27c107105123 Carry upstream PR #2927: fix(android): publish tool JSON straight from the main thread
+- 29c8f765cf9001786d7278faa03d8560d2af2116 Carry upstream PR #2926: ci(android): cut Android CI turnaround with unchanged coverage
+- 256d1dd5e778adb73a3748163da8c04c8773c689 Carry upstream PR #2923: fix(web): hide Dissolve group on a leader whose members are all archived
+- e6ed7a9cb26c0cbc034613a4cfaeac3eabb88d26 Carry upstream PR #2921: ci(ios): cut warm iOS CI turnaround (~9:07 → ~7:44) with unchanged coverage
+- fb9d20fad701e680d618a4ea440d48bf00867257 Carry upstream PR #2499: fix(opencode): track questions by ACP request lifetime
+- fadde52ebdf73e3b508ccfe4de1239d606d1b6a8 Carry upstream PR #2879: fix(hub): allow explicit DSH spawn-only permission modes
+- 088e956664f10ff245e8bf01094bc175e5572490 Carry upstream PR #2855: fix(web): respect manual pinned section collapse
+- 0fe9ae4cf1564cae66269287cbfb0c0ed315e82c fix(web): keep a loaded group visible when reload fails
+- 9e2e657d9d9031779cb4968b775c32c8d9f35854 fix(hub,web): stop a partial group takeover and a stale dissolve prompt
+- 6782a7ff0b74c10b88cebab5c6b18ef0831322fb fix(hub,web): keep a failed group merge from aborting resume
+- 633120a4f93e6ca75f73aae22c2c98da59a61d6e fix(hub,web): fail closed when a group write or its leader is missing
+- a6738822259a705cb1be5af3751b1ea81f9201b9 fix(web): keep group edits from stealing a group or a stale dissolve
+- cfb622df64da3df25829add93ef92a8e8cc96df7 feat(hub,web): manage session groups from the session menu
+- db23cff4b727186e72d6b7c0bc0c1c584520a1ac test(web): expect #1158 agent labels in the upstream Agent icon toggle tests
+- 8ebd579e7a1c6accd4bc5469258151b36ea0fe9e Carry upstream PR #2912: fix(cli): publish Kimi resume ids only after native ownership is confirmed
+- 1b2b056cc25b5ee7c6b4386e28c74adfd3d6b120 Carry upstream PR #2915: feat(hub): send the done push for Pi when it stops thinking
+- 0c4b6a615e9a106d40939311bed314d75970708f chore(maintenance): let an operator-reviewed fix carry waive CI, bot and maintainer-silence gates
+- 6e81b5f72416b46472d649ee847bd5a1340f7034 docs: describe changes in the 0.37.3.6 maintenance release
+- 27b99307ad17159d178e2e04c313dc8db09ef266 docs: describe changes in the 0.37.3.7 maintenance release
+- e5b8610ff55a932a814c3d7462de6f19ed847fd6 Carry upstream PR #2909: feat(pi,web): show Pi extension status line and widgets
+- d75852f322b7e4d61e20fdb1d3def5349bbf02d5 Carry upstream PR #1892: fix(spawn-peer): treat permissionMode default as omit so stock yolo wins
+- 7987afafb30cfe2510e861df91ce4681c86feaf2 Carry upstream PR #2661: fix(web): preserve backslashes before dots in Windows paths in user messages
+- 694a76bb5d807365b69873cef5ae26492a13e7af Carry upstream PR #2316: fix(hub): page title conversation collection past tool-noise windows
+- 50f5baeabb9ccd4daa2344e90c9dde79c1aab822 Carry upstream PR #2882: fix(cli): mirror Claude Code /rename into the HAPI session title
+- 6b1f5c4ea1f04a487c3b024f3284712054391379 Carry upstream PR #2869: feat(grok): show one Grok Build choice when unified Grok replaced Cursor
+- 2e1556918e40a26d6e33fc4edd898bf1341bb7bd Carry upstream PR #2721: fix(agy): run always-proceed in agy's native auto mode
+- 963cb7d2ed68082b9c1f5f4ca6be0d8020e8d4f1 Carry upstream PR #2647: iOS: pick Cursor model variants from a submenu in live sessions
+- a12972b27c2cb649af10b8b571a9118ea5930d46 Carry upstream PR #2644: Resume cross-host legacy Cursor sessions as ACP via the owning runner
+- a5a5fc48ea20011adf1816fa292c0ac2d10d05f6 Carry upstream PR #2771: fix(grok): prefer unified Grok Build for new HAPI sessions
+- e11f1cb8a4ac55a99af17ea099e8c1e1283a284d Carry upstream PR #2870: refactor(cli): remove legacy stream-json transport for agy
+- 370071bffbc2a30e0e5f27f448d021ff19e2fbe5 Carry upstream PR #2906: feat(pi): expose display, session job/waiting and link_pr HAPI tools to Pi
+- 0fb71d693383b96736b3f6ec72e07fbbe9e39438 Carry upstream PR #2902: feat(pi): add default/yolo permission modes for the peer-tool confirmation
+- 0e4a71c097f09d48d6b402f31047947d7da3934b Carry upstream PR #2876: fix(web): set a default model per agent in Settings
+- 3bf7851b2433bed49a0f93fdb3444cc485916222 test(hub): expect a maintained v38 database to reach the current schema
+- 96e2b33e28b223c470ed25aed80d7c0dd69d0d02 fix(web): give pinned rows the list's quick-action pending state
+- 099e437679622ba4c68585ead78f54a09fd53013 Carry upstream PR #2645: feat(web): offer text attachments for long pastes
+- cd69eb0100a89fe6f7d324395cbf8678a2af05b6 Carry upstream PR #2816: fix(ios): resize retained shell when switching back from agent mode
+- 03a3818d28db144b0dda2051c3082bad9e113870 docs: describe changes in the 0.37.3.5 maintenance release
+- dfa60c8ba8864ad309854516bc5c53c85a90843e Carry upstream PR #2856: fix(web): avoid autolinking bare filenames
+- 3ec462e2d227e431fdc9fa0aefc398416cf0bda4 Carry upstream PR #2628: fix(cursor): confirm native permission changes before applying them
+- f25abc38d593f67ce782520e725510c07c65e517 Carry upstream PR #2858: feat(agy): expose HAPI peer tools on Antigravity ACP sessions
+- a9e2660cbd8176b3d195ce0f3edaf74225d44b90 Carry upstream PR #2629: feat: allow portable conversation branches to and from Cursor
+- bf356f1f2ac54c7a9e3bd7b3a4b52f58a6f4b65b docs: describe changes in the 0.37.3.4 maintenance release
+- 74ffb4aa178c0863896fec73adc44ee91efaf9a0 docs: describe changes in the 0.37.3.3 maintenance release
+- c37e0f6696172e270364feaa360c5ae286535887 Carry upstream PR #2780: perf(web): subscribe to session quick-action mutations once per list
+- 0564d80e767c5d7ca2955f3fcf42fb3c589b2a6f docs: describe changes in the 0.37.3.2 maintenance release
+- 96ba3353f3aba1358772f6ad63c4120665cb0d77 docs: describe changes in the 0.37.3.1 maintenance release
+- d7dfd1f7d782260964a0bb41781b527af07a3a6c docs: disclose fork-only fixes in the 0.37.2.1 release notes
+- a1289d3be81b2197f257c151f600d426183f0e91 fix(ios): serialize message window snapshot persistence across actor reentrancy
+- 85f3fb3a08e8a91773f4ebf6457ca0843a9c54f8 docs: describe changes in the 0.37.2.1 maintenance release
+- ee38b388a3e16df4e277679a95dabbe445135820 chore: retain maintained release tooling and audit history
+- 9f59c6902e6299ed8e3b9bdefe5c9f8d4b853de3 fix(hub): reconcile maintained v38 databases with fcm_devices.preferences_json and run_id backfill
+- 346e1933425209479f6b9e5b145c67f1dc54ac0c fix(hub): admit follow-up sends in order while resolving the default
+- 65113f29d3313619c3765ac2555c0342830554ff Preserve rejected permission response details through Cloudflare
+- f227c7bfd19838a4640201b26eac75e86310b36f Fix Codex patch preview interactions and summaries
+- b749fa4fe9ae131cf362d386103c5050cc7dc9a1 test(cli): wait for the Agy cancellation backoff to begin
+- 04df75b7059254fac251b0c64fd28f4b0b221729 test(cli): preserve macOS path and Linux parser fixture isolation
+- 390306354941fd779428220e8002ff49571556ae fix(android): keep grapheme Matcher state valid
+- 196a114f086ac057a6b703d9bc9f370e74168b95 fix(android): retain Codex plan spinner and retry CAS
+- b4f5934b11578ab2a604d0ac34d96b1c876793ae chore(release): keep maintained release workflows and Bun 1.4.4
+- e56c082871db7307c31380b9a1ad07764ed501fd Keep skill discovery roots and test HOME isolation
+- 5cf2260713b4d3f667f4ff64f7a0281544f369b6 test: align cross-PR test mocks and labels
+- 4edca95b98861fe1c11444232566b9ae91c9b5e2 Carry upstream PR #2631: feat(cursor): display reported Cursor account quotas and billing-cycle reset
+- da1d9a6dd915e3a0d6cceb9f4830ffbe644b70c4 Carry upstream PR #2649: feat(cursor): fork and rewind Cursor ACP chats from native store copies
+- 14c524375bacae95f694f6334efbc4ae77dc1474 Carry upstream PR #2735: feat(hub): work-graph open-loops query over work_ad status
+- a4aa4da7be496a11d95c819e10189c1e12b239a3 Carry upstream PR #2459: fix(cli): send ready only when no input is pending
+- dd2f9ace54216641e5bbb9862aa54b5a05eee574 Carry upstream PR #1729: fix(web): Enter inserts newline when composer is expanded
+- 9058955b8e977c2f562adaac82b86263157f7198 Carry upstream PR #1711: feat(web): make detail headers horizontally scrollable
+- 00d945ff04b4c516894be2819c63adaaa5688123 Carry upstream PR #1702: fix(web): debounce and cancel stale file searches
+- 6bedea41714822e5206e5f4a2a6307b18356681f Carry upstream PR #1695: feat(web): add fullscreen preview for shared turns
+- 008d4926d35f933f88b0d0e544a6d9ff74087f95 Carry upstream PR #1158: fix(web): unify session header display labels
+
+## Open upstream pull requests
+
+- #2990 [CLEAN] fix(codex): show the reason when a prompt hook blocks a Codex turn @ cd5cf1c12e136384b0bae2c10bf859effe3f3e5c (https://github.com/tiann/hapi/pull/2990)
+- #2987 [CLEAN] fix(web): preserve live session additions and removals during list refetches @ 55dcc565d4f3eb46fd551d56b04c72f9e1df172f (https://github.com/tiann/hapi/pull/2987)
+- #2986 [CLEAN] fix(agy): confirm a steer once agy records it in its transcript @ 35ed432211106ce5d899df3aa2bcebeab4c78552 (https://github.com/tiann/hapi/pull/2986)
+- #2983 [UNSTABLE] feat(cli): record canonicalProjectKey for cross-session project grouping @ cb6ff2af62a78e05ffc5deebeab328e5e9a30dbb (https://github.com/tiann/hapi/pull/2983)
+- #2981 [CLEAN] fix(hub): bound memory when loading token usage @ 7a70fbd0bbd7b1c0d0814f4921a2bdc3db68a791 (https://github.com/tiann/hapi/pull/2981)
+- #2979 [CLEAN] fix(web): canonicalize the member/leader project comparison, add row-reachability test @ 8f12a09fe07b5c2c70b6d182e78396efe8a86fdd (https://github.com/tiann/hapi/pull/2979)
+- #2973 [CLEAN] feat(settings): add GitHub credential settings page @ 17b50db7ebd9e1bc673dc3ed7404c6e79f6e3de8 (https://github.com/tiann/hapi/pull/2973)
+- #2972 [CLEAN] feat(web): filter sessions by online machines @ e9d2f3f855c1e8d2400db3afb201c98869bef576 (https://github.com/tiann/hapi/pull/2972)
+- #2971 [CLEAN] fix(hub): stop SyncEngine before closing stores in tests @ c82585b22e5d9820205621807c78aad22f01a0d2 (https://github.com/tiann/hapi/pull/2971)
+- #2968 [CLEAN] fix(web): Enter inserts newline when composer is expanded @ ae8d0fa26361eddf20c871260144d807dcfde846 (https://github.com/tiann/hapi/pull/2968)
+- #2967 [CLEAN] feat(hub): auto-clear stale blocked status when cited blockers resolve @ 129f2878a2d0ff1c6d2e5183f055fd924824bf5f (https://github.com/tiann/hapi/pull/2967)
+- #2965 [CLEAN] fix(web): preserve upward scroll, pagination anchor, and card identity during Codex streaming @ cebcb5479eb3f216ddaa768ae8e6f8b7cd6a8772 (https://github.com/tiann/hapi/pull/2965)
+- #2964 [CLEAN] feat(web): add OpenAI GPT-Live voice assistant @ 41d28097d2af36639e6be8d220153c8c331f4916 (https://github.com/tiann/hapi/pull/2964)
+- #2963 [CLEAN] feat(web): add keyboard shortcuts for session search and navigation @ 6c7b501c23fec57a56e9b03791dc6f82127eb936 (https://github.com/tiann/hapi/pull/2963)
+- #2962 [CLEAN] fix(codex): reconcile late archive confirmations on shared roots @ 94ec5b0ce428b2fa7e53c20e796fd0cff8f59f93 (https://github.com/tiann/hapi/pull/2962)
+- #2961 [DIRTY] fix(cli): honor the requested workspace in compiled child sessions @ eedefe002d911d28b454e5e14359e7d034dcda58 (https://github.com/tiann/hapi/pull/2961)
+- #2958 [CLEAN] feat(web,hub): let a group member leave its group or take it over @ 974543262fba195279ccbb2669866727920b2ccb (https://github.com/tiann/hapi/pull/2958)
+- #2956 [CLEAN] fix(web): open the path menu on folders in the directory tree @ 2fa3e3d6fe7005cb0d5a6521a21872607a325fd3 (https://github.com/tiann/hapi/pull/2956)
+- #2953 [UNSTABLE] fix(runner): resuming a session with a deleted workspace must not silently recreate it @ b1f282c8b28354e07c54167f627d460c26da4c87 (https://github.com/tiann/hapi/pull/2953)
+- #2952 [CLEAN] fix(web): keep the default icon size when a caller passes a colour-only className @ 02755eec097676e35f9e1dd9d2cc8bf3b5ea992f (https://github.com/tiann/hapi/pull/2952)
+- #2949 [UNSTABLE] perf(hub): check for a pending OpenCode rewind only on OpenCode sessions @ 0051d7d27e258fcadda90a3e5c7fc257e7445579 (https://github.com/tiann/hapi/pull/2949)
+- #2948 [CLEAN] fix(cli): bound the automatic approvals ACP sessions keep in agent state @ 656b03e4c07f2634d9b091d916b487e2fbd7ef49 (https://github.com/tiann/hapi/pull/2948)
+- #2945 [CLEAN] fix(opencode): end the remote session when the ACP child exits @ a928da761bc70c97db970dda5c5d45edaae710d9 (https://github.com/tiann/hapi/pull/2945)
+- #2944 [CLEAN] docs: 在 README 顶部补充简体中文简介 @ e3ecf4d05d9a6a741f52cb96d5eb065db8e8e228 (https://github.com/tiann/hapi/pull/2944)
+- #2942 [CLEAN] feat: link Claude background commands to their starting tool cards @ a383a8d88d605f33908d248c799fb51327d1e9c9 (https://github.com/tiann/hapi/pull/2942)
+- #2941 [CLEAN] feat(auth): sign in through Cloudflare Access @ e65b6e521f02e0c1be0f0fc115ae2fb8d487d3bc (https://github.com/tiann/hapi/pull/2941)
+- #2940 [CLEAN] fix(web): prevent gentle upward scroll from snapping back to bottom @ aa2553774072b2b257a3ff330fa70a352c725c41 (https://github.com/tiann/hapi/pull/2940)
+- #2938 [CLEAN] fix(codex): include plugin skills in shared session autocomplete @ 392d577aabe3c3134775274798cef68176673411 (https://github.com/tiann/hapi/pull/2938)
+- #2937 [CLEAN] fix(web): show sidebar reopen progress and keep the current chat selected @ be093cf475e75aa3bfce133d84646055e305f9aa (https://github.com/tiann/hapi/pull/2937)
+- #2936 [CLEAN] Bound logging of unhandled Codex notifications @ dec3bf6b181c847d3cc940f6b1112898753ac86c (https://github.com/tiann/hapi/pull/2936)
+- #2933 [CLEAN] fix(cli): report turns Grok Build starts by itself @ f065b252297fbe1561bd1558340143b9145ab998 (https://github.com/tiann/hapi/pull/2933)
+- #2932 [CLEAN] fix(hub): post a follow-up receipt when a peer resumes on its own @ ef420b3f1e3dac794e637b1aca03cf13f29fdb12 (https://github.com/tiann/hapi/pull/2932)
+- #2931 [CLEAN] feat(grok): steer a queued message into the running turn @ 53df42e2f49af2ca26efc7f60fb346e38738fac6 (https://github.com/tiann/hapi/pull/2931)
+- #2929 [CLEAN] fix(agy): end a finished turn agy never answers @ 1ac67473858d4a49d8f6faba712461872da48021 (https://github.com/tiann/hapi/pull/2929)
+- #2928 [draft] fix(web): use paired theme tokens for unblock confirmation @ e13481b3e79d92b5cc9ffa6eb03a9e7771f74858 (https://github.com/tiann/hapi/pull/2928)
+- #2927 [CLEAN] fix(android): publish tool JSON straight from the main thread @ af19d1fc87a242f8c810c282ef79517aeb16630e (https://github.com/tiann/hapi/pull/2927)
+- #2926 [CLEAN] ci(android): cut Android CI turnaround with unchanged coverage @ 1b6bc1e6d659229bcb90c2f00667d542f3ca3681 (https://github.com/tiann/hapi/pull/2926)
+- #2923 [CLEAN] fix(web): hide Dissolve group on a leader whose members are all archived @ 64820fdcbac5384ab723d638833fe358bee68d10 (https://github.com/tiann/hapi/pull/2923)
+- #2921 [CLEAN] ci(ios): cut warm iOS CI turnaround (~9:07 → ~7:44) with unchanged coverage @ bbe3962b78e7e7687cc6ec776aa3d196493a4112 (https://github.com/tiann/hapi/pull/2921)
+- #2920 [CLEAN] refactor: declare rewind facts per flavor and read them through queries @ 1ae986b62cba9181fb096aaea2c5d8361691f3b3 (https://github.com/tiann/hapi/pull/2920)
+- #2919 [DIRTY] feat(android): chat render/perf overhaul + release pipeline hardening @ 8fa863f8465a1abe3e166eb8d909ee1c95f52b27 (https://github.com/tiann/hapi/pull/2919)
+- #2915 [CLEAN] feat(hub): send the done push for Pi when it stops thinking @ 60f3022517f685f6d3e21728d7f4e6b88428870e (https://github.com/tiann/hapi/pull/2915)
+- #2913 [CLEAN] perf(hub): stop resending answered requests' tool inputs on state updates @ 7e95752049f21b0e60de4c795fe090c206da19ce (https://github.com/tiann/hapi/pull/2913)
+- #2912 [CLEAN] fix(cli): publish Kimi resume ids only after native ownership is confirmed @ 8c325efdf96ce9ddfd0ff35c9843fc73cf7a102c (https://github.com/tiann/hapi/pull/2912)
+- #2911 [CLEAN] fix(hub): place an unechoed agy steer at its send time @ f3e3e5c0cb47626db6244c855dabba1ddc537c98 (https://github.com/tiann/hapi/pull/2911)
+- #2909 [CLEAN] feat(pi,web): show Pi extension status line and widgets @ e9edfc075d68af8bddf8bfe0f47bb99c544457b2 (https://github.com/tiann/hapi/pull/2909)
+- #2906 [DIRTY] feat(pi): expose display, session job/waiting and link_pr HAPI tools to Pi @ a92f66eafb2cf2a2a131ef6d22e1f3b2f8b2f0b4 (https://github.com/tiann/hapi/pull/2906)
+- #2902 [DIRTY] feat(pi): add default/yolo permission modes for the peer-tool confirmation @ 10b56a63b86f826b604e4d7c22433b63bdec3286 (https://github.com/tiann/hapi/pull/2902)
+- #2900 [CLEAN] fix(hub): give the delete-session race refusals the same `code` its guards use @ c58d6b814a4d84ba88642a0fc9576276aed5034a (https://github.com/tiann/hapi/pull/2900)
+- #2898 [CLEAN] fix(cli): close DSH launchers and reap detached session processes @ dfba8f871bd2975984f41575225c192b9bba78a6 (https://github.com/tiann/hapi/pull/2898)
+- #2896 [UNSTABLE] fix(web,ios,android): open file:// links to workspace files @ ab20bb1d5d9da4e686b284bcf681e768b73ec0b6 (https://github.com/tiann/hapi/pull/2896)
+- #2891 [CLEAN] fix(web): keep session titles readable on narrow lists @ 32d8dd032e16e666636b5b1e19908430b2bd7b43 (https://github.com/tiann/hapi/pull/2891)
+- #2882 [DIRTY] fix(cli): mirror Claude Code /rename into the HAPI session title @ 8d0da2e7e837c54b6f77331e1d6515ba8b80da7e (https://github.com/tiann/hapi/pull/2882)
+- #2879 [CLEAN] fix(hub): allow explicit DSH spawn-only permission modes @ 8a29692afeb06e78f87c47a91e12c9fa65199394 (https://github.com/tiann/hapi/pull/2879)
+- #2876 [CLEAN] fix(web): set a default model per agent in Settings @ bdd8d78d3cf4125aaa81238297cf6fae74f747a5 (https://github.com/tiann/hapi/pull/2876)
+- #2870 [CLEAN] refactor(cli): remove legacy stream-json transport for agy @ ba2b3a0e1882d8ca04c13b71da7697c2fab2a4f3 (https://github.com/tiann/hapi/pull/2870)
+- #2869 [DIRTY] feat(grok): show one Grok Build choice when unified Grok replaced Cursor @ 73910ca6e79d96bed00ac72fe314e3c7e9d39402 (https://github.com/tiann/hapi/pull/2869)
+- #2864 [DIRTY] feat(zcode): add ZCode agent flavor @ 47ac671ca49b5150791dc670f035c186d0359020 (https://github.com/tiann/hapi/pull/2864)
+- #2860 [CLEAN] docs(cli): clarify when callers should request terminal wake @ c96e785a2c00af06b5de341ae09d26dd273569b4 (https://github.com/tiann/hapi/pull/2860)
+- #2859 [CLEAN] feat(cli): support HAPI_READ_ROOTS for extra read-only roots @ 4b2a62d056dcb48343778382e2f56a3be7beafc3 (https://github.com/tiann/hapi/pull/2859)
+- #2858 [CLEAN] feat(agy): expose HAPI peer tools on Antigravity ACP sessions @ 50c700a16166e992df9059f03fc0317d9ee0f99d (https://github.com/tiann/hapi/pull/2858)
+- #2856 [CLEAN] fix(web): avoid autolinking bare filenames @ fd64085997cd6a1e4786a0d5aeaf427445e7e5ba (https://github.com/tiann/hapi/pull/2856)
+- #2855 [UNSTABLE] fix(web): respect manual pinned section collapse @ c04af6c1464035ce51b56d3d7455e09c2acd1909 (https://github.com/tiann/hapi/pull/2855)
+- #2850 [CLEAN] feat(cli): hub-backed Claude cold resume from rotated transcripts @ db819c12683670d298be547d9ff01366276bd68a (https://github.com/tiann/hapi/pull/2850)
+- #2849 [DIRTY] feat(agy): gate sensitive HAPI MCP tools at the bridge and expose peer/media/PR tools @ c3070306adf91f7bb318aa2ccbc4d7944280cee6 (https://github.com/tiann/hapi/pull/2849)
+- #2848 [DIRTY] Add verified native DSH conversation forks from history @ 9444d5a88bed9935550c0b809134cda5df5f1ca4 (https://github.com/tiann/hapi/pull/2848)
+- #2828 [CLEAN] fix(cli): tolerate filler fields on session_job list @ c660aa8bf312ca1757d589d4b501a8c97481c7c7 (https://github.com/tiann/hapi/pull/2828)
+- #2817 [DIRTY] feat(hermes): integrate Hermes Agent through ACP @ b6644aca38a690e313345928b33a59dcf1f64723 (https://github.com/tiann/hapi/pull/2817)
+- #2816 [UNSTABLE] fix(ios): resize retained shell when switching back from agent mode @ d20dbb91e18a383fa73bd9386c178faab7d29f90 (https://github.com/tiann/hapi/pull/2816)
+- #2810 [DIRTY] perf(web): optimize streaming markdown rendering, file viewer, and realtime voice resilience @ 2cd8778415f5b2c6945cfc6af197874f76348b11 (https://github.com/tiann/hapi/pull/2810)
+- #2809 [DIRTY] fix(cli): harden logger rotation, Claude SDK stderr/control/backpressure, and ACP tool-call tracking @ 674bc286739f2caa88c4348497bfad2624e0c1f5 (https://github.com/tiann/hapi/pull/2809)
+- #2808 [draft] fix(cli): let DSH wait for a human answer without a timeout @ 8e242d553d5d9025555a0e146f079163a8ceecde (https://github.com/tiann/hapi/pull/2808)
+- #2805 [DIRTY] feat(web): optimize PWA, SSE, GET timeouts, media loading, uploads, and terminals for weak and slow networks @ e1489cd4ca2d9178c00efa6408b4a57b8a0f3c09 (https://github.com/tiann/hapi/pull/2805)
+- #2804 [DIRTY] fix(cli,hub): unify multi-entry failover, harden RPC watchdog, control plane, and terminal reconnects @ 60c354da21156d807d023d0bfd60b9380e911b07 (https://github.com/tiann/hapi/pull/2804)
+- #2803 [draft] feat(cli): dsh — keep the session live across dsh runtime and plugin updates @ b25eca24afb0a888ec52f7ace0475771adff5d90 (https://github.com/tiann/hapi/pull/2803)
+- #2801 [DIRTY] perf(hub): improve HTTP, SSE, static asset, and SQLite efficiency on weak and slow networks @ 4bbbb225fda1d8464d73b9cb129c5a43f81d6dc1 (https://github.com/tiann/hapi/pull/2801)
+- #2798 [DIRTY] feat(hub): add an agent-quota auto-refresh switch @ ca56ca02f79a176f9fc115feaa44d19b767401e3 (https://github.com/tiann/hapi/pull/2798)
+- #2797 [CLEAN] feat(cli): dsh — send a turn again when it fails before any tool call on a transient error @ aead98ae9232d89cd154498c1ec7d2eb70646dd1 (https://github.com/tiann/hapi/pull/2797)
+- #2794 [CLEAN] feat(hub): support ServerChan Max and ServerChan 3 SendKey routing @ b01971396acf04ae9555318ee3538e6f6c6d9321 (https://github.com/tiann/hapi/pull/2794)
+- #2793 [CLEAN] fix(cli): dsh — replace the agent before the next message when its profile changed @ 1ee40eebe4853eb3f12c124805027bc1ba0d63f0 (https://github.com/tiann/hapi/pull/2793)
+- #2789 [CLEAN] hapi-group-leader: say what a leader that stays keeps outside its context @ b5001b41741da61e484206da4a2a12e20e898545 (https://github.com/tiann/hapi/pull/2789)
+- #2788 [CLEAN] feat(hub): notify a group leader when a member stays blocked on a request @ 5c514a722ba21811f888b44c1a9e0518edfd8368 (https://github.com/tiann/hapi/pull/2788)
+- #2787 [DIRTY] feat(web): add a cross-project Needs you filter to the session list @ c7c862f2224dde3ee86579b323f99fd602292e83 (https://github.com/tiann/hapi/pull/2787)
+- #2786 [CLEAN] feat(hub,cli): mark a leader's own group members in list_peers and add --group @ ad241807eae42ce5feb7aaa605096514f1c3814e (https://github.com/tiann/hapi/pull/2786)
+- #2782 [CLEAN] perf(web): stop re-rendering every transcript row on each live message update @ 0a8be04f448354db2f81ede24c0c38bd9a6c6da5 (https://github.com/tiann/hapi/pull/2782)
+- #2780 [CLEAN] perf(web): subscribe to session quick-action mutations once per list @ d37cd1539a43306619d7b0b94e74c8d26873d0b5 (https://github.com/tiann/hapi/pull/2780)
+- #2773 [DIRTY] hapi-group-leader: let the hub wait for members' replies @ 1a362cc618b81495a97100d07982af8e309d873f (https://github.com/tiann/hapi/pull/2773)
+- #2771 [DIRTY] fix(grok): prefer unified Grok Build for new HAPI sessions @ 2bb2fbe74603fac2169bae1d9d1a008d884f0396 (https://github.com/tiann/hapi/pull/2771)
+- #2768 [CLEAN] feat(cli): list_peers marks what holds a session up, and inspect_peer lists the requests it waits on @ cfab68abdeeb86e20aefc7dfbe6bc4860bb07d3e (https://github.com/tiann/hapi/pull/2768)
+- #2760 [CLEAN] fix(web): tell a failed conversation load from an empty one, cut pages that never come or were superseded @ 706ff0cb7e7e8a8b621392b55b64079e54331da4 (https://github.com/tiann/hapi/pull/2760)
+- #2759 [DIRTY] fix(web): make REST writes and SSE recovery hold up on a weak line @ b77970e17b48a8e43bb4321088e90c087e04f34a (https://github.com/tiann/hapi/pull/2759)
+- #2758 [DIRTY] fix(hub,cli): harden queued-message delivery, cancel probes, and CLI reconnects on weak networks @ 7ae04d88400bd5dbc60e348f6310b841bc4418eb (https://github.com/tiann/hapi/pull/2758)
+- #2755 [draft] feat: bots keep the peer session tools while they are off for everyone else @ 90ea8c810428a544e7dd9ea3f9c3afce106b7233 (https://github.com/tiann/hapi/pull/2755)
+- #2754 [DIRTY] feat: hub-wide setting to disable peer session tools @ 96c92fdb27f8fcc8d9c87816f68deb42a5a5fac7 (https://github.com/tiann/hapi/pull/2754)
+- #2753 [draft] feat: a bot keeps its schedules across a pause; hapi task (part 6 of #2746, on #2614) @ 8d0c3ff44761b8fb592cc8fb5cd80360e6b6fe28 (https://github.com/tiann/hapi/pull/2753)
+- #2751 [draft] feat(web): the bots section, the New bot dialog, and the ledger (part 5 of #2746) @ a5161641634c862b40a0882624408a0dafe0be09 (https://github.com/tiann/hapi/pull/2751)
+- #2750 [draft] feat(cli): bot home chat, hapi item, hapi peer-answer, and prepare-bot-home (part 4 of #2746) @ 4fd6ab7e84fded7ccc2897e1c08449353c79e46f (https://github.com/tiann/hapi/pull/2750)
+- #2749 [draft] feat(hub): bot service, ledger routes, needs-you, and delivery (part 3 of #2746) @ 1ac53b0811edcdf1e8acda48fe42bff52d3a1034 (https://github.com/tiann/hapi/pull/2749)
+- #2740 [DIRTY] feat(cli+hub): archive_peer MCP/CLI with live-work guard (#2020) @ f86da33b84468d3b1e509ca049af4010fabb9cc5 (https://github.com/tiann/hapi/pull/2740)
+- #2739 [CLEAN] feat(cli,hub): search_peers beyond list_peers recency (re-cut #2010) @ 3bba3e9119d1395df6bbc962a4e41068db785ae4 (https://github.com/tiann/hapi/pull/2739)
+- #2731 [CLEAN] feat(hub,web): end an SSE connection whose page stays hidden @ 9b0718b167687a8e1a796a75370f0bf9a6c75b60 (https://github.com/tiann/hapi/pull/2731)
+- #2725 [DIRTY] feat(web): say of a message a stop left in the queue that it was not sent @ 243857828ccde1b0a21c37b17ed98689761ca46f (https://github.com/tiann/hapi/pull/2725)
+- #2723 [DIRTY] feat(web): say at once that a session is being stopped, and follow it to its end @ 6b91353cdaafb7e5ecc7e2367a798d4d917875af (https://github.com/tiann/hapi/pull/2723)
+- #2722 [DIRTY] feat(hub): force-stop for a session an abort did not stop @ afa25472dbbc1618b841b1eae2d5aa1e85b984df (https://github.com/tiann/hapi/pull/2722)
+- #2721 [DIRTY] fix(agy): run always-proceed in agy's native auto mode @ bbfe98a7510e8762f156710656e730de3c560165 (https://github.com/tiann/hapi/pull/2721)
+- #2718 [DIRTY] fix(cursor): show terminal turns when a Cursor chat resumes over ACP @ de6c42c3f50d608fe4727401d49ba2aa600530b7 (https://github.com/tiann/hapi/pull/2718)
+- #2717 [DIRTY] fix(cursor): keep one chat across terminal and remote handoffs @ f4b2c928a092aa8f61b9d08f22c81bc17335f5f3 (https://github.com/tiann/hapi/pull/2717)
+- #2716 [CLEAN] fix(import): page local transcripts so large sessions can be imported @ 844d24a785494954d496c39a742eb0a559763594 (https://github.com/tiann/hapi/pull/2716)
+- #2714 [CLEAN] fix(cli): stop cleanupAndExit exit-retry loop, cap log file size @ c5121b16736536b18422158b51399b52f10cdb94 (https://github.com/tiann/hapi/pull/2714)
+- #2695 [DIRTY] feat(web): a side panel for scheduled sends and for messages sent while the agent works @ b886b092e25d7ecf2666ad1029dedf54990faa94 (https://github.com/tiann/hapi/pull/2695)
+- #2678 [CLEAN] A cancel outlives the page, and the hub remembers it for a request of that message still on its way @ 68c38adf46347400175ab3e8af5eaddcfe9c22df (https://github.com/tiann/hapi/pull/2678)
+- #2667 [DIRTY] feat(web): keep a message sent while the agent is working out of the thread @ 63856931893e5e06ff940ee73a5bd1cd5cc1c659 (https://github.com/tiann/hapi/pull/2667)
+- #2666 [CLEAN] feat(web): show a sent message in the thread at once, with one on its way at a time @ a1583c6a2ccb30810182c51b8fcfb296fa392192 (https://github.com/tiann/hapi/pull/2666)
+- #2661 [DIRTY] fix(web): preserve backslashes before dots in Windows paths in user messages @ ec519fe51731e5efebfb1566e123d7d21a1fc22d (https://github.com/tiann/hapi/pull/2661)
+- #2659 [DIRTY] hub: generation-keyed durable live-work (#2658) @ 007a26829d6513259ede73868e3503533e843bac (https://github.com/tiann/hapi/pull/2659)
+- #2654 [UNSTABLE] feat(ios): support Cloudflare Access–protected hubs @ 349fbc73ed41ec5847005d6f718ec2e8a23af181 (https://github.com/tiann/hapi/pull/2654)
+- #2649 [DIRTY] feat(cursor): fork and rewind Cursor ACP chats from native store copies @ 73fde13484287048d452471b5e8155e40ed4d91d (https://github.com/tiann/hapi/pull/2649)
+- #2647 [UNSTABLE] iOS: pick Cursor model variants from a submenu in live sessions @ 01bd509c1ff135629ca85c24c31483e54d1d1d40 (https://github.com/tiann/hapi/pull/2647)
+- #2645 [DIRTY] feat(web): offer text attachments for long pastes @ 4a675cfbffdcaebc96a87f0a3828d8cb183d7428 (https://github.com/tiann/hapi/pull/2645)
+- #2644 [CLEAN] Resume cross-host legacy Cursor sessions as ACP via the owning runner @ 5578206e8d08273d8d528937885a26181f434afb (https://github.com/tiann/hapi/pull/2644)
+- #2631 [CLEAN] feat(cursor): display reported Cursor account quotas and billing-cycle reset @ 3aa980a73bd762f4e4cebed18e9803f87fb3555f (https://github.com/tiann/hapi/pull/2631)
+- #2629 [DIRTY] feat: allow portable conversation branches to and from Cursor @ f62f5822b3d5b7cca16aae87caabad609634abfb (https://github.com/tiann/hapi/pull/2629)
+- #2628 [CLEAN] fix(cursor): confirm native permission changes before applying them @ 66ca512b1a7da408d076c8a44941e5cd358860e3 (https://github.com/tiann/hapi/pull/2628)
+- #2618 [DIRTY] feat(dsh): import existing DSH sessions from the runner's disk @ d6fb499fa9f371dcae42bd6d34e79b825078d7d3 (https://github.com/tiann/hapi/pull/2618)
+- #2617 [DIRTY] feat(dsh): expose the reasoning-effort control for DSH sessions @ bcd51136fb094f96910ad8d91c75ab079aceb613 (https://github.com/tiann/hapi/pull/2617)
+- #2615 [DIRTY] Offer repeat and queue tasks in the clock panel, with a task bar @ d379131e2d22fa77169da517a5e7f0a7d22e1156 (https://github.com/tiann/hapi/pull/2615)
+- #2614 [DIRTY] Add session tasks: repeat and queue prompts the hub sends unattended @ afd174d7dc873df6d1c0523d01b6056dede105a8 (https://github.com/tiann/hapi/pull/2614)
+- #2613 [CLEAN] Resume an inactive session when its scheduled message comes due @ 81f07a6adc44f40ae310301e745cd9041bf96e00 (https://github.com/tiann/hapi/pull/2613)
+- #2612 [DIRTY] fix(cli): reopen Claude sessions after runner recovery @ 312f8b93ed266ab788e0660b8deb1c3989e75aeb (https://github.com/tiann/hapi/pull/2612)
+- #2609 [DIRTY] Allow clearing a custom session name back to auto naming @ bb37fd8fd82f813a18900323b54e660e736c0ff3 (https://github.com/tiann/hapi/pull/2609)
+- #2608 [UNSTABLE] feat: upload, delete and insert session files from the files panel @ d63f19c9ff9019a81770fd284771b466070a6be1 (https://github.com/tiann/hapi/pull/2608)
+- #2601 [CLEAN] feat(web): persist composer text drafts in localStorage @ 658e72cec6e9cc93a36d6c7fc4768635e4852d85 (https://github.com/tiann/hapi/pull/2601)
+- #2600 [DIRTY] fix(ios): refresh chat appearance after system theme changes @ 993a208290f0331f15d60894de99c8c339c6356f (https://github.com/tiann/hapi/pull/2600)
+- #2599 [DIRTY] feat(hub): add QQ bot direct-message notifications @ 52694e5344dc7a2d0832ad7f8e9469df0bf5ad7a (https://github.com/tiann/hapi/pull/2599)
+- #2598 [CLEAN] fix(web): stop autolinks at CJK punctuation and wrapping emphasis @ b1ce7f5481f06f217093ceaa87aa6602bdc19145 (https://github.com/tiann/hapi/pull/2598)
+- #2569 [UNSTABLE] fix(pi): start and stop Pi correctly on native Windows @ f5fffb30d3fcd2a5dd5bd492cfa694985bb41b5f (https://github.com/tiann/hapi/pull/2569)
+- #2563 [DIRTY] feat(agy): add local session import across shared, cli, hub, and web @ b2e39cc8d93126790f55baa7df88bead2a6498e7 (https://github.com/tiann/hapi/pull/2563)
+- #2561 [CLEAN] fix(agy): settle background tasks across reattach, turn end, timeout, kill, and abort @ 4169de166f0d9a0657ed082851dcf22db9da7a2c (https://github.com/tiann/hapi/pull/2561)
+- #2550 [DIRTY] perf(web): route-level code splitting — cold-start eager JS -70% @ 620456fd0d464d49df7d7c9205bb3df9f178ed61 (https://github.com/tiann/hapi/pull/2550)
+- #2549 [DIRTY] perf(web): seed the session detail from the list row for a 0-RTT first open @ 9b144a8c8b4bf523fb011a9bc92f1b01c297cc68 (https://github.com/tiann/hapi/pull/2549)
+- #2547 [DIRTY] feat(hub,web,shared): opt-in developer-mode telemetry (interaction, diagnostics, performance) @ 1d7f25df33c9a559613d5b39daf40f6e6cd6977b (https://github.com/tiann/hapi/pull/2547)
+- #2530 [CLEAN] feat(web): fold blocked lens into combined session list filters @ 5a8fc34102eb30ce27e19670ddf6e8b80fea72f0 (https://github.com/tiann/hapi/pull/2530)
+- #2525 [DIRTY] feat(cli): hapi peer-tool — run peer MCP tools from the command line @ 88a554259ec53c5435445f1ee77777e7a75918de (https://github.com/tiann/hapi/pull/2525)
+- #2516 [CLEAN] perf(hub,shared,web): update session schedules without refetching the list @ 7032a6d4fe768c3c19345be43523de8a50c973b1 (https://github.com/tiann/hapi/pull/2516)
+- #2512 [DIRTY] feat(session): hibernate idle runner sessions and resume on demand @ 08a00516d7322d56b6fd4af948bbf939576414ae (https://github.com/tiann/hapi/pull/2512)
+- #2511 [DIRTY] fix(codex): coalesce history replay metadata writes @ 2e348132fe8c5826e6b36d005db20e341f804681 (https://github.com/tiann/hapi/pull/2511)
+- #2507 [DIRTY] feat(codex): support catalog-gated Ultrafast service tier @ 5c88f005ccafe8e42319c75620f75e289c2f484e (https://github.com/tiann/hapi/pull/2507)
+- #2503 [CLEAN] feat(web,hub): auto-clean outdated static caches on version change @ d55e105f2c6a21c6d9305bda8109cca89dfcf3bd (https://github.com/tiann/hapi/pull/2503)
+- #2500 [CLEAN] fix(cli,web): acknowledge Codex question answers immediately @ 18f6c710b0f8e44c9c79f7c0ab40ebee43c3d635 (https://github.com/tiann/hapi/pull/2500)
+- #2499 [CLEAN] fix(opencode): track questions by ACP request lifetime @ e50aeade6baff6cec63a002858c7076a586121e7 (https://github.com/tiann/hapi/pull/2499)
+- #2495 [DIRTY] feat(cli): a claude stop parks the queue instead of auto-sending it @ 78367ac7db8d848fdbbdf76e0df54f610690d525 (https://github.com/tiann/hapi/pull/2495)
+- #2494 [CLEAN] fix(web): make session re-entry non-destructive (keep the loaded window, never paint tool-only blanks) @ 851f3a05aafb226ad685a155a4ffc26626bed3bb (https://github.com/tiann/hapi/pull/2494)
+- #2476 [DIRTY] perf(web): shrink cold bundle, SW precache, and defer voice/terminal chunks @ 1af0c9d0822fed3a547409cbcd69436bde43aa95 (https://github.com/tiann/hapi/pull/2476)
+- #2475 [CLEAN] feat(hub,web): add a send-now affordance for abort-stranded queued messages @ 5fe1b3e55e595772281f9edc63f26da76f4b9ff2 (https://github.com/tiann/hapi/pull/2475)
+- #2469 [DIRTY] fix(hub): settle tool-call rows when their result arrives + memoize tool-call upsert lookback @ caffb21222770d9c29f766a49dba913540792175 (https://github.com/tiann/hapi/pull/2469)
+- #2467 [DIRTY] perf(web): streaming tail-append fast path + memoized message rows @ e5f5ac96d0d45173f355ae4d6c16844917ba866f (https://github.com/tiann/hapi/pull/2467)
+- #2466 [DIRTY] feat(cli,web): real-time Claude sessions — partial-message streaming + goal frame forwarding @ 6cc4b1581ceb08117fe7920d084fe08a534b9e92 (https://github.com/tiann/hapi/pull/2466)
+- #2465 [CLEAN] fix(web): survive SSE drops — heartbeat 60s, backoff reset on slow handshake, visibility refetch, message failover + session tail fallback @ 13675a1ec7e99590ed1350c0dfd2e429745c6af1 (https://github.com/tiann/hapi/pull/2465)
+- #2463 [CLEAN] fix(hub): partition SSE replay ring buffer with a byte budget for message events @ 4d2cd46da9a4c91ec4caf22b01be7eaa6cf608c2 (https://github.com/tiann/hapi/pull/2463)
+- #2462 [DIRTY] fix(web): a one-second dwell marks an open session read @ b3879e482f3557009f3d9ffc3abf8530d5749654 (https://github.com/tiann/hapi/pull/2462)
+- #2461 [DIRTY] fix(web): end the residual fling when a user-intent older page lands @ e0f55c2d3060ac7c3cd417d0fc54c62528691691 (https://github.com/tiann/hapi/pull/2461)
+- #2459 [CLEAN] fix(cli): send ready only when no input is pending @ 0ee9dae29af6136d824dbe095f1e747503676f35 (https://github.com/tiann/hapi/pull/2459)
+- #2458 [DIRTY] feat(web,hub): link parent-child sessions and inspect live subagents @ 941175c32132d3b9961add33e2db63997100d45a (https://github.com/tiann/hapi/pull/2458)
+- #2450 [DIRTY] feat(web): compact session rows + presence badge toggles as list view preferences @ e06cccfc0bd15834c96dab623229ee9b143af758 (https://github.com/tiann/hapi/pull/2450)
+- #2444 [CLEAN] fix: unwrap local file:/// links in markdown and add bounded disk snapshot cache for generated media @ 41bc101be3193e3606f179f503c260ce84205cd4 (https://github.com/tiann/hapi/pull/2444)
+- #2413 [DIRTY] fix(web): auto-load chat history when switching sessions in concise view @ a429e5011abcec7257d54aadb375c22815a7ea41 (https://github.com/tiann/hapi/pull/2413)
+- #2411 [CLEAN] feat(web,cli): improve Markdown image failure states and retry loading @ 0bb81b388b47ce1543b1df9aa774cf258494ce46 (https://github.com/tiann/hapi/pull/2411)
+- #2385 [DIRTY] fix(acp): correlate request_permission with drained tool calls, handle config_option_update, extract tool-result images @ af21957e8c8fb7b708087e1caec5099ab7efd90c (https://github.com/tiann/hapi/pull/2385)
+- #2384 [DIRTY] feat(cli): ask_user_question over the hapi MCP bridge — interactive cards on every client @ af6eab1888a3d053f62d9fe78050f4e1abb55d07 (https://github.com/tiann/hapi/pull/2384)
+- #2382 [DIRTY] feat(cli): demote agent session scheduling so load storms cannot starve the runner @ caa6d56242bd524fb63a49c63c3b4aefd206b7be (https://github.com/tiann/hapi/pull/2382)
+- #2381 [DIRTY] feat(runner): external liveness watchdog heals frozen event loops @ 166fad2cdc779f57ed659919372acf02bd0462de (https://github.com/tiann/hapi/pull/2381)
+- #2329 [DIRTY] feat(cli): add Berry Agent flavor over ACP @ d606c7bac741f2a0dd053db5cffacd622ea6028e (https://github.com/tiann/hapi/pull/2329)
+- #2320 [DIRTY] feat(cli): add Hermes agent flavor over ACP @ e0085d041c85fa44405695134eab080f64ae4fa6 (https://github.com/tiann/hapi/pull/2320)
+- #2317 [DIRTY] feat(hub): per-turn title fallback for flavors without native rename tools @ 42ad831e0bf1dc631ad2b31d6afaab0cc9021245 (https://github.com/tiann/hapi/pull/2317)
+- #2316 [DIRTY] fix(hub): page title conversation collection past tool-noise windows @ fe4263d511c0564687a26278e04d4065b3e536bc (https://github.com/tiann/hapi/pull/2316)
+- #2302 [DIRTY] feat(hub): watchdog that force-reconnects runners wedged at the app layer @ e1aef307a40ee4266b5683ee9edc9c9446c1666a (https://github.com/tiann/hapi/pull/2302)
+- #2251 [CLEAN] feat(peer): attribute handoffs and resolve durable agentSessionId @ e76fd07aa10090a3b8efa4ada49d563443242ce5 (https://github.com/tiann/hapi/pull/2251)
+- #2236 [draft] feat(pi): share native terminal sessions with HAPI @ a62a828c472bc85df15d3c433f4f401bbcdb1220 (https://github.com/tiann/hapi/pull/2236)
+- #2182 [DIRTY] feat(android): streaming dictation with deepgram realtime transcription @ ee20bc9cfb7bfe584ad23427ccaf3cc15d3df302 (https://github.com/tiann/hapi/pull/2182)
+- #2168 [DIRTY] feat(web): remember project group expansion across reloads @ d17463aa292d05a3c443915c01e30a8c78bb3234 (https://github.com/tiann/hapi/pull/2168)
+- #2151 [DIRTY] feat(android): Pi session import (list + dialog + continue-now) @ f3c39e2a58a91a8a0c2295104c02727594507b91 (https://github.com/tiann/hapi/pull/2151)
+- #2150 [DIRTY] feat(android): Codex duplicate-merge confirm + archive/restart @ fe57b0e78d4d427b2e3fa6ee5dfb5c620d71d594 (https://github.com/tiann/hapi/pull/2150)
+- #2149 [DIRTY] feat(android): Codex session import (sync dialog + inline history) @ 873b4828e52972bcb453c375894d2ded44e57eb1 (https://github.com/tiann/hapi/pull/2149)
+- #2147 [DIRTY] feat: Boards — track and create GitHub work without leaving HAPI @ 9e0e37749ea48a0f583c6f4d3a562e50078dea55 (https://github.com/tiann/hapi/pull/2147)
+- #2117 [DIRTY] feat(web): add opt-in local search history @ 943833257d278f6c9bf957a910c9c696a5632116 (https://github.com/tiann/hapi/pull/2117)
+- #2093 [DIRTY] feat(web): add project session sorting options @ 9e93fae2c957d54058cac4c90f5171bb6d0c82c9 (https://github.com/tiann/hapi/pull/2093)
+- #2092 [DIRTY] fix(codex): restore Web Rewind for shared sessions @ 7b0ef7d92b8323fae6d7f60735f480d9f123dc8a (https://github.com/tiann/hapi/pull/2092)
+- #2076 [DIRTY] fix(cli): stream Claude and Codex assistant text @ 1f87080bb392a6c1874389e62f6fc91c25faa4df (https://github.com/tiann/hapi/pull/2076)
+- #2074 [DIRTY] feat(hub): notify external channels when sessions need attention @ 88710df03aa8cb29265fe217af8d243f6f07da1a (https://github.com/tiann/hapi/pull/2074)
+- #2051 [DIRTY] fix(codex): allow explicit resolution of indeterminate delivery blocking forks @ bba09a20ce6fca604e9fd398a25aeaae53fc981b (https://github.com/tiann/hapi/pull/2051)
+- #2048 [draft] Fix blank chats behind hidden history pages @ 44a4a35aca386222b6e7b6d578a253bcea9fb91c (https://github.com/tiann/hapi/pull/2048)
+- #2047 [draft] Add agent self-archive and peer archive tools @ 7a04c6f6c3a29760a1790be2b48265f4f88f5297 (https://github.com/tiann/hapi/pull/2047)
+- #2043 [DIRTY] feat(dsh): permission modes via the shared ACP permission bridge @ 03f91d337e9b5241c68887664e0dc714ea4968d4 (https://github.com/tiann/hapi/pull/2043)
+- #2036 [DIRTY] fix(codex): stabilize cold restore and deduplicate history acknowledgements @ fb78d3a3ed15e761ccdfcdf15bb93303132efb73 (https://github.com/tiann/hapi/pull/2036)
+- #2035 [DIRTY] fix(runner): prevent Windows process probes from blocking session lifecycle @ 3c5e62034f9e12feff9ce4ecaa9028b080bab15b (https://github.com/tiann/hapi/pull/2035)
+- #2029 [DIRTY] ci(android): publish debug APK artifacts and allow manual builds @ da13057e29e746eacda6ede4212da5f720df7775 (https://github.com/tiann/hapi/pull/2029)
+- #2018 [DIRTY] feat(web): scroll the selected session row into view on navigation @ 1156d2822374fad7bdb2b33eec5830b94d29d0b5 (https://github.com/tiann/hapi/pull/2018)
+- #2005 [DIRTY] fix(hub): reap machine-spawn stubs that never booted @ 66f86f420ca91e976a029d3d2d4a57fd3f75e3bd (https://github.com/tiann/hapi/pull/2005)
+- #2001 [DIRTY] feat(android): add Wear OS companion module (:wear) @ 9b7eb0f1432f1a8a26c470856c2340adea19c53b (https://github.com/tiann/hapi/pull/2001)
+- #1997 [DIRTY] feat(cli): cap live sessions at a configurable default of 20 @ 894990aea1e1f8c63152d50bef03449c2fbe70d0 (https://github.com/tiann/hapi/pull/1997)
+- #1994 [DIRTY] fix(codex): preserve explicit permissions during shared startup @ f05680a06b54722594ede61558658f0be68cbf92 (https://github.com/tiann/hapi/pull/1994)
+- #1990 [DIRTY] feat(web): labeled dual-pole sliders for settings binary rows @ 9d2a9fa720e10bebf977ace14f0d60e81cb4d47a (https://github.com/tiann/hapi/pull/1990)
+- #1987 [UNSTABLE] docs: link to HAPI Chat for VS Code @ 7600dfee702b277d3bdd9b5614ce0560cf999524 (https://github.com/tiann/hapi/pull/1987)
+- #1980 [DIRTY] fix(web): keep iPhone PWA session toolbar below blurred strip @ 997fcf4997387a97a9c938291ce89298ed677149 (https://github.com/tiann/hapi/pull/1980)
+- #1976 [DIRTY] feat(hub,cli,web): opt-in per-turn session title updates @ bb7afd9e2ab04221226d5e466b9d1e65e832a10c (https://github.com/tiann/hapi/pull/1976)
+- #1972 [DIRTY] fix(web): route hardcoded UI strings through i18n @ e35f2c3f536b346dfb7a215d6af2d69fc23d82ff (https://github.com/tiann/hapi/pull/1972)
+- #1961 [DIRTY] feat(hub): localize Telegram and web-push notifications @ 702e0abed28dfba042e398f7800387ef6659db15 (https://github.com/tiann/hapi/pull/1961)
+- #1955 [DIRTY] fix(web): allow retrying failed abort requests @ 58faa21e6420662ec8a306944b3aafd562992385 (https://github.com/tiann/hapi/pull/1955)
+- #1953 [DIRTY] fix(cli): doctor fails closed on Cursor HAPI MCP invoke path @ 1055c70b4ce24f7de787df3150fdd9a4b2f76113 (https://github.com/tiann/hapi/pull/1953)
+- #1946 [DIRTY] fix(hub): map engine RPC failures to typed statuses (resume/reopen/archive/paths/pi-models) @ 1d56f7c96bf3de71dd770cf9525f477fc63a324c (https://github.com/tiann/hapi/pull/1946)
+- #1944 [DIRTY] fix(web): keepalive-idle indicators in the sidebar and retirement of lost subagent traces @ 530ce5982ba7eb50575ebb34f359d3ce6a7580e8 (https://github.com/tiann/hapi/pull/1944)
+- #1942 [DIRTY] fix(hub): make keepalive-idle reconciliation robust against metadata churn, replays and retries @ 971b11c8070fc9caa1a2aca695a90898edb4f906 (https://github.com/tiann/hapi/pull/1942)
+- #1934 [DIRTY] fix(cli,hub): refuse Claude resume id overwrite and probe transcripts @ 6ea0bd703b29953f6c2ab87fb22306f9097d0b2a (https://github.com/tiann/hapi/pull/1934)
+- #1921 [DIRTY] fix(hub): typed errors for undeliverable permission answers and aborts @ 8ae040618997de85f55d165671d9cafd5f5ebae5 (https://github.com/tiann/hapi/pull/1921)
+- #1892 [CLEAN] fix(spawn-peer): treat permissionMode default as omit so stock yolo wins @ ff9bef872b3bb2161346186cb8405bd8c189cd8b (https://github.com/tiann/hapi/pull/1892)
+- #1890 [CLEAN] fix(cli): bound path-policy symlink resolution with a deadline @ 03ee6edffd17998fa9789c93f1364c8e08df584b (https://github.com/tiann/hapi/pull/1890)
+- #1889 [DIRTY] fix(hub): treat message traffic as session liveness evidence @ c14373464eddbcfd653287291dcf481c8af005a9 (https://github.com/tiann/hapi/pull/1889)
+- #1886 [DIRTY] perf(hub,cli): stop unbounded session-history loads @ e45c382577bce06866e3555244122e88837ba240 (https://github.com/tiann/hapi/pull/1886)
+- #1885 [DIRTY] fix(hub): repair hub URLs/CORS origins and accept same-host handshakes @ d5b78a3e33fbb217cdad46366a5eee3217796863 (https://github.com/tiann/hapi/pull/1885)
+- #1881 [CLEAN] Nudge runner to reconnect idle session sockets when messages arrive @ 2cabd57ec60ff3841aa32cb8e818397b35de78df (https://github.com/tiann/hapi/pull/1881)
+- #1879 [DIRTY] feat(cli): honor standard proxy env vars for hub egress @ 04a7489036e6c837f680cc93288988a3cb139ddf (https://github.com/tiann/hapi/pull/1879)
+- #1878 [DIRTY] hub: keep sessions online while the runner still sees a live agent process @ c1fc4164e01cedb1d556906cf2df22dcce253055 (https://github.com/tiann/hapi/pull/1878)
+- #1871 [DIRTY] feat(web): group action menu with pin, rename, and copy path @ 90361a589d0b9e8ce4cea733bf336f6c99a848c1 (https://github.com/tiann/hapi/pull/1871)
+- #1867 [DIRTY] fix(cli): stamp test hub with HAPI_TEST_MARKER for orphan reap @ 50cfa158ac51ff3ca64b63096b977a01cce8c48a (https://github.com/tiann/hapi/pull/1867)
+- #1849 [DIRTY] fix(hub): generate fork titles with the configured title provider @ a5af99bc864417b518fb46d50b400f5bcdf4816b (https://github.com/tiann/hapi/pull/1849)
+- #1793 [DIRTY] feat(web): absolute datetime tooltips on relative ages @ a2f8f3a8298ea4a82c08d721696027c9a6a0e415 (https://github.com/tiann/hapi/pull/1793)
+- #1791 [DIRTY] feat(web): add bilingual release history to Settings > About @ 2a5640d49b8d0bc1caa29018e7f44e7ce82707fd (https://github.com/tiann/hapi/pull/1791)
+- #1788 [DIRTY] feat(web): expose agent quota queries in settings and context display @ d7563e0f1a8747e5d279feada5ebb2025a019f38 (https://github.com/tiann/hapi/pull/1788)
+- #1762 [draft] feat(web): in-session message content search @ 30b531a4f494b1df058f14e75e3d04e2318e471c (https://github.com/tiann/hapi/pull/1762)
+- #1758 [DIRTY] feat(web): add pin-in-progress session layout modes @ e0d28ca185283e826dc872c3e526a6ce063ab2b1 (https://github.com/tiann/hapi/pull/1758)
+- #1753 [CLEAN] fix(runner): reject a spawn model missing from the machine's catalog @ d5fa8963fa91b825a04af6532a9d870dbd466088 (https://github.com/tiann/hapi/pull/1753)
+- #1738 [DIRTY] fix(hub): capture AGENT_NOTIFY_SUMMARY from peer user-role deliveries @ 5a695fbd1bd367fe15835f9f9742cc37fe9fc160 (https://github.com/tiann/hapi/pull/1738)
+- #1729 [CLEAN] fix(web): Enter inserts newline when composer is expanded @ f04288cacaae35ee2c50b381bc4db5604eb03f80 (https://github.com/tiann/hapi/pull/1729)
+- #1718 [DIRTY] fix(web,hub): friendly file preview when session CLI is offline @ 4bd39ff866aa40f4d0eae4bb69cffcfeb60f5063 (https://github.com/tiann/hapi/pull/1718)
+- #1715 [DIRTY] fix(pi,agents): tool-result images + provider-qualified set-session-config + live model catalogs @ 8eea473175ea5b94f2d29fd19bffbfaeb93e9dbd (https://github.com/tiann/hapi/pull/1715)
+- #1714 [DIRTY] feat(codex): select provider profiles for web sessions @ a227310e3e7438b5940089748367339d060536b1 (https://github.com/tiann/hapi/pull/1714)
+- #1711 [DIRTY] feat(web): make detail headers horizontally scrollable @ 6fc0f99f2116231d3753703883cafd20687fe53c (https://github.com/tiann/hapi/pull/1711)
+- #1702 [CLEAN] fix(web): debounce and cancel stale file searches @ 2305ea9c82c5c544e3ee3156cd13251724803e6b (https://github.com/tiann/hapi/pull/1702)
+- #1695 [CLEAN] feat(web): add fullscreen preview for shared turns @ 1477c9ae3f06e75caf883cb7b0c76f6cdc893338 (https://github.com/tiann/hapi/pull/1695)
+- #1693 [DIRTY] feat(web): add fullscreen table preview and export actions @ 4350940f48926652441da58471fe21a375af22d6 (https://github.com/tiann/hapi/pull/1693)
+- #1692 [DIRTY] feat(agent): add provider-specific agent detail inventories @ 250703615e42d63b9dd56984dfe6b08b019bdbe1 (https://github.com/tiann/hapi/pull/1692)
+- #1684 [DIRTY] feat(attachments): persist original attachments in Hub @ 78daf57952cb99ce9bf9174b624b881a36668e0d (https://github.com/tiann/hapi/pull/1684)
+- #1683 [DIRTY] feat(hub): add generic webhook notification channel @ 08fa9726e8d0dce5a5a263987fb54cb2ce649d21 (https://github.com/tiann/hapi/pull/1683)
+- #1660 [DIRTY] fix(web): support RMB symbol aliases for skill autocomplete @ 761becdc3ffe30b3e8267c24dd8874cac295fc3a (https://github.com/tiann/hapi/pull/1660)
+- #1659 [DIRTY] feat(web): add frontend composer history for loaded session messages @ 55e090a9736a90f36d3fed0a2f7283d9bb808ec7 (https://github.com/tiann/hapi/pull/1659)
+- #1657 [DIRTY] fix(web): improve deferred generated-file download controls @ 7021088a91f8bf2100f34e27c4ae2cf4e21b3bcf (https://github.com/tiann/hapi/pull/1657)
+- #1640 [DIRTY] feat: add lightweight shared Agent Studios @ b86a3b6c16c90ab80636a99f07ae9ca58bc129a4 (https://github.com/tiann/hapi/pull/1640)
+- #1637 [DIRTY] feat(web): add desktop session sidebar toggle @ c5ecedd963a9fadd97060f3dcc5c32ba6750783c (https://github.com/tiann/hapi/pull/1637)
+- #1621 [DIRTY] fix(sessions): make title generation discoverable @ 39d07578744a930f6a1cb08aa1a94a3593b0a58d (https://github.com/tiann/hapi/pull/1621)
+- #1615 [CLEAN] feat(hub): add optional WxPusher completion notifications @ 1bfc81e569287b847a508053440199a1f5c17218 (https://github.com/tiann/hapi/pull/1615)
+- #1614 [DIRTY] Make web terminals persistent and attachable @ 64770fb335544e95bbbc549c55e3d587b428d8d0 (https://github.com/tiann/hapi/pull/1614)
+- #1613 [DIRTY] fix(cursor): isolate HAPI MCP overlay to project mcp.json @ 957a3d00a110de0ecfda509d1ca458acfe43b9ed (https://github.com/tiann/hapi/pull/1613)
+- #1611 [DIRTY] fix(scratchlist): persist manual ordering and improve draft actions @ 4438644944bb96f73455fdc21c098e9a1db19850 (https://github.com/tiann/hapi/pull/1611)
+- #1581 [DIRTY] fix(web): clear stale drafts after delayed queued sends @ bf601f9c494993287db218240fae349fa7c11d50 (https://github.com/tiann/hapi/pull/1581)
+- #1567 [DIRTY] feat: add Reasonix ACP integration @ aa7fdf0f5bfbacf811cf745409ae7aacb9c84bc3 (https://github.com/tiann/hapi/pull/1567)
+- #1528 [DIRTY] fix(hub): make session timeout and reconnect state durable and consistent @ 3517c527077d71033ec3782185ca4cf6d280d0f4 (https://github.com/tiann/hapi/pull/1528)
+- #1527 [DIRTY] feat(cli): survive terminal hangup by switching the session to remote mode @ 597c28d6bcb5dd2fc8938197d60e5dea9d327821 (https://github.com/tiann/hapi/pull/1527)
+- #1523 [DIRTY] fix(web): unify agent task status presentation @ 7ecfcf16137ab05cce095ab105c30ae47ae096e0 (https://github.com/tiann/hapi/pull/1523)
+- #1517 [DIRTY] Fix Telegram Mini App polish and file tree state @ d9767f92f0beb3a245ed2329030126441676e8e0 (https://github.com/tiann/hapi/pull/1517)
+- #1447 [DIRTY] feat(web): add separate option to pin active sessions @ 19daba6f54b3bc99d4645dd3be25cdc6d2be7b4b (https://github.com/tiann/hapi/pull/1447)
+- #1360 [DIRTY] feat: add notification preferences and customizable web push copy @ b9c9975ae1afa1455385fdd69509c3f8c169c728 (https://github.com/tiann/hapi/pull/1360)
+- #1309 [draft] feat(web): customize session list toolbar @ 01a98c4efd4ddcfb0b8278c936ddd346f7e30936 (https://github.com/tiann/hapi/pull/1309)
+- #1257 [DIRTY] fix(web): budget subagent messages separately from top-level history @ 6957978424f74209dca9295699137179282e80ad (https://github.com/tiann/hapi/pull/1257)
+- #1242 [DIRTY] feat(web): show status and platform on the machines settings page @ 2c7a46f98f49a23e638f5188a6960ddc937cade3 (https://github.com/tiann/hapi/pull/1242)
+- #1212 [DIRTY] feat(web): quote selected text from a message into the composer @ 93d8678da8535c3a812e166f43961c1c4ff50f92 (https://github.com/tiann/hapi/pull/1212)
+- #1193 [draft] feat(codex): support app-server profile configuration @ 999f1d1170d382cc4fd5e5fdf6e0a6ab4a0bf65f (https://github.com/tiann/hapi/pull/1193)
+- #1188 [DIRTY] fix(cli): run SDK metadata extraction in a temp cwd @ 1f23f857e4173a25f969879ef139487ec1c9955e (https://github.com/tiann/hapi/pull/1188)
+- #1158 [DIRTY] fix(web): unify session header display labels @ b00e39794e707d3bdbd6ab1029b5a6576b3cf985 (https://github.com/tiann/hapi/pull/1158)
+- #1093 [DIRTY] feat(web): add assistant response navigation @ 497c260dd7fe2f5f84b32fa01fcbe4e4e6a1310c (https://github.com/tiann/hapi/pull/1093)
+- #1092 [DIRTY] feat(workspace): add scoped file and Git controls @ 4427e6e08b2fed4429c793af2841f7f47fb70bac (https://github.com/tiann/hapi/pull/1092)
+- #1091 [DIRTY] feat(providers): add managed agent API profiles @ 0cf0d70310e9c58c5a41509793260a003822a9b4 (https://github.com/tiann/hapi/pull/1091)
+- #553 [DIRTY] feat(hub): add WeCom bot push notification channel @ 6e3da463f4fb213afc6a95d3005232e647f39ec6 (https://github.com/tiann/hapi/pull/553)
+- #394 [DIRTY] feat(claude): sync Claude Code session title to HAPI web UI @ fb5f201ec230e0b7abdc15dcf26483d67a56a1be (https://github.com/tiann/hapi/pull/394)
+
+## Required decisions
+
+Record every open PR as carry, defer, or drop with its reviewed SHA before rebuilding.
+Normal carries require ready CI/merge state, clear maintainer signal, latest-head HAPI Bot no-findings, proportional or evidenced scope, and preserved or accepted behavior.
+Personal PRs authored by swear01 are auto-carry; record and report every failed quality rule after integration.
+Official upstream is authoritative; upstreamed PRs are accepted and are not replayed.

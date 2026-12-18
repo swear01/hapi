@@ -1,0 +1,667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 18 Dec 2026 23:47:02 +0800
+Subject: [PATCH 82/84] Carry upstream PR #2932: fix(hub): post a follow-up
+ receipt when a peer resumes on its own
+
+---
+ docs/guide/peer-sessions.md                |   1 +
+ hub/src/store/sessionReceipts.ts           |  26 ++
+ hub/src/sync/sessionReceiptService.test.ts | 284 ++++++++++++++++++++-
+ hub/src/sync/sessionReceiptService.ts      | 177 ++++++++++++-
+ 4 files changed, 480 insertions(+), 8 deletions(-)
+
+diff --git a/docs/guide/peer-sessions.md b/docs/guide/peer-sessions.md
+index afba98209..9e4a78f33 100644
+--- a/docs/guide/peer-sessions.md
++++ b/docs/guide/peer-sessions.md
+@@ -75,6 +75,7 @@ Pass `replyVia: 'hub'` to `ping_peer` or `spawn_peer` (shell: `--receipt hub`) a
+ 
+ - The wait is kept by the hub, so the calling session's process can exit, the runner can restart and the hub can restart, and the reply still arrives. It works for a peer of any agent, Pi included: the hub does not depend on the peer's launcher reporting the end of a turn.
+ - The reply is posted once, into the session named by `HAPI_SESSION_ID`, and it wakes that session if it is not running. If the hub cannot wake it, the reply waits for the machine to come back.
++- If the peer later starts another turn on its own (for example, a background job it was waiting on finished) and ends it with a different reply before anyone sends it a new message, the hub posts that reply as a follow-up. A follow-up goes out only when the peer marks the end of its turn, and only while the calling session is still running; it does not wake it.
+ - A session can have at most 50 replies waiting at the same time; one more is refused.
+ - The hub reports the peer as having stopped without a reply only on evidence: the peer saying its turn or its session ended, or the peer being gone for a good while after taking the message. A peer that is merely quiet is given time.
+ - If the hub does not know the route (an older hub) or refuses the receipt, the calling session's process watches instead where it can, and says so in the tool result.
+diff --git a/hub/src/store/sessionReceipts.ts b/hub/src/store/sessionReceipts.ts
+index e666833aa..5afc09724 100644
+--- a/hub/src/store/sessionReceipts.ts
++++ b/hub/src/store/sessionReceipts.ts
+@@ -170,6 +170,32 @@ export class SessionReceiptStore {
+         return rows.map(toStoredSessionReceipt)
+     }
+ 
++    /** Receipts already delivered for this child, created since `since`: a later turn may have more to say. */
++    listDeliveredForChild(childSessionId: string, since: number): StoredSessionReceipt[] {
++        const rows = prepareCached(this.db,
++            `SELECT ${RECEIPT_COLUMNS} FROM session_receipts
++             WHERE child_session_id = ? AND state = 'delivered' AND created_at >= ? ORDER BY created_at ASC`
++        ).all(childSessionId, since) as DbReceiptRow[]
++        return rows.map(toStoredSessionReceipt)
++    }
++
++    /** Every receipt already delivered and created since `since`. */
++    listDelivered(since: number): StoredSessionReceipt[] {
++        const rows = prepareCached(this.db,
++            `SELECT ${RECEIPT_COLUMNS} FROM session_receipts
++             WHERE state = 'delivered' AND created_at >= ? ORDER BY created_at ASC`
++        ).all(since) as DbReceiptRow[]
++        return rows.map(toStoredSessionReceipt)
++    }
++
++    /** The reply a delivered receipt last reported, replaced once a follow-up with a newer one went out. */
++    updateDeliveredOutcome(id: string, outcome: SessionReceiptOutcome): boolean {
++        const result = prepareCached(this.db,
++            `UPDATE session_receipts SET outcome_json = ? WHERE id = ? AND state = 'delivered'`
++        ).run(JSON.stringify(outcome), id)
++        return result.changes > 0
++    }
++
+     listPendingForParent(parentSessionId: string): StoredSessionReceipt[] {
+         const rows = prepareCached(this.db,
+             `SELECT ${RECEIPT_COLUMNS} FROM session_receipts
+diff --git a/hub/src/sync/sessionReceiptService.test.ts b/hub/src/sync/sessionReceiptService.test.ts
+index c61e2e102..e0fab7e40 100644
+--- a/hub/src/sync/sessionReceiptService.test.ts
++++ b/hub/src/sync/sessionReceiptService.test.ts
+@@ -298,7 +298,7 @@ describe('SessionReceiptService: what settles a receipt', () => {
+ 
+         // The background work ending is itself a reason to look again sooner.
+         const other = h.service.register('worker', { ...request(), taskLocalId: 'task-2' })
+-        childTakes(h, 'worker', 'task-2', ['Second one done.'])
++        childTakes(h, 'worker', 'task-2', ['Second one done.'], 600)
+         beat(h, 'worker', false, true, { background: true })
+         await settle()
+         expect(h.pendingTimers()).toEqual([RECEIPT_BACKGROUND_IDLE_MS])
+@@ -702,6 +702,211 @@ describe('SessionReceiptService: what the child reports itself', () => {
+         expect(h.sent[0].text).toContain('Finished.')
+     })
+ 
++    it('a worker that resumes on its own after the receipt went out sends its new reply as one follow-up (#2930)', async () => {
++        const h = makeHarness()
++        session(h, 'home')
++        session(h, 'worker')
++        const receipt = h.service.register('worker', request())
++        childTakes(h, 'worker', 'task-1', ['Started the review; waiting on it in the background.'])
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(1)
++        expect(h.store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
++
++        // The same turn's marker seen again changes nothing.
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(1)
++
++        // The background job finished; the worker took another turn by itself.
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Review passed; merged.' } }, undefined, null, 900)
++        h.service.onTurnEndMarker('worker')
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(2)
++        expect(h.sent[1].sessionId).toBe('home')
++        expect(h.sent[1].text).toContain('Review passed; merged.')
++        expect(h.sent[1].localId.startsWith(buildSessionReceiptMessageLocalId(receipt.id))).toBe(true)
++
++        // A parent no longer running (archived, say) is not woken for a follow-up.
++        h.sessions.set('home', { ...h.sessions.get('home')!, active: false })
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'One more note.' } }, undefined, null, 920)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(2)
++        expect(h.wakes).toEqual([])
++        h.sessions.set('home', { ...h.sessions.get('home')!, active: true })
++
++        // Once someone sends the worker a new prompt, its later turn ends are that prompt's: nothing more for
++        // this task, not even text from before the prompt, which may be from a turn that never finished.
++        h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'next task' } }, 'task-2', null, 950)
++        h.store.messages.markMessagesInvoked('worker', ['task-2'], 950)
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Next task done.' } }, undefined, null, 960)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(2)
++    })
++
++    it('a follow-up stops at a later prompt with no text, and a reply that comes back to an earlier one still goes out', async () => {
++        const h = makeHarness()
++        session(h, 'home')
++        session(h, 'worker')
++        h.service.register('worker', request())
++        childTakes(h, 'worker', 'task-1', ['Blocked.'])
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        for (const [at, text] of [[600, 'Retrying.'], [700, 'Blocked.'], [710, 'Retrying.'], [720, 'Retrying.']] as const) {
++            h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text } }, undefined, null, at)
++            h.service.onTurnEndMarker('worker')
++            await settle()
++        }
++        // Every change goes out, the same transition a second time too; an unchanged reply does not.
++        expect(h.sent.map((m) => m.text.includes('Retrying.') ? 'Retrying.' : 'Blocked.'))
++            .toEqual(['Blocked.', 'Retrying.', 'Blocked.', 'Retrying.'])
++
++        // An attachment-only prompt is still a new prompt: its answer is not this task's.
++        h.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: '', attachments: [{ id: 'a', filename: 'x.png' }] } }, 'task-2', null, 800)
++        h.store.messages.markMessagesInvoked('worker', ['task-2'], 800)
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Nice picture.' } }, undefined, null, 810)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(4)
++    })
++
++    it('a turn that ends while the first receipt is still going out is followed up once it went', async () => {
++        let finishWake: (ok: boolean) => void = () => {}
++        const h = makeHarness({ wake: () => new Promise<boolean>((resolve) => { finishWake = resolve }) })
++        session(h, 'home', { active: false })
++        session(h, 'worker')
++        h.service.register('worker', request())
++        childTakes(h, 'worker', 'task-1', ['Interim.'])
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.wakes).toEqual(['home'])
++
++        // The worker's idle update was lost: the hub still thinks it is working.
++        h.sessions.set('worker', { ...h.sessions.get('worker')!, thinking: true })
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final.' } }, undefined, null, 900)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        h.sessions.set('home', { ...h.sessions.get('home')!, active: true })
++        finishWake(true)
++        await settle()
++        await settle()
++        expect(h.sent.map((m) => m.text.includes('Final.') ? 'Final.' : 'Interim.')).toEqual(['Interim.', 'Final.'])
++    })
++
++    it('a turn that ends while the first receipt waits to retry a failed wake is followed up once it went', async () => {
++        let online = false
++        const h = makeHarness({ wake: () => online })
++        session(h, 'home', { active: false })
++        session(h, 'worker')
++        const receipt = h.service.register('worker', request())
++        childTakes(h, 'worker', 'task-1', ['Interim.'])
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.store.sessionReceipts.get(receipt.id)?.state).toBe('pending')
++
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final.' } }, undefined, null, 900)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toEqual([])
++
++        online = true
++        h.sessions.set('home', { ...h.sessions.get('home')!, active: true })
++        h.fire()
++        await settle()
++        await settle()
++        expect(h.sent.map((m) => m.text.includes('Final.') ? 'Final.' : 'Interim.')).toEqual(['Interim.', 'Final.'])
++    })
++
++    it('a held turn end survives the first receipt being found already sent on its retry', async () => {
++        let finishWake: (ok: boolean) => void = () => {}
++        const h = makeHarness({ wake: () => new Promise<boolean>((resolve) => { finishWake = resolve }) })
++        session(h, 'home', { active: false })
++        session(h, 'worker')
++        h.service.register('worker', request())
++        childTakes(h, 'worker', 'task-1', ['Interim.'])
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final.' } }, undefined, null, 900)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++
++        // The first receipt is stored, then its send reports a failure: the retry finds it already there.
++        const deps = (h.service as unknown as { deps: { sendMessage: (...args: unknown[]) => Promise<void> } }).deps
++        const send = deps.sendMessage
++        deps.sendMessage = async (...args: unknown[]) => {
++            deps.sendMessage = send
++            await send(...args)
++            throw new Error('ack lost')
++        }
++        h.sessions.set('home', { ...h.sessions.get('home')!, active: true })
++        finishWake(true)
++        await settle()
++        h.fire()
++        await settle()
++        await settle()
++        expect(h.sent.map((m) => m.text.includes('Final.') ? 'Final.' : 'Interim.')).toEqual(['Interim.', 'Final.'])
++    })
++
++    it('a follow-up stored just before a restart is not sent again by the next turn end', async () => {
++        const h = makeHarness()
++        session(h, 'home')
++        session(h, 'worker')
++        h.service.register('worker', request())
++        childTakes(h, 'worker', 'task-1', ['Interim.'])
++        h.service.onTurnEndMarker('worker')
++        await settle()
++
++        // The message is stored, then the hub dies before recording it.
++        const deps = (h.service as unknown as { deps: { sendMessage: (...args: unknown[]) => Promise<void> } }).deps
++        const send = deps.sendMessage
++        deps.sendMessage = async (...args: unknown[]) => {
++            await send(...args)
++            throw new Error('hub went down')
++        }
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final.' } }, undefined, null, 900)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(2)
++
++        deps.sendMessage = send
++        h.timers.clear()
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(2)
++    })
++
++    it('a follow-up the parent refused for a moment is tried again', async () => {
++        const h = makeHarness()
++        session(h, 'home')
++        session(h, 'worker')
++        h.service.register('worker', request())
++        childTakes(h, 'worker', 'task-1', ['Interim.'])
++        h.service.onTurnEndMarker('worker')
++        await settle()
++
++        const deps = (h.service as unknown as { deps: { sendMessage: (...args: unknown[]) => Promise<void> } }).deps
++        const send = deps.sendMessage
++        deps.sendMessage = async () => { throw new Error('history action in progress') }
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final.' } }, undefined, null, 900)
++        h.service.onTurnEndMarker('worker')
++        await settle()
++        expect(h.sent).toHaveLength(1)
++        expect(h.pendingTimers()).toEqual([15_000])
++
++        // Meanwhile the worker started on something else and has not finished it.
++        h.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Half a thought' } }, undefined, null, 950)
++        deps.sendMessage = send
++        h.fire()
++        await settle()
++        expect(h.sent).toHaveLength(2)
++        expect(h.sent[1].text).toContain('Final.')
++        expect(h.sent[1].text).not.toContain('Half a thought')
++        expect(h.pendingTimers()).toEqual([])
++    })
++
+     it('reports a worker that read the message and then died without a word when its session ends', async () => {
+         const h = makeHarness()
+         session(h, 'home')
+@@ -726,6 +931,83 @@ describe('SessionReceiptService across a hub restart', () => {
+         for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+     })
+ 
++    it('a follow-up waiting to retry when the hub went down goes out once the caller is back', async () => {
++        const dbPath = restartableDir()
++        const first = makeHarness({ dbPath })
++        session(first, 'home')
++        session(first, 'worker')
++        first.service.register('worker', request())
++        childTakes(first, 'worker', 'task-1', ['Interim.'])
++        first.service.onTurnEndMarker('worker')
++        await settle()
++        expect(first.sent).toHaveLength(1)
++
++        // The final reply and its ready marker land, but the parent refuses the follow-up.
++        const deps = (first.service as unknown as { deps: { sendMessage: (...args: unknown[]) => Promise<void> } }).deps
++        deps.sendMessage = async () => { throw new Error('history action in progress') }
++        first.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final.' } }, undefined, null, 900)
++        first.store.messages.addMessage('worker', { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, 901)
++        first.service.onTurnEndMarker('worker')
++        await settle()
++        expect(first.sent).toHaveLength(1)
++        // The worker moves on to a new prompt before the hub restarts.
++        first.store.messages.addMessage('worker', { role: 'user', content: { type: 'text', text: 'next' } }, 'task-2', null, 950)
++        first.store.messages.markMessagesInvoked('worker', ['task-2'], 950)
++        first.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Half a thought' } }, undefined, null, 960)
++        // And an autonomous turn left unfinished after that.
++        first.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Still going' } }, undefined, null, 970)
++        first.service.dispose()
++        first.store.close()
++
++        // The retry timer died with the old hub; the caller reconnects a moment after the new one starts.
++        const second = makeHarness({ dbPath, load: true })
++        session(second, 'worker', { active: false })
++        second.sessions.set('home', { id: 'home', name: 'home', active: false, thinking: false })
++        await settle()
++        expect(second.sent).toEqual([])
++        second.sessions.set('home', { id: 'home', name: 'home', active: true, thinking: false })
++        second.fire()
++        await settle()
++        await settle()
++        expect(second.sent).toHaveLength(1)
++        expect(second.sent[0].text).toContain('Final.')
++        expect(second.sent[0].text).not.toContain('Half a thought')
++        expect(second.sent[0].text).not.toContain('Still going')
++        // Recovered once: another pass does not repeat it.
++        second.service.sweep()
++        await settle()
++        expect(second.sent).toHaveLength(1)
++        second.store.close()
++    })
++
++    it('a follow-up held behind an initial receipt still waiting when the hub went down goes out after it', async () => {
++        const dbPath = restartableDir()
++        const first = makeHarness({ dbPath, wake: () => false })
++        session(first, 'home', { active: false })
++        session(first, 'worker')
++        const receipt = first.service.register('worker', request())
++        childTakes(first, 'worker', 'task-1', ['Interim.'])
++        first.service.onTurnEndMarker('worker')
++        await settle()
++        first.store.messages.addMessage('worker', { role: 'agent', content: { type: 'text', text: 'Final.' } }, undefined, null, 900)
++        first.store.messages.addMessage('worker', { role: 'agent', content: { type: 'event', data: { type: 'ready' } } }, undefined, null, 901)
++        first.service.onTurnEndMarker('worker')
++        await settle()
++        expect(first.sent).toEqual([])
++        first.service.dispose()
++        first.store.close()
++
++        const second = makeHarness({ dbPath, load: true })
++        session(second, 'worker', { active: false })
++        second.sessions.set('home', { id: 'home', name: 'home', active: true, thinking: false })
++        second.fire()
++        await settle()
++        await settle()
++        expect(second.sent.map((m) => m.text.includes('Final.') ? 'Final.' : 'Interim.')).toEqual(['Interim.', 'Final.'])
++        expect(second.store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
++        second.store.close()
++    })
++
+     it('a worker still on its turn when the hub went down is reported when that turn ends, not before', async () => {
+         const dbPath = restartableDir()
+         const first = makeHarness({ dbPath })
+diff --git a/hub/src/sync/sessionReceiptService.ts b/hub/src/sync/sessionReceiptService.ts
+index ffe992090..64d365fb4 100644
+--- a/hub/src/sync/sessionReceiptService.ts
++++ b/hub/src/sync/sessionReceiptService.ts
+@@ -4,10 +4,12 @@ import {
+     extractSearchableMessageText,
+     formatSessionReceiptMessage,
+     SESSION_RECEIPT_MAX_AGE_MS,
++    unwrapRoleWrappedRecordEnvelope,
+     type RegisterSessionReceiptRequest,
+     type SessionReceipt,
+     type SessionReceiptOutcome
+ } from '@hapi/protocol'
++import { createHash } from 'node:crypto'
+ import type { Store } from '../store'
+ import { toPublicSessionReceipt, type StoredSessionReceipt } from '../store/sessionReceipts'
+ 
+@@ -59,6 +61,7 @@ export const RECEIPT_BACKGROUND_IDLE_MS = 10 * 60_000
+ export const RECEIPT_RECHECK_MS = 10 * 60_000
+ const RETRY_BASE_MS = 15_000
+ const RETRY_MAX_MS = 60_000
++const FOLLOW_UP_MAX_RETRIES = 5
+ 
+ export type ReceiptSessionView = {
+     id: string
+@@ -104,6 +107,12 @@ export type ReceiptSignal = 'look' | 'turn-end' | 'final'
+ 
+ type ReceiptTimerKind = 'look' | 'retry'
+ 
++/**
++ * What a child's turn ended on, and the transcript row the reply was read from. `sawLaterPrompt`: the child
++ * has taken a newer prompt since, so this turn end is not the task's.
++ */
++type HeldTurnEnd = { outcome: SessionReceiptOutcome | null; replyId: string | null; sawLaterPrompt?: boolean; closedReply?: { text: string; replyId: string | null } }
++
+ /**
+  * What the child did with the message a receipt answers. Null while the
+  * child has not taken the message yet.
+@@ -115,18 +124,34 @@ function isTranscriptEcho(content: unknown): boolean {
+     return typeof meta === 'object' && meta !== null && (meta as { isTranscriptEcho?: unknown }).isTranscriptEcho === true
+ }
+ 
++/** Whether a row is the `ready` event a child posts when it ends a turn. */
++function isReadyMarker(content: unknown): boolean {
++    const inner = unwrapRoleWrappedRecordEnvelope(content)?.content
++    if (typeof inner !== 'object' || inner === null || (inner as { type?: unknown }).type !== 'event') return false
++    const data = (inner as { data?: unknown }).data
++    return typeof data === 'object' && data !== null && (data as { type?: unknown }).type === 'ready'
++}
++
+ export function computeSessionReceiptOutcome(
+     store: Pick<Store, 'messages'>,
+     input: { childSessionId: string; taskLocalId: string; childActive: boolean }
+ ): SessionReceiptOutcome | null {
++    return findSessionReceiptReply(store, input).outcome
++}
++
++/** The outcome, and the transcript row the reply was read from. */
++function findSessionReceiptReply(
++    store: Pick<Store, 'messages'>,
++    input: { childSessionId: string; taskLocalId: string; childActive: boolean }
++): HeldTurnEnd {
+     const { childSessionId, taskLocalId } = input
+     const lookup = store.messages.lookupQueuedMessage(childSessionId, taskLocalId)
+-    if (lookup.status === 'absent') return { type: 'canceled' }
++    if (lookup.status === 'absent') return { outcome: { type: 'canceled' }, replyId: null }
+     // Not read yet. Whether that is final is the caller's decision (the child may come back).
+-    if (lookup.status !== 'invoked') return null
++    if (lookup.status !== 'invoked') return { outcome: null, replyId: null }
+     const task = lookup.message
+     const taskSeq = store.messages.getSeqById(childSessionId, task.id)
+-    if (taskSeq === null) return { type: 'canceled' }
++    if (taskSeq === null) return { outcome: { type: 'canceled' }, replyId: null }
+ 
+     // Scan in transcript display order starting strictly after this task's
+     // consumption position `(invoked_at, seq)`: a task queued during an earlier
+@@ -141,13 +166,23 @@ export function computeSessionReceiptOutcome(
+     // ended every turn before the first word of the answer.
+     const PAGE_SIZE = 200
+     let reply: string | null = null
++    let replyId: string | null = null
+     let sawLaterPrompt = false
++    // The latest reply a `ready` row closed: a finished turn's, whatever was said after it.
++    let closedReply: { text: string; replyId: string | null } | undefined
+     let cursor = { at: task.invokedAt ?? task.createdAt, seq: taskSeq }
+     while (!sawLaterPrompt) {
+         const page = store.messages.getMessagesAfterPosition(childSessionId, PAGE_SIZE, cursor)
+         if (page.length === 0) break
+         for (const row of page) {
+             if (isTranscriptEcho(row.content)) continue
++            if (reply !== null && reply.trim().length > 0 && isReadyMarker(row.content)) closedReply = { text: reply, replyId }
++            // Any later prompt ends the turn, one with no searchable text too (attachments only).
++            if (unwrapRoleWrappedRecordEnvelope(row.content)?.role === 'user'
++                && row.invokedAt != null && row.invokedAt !== task.invokedAt) {
++                sawLaterPrompt = true
++                break
++            }
+             const extracted = extractSearchableMessageText(row.content)
+             if (!extracted) continue
+             if (extracted.role === 'user') {
+@@ -158,13 +193,17 @@ export function computeSessionReceiptOutcome(
+                 continue
+             }
+             reply = extracted.text
++            replyId = row.id
+         }
+         if (page.length < PAGE_SIZE) break
+         const last = page[page.length - 1]!
+         cursor = { at: last.invokedAt ?? last.createdAt, seq: last.seq }
+     }
+-    if (reply !== null && reply.trim().length > 0) return { type: 'replied', text: reply }
+-    return input.childActive ? { type: 'no-reply' } : { type: 'died', reason: 'it stopped before replying' }
++    if (reply !== null && reply.trim().length > 0) return { outcome: { type: 'replied', text: reply }, replyId, sawLaterPrompt, closedReply }
++    return {
++        outcome: input.childActive ? { type: 'no-reply' } : { type: 'died', reason: 'it stopped before replying' },
++        replyId: null
++    }
+ }
+ 
+ export class SessionReceiptService {
+@@ -183,6 +222,8 @@ export class SessionReceiptService {
+     private readonly awaySince = new Map<string, number>()
+     private readonly inFlight = new Set<string>()
+     private readonly failures = new Map<string, number>()
++    /** Turn ends that came in while a receipt was sending; handled once the send is over. */
++    private readonly heldTurnEnds = new Map<string, HeldTurnEnd>()
+     /**
+      * The one timer per receipt, when it is due, and what it is for: a `look`
+      * re-reads the child's transcript, a `retry` sends a reply that is
+@@ -248,6 +289,7 @@ export class SessionReceiptService {
+         }
+         this.awaySince.delete(receiptId)
+         this.failures.delete(receiptId)
++        this.heldTurnEnds.delete(receiptId)
+         this.clearTimer(receiptId)
+     }
+ 
+@@ -332,12 +374,45 @@ export class SessionReceiptService {
+         for (const receipt of waiting) {
+             this.track(receipt.childSessionId, receipt.id)
+             if (receipt.outcome) {
++                // A reply a `ready` marker closed after the one stored here goes out once this one has.
++                const closed = this.replyNow(receipt).closedReply
++                const stored = receipt.outcome.type === 'replied' ? receipt.outcome.text : ''
++                if (closed && closed.text !== stored) {
++                    this.heldTurnEnds.set(receipt.id, { outcome: { type: 'replied', text: closed.text }, replyId: closed.replyId })
++                }
+                 this.setTimer(receipt.id, 0, () => this.check(receipt.id), 'retry')
+             } else {
+                 this.waitForChild(receipt.id, this.deps.getSession(receipt.childSessionId))
+             }
+         }
+         this.store.sessionReceipts.deleteSettledBefore(now - SESSION_RECEIPT_MAX_AGE_MS)
++        this.recoverFollowUps()
++    }
++
++    /**
++     * A follow-up waiting for its retry lives only in a timer, so a restart drops it. The transcript still has
++     * it: a delivered receipt whose child's last reply came before a `ready` marker and
++     * differs from what was reported. Send those again; the parent may not be back yet, so look a few times.
++     */
++    private recoverFollowUps(attempt = 1): void {
++        let waitingForParent = false
++        for (const receipt of this.store.sessionReceipts.listDelivered(this.now() - SESSION_RECEIPT_MAX_AGE_MS)) {
++            if (this.inFlight.has(`follow-up:${receipt.id}`)) continue
++            // What a `ready` marker closed counts, whatever the transcript says after it (a newer prompt, more output).
++            const closed = this.replyNow(receipt).closedReply
++            if (!closed) continue
++            const turnEnd: HeldTurnEnd = { outcome: { type: 'replied', text: closed.text }, replyId: closed.replyId }
++            if (receipt.outcome?.type === 'replied' && receipt.outcome.text === closed.text) continue
++            if (!this.deps.getSession(receipt.parentSessionId)?.active) {
++                waitingForParent = true
++                continue
++            }
++            void this.followUp(receipt, turnEnd)
++        }
++        if (waitingForParent && attempt <= FOLLOW_UP_MAX_RETRIES) {
++            const delay = Math.min(RETRY_BASE_MS * 2 ** (attempt - 1), RETRY_MAX_MS)
++            this.setTimer('recover-follow-ups', delay, () => this.recoverFollowUps(attempt + 1), 'retry')
++        }
+     }
+ 
+     /** A machine came back: what was deferred for its sessions may go out now. */
+@@ -432,8 +507,94 @@ export class SessionReceiptService {
+      * transcript is trusted over that flag here.
+      */
+     onTurnEndMarker(sessionId: string): void {
+-        if (!this.watched.has(sessionId)) return
+-        this.settleFromTranscript(sessionId)
++        const since = this.now() - SESSION_RECEIPT_MAX_AGE_MS
++        // What this turn ended on, for receipts that already settled an earlier reply and have not sent it yet
++        // (sending now, or waiting to retry): handled once that is out (#2930).
++        for (const receiptId of this.watched.get(sessionId) ?? []) {
++            const receipt = this.store.sessionReceipts.get(receiptId)
++            const turnEnd = receipt && (receipt.outcome || this.inFlight.has(receiptId)) ? this.replyNow(receipt) : null
++            if (turnEnd && !turnEnd.sawLaterPrompt) this.heldTurnEnds.set(receiptId, turnEnd)
++        }
++        if (this.watched.has(sessionId)) this.settleFromTranscript(sessionId)
++        for (const receipt of this.store.sessionReceipts.listDeliveredForChild(sessionId, since)) {
++            const turnEnd = this.replyNow(receipt)
++            // A turn end after a newer prompt is that prompt's: what came before it may be unfinished.
++            if (turnEnd.sawLaterPrompt) continue
++            if (this.inFlight.has(`follow-up:${receipt.id}`)) this.heldTurnEnds.set(receipt.id, turnEnd)
++            else void this.followUp(receipt, turnEnd)
++        }
++    }
++
++    private replyNow(receipt: StoredSessionReceipt): HeldTurnEnd {
++        return findSessionReceiptReply(this.store, {
++            childSessionId: receipt.childSessionId,
++            taskLocalId: receipt.taskLocalId,
++            childActive: true
++        })
++    }
++
++    /** A turn end that came in while the receipt was sending: handle it now that the send is over. */
++    private releaseHeldTurnEnd(receiptId: string): void {
++        const held = this.heldTurnEnds.get(receiptId)
++        this.heldTurnEnds.delete(receiptId)
++        const receipt = held ? this.store.sessionReceipts.get(receiptId) : null
++        if (held && receipt?.state === 'delivered') void this.followUp(receipt, held)
++    }
++
++    /**
++     * A receipt goes out once, at the end of the child's turn. Some workers
++     * start another turn on their own afterwards — a background job they
++     * were waiting on finished — and only that turn has the real answer
++     * (#2930). When such a turn ends, still with no newer prompt from anyone,
++     * and the child's reply to the task changed, post it as a follow-up. The
++     * reply is the one captured when the turn ended, retries included: the
++     * child may be on another turn by then.
++     */
++    private async followUp(receipt: StoredSessionReceipt, turnEnd: HeldTurnEnd, attempt = 1): Promise<void> {
++        const key = `follow-up:${receipt.id}`
++        const { outcome, replyId } = turnEnd
++        // A newer turn end replaces a retry still waiting with an older one.
++        this.clearTimer(key)
++        if (outcome?.type !== 'replied' || !receipt.outcome) return
++        const previous = receipt.outcome.type === 'replied' ? receipt.outcome.text : ''
++        if (previous === outcome.text) return
++        // Not woken for this: a delivered receipt outlives its parent being archived, and an archived
++        // session must not be resumed. A parent that stopped since can still inspect_peer.
++        if (!this.deps.getSession(receipt.parentSessionId)?.active) return
++        // Keyed on the reply row (and its text, should the row be revised): the same transition twice is two
++        // messages, the same reply seen again after a restart is one.
++        const identity = `${replyId ?? ''}\0${outcome.text}`
++        const localId = `${buildSessionReceiptMessageLocalId(receipt.id)}:${createHash('sha256').update(identity).digest('hex').slice(0, 16)}`
++        this.inFlight.add(key)
++        try {
++            if (this.store.messages.lookupQueuedMessage(receipt.parentSessionId, localId).status === 'absent') {
++                const text = formatSessionReceiptMessage({
++                    childSessionId: receipt.childSessionId,
++                    childName: this.deps.getSession(receipt.childSessionId)?.name?.trim() || receipt.childSessionId.slice(0, 8),
++                    outcome
++                })
++                await this.deps.sendMessage(receipt.parentSessionId, { text, localId })
++            }
++            this.store.sessionReceipts.updateDeliveredOutcome(receipt.id, outcome)
++        } catch (error) {
++            // A send can be refused for a moment (the parent mid history action): try again a few times.
++            const retry = attempt <= FOLLOW_UP_MAX_RETRIES
++            const delay = Math.min(RETRY_BASE_MS * 2 ** (attempt - 1), RETRY_MAX_MS)
++            this.deps.log?.('[session-receipt] follow-up deferred', {
++                receiptId: receipt.id,
++                reason: error instanceof Error ? error.message : String(error),
++                retryInMs: retry ? delay : null
++            })
++            if (retry) {
++                this.setTimer(key, delay, () => {
++                    const fresh = this.store.sessionReceipts.get(receipt.id)
++                    if (fresh?.state === 'delivered') void this.followUp(fresh, turnEnd, attempt + 1)
++                }, 'retry')
++            }
++        } finally {
++            this.inFlight.delete(key)
++        }
++        this.releaseHeldTurnEnd(receipt.id)
+     }
+ 
+     /**
+@@ -592,6 +753,7 @@ export class SessionReceiptService {
+         // A previous attempt may have persisted the message and then failed before recording it: the message is the record.
+         if (this.store.messages.lookupQueuedMessage(receipt.parentSessionId, buildSessionReceiptMessageLocalId(receiptId)).status !== 'absent') {
+             this.store.sessionReceipts.settleDelivered(receiptId, now)
++            this.releaseHeldTurnEnd(receiptId)
+             this.untrack(receiptId)
+             return
+         }
+@@ -649,6 +811,7 @@ export class SessionReceiptService {
+                 await this.deps.sendMessage(parentId, { text, localId })
+             }
+             this.store.sessionReceipts.markDelivered(receiptId, this.now())
++            this.releaseHeldTurnEnd(receiptId)
+             this.untrack(receiptId)
+         } catch (error) {
+             this.defer(receiptId, error instanceof Error ? error.message : String(error))

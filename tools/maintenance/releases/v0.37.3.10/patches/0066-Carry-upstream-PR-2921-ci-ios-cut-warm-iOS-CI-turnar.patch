@@ -1,0 +1,2363 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 14 Dec 2026 21:09:37 +0800
+Subject: [PATCH 66/84] =?UTF-8?q?Carry=20upstream=20PR=20#2921:=20ci(ios):?=
+ =?UTF-8?q?=20cut=20warm=20iOS=20CI=20turnaround=20(~9:07=20=E2=86=92=20~7?=
+ =?UTF-8?q?:44)=20with=20unchanged=20coverage?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .github/workflows/ios.yml                     | 345 ++++++++++++++++--
+ ios/Hapi/Features/Chat/ToolDetailView.swift   |  17 +-
+ ios/HapiTests/ArrayFirstMatchResult.swift     |  10 +
+ .../CodexPlanActionPresentationTests.swift    |  61 +++-
+ .../ComposerMentionPresentationTests.swift    |  83 ++++-
+ ios/HapiTests/GeneratedMediaTests.swift       |   9 +
+ .../HomeFilterPresentationTests.swift         |  39 +-
+ ios/HapiTests/LongMessageLayoutTests.swift    |   4 +-
+ .../ManualEntryPresentationTests.swift        |  15 +-
+ .../MessageActionsPresentationTests.swift     |   2 +-
+ .../PermissionActionPresentationTests.swift   |   4 +-
+ .../QuestionCardPresentationTests.swift       |   4 +-
+ .../QuestionDetailsPresentationTests.swift    |   2 +-
+ .../ScratchlistPresentationTests.swift        |   7 +-
+ ios/HapiTests/SessionConfigTests.swift        |  16 +
+ .../SessionGroupPresentationTests.swift       |   2 +-
+ .../SessionListCoveredRefreshTests.swift      |  22 +-
+ .../SessionSplitPresentationTests.swift       | 120 +++++-
+ .../ToolInspectionPresentationTests.swift     |  14 +-
+ .../ToolTranscriptPresentationTests.swift     |  15 +-
+ .../TranscriptFrameProfileTests.swift         |   2 +-
+ ios/HapiTests/TranscriptLayoutTests.swift     |  17 +-
+ ios/HapiTests/TranscriptRefreshTests.swift    |   2 +-
+ ios/HapiTests/TranscriptTypographyTests.swift |  70 +++-
+ ios/HapiTests/TypographySnapshotTests.swift   |   2 +-
+ .../Chat/ScratchlistAttachmentFlowTests.swift |   3 +
+ .../HapiClientTests/SSE/SSEClientTests.swift  |  12 +-
+ ios/scripts/boot-and-test.py                  | 152 ++++++++
+ ios/scripts/run-interactive.sh                |  94 +++++
+ ios/scripts/simulator-products.py             | 110 ++++++
+ ios/scripts/test-transcript.sh                |  23 ++
+ ios/scripts/tests/test_boot_and_test.py       | 138 +++++++
+ ios/scripts/tests/test_simulator_products.py  | 115 ++++++
+ 33 files changed, 1434 insertions(+), 97 deletions(-)
+ create mode 100644 ios/HapiTests/ArrayFirstMatchResult.swift
+ create mode 100644 ios/scripts/boot-and-test.py
+ create mode 100755 ios/scripts/run-interactive.sh
+ create mode 100644 ios/scripts/simulator-products.py
+ create mode 100644 ios/scripts/tests/test_boot_and_test.py
+ create mode 100644 ios/scripts/tests/test_simulator_products.py
+
+diff --git a/.github/workflows/ios.yml b/.github/workflows/ios.yml
+index 29906df78..0167ad983 100644
+--- a/.github/workflows/ios.yml
++++ b/.github/workflows/ios.yml
+@@ -18,6 +18,9 @@ concurrency:
+     group: ios-${{ github.ref }}
+     cancel-in-progress: true
+ 
++env:
++    DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
++
+ jobs:
+     # Xcode 27.1+ is required: the app uses iOS 27.1 SDK APIs (e.g. UIHingeInteraction).
+     package-tests:
+@@ -29,49 +32,341 @@ jobs:
+                   xcodebuild -version
+                   swift --version
+             - name: Run HapiKit package tests
+-              run: swift test --package-path ios/Packages/HapiKit
++              shell: bash
++              run: |
++                  swift test --package-path ios/Packages/HapiKit --xunit-output "$RUNNER_TEMP/hapikit.xml" \
++                      2>&1 | tee "$RUNNER_TEMP/hapikit.log"
++            - name: Archive HapiKit test reports
++              if: ${{ always() }}
++              uses: actions/upload-artifact@v4
++              with:
++                  name: hapikit-test-reports-attempt-${{ github.run_attempt }}
++                  path: |
++                      ${{ runner.temp }}/hapikit*.xml
++                      ${{ runner.temp }}/hapikit.log
++                  if-no-files-found: error
++                  retention-days: 7
++            # The test shards build native code only. Keep the original generic
++            # build on this runner so the Intel simulator also stays covered.
++            - name: Build Hapi app for iOS Simulator
++              if: ${{ !cancelled() }}
++              timeout-minutes: 20
++              shell: bash
++              run: |
++                  derived="$RUNNER_TEMP/hapi-universal-simulator"
++                  xcodebuild build -project ios/Hapi.xcodeproj -scheme Hapi \
++                      -destination 'generic/platform=iOS Simulator' \
++                      -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO
++                  binary="$derived/Build/Products/Debug-iphonesimulator/Hapi.app/Hapi"
++                  archs=$(xcrun lipo -archs "$binary")
++                  echo "Simulator app architectures: $archs"
++                  [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
++            - name: Verify localization catalog was not rewritten
++              run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
+ 
++    # The iPad rebuilds locally. Phones can reuse its tested, same-commit products.
+     ios-simulator:
+         runs-on: xcode-27
+-        timeout-minutes: 120
++        timeout-minutes: 30
++        strategy:
++            fail-fast: false
++            matrix:
++                include:
++                    - device: iphone-a
++                      device-type: com.apple.CoreSimulator.SimDeviceType.iPhone-15
++                      bundle: iphone-transcript-a
++                      test-timeout: 18
++                    - device: iphone-b
++                      device-type: com.apple.CoreSimulator.SimDeviceType.iPhone-15
++                      bundle: iphone-transcript-b
++                      test-timeout: 18
++                    - device: ipad
++                      device-type: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
++                      bundle: ipad-regression
++                      test-timeout: 15
+         steps:
+             - uses: actions/checkout@v4
+-            - name: Show toolchain versions
+-              run: xcodebuild -version
++            - name: Identify Xcode and runner image
++              id: toolchain
++              shell: bash
++              run: |
++                  echo "DEVELOPER_DIR=$DEVELOPER_DIR ImageVersion=$ImageVersion"
++                  version=$(xcodebuild -version)
++                  echo "$version"
++                  build=$(awk '/Build version/ {print $3}' <<< "$version")
++                  inputs=$(git rev-parse HEAD:ios HEAD:shared/fixtures | paste -sd- -)
++                  echo "build=$build" >> "$GITHUB_OUTPUT"
++                  echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
++                  echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
++                  if [[ -n ${ImageVersion:-} && -n $build && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]; then
++                      echo "snapshot=hapi-ios-sim-products-v1-$RUNNER_OS-$RUNNER_ARCH-$ImageVersion-$build-$GITHUB_SHA-$inputs" >> "$GITHUB_OUTPUT"
++                  fi
++            # A simulator that already finished its first boot, keyed by image,
++            # Xcode and device type. It never contains the app or test data.
++            - name: Restore the once-booted simulator
++              id: device
++              if: ${{ steps.toolchain.outputs.snapshot != '' }}
++              continue-on-error: true
++              uses: actions/cache/restore@v4
++              with:
++                  key: hapi-ios-sim-device-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ matrix.device-type }}
++                  path: ${{ runner.temp }}/hapi-sim-device
++            # CoreSimulatorService reads the device set once, so place the device
++            # before the iPad build (or anything else) starts the service.
++            - name: Place the once-booted simulator
++              if: ${{ steps.device.outputs.cache-hit == 'true' }}
++              shell: bash
++              env:
++                  DEVICE: ${{ matrix.device }}
++              run: |
++                  shopt -s nullglob
++                  snapshot=("$RUNNER_TEMP"/hapi-sim-device/*/device.plist)
++                  if [[ ${#snapshot[@]} -eq 1 ]] && pgrep -qx com.apple.CoreSimulator.CoreSimulatorService; then
++                      echo "::warning::CoreSimulatorService already running; it may not see the snapshot"
++                  fi
++                  if [[ ${#snapshot[@]} -eq 1 ]]; then
++                      # Same volume: a rename, not a copy.
++                      mv "${snapshot[0]%/device.plist}" ~/Library/Developer/CoreSimulator/Devices/ &&
++                          echo "TIMING $DEVICE-snapshot-restored $(date -u +%FT%TZ)" ||
++                          echo "::warning::Could not restore the simulator snapshot"
++                  fi
++            - name: Look up the exact native build for this commit
++              id: snapshot
++              if: ${{ steps.toolchain.outputs.snapshot != '' }}
++              continue-on-error: true
++              uses: actions/cache/restore@v4
++              with:
++                  key: ${{ steps.toolchain.outputs.snapshot }}
++                  path: ${{ runner.temp }}/hapi-simulator-snapshot
++                  lookup-only: ${{ matrix.device == 'ipad' }}
++            - name: Verify and install cached products before simulator boot
++              id: products
++              if: >-
++                  matrix.device != 'ipad' && steps.snapshot.outcome == 'success' &&
++                  steps.snapshot.outputs.cache-hit == 'true' &&
++                  steps.snapshot.outputs.cache-matched-key == steps.toolchain.outputs.snapshot
++              shell: bash
++              env:
++                  KEY: ${{ steps.toolchain.outputs.snapshot }}
++              run: |
++                  if python3 ios/scripts/simulator-products.py restore "$KEY"; then
++                      echo "ready=true" >> "$GITHUB_OUTPUT"
++                  else
++                      echo "::warning::Invalid product cache. Building tests locally."
++                  fi
++            - name: Cache SwiftPM sources
++              id: spm-cache
++              if: ${{ steps.products.outputs.ready != 'true' }}
++              uses: actions/cache/restore@v4
++              with:
++                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
++                  key: hapi-ios-sim-v1-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}
++            - name: Cache Xcode compilation outputs
++              id: xcode-cache
++              if: ${{ steps.products.outputs.ready != 'true' }}
++              uses: actions/cache/restore@v4
++              with:
++                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
++                  key: hapi-ios-sim-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-${{ steps.toolchain.outputs.inputs }}
++                  restore-keys: |
++                      hapi-ios-sim-v1-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('ios/**/Package.resolved') }}-
+             - name: Check manual localization catalog
+               env:
+                   PYTHONDONTWRITEBYTECODE: '1'
+               run: |
+                   python3 ios/scripts/localizations.py --check
+                   python3 -m unittest discover -s ios/scripts/tests -p 'test_localizations.py'
+-            - name: Build Hapi app for iOS Simulator
+-              run: xcodebuild build -project ios/Hapi.xcodeproj -scheme Hapi -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+-            - name: Transcript layout regression tests
++            - name: Check native product validation and fallback
++              if: ${{ matrix.device == 'ipad' }}
+               env:
+-                  HAPI_TEST_RESULT_BUNDLE_PATH: ${{ runner.temp }}/iphone-transcript.xcresult
+-              run: ios/scripts/test-transcript.sh
+-            - name: iPad navigation and layout regression tests
+-              if: ${{ !cancelled() }}
++                  PYTHONDONTWRITEBYTECODE: '1'
++              run: |
++                  python3 -m unittest discover -s ios/scripts/tests -p 'test_simulator_products.py'
++                  python3 -m unittest discover -s ios/scripts/tests -p 'test_boot_and_test.py'
++            - name: Warm simulator metadata and build tests if needed
++              id: build
++              shell: bash
+               env:
+-                  HAPI_TEST_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2
+-                  HAPI_TEST_RESULT_BUNDLE_PATH: ${{ runner.temp }}/ipad-regression.xcresult
+-              run: >-
+-                  ios/scripts/test-transcript.sh
+-                  -only-testing:HapiTests/SessionNavigationTests
+-                  -only-testing:HapiTests/SessionSplitPresentationTests
+-                  -only-testing:HapiTests/TranscriptTypographyTests
+-                  -only-testing:HapiTests/TranscriptGeometryTests
++                  DEVICE: ${{ matrix.device }}
++                  REUSED: ${{ steps.products.outputs.ready }}
++                  PREFETCH_ALL: 'false'
++              run: |
++                  if [[ $PREFETCH_ALL == true ]]; then
++                      # Read metadata at low priority before simulator boot. No devices
++                      # or runtimes are changed. A missing prefetch is non-fatal.
++                      (
++                          set -eo pipefail
++                          echo "TIMING preread-start $(date -u +%FT%TZ)"
++                          nice -n 10 find /Library/Developer/CoreSimulator/Profiles/DeviceTypes \
++                              "$DEVELOPER_DIR"/../{PlugIns,Frameworks,SharedFrameworks} \
++                              -type f -name '*.plist' -print0 > "$RUNNER_TEMP/profile-files"
++                          test -s "$RUNNER_TEMP/profile-files"
++                          nice -n 10 xargs -0 /bin/cat < "$RUNNER_TEMP/profile-files" > /dev/null
++                          echo "TIMING preread-end $(date -u +%FT%TZ)"
++                      ) &
++                      preread=$!
++                  fi
++                  if [[ $DEVICE == ipad || $REUSED != true ]]; then
++                      echo "TIMING build-start $(date -u +%FT%TZ)"
++                      xcodebuild build-for-testing -project ios/Hapi.xcodeproj -scheme Hapi \
++                          -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" \
++                          -derivedDataPath "$RUNNER_TEMP/hapi-test-build" \
++                          -clonedSourcePackagesDirPath "$RUNNER_TEMP/hapi-test-build/SourcePackages" \
++                          -enableCodeCoverage NO \
++                          CODE_SIGNING_ALLOWED=NO COMPILATION_CACHE_ENABLE_CACHING=YES \
++                          COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
++                      echo "TIMING build-complete $(date -u +%FT%TZ)"
++                      echo "local=true" >> "$GITHUB_OUTPUT"
++                  else
++                      echo "TIMING products-restored $(date -u +%FT%TZ)"
++                  fi
++                  if [[ -n ${preread:-} ]]; then
++                      wait "$preread" || echo "::warning::Could not prefetch all simulator metadata"
++                  fi
++            - name: Run simulator regression tests
++              id: test
++              timeout-minutes: ${{ matrix.test-timeout }}
++              shell: bash
++              env:
++                  DEVICE: ${{ matrix.device }}
++                  HAPI_TEST_DEVICE_TYPE: ${{ matrix.device-type }}
++                  RESULT_BUNDLE: ${{ matrix.bundle }}
++                  XCODE_FIRST: 'false'
++                  SNAPSHOT_HIT: ${{ steps.device.outputs.cache-hit }}
++                  SEED_SNAPSHOT: ${{ github.event_name == 'push' }}
++              run: |
++                  products="$RUNNER_TEMP/hapi-test-build/Build/Products"
++                  shopt -s nullglob
++                  plans=("$products"/*.xctestrun)
++                  if [[ ${#plans[@]} -ne 1 ]]; then
++                      echo "::error::Expected one simulator .xctestrun, found ${#plans[@]}"
++                      exit 1
++                  fi
++                  set --
++                  if [[ $DEVICE == ipad ]]; then
++                      set -- -only-testing:HapiTests/SessionNavigationTests \
++                          -only-testing:HapiTests/SessionSplitPresentationTests \
++                          -only-testing:HapiTests/TranscriptTypographyTests \
++                          -only-testing:HapiTests/TranscriptGeometryTests
++                  else
++                      # Group the keyboard and media services on one dedicated
++                      # device and keep the home navigation tests on this shard.
++                      # The other shard includes every new suite by default.
++                      shard_a=(
++                          AttachmentUploadPresentationTests
++                          ChatHistoryPumpTests
++                          CodexPlanActionPresentationTests
++                          CompactionPresentationTests
++                          ComposerMentionPresentationTests
++                          GeneratedMediaTests
++                          HomeFilterPresentationTests
++                          ManualEntryPresentationTests
++                          ScratchlistPresentationTests
++                      )
++                      selector=skip-testing
++                      if [[ $DEVICE == iphone-a ]]; then
++                          selector=only-testing
++                      fi
++                      for suite in "${shard_a[@]}"; do
++                          set -- "$@" "-$selector:HapiTests/$suite"
++                      done
++                  fi
++                  devices=~/Library/Developer/CoreSimulator/Devices
++                  DEVICE_ID=$(ios/scripts/test-transcript.sh --reuse-device)
++                  if [[ $SEED_SNAPSHOT == true && $SNAPSHOT_HIT != true && $DEVICE != iphone-b ]]; then
++                      # Seed once per image (main only; PRs cannot save it): finish first boot on the pristine device,
++                      # shut it down and clone it before anything is installed.
++                      echo "TIMING $DEVICE-seed-start $(date -u +%FT%TZ)"
++                      # Let first-boot indexing settle before the clone (fixed 60 s).
++                      if xcrun simctl bootstatus "$DEVICE_ID" -b > /dev/null && sleep 60 &&
++                          xcrun simctl shutdown "$DEVICE_ID" && sleep 5 &&
++                          mkdir -p "$RUNNER_TEMP/hapi-sim-device" &&
++                          cp -cR "$devices/$DEVICE_ID" "$RUNNER_TEMP/hapi-sim-device/"; then
++                          echo "seeded=true" >> "$GITHUB_OUTPUT"
++                      else
++                          echo "::warning::Could not seed the simulator snapshot"
++                      fi
++                      echo "TIMING $DEVICE-seed-end $(date -u +%FT%TZ)"
++                  fi
++                  status=0
++                  # The runner's processes run at QoS base priority 20, below the
++                  # simulator's own services (31 and up), so a booting simulator
++                  # starves xcodebuild. Run it as an Interactive launchd agent (31).
++                  # Waiting in the background lets a cancel reach the wrapper, which
++                  # then stops everything the agent started.
++                  ios/scripts/run-interactive.sh "hapi.boot-and-test.$DEVICE" \
++                      python3 ios/scripts/boot-and-test.py "$DEVICE_ID" "$DEVELOPER_DIR/usr/bin/xcodebuild" test-without-building -xctestrun "${plans[0]}" \
++                      -destination "platform=iOS Simulator,id=$DEVICE_ID" \
++                      -parallel-testing-enabled NO \
++                      -collect-test-diagnostics never \
++                      -test-timeouts-enabled YES \
++                      -default-test-execution-time-allowance 120 \
++                      -maximum-test-execution-time-allowance 180 \
++                      -resultBundlePath "$RUNNER_TEMP/$RESULT_BUNDLE.xcresult" "$@" &
++                  wrapper=$!
++                  trap 'trap "" INT TERM; kill -TERM "$wrapper" 2> /dev/null; pkill -9 -x launchd_sim || true; pkill -9 -x DTServiceHub || true; wait "$wrapper" || true; exit 130' INT TERM
++                  wait "$wrapper" || status=$?
++                  trap - INT TERM
++                  echo "TIMING $DEVICE-test-ended $(date -u +%FT%TZ)"
++                  # xcodebuild has exited and closed the result bundle. Stop the test
++                  # services and the simulator at once instead of a graceful shutdown.
++                  echo "TIMING $DEVICE-teardown-start $(date -u +%FT%TZ)"
++                  pkill -9 -x DTServiceHub || true
++                  pkill -9 -x launchd_sim || true
++                  echo "TIMING $DEVICE-teardown-end $(date -u +%FT%TZ)"
++                  exit "$status"
+             - name: Upload regression test results
+               if: ${{ always() }}
+               uses: actions/upload-artifact@v4
+               with:
+-                  name: ios-simulator-regression-test-results
+-                  path: ${{ runner.temp }}/*.xcresult
+-                  if-no-files-found: ignore
++                  name: ios-simulator-regression-test-results-${{ matrix.device }}-attempt-${{ github.run_attempt }}
++                  path: ${{ runner.temp }}/${{ matrix.bundle }}.xcresult
++                  if-no-files-found: error
+                   retention-days: 7
+             - name: Verify localization catalog was not rewritten
+               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
+ 
++            - name: Save the once-booted simulator
++              if: ${{ !cancelled() && github.event_name == 'push' && steps.test.outputs.seeded == 'true' }}
++              continue-on-error: true
++              uses: actions/cache/save@v4
++              with:
++                  key: hapi-ios-sim-device-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.build }}-${{ matrix.device-type }}
++                  path: ${{ runner.temp }}/hapi-sim-device
++            - name: Save SwiftPM sources
++              if: ${{ !cancelled() && steps.build.outputs.local == 'true' && matrix.device == 'iphone-a' && steps.spm-cache.outputs.cache-hit != 'true' }}
++              uses: actions/cache/save@v4
++              with:
++                  path: ${{ runner.temp }}/hapi-test-build/SourcePackages
++                  key: ${{ steps.spm-cache.outputs.cache-primary-key }}
++            - name: Save Xcode compilation outputs
++              if: ${{ !cancelled() && steps.build.outputs.local == 'true' && matrix.device == 'iphone-a' && steps.xcode-cache.outputs.cache-hit != 'true' }}
++              uses: actions/cache/save@v4
++              with:
++                  path: ${{ runner.temp }}/hapi-test-build/CompilationCache.noindex
++                  key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
++
++            # Publish only after this iPad run built, tested, archived and checked localization.
++            - name: Stage the complete iPad-tested simulator products
++              id: stage
++              if: >-
++                  success() && matrix.device == 'ipad' && steps.build.outputs.local == 'true' &&
++                  steps.toolchain.outputs.snapshot != '' && steps.snapshot.outputs.cache-hit != 'true'
++              continue-on-error: true
++              env:
++                  KEY: ${{ steps.toolchain.outputs.snapshot }}
++              shell: bash
++              run: |
++                  git diff --exit-code HEAD -- ':(glob)ios/**/Package.resolved'
++                  python3 ios/scripts/simulator-products.py stage "$KEY"
++            - name: Save the immutable native build for reruns
++              if: ${{ success() && steps.stage.outcome == 'success' }}
++              continue-on-error: true
++              uses: actions/cache/save@v4
++              with:
++                  key: ${{ steps.toolchain.outputs.snapshot }}
++                  path: ${{ runner.temp }}/hapi-simulator-snapshot
++
+     mac-catalyst:
+         runs-on: xcode-27
+         timeout-minutes: 120
+@@ -122,13 +417,13 @@ jobs:
+             - name: Verify localization catalog was not rewritten
+               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
+ 
+-    # Preserve the existing check name and require both platform jobs to pass.
++    # Include the generic simulator build in the existing required check.
+     app-build:
+-        needs: [ios-simulator, mac-catalyst]
++        needs: [package-tests, ios-simulator, mac-catalyst]
+         if: ${{ always() }}
+         runs-on: ubuntu-latest
+         steps:
+-            - name: Require both platform jobs to succeed
++            - name: Require all Apple platform jobs to succeed
+               env:
+                   PLATFORM_JOBS: ${{ toJSON(needs) }}
+               run: |
+diff --git a/ios/Hapi/Features/Chat/ToolDetailView.swift b/ios/Hapi/Features/Chat/ToolDetailView.swift
+index 13b1c4bf2..986d198bb 100644
+--- a/ios/Hapi/Features/Chat/ToolDetailView.swift
++++ b/ios/Hapi/Features/Chat/ToolDetailView.swift
+@@ -108,7 +108,10 @@ struct ToolInspectionSheet: View {
+     let openFile: (String) -> Void
+     @Environment(\.dismiss) private var dismiss
+     @State private var lastGroup: ToolGroupBlock?
+-    @State private var showsGroupTool = false
++    /// One element while a group tool is shown. A value path, not
++    /// `navigationDestination(isPresented:)`, which can re-render the pushed
++    /// detail on every frame after the first push in a process.
++    @State private var groupPath: [Bool] = []
+ 
+     init(inspection: ToolInspectionState, basePath: String?, isReconnecting: Bool = false,
+          openProcess: ((ToolCallBlock) -> Void)? = nil,
+@@ -119,11 +122,11 @@ struct ToolInspectionSheet: View {
+         self.openProcess = openProcess
+         self.openFile = openFile
+         _lastGroup = State(initialValue: inspection.groupSelection?.block)
+-        _showsGroupTool = State(initialValue: inspection.groupSelection != nil && inspection.selection != nil)
++        _groupPath = State(initialValue: inspection.groupSelection != nil && inspection.selection != nil ? [true] : [])
+     }
+ 
+     var body: some View {
+-        NavigationStack {
++        NavigationStack(path: $groupPath) {
+             if let group = inspection.groupSelection?.block ?? lastGroup {
+                 ToolGroupBrowser(group: group, basePath: basePath, isStale: inspection.isGroupStale,
+                                  isReconnecting: isReconnecting,
+@@ -134,7 +137,7 @@ struct ToolInspectionSheet: View {
+                         inspection.selectGroupTool(id)
+                     }
+                 }, close: { dismiss() })
+-                    .navigationDestination(isPresented: $showsGroupTool) {
++                    .navigationDestination(for: Bool.self) { _ in
+                         detail(isInGroup: true)
+                     }
+             } else {
+@@ -147,10 +150,10 @@ struct ToolInspectionSheet: View {
+         }
+         .onChange(of: inspection.selection?.block.id) { _, id in
+             // Do not pop the detail during the sheet's dismissal animation.
+-            if inspection.groupSelection != nil { showsGroupTool = id != nil }
++            if inspection.groupSelection != nil { groupPath = id == nil ? [] : [true] }
+         }
+-        .onChange(of: showsGroupTool) { _, shown in
+-            if !shown { inspection.returnToGroup() }
++        .onChange(of: groupPath) { _, path in
++            if path.isEmpty { inspection.returnToGroup() }
+         }
+         .presentationDetents([.large])
+         .presentationDragIndicator(.visible)
+diff --git a/ios/HapiTests/ArrayFirstMatchResult.swift b/ios/HapiTests/ArrayFirstMatchResult.swift
+new file mode 100644
+index 000000000..da1431d04
+--- /dev/null
++++ b/ios/HapiTests/ArrayFirstMatchResult.swift
+@@ -0,0 +1,10 @@
++extension Array {
++    /// Recursive view searches must visit a matching subtree only once.
++    /// A lazy compactMap followed by first can recompute the matching element.
++    func firstMatchResult<T>(_ search: (Element) -> T?) -> T? {
++        for element in self {
++            if let result = search(element) { return result }
++        }
++        return nil
++    }
++}
+diff --git a/ios/HapiTests/CodexPlanActionPresentationTests.swift b/ios/HapiTests/CodexPlanActionPresentationTests.swift
+index 781ea8379..23f3edd10 100644
+--- a/ios/HapiTests/CodexPlanActionPresentationTests.swift
++++ b/ios/HapiTests/CodexPlanActionPresentationTests.swift
+@@ -147,7 +147,10 @@ final class CodexPlanActionPresentationTests: XCTestCase {
+         let driver = try Driver()
+         driver.interactor.setComposerText("Refine step two")
+         let window = try host(ChatComposerView(interactor: driver.interactor).hapiTypography())
+-        defer { window.isHidden = true }
++        defer {
++            window.endEditing(true)
++            window.isHidden = true
++        }
+         try await Task.sleep(for: .milliseconds(150))
+         XCTAssertFalse(hasFirstResponder(window))
+         driver.interactor.continueCodexPlan(planId: "proposal")
+@@ -158,13 +161,45 @@ final class CodexPlanActionPresentationTests: XCTestCase {
+     func testFocusingTheCollapsedComposerKeepsFocusWhileItExpands() async throws {
+         let driver = try Driver()
+         let window = try host(ChatComposerView(interactor: driver.interactor).hapiTypography())
+-        defer { window.isHidden = true }
++        defer {
++            window.endEditing(true)
++            window.isHidden = true
++        }
+         try await Task.sleep(for: .milliseconds(150))
+         XCTAssertFalse(hasFirstResponder(window))
++        let start = ProcessInfo.processInfo.systemUptime
++        let before = composerFocusSnapshot(in: window)
++        let trace = Task { @MainActor in
++            var entries = ["before request: \(before)"]
++            var previous = before
++            while !Task.isCancelled {
++                let current = composerFocusSnapshot(in: window)
++                if current != previous {
++                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1_000)
++                    entries.append("\(elapsed) ms: \(current)")
++                    previous = current
++                }
++                try? await Task.sleep(for: .milliseconds(20))
++            }
++            return entries
++        }
++        defer { trace.cancel() }
++
+         driver.interactor.continueCodexPlan(planId: "proposal")
+         try await settle { self.hasFirstResponder(window) }
++        let acquired = composerFocusSnapshot(in: window)
+         try await Task.sleep(for: .milliseconds(400))
+-        XCTAssertTrue(hasFirstResponder(window), "The compact → expanded switch must not drop focus")
++        let retained = hasFirstResponder(window)
++        XCTAssertTrue(retained, "The compact → expanded switch must not drop focus")
++        if !retained || (testRun?.failureCount ?? 0) > 0 {
++            let after = composerFocusSnapshot(in: window)
++            trace.cancel()
++            let entries = (await trace.value) + ["after acquisition: \(acquired)", "at assertion: \(after)"]
++            let attachment = XCTAttachment(string: entries.joined(separator: "\n"))
++            attachment.name = "collapsed-composer-focus-transition"
++            attachment.lifetime = .keepAlways
++            add(attachment)
++        }
+     }
+ 
+     func testActionCardSpecimensInLightDarkOLEDAndLargeType() async throws {
+@@ -227,3 +262,23 @@ final class CodexPlanActionPresentationTests: XCTestCase {
+         XCTFail("Plan presentation did not settle")
+     }
+ }
++
++@MainActor
++func composerFocusSnapshot(in window: UIWindow) -> String {
++    func find(_ view: UIView, matching matches: (UIView) -> Bool) -> UIView? {
++        if matches(view) { return view }
++        for child in view.subviews {
++            if let match = find(child, matching: matches) { return match }
++        }
++        return nil
++    }
++    let firstResponder = find(window) { $0.isFirstResponder }
++    let composer = find(window) { $0 is UITextView && $0.accessibilityIdentifier == "composer.text" }
++    let native = composer as? ComposerTextView.NativeTextView
++    let focused = firstResponder.map { "\(type(of: $0)) \(ObjectIdentifier($0))" } ?? "none"
++    let input = composer.map { String(describing: ObjectIdentifier($0)) } ?? "none"
++    let frame = composer.map { String(describing: $0.convert($0.bounds, to: window)) } ?? "none"
++    let requested = native.map { String($0.wantsFocus) } ?? "unknown"
++    let scene = window.windowScene.map { String(describing: $0.activationState) } ?? "none"
++    return "key=\(window.isKeyWindow) scene=\(scene) responder=\(focused) composer=\(input) wantsFocus=\(requested) frame=\(frame)"
++}
+diff --git a/ios/HapiTests/ComposerMentionPresentationTests.swift b/ios/HapiTests/ComposerMentionPresentationTests.swift
+index f0f28b123..42f210f58 100644
+--- a/ios/HapiTests/ComposerMentionPresentationTests.swift
++++ b/ios/HapiTests/ComposerMentionPresentationTests.swift
+@@ -58,19 +58,24 @@ final class ComposerMentionPresentationTests: XCTestCase {
+         let interactor = try makeInteractor()
+         let layout = ComposerLayout()
+         let window = try host(ComposerHarness(interactor: interactor, layout: layout))
+-        defer { window.isHidden = true }
++        defer {
++            window.endEditing(true)
++            window.isHidden = true
++        }
+         try await settle()
+         let input = try textView(in: window)
+         input.becomeFirstResponder()
+         input.insertText("😀 请参考 @会话Old, thanks")
+         input.selectedRange = NSRange(location: "😀 请参考 @会话".utf16.count, length: 0)
+-        try await settle()
++        try await waitAtLeast("composer-picker-focus", .milliseconds(600)) { input.isFirstResponder }
+         let hits = interactor.mentionSuggestions(selection: input.selectedRange)
+         XCTAssertEqual(hits.map(\.id), ["session:peer"])
+         XCTAssertTrue(input.isFirstResponder, "Expanding the compact composer retains focus")
+         let pickerHeight = layout.height
+         input.selectedRange = NSRange(location: 0, length: 0)
+-        try await settle()
++        try await waitAtLeast("composer-picker-collapse", .milliseconds(600)) {
++            pickerHeight > layout.height + 50 && input.isFirstResponder
++        }
+         // SwiftUI does not vend its virtual accessibility tree to app-hosted
+         // XCTest. Measure the real production picker, not an AX test probe.
+         XCTAssertGreaterThan(pickerHeight, layout.height + 50)
+@@ -82,7 +87,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
+         let interactor = try makeInteractor()
+         let layout = ComposerLayout()
+         let window = try host(ComposerHarness(interactor: interactor, layout: layout))
+-        defer { window.isHidden = true }
++        defer {
++            window.endEditing(true)
++            window.isHidden = true
++        }
+         try await settle()
+         let input = try textView(in: window)
+         input.becomeFirstResponder()
+@@ -106,7 +114,9 @@ final class ComposerMentionPresentationTests: XCTestCase {
+         try await settle()
+         XCTAssertEqual(layout.height, hiddenHeight, accuracy: 2)
+         input.becomeFirstResponder()
+-        try await settle()
++        try await waitAtLeast("composer-refocus-picker", .milliseconds(600)) {
++            input.isFirstResponder && layout.height > hiddenHeight + 50
++        }
+         XCTAssertGreaterThan(layout.height, hiddenHeight + 50)
+         interactor.setComposerDestination(.scratchlist)
+         try await settle()
+@@ -117,20 +127,56 @@ final class ComposerMentionPresentationTests: XCTestCase {
+     func testProgrammaticPrefillAndSlashCommandKeepTheCaretAtTheEnd() async throws {
+         let interactor = try makeInteractor()
+         let window = try host(ChatComposerView(interactor: interactor).hapiTypography())
+-        defer { window.isHidden = true }
++        defer {
++            window.endEditing(true)
++            window.isHidden = true
++        }
+         try await settle()
+-        let input = try textView(in: window)
++        let input = try XCTUnwrap(try textView(in: window) as? ComposerTextView.NativeTextView)
++        try await waitForComposer { window.isKeyWindow && input.window === window }
++        let start = ProcessInfo.processInfo.systemUptime
++        var events: [String] = []
++        @MainActor func record(_ phase: String) {
++            let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1_000)
++            let delegate = input.delegate.map { String(describing: ObjectIdentifier($0)) } ?? "none"
++            events.append(
++                "\(elapsed) ms \(phase) original=\(ObjectIdentifier(input)) " +
++                "attached=\(input.window === window) delegate=\(delegate) \(composerFocusSnapshot(in: window))"
++            )
++        }
++        defer {
++            if (testRun?.failureCount ?? 0) > 0 {
++                let attachment = XCTAttachment(string: events.joined(separator: "\n"))
++                attachment.name = "composer-prefill-focus"
++                attachment.lifetime = .keepAlways
++                add(attachment)
++            }
++        }
++        record("before editing")
+         input.becomeFirstResponder()
++        // Establish both sides of the focus binding before the first edit.
++        // A queued updateFocus() can still see the previous binding value.
++        try await waitForComposer { input.isFirstResponder && input.wantsFocus }
++        XCTAssertTrue(input.isFirstResponder)
++        record("before typing")
+         input.insertText("old")
++        try await waitForComposer { interactor.composerText == "old" }
+         try await settle()
++        record("before prefill")
+         interactor.setComposerText("A restored 😀 draft")
++        try await waitForComposer { input.text == interactor.composerText }
+         try await settle()
+         XCTAssertEqual(input.selectedRange, NSRange(location: interactor.composerText.utf16.count, length: 0))
++        record("before slash command")
+         interactor.selectSlashCommand(.init(name: "compact", source: "builtin"))
++        try await waitForComposer { input.text == "/compact " }
++        record("slash text arrived")
++        // Keep the full observation window, without requesting focus again.
+         try await settle()
+         XCTAssertEqual(input.text, "/compact ")
+         XCTAssertEqual(input.selectedRange, NSRange(location: 9, length: 0))
+         XCTAssertTrue(input.isFirstResponder)
++        record("after slash command")
+         input.insertText("x")
+         interactor.setComposerText("A prefill arriving in the same turn as typing")
+         try await settle()
+@@ -159,7 +205,10 @@ final class ComposerMentionPresentationTests: XCTestCase {
+     func testMentionEditHonorsTheExplicitMidDraftCaretAndSupportsAnotherMention() async throws {
+         let driver = TextDriver()
+         let window = try host(VStack { EditorHarness(driver: driver); Spacer() })
+-        defer { window.isHidden = true }
++        defer {
++            window.endEditing(true)
++            window.isHidden = true
++        }
+         try await settle()
+         let input = try textView(in: window)
+         input.becomeFirstResponder()
+@@ -171,7 +220,9 @@ final class ComposerMentionPresentationTests: XCTestCase {
+         let edit = try XCTUnwrap(ComposerMentionSuggestions.inserting(hit, into: driver.text, selection: driver.selection))
+         driver.text = edit.text
+         driver.selection = edit.selection
+-        try await settle()
++        try await waitAtLeast("mention-edit-focus", .milliseconds(600)) {
++            input.isFirstResponder && input.selectedRange == edit.selection
++        }
+         XCTAssertEqual(input.text, "😀 看 [Peer](/sessions/peer) , thanks")
+         XCTAssertEqual(input.selectedRange, edit.selection)
+         XCTAssertTrue(input.isFirstResponder)
+@@ -231,10 +282,22 @@ final class ComposerMentionPresentationTests: XCTestCase {
+ 
+     private func settle() async throws { try await Task.sleep(for: .milliseconds(600)) }
+ 
++    private func waitForComposer(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
++        let clock = ContinuousClock()
++        let deadline = clock.now.advanced(by: .seconds(2))
++        while !condition() {
++            guard clock.now < deadline else {
++                XCTFail("Composer state did not update", file: file, line: line)
++                return
++            }
++            try await Task.sleep(for: .milliseconds(20))
++        }
++    }
++
+     private func textView(in view: UIView) throws -> UITextView {
+         func find(_ view: UIView) -> UITextView? {
+             if let input = view as? UITextView, input.accessibilityIdentifier == "composer.text" { return input }
+-            return view.subviews.lazy.compactMap(find).first
++            return view.subviews.firstMatchResult(find)
+         }
+         return try XCTUnwrap(find(view))
+     }
+diff --git a/ios/HapiTests/GeneratedMediaTests.swift b/ios/HapiTests/GeneratedMediaTests.swift
+index cd70b9fc3..5efd93441 100644
+--- a/ios/HapiTests/GeneratedMediaTests.swift
++++ b/ios/HapiTests/GeneratedMediaTests.swift
+@@ -214,6 +214,15 @@ final class GeneratedMediaTests: XCTestCase {
+         loader = nil
+         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+         file = nil
++        // The finished loader tasks can drop their copy of the result on another
++        // executor just after `value` returns, so the last release (and deinit)
++        // may land a moment later. Wait (bounded) before asserting the deletion.
++        let clock = ContinuousClock()
++        let start = clock.now
++        let deadline = start.advanced(by: .seconds(2))
++        while FileManager.default.fileExists(atPath: url.path), clock.now < deadline {
++            try await Task.sleep(for: .milliseconds(20))
++        }
+         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+     }
+ 
+diff --git a/ios/HapiTests/HomeFilterPresentationTests.swift b/ios/HapiTests/HomeFilterPresentationTests.swift
+index 6eca918a9..8f5cda6ce 100644
+--- a/ios/HapiTests/HomeFilterPresentationTests.swift
++++ b/ios/HapiTests/HomeFilterPresentationTests.swift
+@@ -14,6 +14,7 @@ final class HomeFilterPresentationTests: XCTestCase {
+     @Observable
+     fileprivate final class Navigation {
+         var path: [String] = []
++        @ObservationIgnored var visibleSession: String?
+     }
+ 
+     private struct Harness: View {
+@@ -44,7 +45,11 @@ final class HomeFilterPresentationTests: XCTestCase {
+                         ToolbarItem(placement: .topBarTrailing) { SessionFilterMenu(model: model) }
+                     }
+                 }
+-                .navigationDestination(for: String.self) { id in Text(verbatim: id) }
++                .navigationDestination(for: String.self) { id in
++                    Text(verbatim: id)
++                        .onAppear { navigation.visibleSession = id }
++                        .onDisappear { navigation.visibleSession = nil }
++                }
+             }
+             .hapiTypography()
+             .hapiTheme(theme)
+@@ -84,9 +89,11 @@ final class HomeFilterPresentationTests: XCTestCase {
+         try await settle()
+         let filteredOffset = filtered.contentOffset.y
+         navigation.path.append("session-20")
+-        try await settle()
++        try await waitForSessionListNavigation(in: window) { navigation.visibleSession == "session-20" }
+         navigation.path.removeAll()
+-        try await settle()
++        try await waitForSessionListNavigation(in: window) {
++            navigation.visibleSession == nil && self.findCollection(window)?.window === window
++        }
+         XCTAssertEqual(model.activeMachineFilter, "mac")
+         let returned = try XCTUnwrap(findCollection(window))
+         XCTAssertEqual(returned.contentOffset.y, filteredOffset, accuracy: 1)
+@@ -278,7 +285,7 @@ final class HomeFilterPresentationTests: XCTestCase {
+ 
+     private func findCollection(_ view: UIView) -> UICollectionView? {
+         if let list = view as? UICollectionView { return list }
+-        return view.subviews.lazy.compactMap(findCollection).first
++        return view.subviews.firstMatchResult(findCollection)
+     }
+ 
+     private func firstRowTop(_ list: UICollectionView, in window: UIWindow) throws -> CGFloat {
+@@ -299,3 +306,27 @@ final class HomeFilterPresentationTests: XCTestCase {
+         try XCTUnwrap(image.pngData()).write(to: directory.appendingPathComponent("\(name).png"))
+     }
+ }
++
++// A path change can finish before UIKit has attached the incoming view.
++// Wait for the actual destination and transition, never for the expected offset.
++@MainActor
++func waitForSessionListNavigation(
++    in window: UIWindow, file: StaticString = #filePath, line: UInt = #line, shown: () -> Bool
++) async throws {
++    func transitioning(_ controller: UIViewController) -> Bool {
++        guard controller.viewIfLoaded?.window === window else { return false }
++        return controller.transitionCoordinator != nil || controller.children.contains { transitioning($0) }
++    }
++    let root = try XCTUnwrap(window.rootViewController, file: file, line: line)
++    let clock = ContinuousClock()
++    let start = clock.now
++    let deadline = start.advanced(by: .seconds(3))
++    while !shown() || transitioning(root) {
++        guard clock.now < deadline else {
++            XCTFail("Home navigation did not finish. Destination shown: \(shown()), transitioning: \(transitioning(root))",
++                    file: file, line: line)
++            return
++        }
++        try await Task.sleep(for: .milliseconds(20))
++    }
++}
+diff --git a/ios/HapiTests/LongMessageLayoutTests.swift b/ios/HapiTests/LongMessageLayoutTests.swift
+index 616b13c70..11ccd9a36 100644
+--- a/ios/HapiTests/LongMessageLayoutTests.swift
++++ b/ios/HapiTests/LongMessageLayoutTests.swift
+@@ -89,7 +89,9 @@ final class LongMessageLayoutTests: XCTestCase {
+         host.view.layoutIfNeeded()
+         try await Task.sleep(for: .milliseconds(100))
+         try XCTUnwrap(driver.open)(source)
+-        try await Task.sleep(for: .milliseconds(600))
++        try await waitAtLeast("long-message-sheet", .milliseconds(600)) {
++            host.presentedViewController != nil && model.isInspectingContent
++        }
+         let sheet = try XCTUnwrap(host.presentedViewController)
+         XCTAssertTrue(sheet.presentationController is UISheetPresentationController)
+         XCTAssertTrue(model.isInspectingContent)
+diff --git a/ios/HapiTests/ManualEntryPresentationTests.swift b/ios/HapiTests/ManualEntryPresentationTests.swift
+index 8472d3570..6f28b8007 100644
+--- a/ios/HapiTests/ManualEntryPresentationTests.swift
++++ b/ios/HapiTests/ManualEntryPresentationTests.swift
+@@ -51,11 +51,13 @@ final class ManualEntryPresentationTests: XCTestCase {
+         XCTAssertEqual(address.autocapitalizationType, .none)
+         XCTAssertEqual(address.autocorrectionType, .no)
+         XCTAssertEqual(address.clearButtonMode, .whileEditing)
++        try await waitForFirstResponder(address)
+         XCTAssertTrue(address.isFirstResponder)
+ 
+         type("Hub.Example.com", into: address)
+         _ = address.delegate?.textFieldShouldReturn?(address)
+         try await settle()
++        try await waitForFirstResponder(token)
+         XCTAssertTrue(token.isFirstResponder)
+         XCTAssertEqual(address.text, "hub.example.com")
+         type(" Secret+Value:team ", into: token)
+@@ -335,7 +337,7 @@ final class ManualEntryPresentationTests: XCTestCase {
+         let identifier = field == .address ? "pairing.address" : "pairing.accessToken"
+         func find(_ view: UIView) -> UITextField? {
+             if let field = view as? UITextField, field.accessibilityIdentifier == identifier { return field }
+-            return view.subviews.lazy.compactMap(find).first
++            return view.subviews.firstMatchResult(find)
+         }
+         return try XCTUnwrap(find(window), identifier)
+     }
+@@ -345,6 +347,17 @@ final class ManualEntryPresentationTests: XCTestCase {
+         field.sendActions(for: .editingChanged)
+     }
+ 
++    /// Focus moves through SwiftUI focus state on a later run loop pass; under
++    /// load that can exceed the fixed settle. Wait (bounded) before asserting.
++    private func waitForFirstResponder(_ field: UITextField) async throws {
++        let clock = ContinuousClock()
++        let start = clock.now
++        let deadline = start.advanced(by: .seconds(3))
++        while !field.isFirstResponder, clock.now < deadline {
++            try await Task.sleep(for: .milliseconds(50))
++        }
++    }
++
+     private func waitForText(_ text: String, in field: UITextField, file: StaticString = #filePath, line: UInt = #line) async throws {
+         let clock = ContinuousClock()
+         let deadline = clock.now.advanced(by: .seconds(3))
+diff --git a/ios/HapiTests/MessageActionsPresentationTests.swift b/ios/HapiTests/MessageActionsPresentationTests.swift
+index 1c0423b12..35785d46a 100644
+--- a/ios/HapiTests/MessageActionsPresentationTests.swift
++++ b/ios/HapiTests/MessageActionsPresentationTests.swift
+@@ -113,7 +113,7 @@ final class MessageActionsPresentationTests: XCTestCase {
+ 
+     private func findCollection(_ view: UIView) -> UICollectionView? {
+         if let collection = view as? UICollectionView { return collection }
+-        return view.subviews.lazy.compactMap(findCollection).first
++        return view.subviews.firstMatchResult(findCollection)
+     }
+ 
+     private func capture(_ window: UIWindow, name: String) throws {
+diff --git a/ios/HapiTests/PermissionActionPresentationTests.swift b/ios/HapiTests/PermissionActionPresentationTests.swift
+index d1873f729..8e6e1bc62 100644
+--- a/ios/HapiTests/PermissionActionPresentationTests.swift
++++ b/ios/HapiTests/PermissionActionPresentationTests.swift
+@@ -291,7 +291,7 @@ final class PermissionActionPresentationTests: XCTestCase {
+         let (window, host) = try host(Transcript(driver: driver))
+         defer { window.isHidden = true }
+         func find(_ view: UIView) -> UICollectionView? {
+-            (view as? UICollectionView) ?? view.subviews.lazy.compactMap(find).first
++            (view as? UICollectionView) ?? view.subviews.firstMatchResult(find)
+         }
+         let list = try XCTUnwrap(find(host.view))
+         try await eventually { list.numberOfItems(inSection: 0) == 40 }
+@@ -435,7 +435,7 @@ final class PermissionActionPresentationTests: XCTestCase {
+     }
+ 
+     private func findScroll(_ view: UIView) -> UIScrollView? {
+-        (view as? UIScrollView) ?? view.subviews.lazy.compactMap(findScroll).first
++        (view as? UIScrollView) ?? view.subviews.firstMatchResult(findScroll)
+     }
+ 
+     private func eventually(_ condition: () async -> Bool) async throws {
+diff --git a/ios/HapiTests/QuestionCardPresentationTests.swift b/ios/HapiTests/QuestionCardPresentationTests.swift
+index 60f425d59..e86aab233 100644
+--- a/ios/HapiTests/QuestionCardPresentationTests.swift
++++ b/ios/HapiTests/QuestionCardPresentationTests.swift
+@@ -267,12 +267,12 @@ final class QuestionCardPresentationTests: XCTestCase {
+ 
+     private func findCollection(_ view: UIView) -> UICollectionView? {
+         if let collection = view as? UICollectionView { return collection }
+-        return view.subviews.lazy.compactMap(findCollection).first
++        return view.subviews.firstMatchResult(findCollection)
+     }
+ 
+     private func findScroll(_ view: UIView) -> UIScrollView? {
+         if let scroll = view as? UIScrollView { return scroll }
+-        return view.subviews.lazy.compactMap(findScroll).first
++        return view.subviews.firstMatchResult(findScroll)
+     }
+ 
+     private func rowIntersectsViewport(_ index: Int, in collection: UICollectionView) -> Bool {
+diff --git a/ios/HapiTests/QuestionDetailsPresentationTests.swift b/ios/HapiTests/QuestionDetailsPresentationTests.swift
+index ee7f04ab9..b4db117ca 100644
+--- a/ios/HapiTests/QuestionDetailsPresentationTests.swift
++++ b/ios/HapiTests/QuestionDetailsPresentationTests.swift
+@@ -49,7 +49,7 @@ final class QuestionDetailsPresentationTests: XCTestCase {
+             defer { window.isHidden = true }
+             try await Task.sleep(for: .milliseconds(250))
+             inspection.open(initial, owner: "chat")
+-            try await Task.sleep(for: .milliseconds(650))
++            try await waitAtLeast("question-sheet", .milliseconds(650)) { host.presentedViewController != nil }
+             let sheet = try XCTUnwrap(host.presentedViewController)
+             XCTAssertTrue(sheet.presentationController is UISheetPresentationController)
+             XCTAssertFalse(questionToolDetails(try XCTUnwrap(inspection.selection?.block.tool)).hasAnswers)
+diff --git a/ios/HapiTests/ScratchlistPresentationTests.swift b/ios/HapiTests/ScratchlistPresentationTests.swift
+index daf79427f..f317f3dc7 100644
+--- a/ios/HapiTests/ScratchlistPresentationTests.swift
++++ b/ios/HapiTests/ScratchlistPresentationTests.swift
+@@ -201,10 +201,7 @@ final class ScratchlistPresentationTests: XCTestCase {
+         func hasFirstResponder(_ view: UIView) -> Bool {
+             view.isFirstResponder || view.subviews.contains(where: hasFirstResponder)
+         }
+-        for _ in 0..<50 {
+-            if hasFirstResponder(window) { break }
+-            try await Task.sleep(for: .milliseconds(10))
+-        }
++        try await waitAtLeast("scratchlist-focus", .zero, timeout: .seconds(3)) { hasFirstResponder(window) }
+         XCTAssertTrue(hasFirstResponder(window))
+         hasPreview = hasAccessibilityIdentifier("scratchlist.recent", in: window)
+         for _ in 0..<50 {
+@@ -268,7 +265,7 @@ extension ScratchlistPresentationTests {
+         try await Task.sleep(for: .milliseconds(250))
+         func find(_ view: UIView) -> UICollectionView? {
+             if let collection = view as? UICollectionView { return collection }
+-            return view.subviews.lazy.compactMap(find).first
++            return view.subviews.firstMatchResult(find)
+         }
+         let list = try XCTUnwrap(find(host.view))
+         list.delegate?.scrollViewWillBeginDragging?(list)
+diff --git a/ios/HapiTests/SessionConfigTests.swift b/ios/HapiTests/SessionConfigTests.swift
+index fc2f96adc..5a91c5dcd 100644
+--- a/ios/HapiTests/SessionConfigTests.swift
++++ b/ios/HapiTests/SessionConfigTests.swift
+@@ -331,3 +331,19 @@ func configEventually(
+     }
+     XCTFail("Timed out waiting for session config state", file: file, line: line)
+ }
++
++/// Waits the old fixed delay, then up to `timeout` more until `condition` holds.
++/// It never fails by itself: the caller's unchanged assertions decide.
++@MainActor
++func waitAtLeast(
++    _ label: String, _ minimum: Duration, timeout: Duration = .seconds(2),
++    until condition: () -> Bool
++) async throws {
++    let clock = ContinuousClock()
++    let start = clock.now
++    try await Task.sleep(for: minimum)
++    let deadline = clock.now.advanced(by: timeout)
++    while !condition() && clock.now < deadline {
++        try await Task.sleep(for: .milliseconds(20))
++    }
++}
+diff --git a/ios/HapiTests/SessionGroupPresentationTests.swift b/ios/HapiTests/SessionGroupPresentationTests.swift
+index fdca7012c..67d9a3cec 100644
+--- a/ios/HapiTests/SessionGroupPresentationTests.swift
++++ b/ios/HapiTests/SessionGroupPresentationTests.swift
+@@ -198,7 +198,7 @@ final class SessionGroupPresentationTests: XCTestCase {
+ 
+     private func findCollection(_ view: UIView) -> UICollectionView? {
+         if let list = view as? UICollectionView { return list }
+-        return view.subviews.lazy.compactMap(findCollection).first
++        return view.subviews.firstMatchResult(findCollection)
+     }
+ 
+     private func settle() async throws {
+diff --git a/ios/HapiTests/SessionListCoveredRefreshTests.swift b/ios/HapiTests/SessionListCoveredRefreshTests.swift
+index 469e136a7..eab7c3175 100644
+--- a/ios/HapiTests/SessionListCoveredRefreshTests.swift
++++ b/ios/HapiTests/SessionListCoveredRefreshTests.swift
+@@ -31,6 +31,8 @@ final class SessionListCoveredRefreshTests: XCTestCase {
+     @MainActor @Observable
+     final class Navigation {
+         var path: [String] = []
++        @ObservationIgnored var listVisible = false
++        @ObservationIgnored var visibleSession: String?
+     }
+ 
+     private struct Harness: View {
+@@ -40,7 +42,13 @@ final class SessionListCoveredRefreshTests: XCTestCase {
+         var body: some View {
+             NavigationStack(path: $navigation.path) {
+                 SessionListView(model: model) { navigation.path.append($0) }
+-                    .navigationDestination(for: String.self) { Text($0) }
++                    .onAppear { navigation.listVisible = true }
++                    .onDisappear { navigation.listVisible = false }
++                    .navigationDestination(for: String.self) { id in
++                        Text(id)
++                            .onAppear { navigation.visibleSession = id }
++                            .onDisappear { navigation.visibleSession = nil }
++                    }
+             }
+             .hapiTheme(.light)
+         }
+@@ -61,13 +69,21 @@ final class SessionListCoveredRefreshTests: XCTestCase {
+         let list = try XCTUnwrap(findCollection(window))
+         XCTAssertEqual(itemCount(list), 3)
+ 
++        // SessionListView freezes its snapshot in onDisappear. A path change
++        // alone does not establish that the chat has covered the list yet.
++        XCTAssertTrue(navigation.listVisible)
+         navigation.path = ["s0"]
+-        try await settle()
++        try await waitForSessionListNavigation(in: window) {
++            navigation.visibleSession == "s0" && !navigation.listVisible
++        }
+         sessions.sessions += (3..<5).map { HomeFilterTestData.summary("s\($0)", machine: "mac") }
+         try await settle()
+         XCTAssertEqual(itemCount(list), 3, "A covered list must not rebuild for session changes")
+ 
+         navigation.path = []
++        try await waitForSessionListNavigation(in: window) {
++            navigation.visibleSession == nil && navigation.listVisible && self.findCollection(window)?.window === window
++        }
+         try await settle()
+         XCTAssertEqual(itemCount(try XCTUnwrap(findCollection(window))), 5, "Returning shows the latest rows")
+     }
+@@ -78,7 +94,7 @@ final class SessionListCoveredRefreshTests: XCTestCase {
+ 
+     private func findCollection(_ view: UIView) -> UICollectionView? {
+         if let list = view as? UICollectionView { return list }
+-        return view.subviews.lazy.compactMap(findCollection).first
++        return view.subviews.firstMatchResult(findCollection)
+     }
+ 
+     private func settle() async throws {
+diff --git a/ios/HapiTests/SessionSplitPresentationTests.swift b/ios/HapiTests/SessionSplitPresentationTests.swift
+index e9aa75f2f..9d080de76 100644
+--- a/ios/HapiTests/SessionSplitPresentationTests.swift
++++ b/ios/HapiTests/SessionSplitPresentationTests.swift
+@@ -1,3 +1,4 @@
++import Darwin
+ import HapiClient
+ import HapiProtocol
+ import Observation
+@@ -92,7 +93,7 @@ final class SessionSplitPresentationTests: XCTestCase {
+         let list = HomeFilterTestData.model(sessions: sessions)
+         let (window, host) = try makeWindow(Harness(navigation: navigation, list: list, probe: probe),
+                                           width: wide.width, height: wide.height)
+-        defer { window.isHidden = true }
++        defer { releaseTestWindow(window) }
+         try await settle { list.hasRefreshedOnce }
+         XCTAssertTrue(probe.instances.isEmpty, "An empty detail must not start/mark a chat read")
+         let split = try XCTUnwrap(findController(UISplitViewController.self, in: host))
+@@ -150,7 +151,7 @@ final class SessionSplitPresentationTests: XCTestCase {
+         ]))
+         let (window, host) = try makeWindow(Harness(navigation: navigation, list: list, probe: probe),
+                                           width: 390, height: 844, compact: true)
+-        defer { window.isHidden = true }
++        defer { releaseTestWindow(window) }
+         let split = try XCTUnwrap(findController(UISplitViewController.self, in: host))
+         try await settle { split.isCollapsed }
+         // A notification/new session need not have a matching sidebar row.
+@@ -162,12 +163,18 @@ final class SessionSplitPresentationTests: XCTestCase {
+         try await settle { self.findView("detail-not-in-list", in: window) != nil }
+         try nativeBack(in: host)
+         try await settle { self.findView("home.sessions", in: window) != nil }
++        try await finishTransition(in: split, before: "opening b")
+         navigation.open("b")
+         try await settle { self.findView("detail-b", in: window) != nil }
++        try await finishTransition(in: split, before: "removing b")
+         XCTAssertEqual(navigation.selectedSessionId, "b")
+         XCTAssertTrue(navigation.detailPath.isEmpty)
+         navigation.remove("b")
++        let failuresBeforeSidebar = testRun?.failureCount ?? 0
+         try await settle { self.findView("home.sessions", in: window) != nil }
++        if (testRun?.failureCount ?? 0) > failuresBeforeSidebar {
++            recordCompactNavigationState(navigation, split: split, window: window)
++        }
+         XCTAssertNil(navigation.selectedSessionId)
+ #endif
+     }
+@@ -209,7 +216,11 @@ final class SessionSplitPresentationTests: XCTestCase {
+         let firstHub = try XCTUnwrap(model.session)
+         let (window, host) = try makeWindow(RootView().environment(model), width: current.size.width,
+                                             height: current.size.height, compact: current.compact)
+-        defer { window.isHidden = true; model.session?.shutdown(); firstHub.shutdown() }
++        defer {
++            releaseTestWindow(window)
++            model.session?.shutdown()
++            firstHub.shutdown()
++        }
+         try await settle { firstHub.sessionStore.sessions.count == 2 }
+         XCTAssertNil(firstHub.openChatSessionId)
+         XCTAssertNotNil(findController(UISplitViewController.self, in: host), "Home must use the split shell")
+@@ -218,6 +229,7 @@ final class SessionSplitPresentationTests: XCTestCase {
+         try await settle { firstHub.openChatSessionId == "a" && self.findController(TranscriptCollectionController<TranscriptRow>.self, in: host) != nil }
+         XCTAssertNil(model.pendingOpenSessionId)
+         try capture(window, name: "ipad-home")
++        try await finishTabletTransition(in: host, before: "changing appearance")
+         host.overrideUserInterfaceStyle = .dark
+         try await settle { host.traitCollection.userInterfaceStyle == .dark }
+         try capture(window, name: "ipad-home-dark")
+@@ -225,10 +237,12 @@ final class SessionSplitPresentationTests: XCTestCase {
+         firstHub.sessionStore.applySessionEvent(.sessionRemoved(namespace: nil, sessionId: "b"))
+         try await Task.sleep(for: .milliseconds(250))
+         XCTAssertEqual(firstHub.openChatSessionId, "a")
++        try await finishTabletTransition(in: host, before: "removing the selected session")
+         firstHub.sessionStore.applySessionEvent(.sessionRemoved(namespace: nil, sessionId: "a"))
+         try await settle { firstHub.openChatSessionId == nil }
+         XCTAssertNil(findController(TranscriptCollectionController<TranscriptRow>.self, in: host))
+ 
++        try await finishTabletTransition(in: host, before: "switching hub")
+         model.switchHub(to: "http://127.0.0.1:2")
+         let secondHub = try XCTUnwrap(model.session)
+         try await settle { secondHub.sessionStore.sessions.count == 2 }
+@@ -255,7 +269,11 @@ final class SessionSplitPresentationTests: XCTestCase {
+         let list = HomeFilterTestData.model(sessions: sessions)
+         let (window, host) = try makeWindow(ChatHarness(navigation: navigation, list: list, hub: hub, model: model),
+                                           width: wide.width, height: wide.height)
+-        defer { window.isHidden = true; model.stop(); hub.shutdown() }
++        defer {
++            releaseTestWindow(window)
++            model.stop()
++            hub.shutdown()
++        }
+         try await settle { !model.isInitialLoading && !model.blocks.isEmpty && !model.isSyncingTail }
+         let transcript = try XCTUnwrap(findController(TranscriptCollectionController<TranscriptRow>.self, in: host))
+         let collection = try XCTUnwrap(findCollection(in: transcript.view))
+@@ -286,6 +304,7 @@ final class SessionSplitPresentationTests: XCTestCase {
+             let rowWidth = try XCTUnwrap(collection.layoutAttributesForItem(at: IndexPath(item: 20, section: 0))).size.width
+             XCTAssertLessThanOrEqual(rowWidth, 720)
+             if compact { try capture(window, name: "ipad-compact") }
++            try await finishTabletTransition(in: host, before: "the next window change")
+         }
+         navigation.columnVisibility = .detailOnly
+ #if targetEnvironment(macCatalyst)
+@@ -316,6 +335,7 @@ final class SessionSplitPresentationTests: XCTestCase {
+         try await settle { self.findController(UISplitViewController.self, in: host)?.isCollapsed == true }
+         try nativeBack(in: host)
+         try await settle { model.visibleSurfaces.isEmpty && hub.openChatSessionId == nil }
++        try await finishTabletTransition(in: host, before: "reopening the chat")
+         navigation.open("a")
+         try await settle { model.visibleSurfaces == ["chat"] && hub.openChatSessionId == "a" }
+         XCTAssertEqual(model.interactor.attachments.items.first?.id, attachment.id)
+@@ -352,6 +372,11 @@ final class SessionSplitPresentationTests: XCTestCase {
+ 
+     /// iPad, Mac, or a foldable iPhone once its hinge has been reported.
+     private func requireSplitDevice() async throws {
++#if targetEnvironment(simulator)
++        if UIDevice.current.userInterfaceIdiom == .pad {
++            try await waitForTabletHeadroom()
++        }
++#endif
+         if isSplitIdiom || FoldableDevice.shared.hasHinge { return }
+         let (window, _) = try makeWindow(HingeProbe(), width: 390, height: 844)
+         defer { window.isHidden = true }
+@@ -362,6 +387,42 @@ final class SessionSplitPresentationTests: XCTestCase {
+                       "Run with HAPI_TEST_DEVICE_TYPE=iPad-Air-11-inch-M2 or iPhone-Duo")
+     }
+ 
++#if targetEnvironment(simulator)
++    // First boot can leave the simulator's renderer competing with UIKit for memory.
++    // Only defer the initial window, never an assertion. If the host signal isn't
++    // available, or pressure persists, run the same test under its original deadline.
++    private func waitForTabletHeadroom() async throws {
++        func pressure() -> Int32? {
++            var level: Int32 = 0
++            var size = MemoryLayout.size(ofValue: level)
++            guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 else {
++                return nil
++            }
++            return level
++        }
++        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
++        var current = pressure()
++        while let level = current, (level == 2 || level == 4), ContinuousClock.now < deadline {
++            try await Task.sleep(for: .milliseconds(250))
++            current = pressure()
++        }
++    }
++#endif
++
++    private func releaseTestWindow(_ window: UIWindow) {
++#if targetEnvironment(simulator)
++        if UIDevice.current.userInterfaceIdiom == .pad {
++            window.endEditing(true)
++            window.isHidden = true
++            window.rootViewController = nil
++            window.windowScene = nil
++            CATransaction.flush()
++            return
++        }
++#endif
++        window.isHidden = true
++    }
++
+     private func makeWindow<V: View>(_ view: V, width: CGFloat, height: CGFloat, compact: Bool = false) throws -> (UIWindow, UIHostingController<V>) {
+         let scene = try XCTUnwrap(hostScene)
+         let window = UIWindow(windowScene: scene)
+@@ -394,17 +455,62 @@ final class SessionSplitPresentationTests: XCTestCase {
+     private func findView(_ id: String, in view: UIView) -> UIView? {
+         guard !view.isHidden else { return nil }
+         if view.accessibilityIdentifier == id { return view }
+-        return view.subviews.lazy.compactMap { self.findView(id, in: $0) }.first
++        return view.subviews.firstMatchResult { self.findView(id, in: $0) }
+     }
+ 
+     private func findCollection(in view: UIView) -> UICollectionView? {
+         if let result = view as? UICollectionView { return result }
+-        return view.subviews.lazy.compactMap { self.findCollection(in: $0) }.first
++        return view.subviews.firstMatchResult { self.findCollection(in: $0) }
+     }
+ 
+     private func findController<T: UIViewController>(_ type: T.Type, in controller: UIViewController) -> T? {
+         if let result = controller as? T { return result }
+-        return controller.children.lazy.compactMap { self.findController(type, in: $0) }.first
++        return controller.children.firstMatchResult { self.findController(type, in: $0) }
++    }
++
++    private func finishTabletTransition(
++        in host: UIViewController, before action: String, file: StaticString = #filePath, line: UInt = #line
++    ) async throws {
++#if targetEnvironment(simulator)
++        guard UIDevice.current.userInterfaceIdiom == .pad else { return }
++        try await finishTransition(in: host, before: action, file: file, line: line)
++#endif
++    }
++
++    // The incoming marker can be in the window while UIKit is still pushing
++    // or popping that column. Only wait if the original settle ended mid-transition.
++    private func finishTransition(
++        in container: UIViewController, before action: String, file: StaticString = #filePath, line: UInt = #line
++    ) async throws {
++        func transitioning(_ controller: UIViewController) -> Bool {
++            guard controller.viewIfLoaded?.window != nil else { return false }
++            return controller.transitionCoordinator != nil || controller.children.contains { transitioning($0) }
++        }
++        guard transitioning(container) else { return }
++        print("Split navigation transition still active before \(action)")
++        try await settle({ !transitioning(container) }, file: file, line: line)
++    }
++
++    private func recordCompactNavigationState(
++        _ navigation: SessionNavigationState, split: UISplitViewController, window: UIWindow
++    ) {
++        func controllers(_ controller: UIViewController, depth: Int = 0) -> [String] {
++            let view = controller.viewIfLoaded
++            let summary = "\(type(of: controller)) attached=\(view?.window === window) hidden=\(view?.isHidden.description ?? "nil") frame=\(String(describing: view?.frame))"
++            return [String(repeating: " ", count: depth) + summary]
++                + controller.children.flatMap { controllers($0, depth: depth + 1) }
++        }
++        func identifiers(_ view: UIView) -> [String] {
++            let current = view.accessibilityIdentifier.map { ["\($0) hidden=\(view.isHidden) alpha=\(view.alpha) frame=\(view.frame)"] } ?? []
++            return current + view.subviews.flatMap(identifiers)
++        }
++        let state = "selection=\(String(describing: navigation.selectedSessionId)) path=\(navigation.detailPath.count) compact=\(navigation.preferredCompactColumn) visibility=\(navigation.columnVisibility) collapsed=\(split.isCollapsed) displayMode=\(split.displayMode) key=\(window.isKeyWindow)"
++        let report = ([state] + controllers(split) + identifiers(window)).joined(separator: "\n")
++        print("Compact navigation failure state:\n\(report)")
++        let attachment = XCTAttachment(string: report)
++        attachment.name = "compact-navigation-after-removal"
++        attachment.lifetime = .keepAlways
++        add(attachment)
+     }
+ 
+     private func nativeBack(in controller: UIViewController) throws {
+diff --git a/ios/HapiTests/ToolInspectionPresentationTests.swift b/ios/HapiTests/ToolInspectionPresentationTests.swift
+index 49a35a958..80faf7af6 100644
+--- a/ios/HapiTests/ToolInspectionPresentationTests.swift
++++ b/ios/HapiTests/ToolInspectionPresentationTests.swift
+@@ -61,7 +61,7 @@ final class ToolInspectionPresentationTests: XCTestCase {
+             // Transcript screenshots live in ToolTranscriptPresentationTests,
+             // which exercises the actual recycled ChatTranscriptView rows.
+             inspection.open(tools[0], owner: "chat")
+-            try await Task.sleep(for: .milliseconds(600))
++            try await waitAtLeast("tool-inspection-sheet", .milliseconds(600)) { host.presentedViewController != nil }
+             let presented = try XCTUnwrap(host.presentedViewController)
+             XCTAssertTrue(presented.presentationController is UISheetPresentationController)
+             try capture(window, name: "\(name)-detail")
+@@ -149,6 +149,14 @@ final class ToolInspectionPresentationTests: XCTestCase {
+                 try await Task.sleep(for: .milliseconds(400))
+                 try capture(window, name: "group-tool-detail")
+             }
++            // The group path holds one detail; moving to a sibling replaces
++            // its content instead of pushing another screen.
++            let detail = navigation.topViewController
++            inspection.move(by: 1)
++            try await eventually { inspection.selection?.block.id == tools[readIndex + 1].id }
++            try await Task.sleep(for: .milliseconds(150))
++            XCTAssertEqual(navigation.viewControllers.count, 2)
++            XCTAssertTrue(navigation.topViewController === detail, "A sibling move must not push another detail")
+             navigation.popViewController(animated: true)
+             try await eventually { inspection.selection == nil && navigation.viewControllers.count == 1 }
+             try await Task.sleep(for: .milliseconds(400))
+@@ -187,12 +195,12 @@ final class ToolInspectionPresentationTests: XCTestCase {
+ 
+     private func findCollection(_ view: UIView) -> UICollectionView? {
+         if let list = view as? UICollectionView { return list }
+-        return view.subviews.lazy.compactMap(findCollection).first
++        return view.subviews.firstMatchResult(findCollection)
+     }
+ 
+     private func findNavigation(_ controller: UIViewController) -> UINavigationController? {
+         if let navigation = controller as? UINavigationController { return navigation }
+-        return controller.children.lazy.compactMap(findNavigation).first
++        return controller.children.firstMatchResult(findNavigation)
+     }
+ 
+     private func tool(_ id: String, name: String, input: [String: JSONValue], result: String) -> ToolCallBlock {
+diff --git a/ios/HapiTests/ToolTranscriptPresentationTests.swift b/ios/HapiTests/ToolTranscriptPresentationTests.swift
+index 9b6ece534..dce5a9b60 100644
+--- a/ios/HapiTests/ToolTranscriptPresentationTests.swift
++++ b/ios/HapiTests/ToolTranscriptPresentationTests.swift
+@@ -159,9 +159,14 @@ final class ToolTranscriptPresentationTests: XCTestCase {
+         host.view.layoutIfNeeded()
+         let collection = try XCTUnwrap(findCollection(host.view))
+         try await eventually { collection.numberOfItems(inSection: 0) == 6 }
+-        try await Task.sleep(for: .milliseconds(250))
+-        let bottomOffset = max(-collection.adjustedContentInset.top,
+-                               collection.contentSize.height - collection.bounds.height + collection.adjustedContentInset.bottom)
++        func bottom() -> CGFloat {
++            max(-collection.adjustedContentInset.top,
++                collection.contentSize.height - collection.bounds.height + collection.adjustedContentInset.bottom)
++        }
++        try await waitAtLeast("tool-transcript-bottom", .milliseconds(250)) {
++            abs(collection.contentOffset.y - bottom()) <= 1
++        }
++        let bottomOffset = bottom()
+         XCTAssertEqual(collection.contentOffset.y, bottomOffset, accuracy: 1)
+         XCTAssertFalse(model.showsJumpToLatest)
+ 
+@@ -292,12 +297,12 @@ final class ToolTranscriptPresentationTests: XCTestCase {
+ 
+     private func findCollection(_ view: UIView) -> UICollectionView? {
+         if let collection = view as? UICollectionView { return collection }
+-        return view.subviews.lazy.compactMap(findCollection).first
++        return view.subviews.firstMatchResult(findCollection)
+     }
+ 
+     private func findTranscriptController(_ controller: UIViewController) -> TranscriptCollectionController<TranscriptRow>? {
+         if let transcript = controller as? TranscriptCollectionController<TranscriptRow> { return transcript }
+-        return controller.children.lazy.compactMap(findTranscriptController).first
++        return controller.children.firstMatchResult(findTranscriptController)
+     }
+ 
+     private func capture(_ window: UIWindow, name: String) throws {
+diff --git a/ios/HapiTests/TranscriptFrameProfileTests.swift b/ios/HapiTests/TranscriptFrameProfileTests.swift
+index 6281db311..fccc7b998 100644
+--- a/ios/HapiTests/TranscriptFrameProfileTests.swift
++++ b/ios/HapiTests/TranscriptFrameProfileTests.swift
+@@ -116,7 +116,7 @@ final class TranscriptFrameProfileTests: XCTestCase {
+             try await Task.sleep(for: .seconds(1))
+             func find(_ view: UIView) -> UICollectionView? {
+                 if let collection = view as? UICollectionView { return collection }
+-                return view.subviews.lazy.compactMap(find).first
++                return view.subviews.firstMatchResult(find)
+             }
+             let collection = try XCTUnwrap(find(host.view))
+             collection.delegate?.scrollViewWillBeginDragging?(collection)
+diff --git a/ios/HapiTests/TranscriptLayoutTests.swift b/ios/HapiTests/TranscriptLayoutTests.swift
+index 4cd4df9a0..69e464bb1 100644
+--- a/ios/HapiTests/TranscriptLayoutTests.swift
++++ b/ios/HapiTests/TranscriptLayoutTests.swift
+@@ -69,7 +69,7 @@ final class TranscriptLayoutTests: XCTestCase {
+         host.view.layoutIfNeeded()
+         func find(_ view: UIView) -> UICollectionView? {
+             if let collection = view as? UICollectionView { return collection }
+-            return view.subviews.lazy.compactMap(find).first
++            return view.subviews.firstMatchResult(find)
+         }
+         return (window, find(host.view)!)
+     }
+@@ -258,7 +258,10 @@ final class TranscriptLayoutTests: XCTestCase {
+         let id = anchor.id.replacingOccurrences(of: "chat-row-", with: "")
+         let index = try XCTUnwrap(driver.rows.firstIndex { $0.id == id })
+         driver.rows[index].height += 160
+-        await settle()
++        try await waitAtLeast("anchor-row-resize", .milliseconds(100)) {
++            view.visibleCells.first { $0.accessibilityIdentifier == anchor.id }
++                .map { abs($0.frame.height - driver.rows[index].height) <= 1 } == true
++        }
+         XCTAssertEqual(try XCTUnwrap(anchorY(anchor.id, in: view)), anchor.y, accuracy: 1)
+         let resized = try XCTUnwrap(view.visibleCells.first { $0.accessibilityIdentifier == anchor.id })
+         XCTAssertEqual(resized.frame.height, driver.rows[index].height, accuracy: 1)
+@@ -273,11 +276,17 @@ final class TranscriptLayoutTests: XCTestCase {
+         XCTAssertEqual(try XCTUnwrap(view.visibleCells.first { $0.accessibilityIdentifier == id }).frame.height,
+                        driver.rows[29].height, accuracy: 1)
+         driver.rows[29].height += 250
+-        await settle()
++        try await waitAtLeast("tail-row-grow", .milliseconds(100)) {
++            abs(view.contentOffset.y - (view.contentSize.height - view.bounds.height)) <= 1
++                && view.visibleCells.first { $0.accessibilityIdentifier == id }
++                    .map { abs($0.frame.height - driver.rows[29].height) <= 1 } == true
++        }
+         XCTAssertEqual(view.contentOffset.y, view.contentSize.height - view.bounds.height, accuracy: 1)
+         window.frame.size.height -= 250 // composer / keyboard changes viewport
+         window.layoutIfNeeded()
+-        await settle()
++        try await waitAtLeast("tail-viewport-shrink", .milliseconds(100)) {
++            abs(view.contentOffset.y - (view.contentSize.height - view.bounds.height)) <= 1
++        }
+         XCTAssertEqual(view.contentOffset.y, view.contentSize.height - view.bounds.height, accuracy: 1)
+         XCTAssertEqual(driver.viewport?.followsTail, true)
+         XCTAssertTrue(driver.viewports.allSatisfy { !$0.isAwayFromBottom },
+diff --git a/ios/HapiTests/TranscriptRefreshTests.swift b/ios/HapiTests/TranscriptRefreshTests.swift
+index dcc6a4086..b89e8b79f 100644
+--- a/ios/HapiTests/TranscriptRefreshTests.swift
++++ b/ios/HapiTests/TranscriptRefreshTests.swift
+@@ -105,7 +105,7 @@ final class TranscriptRefreshTests: XCTestCase {
+         host.view.layoutIfNeeded()
+         func find(_ controller: UIViewController) -> TranscriptCollectionController<Row>? {
+             if let result = controller as? TranscriptCollectionController<Row> { return result }
+-            return controller.children.lazy.compactMap(find).first
++            return controller.children.firstMatchResult(find)
+         }
+         let controller = try XCTUnwrap(find(host))
+         return (window, controller, try XCTUnwrap(controller.view as? UICollectionView))
+diff --git a/ios/HapiTests/TranscriptTypographyTests.swift b/ios/HapiTests/TranscriptTypographyTests.swift
+index 468f77e7e..3b114e751 100644
+--- a/ios/HapiTests/TranscriptTypographyTests.swift
++++ b/ios/HapiTests/TranscriptTypographyTests.swift
+@@ -68,7 +68,7 @@ final class TranscriptTypographyTests: XCTestCase {
+         host.view.layoutIfNeeded()
+         func find(_ view: UIView) -> UICollectionView? {
+             if let collection = view as? UICollectionView { return collection }
+-            return view.subviews.lazy.compactMap(find).first
++            return view.subviews.firstMatchResult(find)
+         }
+         return (window, try XCTUnwrap(find(host.view)))
+     }
+@@ -126,7 +126,8 @@ final class TranscriptTypographyTests: XCTestCase {
+     }
+ 
+     private func attachDiagnosticTrace(_ samples: [[String: Any]], anchorID: String,
+-                                       expectedOffset: CGFloat) {
++                                       expectedOffset: CGFloat,
++                                       name: String = "growing-text-deep-offset-diagnostics") {
+         let record: [String: Any] = [
+             "anchorID": anchorID,
+             "expectedAnchorOffset": Double(expectedOffset),
+@@ -138,9 +139,9 @@ final class TranscriptTypographyTests: XCTestCase {
+         guard let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .prettyPrinted]) else {
+             return
+         }
+-        print("HAPI_TRANSCRIPT_DIAGNOSTIC \(String(decoding: data, as: UTF8.self))")
++        // Attach the full trace before touching the simulator's console pipe.
+         let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+-        attachment.name = "growing-text-deep-offset-diagnostics"
++        attachment.name = name
+         attachment.lifetime = .keepAlways
+         add(attachment)
+     }
+@@ -156,8 +157,17 @@ final class TranscriptTypographyTests: XCTestCase {
+         let oldHeight = cell.frame.height
+         let offset = cell.frame.minY - view.contentOffset.y
+         driver.size = .xxxLarge
+-        await settle { (driver.typography?.bodySize ?? 0) > 16 && cell.frame.height > oldHeight }
+-        XCTAssertEqual(cell.frame.minY - view.contentOffset.y, offset, accuracy: 1)
++        let index = IndexPath(item: 25, section: 0)
++        await settle {
++            view.layoutIfNeeded()
++            return (driver.typography?.bodySize ?? 0) > 16
++                && view.indexPathsForVisibleItems.contains(index)
++                && (view.cellForItem(at: index)?.frame.height ?? 0) > oldHeight
++        }
++        // The previous cell reference may have been recycled during invalidation.
++        view.layoutIfNeeded()
++        let resized = try XCTUnwrap(view.cellForItem(at: index))
++        XCTAssertEqual(resized.frame.minY - view.contentOffset.y, offset, accuracy: 1)
+         let typography = try XCTUnwrap(driver.typography)
+         XCTAssertEqual(typography.inlineCodeSize / typography.bodySize, 15 / 16, accuracy: 0.001)
+         let recycled = try await browse(view, index: 60)
+@@ -172,11 +182,18 @@ final class TranscriptTypographyTests: XCTestCase {
+         driver.size = .accessibility5
+         driver.weight = .bold
+         await settle { (driver.typography?.bodySize ?? 0) > 40 && driver.typography?.boldText == true }
++        try await waitAtLeast("accessibility5-bottom", .zero) {
++            abs(view.contentOffset.y - (view.contentSize.height - view.bounds.height)) <= 1
++                && (view.cellForItem(at: IndexPath(item: 79, section: 0))?.frame.height ?? 0) > 500
++        }
+         XCTAssertEqual(view.contentOffset.y, view.contentSize.height - view.bounds.height, accuracy: 1)
+         let cell = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 79, section: 0)))
+         XCTAssertGreaterThan(cell.frame.height, 500)
+         driver.size = .large
+         await settle { driver.typography?.bodySize == 16 }
++        try await waitAtLeast("large-bottom", .zero) {
++            abs(view.contentOffset.y - (view.contentSize.height - view.bounds.height)) <= 1
++        }
+         XCTAssertEqual(view.contentOffset.y, view.contentSize.height - view.bounds.height, accuracy: 1)
+     }
+ 
+@@ -187,12 +204,46 @@ final class TranscriptTypographyTests: XCTestCase {
+         defer { window.isHidden = true }
+         await settle { driver.layouts.contains(0) }
+         let cell = try await browse(view, index: 25)
++        let oldHeight = cell.frame.height
++        let index = IndexPath(item: 25, section: 0)
+         view.contentOffset.y = cell.frame.minY + 400
+         view.layoutIfNeeded()
+         await settle()
++        let anchorID = "25"
++        var diagnostics: [[String: Any]] = []
++        diagnostics.append(diagnosticSample(anchorID: anchorID, driver: driver, view: view,
++                                            phase: "before-typography-change", elapsedMilliseconds: 0))
++        defer {
++            attachDiagnosticTrace(diagnostics, anchorID: anchorID, expectedOffset: 1,
++                                  name: "shrinking-text-clamp-diagnostics")
++        }
++        let elapsedStart = ProcessInfo.processInfo.systemUptime
++        var clampMilliseconds: Int?
+         driver.size = .large
+-        await settle { driver.typography?.bodySize == 16 }
+-        let resized = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0)))
++        // A first, intermediate self-sizing pass can already be shorter than the old
++        // row before the final measurement applies the clamp. Wait (same 2-second
++        // bound) for the measured row to end at the viewport top; the assertion below
++        // is unchanged and still fails if the clamp never happens.
++        await settle {
++            view.layoutIfNeeded()
++            diagnostics.append(diagnosticSample(
++                anchorID: anchorID, driver: driver, view: view, phase: "wait-for-clamp",
++                elapsedMilliseconds: elapsedMilliseconds(since: elapsedStart)
++            ))
++            guard let updated = view.cellForItem(at: index) else { return false }
++            let clamped = driver.typography?.bodySize == 16 && updated.frame.height < oldHeight
++                && abs(updated.frame.maxY - view.contentOffset.y - 1) <= 1
++            if clamped { clampMilliseconds = elapsedMilliseconds(since: elapsedStart) }
++            return clamped
++        }
++        // How long the product took to clamp after the type size changed (CI collects it).
++        print("CLAMP_WAIT ms=\(clampMilliseconds.map { String($0) } ?? "timeout")")
++        view.layoutIfNeeded()
++        let resized = try XCTUnwrap(view.cellForItem(at: index))
++        diagnostics.append(diagnosticSample(
++            anchorID: anchorID, driver: driver, view: view, phase: "assertion",
++            elapsedMilliseconds: elapsedMilliseconds(since: elapsedStart)
++        ))
+         XCTAssertEqual(resized.frame.maxY - view.contentOffset.y, 1, accuracy: 1)
+     }
+ 
+@@ -276,12 +327,14 @@ final class TranscriptTypographyTests: XCTestCase {
+         for width: CGFloat in [1024, 768, 507, 320] {
+             driver.width = width
+             await settle {
++                view.layoutIfNeeded()
+                 guard let frame = view.cellForItem(at: IndexPath(item: 25, section: 0))?.frame else { return false }
+                 return abs(view.bounds.width - width) < 1
+                     && abs(frame.width - HapiReadingLayout.contentWidth(in: width)) < 1
+                     && abs(frame.midX - width / 2) < 1
+                     && abs(frame.minY - view.contentOffset.y - offset) < 1
+             }
++            view.layoutIfNeeded()
+             let frame = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0))).frame
+             XCTAssertEqual(frame.width, HapiReadingLayout.contentWidth(in: width), accuracy: 1)
+             XCTAssertEqual(frame.midX, width / 2, accuracy: 1)
+@@ -289,6 +342,7 @@ final class TranscriptTypographyTests: XCTestCase {
+         }
+         driver.weight = .bold
+         await settle { driver.typography?.boldText == true }
++        view.layoutIfNeeded()
+         let frame = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0))).frame
+         XCTAssertEqual(frame.minY - view.contentOffset.y, offset, accuracy: 1)
+     }
+diff --git a/ios/HapiTests/TypographySnapshotTests.swift b/ios/HapiTests/TypographySnapshotTests.swift
+index 2f61cb5c2..bb90a4700 100644
+--- a/ios/HapiTests/TypographySnapshotTests.swift
++++ b/ios/HapiTests/TypographySnapshotTests.swift
+@@ -148,7 +148,7 @@ final class TypographySnapshotTests: XCTestCase {
+             try await Task.sleep(for: .milliseconds(250))
+             func find(_ view: UIView) -> UIScrollView? {
+                 if let scroll = view as? UIScrollView { return scroll }
+-                return view.subviews.lazy.compactMap(find).first
++                return view.subviews.firstMatchResult(find)
+             }
+             let scroll = try XCTUnwrap(find(host.view))
+             let format = UIGraphicsImageRendererFormat()
+diff --git a/ios/Packages/HapiKit/Tests/HapiClientTests/Chat/ScratchlistAttachmentFlowTests.swift b/ios/Packages/HapiKit/Tests/HapiClientTests/Chat/ScratchlistAttachmentFlowTests.swift
+index 4b534809d..62920180f 100644
+--- a/ios/Packages/HapiKit/Tests/HapiClientTests/Chat/ScratchlistAttachmentFlowTests.swift
++++ b/ios/Packages/HapiKit/Tests/HapiClientTests/Chat/ScratchlistAttachmentFlowTests.swift
+@@ -83,6 +83,9 @@ struct ScratchlistAttachmentFlowTests {
+         try await expectEventually { tray.allReady }
+         tray.discardAllDetached()
+         try await Task.sleep(for: .milliseconds(30))
++        _ = await waitUntil {
++            await http.requests.contains { $0.httpMethod == "DELETE" && $0.url!.path.hasSuffix("/park-2") }
++        }
+         #expect(await http.requests.contains { $0.httpMethod == "DELETE" && $0.url!.path.hasSuffix("/park-2") })
+     }
+ 
+diff --git a/ios/Packages/HapiKit/Tests/HapiClientTests/SSE/SSEClientTests.swift b/ios/Packages/HapiKit/Tests/HapiClientTests/SSE/SSEClientTests.swift
+index 6a6b463a6..4ba84809b 100644
+--- a/ios/Packages/HapiKit/Tests/HapiClientTests/SSE/SSEClientTests.swift
++++ b/ios/Packages/HapiKit/Tests/HapiClientTests/SSE/SSEClientTests.swift
+@@ -380,9 +380,19 @@ struct SSEClientTests {
+         #expect(!moved)
+         connection.sendEvent("{\"type\":\"messages-invalidated\",\"sessionId\":\"s-2\"}", id: "good-2")
+         #expect(await waitUntil { await h.client.lastEventId == "good-2" })
+-        #expect(h.box.syncEvents.count == 2)
++        // The cursor advances on yield, before the collector necessarily appends the event.
++        #expect(await waitUntil { h.box.syncEvents.last == .messagesInvalidated(namespace: nil, sessionId: "s-2") })
++        let events = h.box.syncEvents
++        #expect(events.count == 2)
++        #expect(events == [
++            .sessionRemoved(namespace: "ns", sessionId: "s-1"),
++            .messagesInvalidated(namespace: nil, sessionId: "s-2"),
++        ])
+         #expect(await h.client.state == .connected)
+         await h.client.stop()
++        // The idle transition follows all delivered events on the same consumer stream.
++        #expect(await waitUntil { h.box.states.last == .idle })
++        #expect(h.box.syncEvents == events)
+     }
+ 
+     // MARK: - Auth
+diff --git a/ios/scripts/boot-and-test.py b/ios/scripts/boot-and-test.py
+new file mode 100644
+index 000000000..3f9ef5b7f
+--- /dev/null
++++ b/ios/scripts/boot-and-test.py
+@@ -0,0 +1,152 @@
++#!/usr/bin/env python3
++"""Compare simulator-first and Xcode-first startup without changing the test command."""
++import errno
++import os
++import pty
++import re
++import selectors
++import subprocess
++import sys
++import termios
++import time
++from datetime import datetime, timezone
++
++
++def mark(event):
++    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
++    print(f"TIMING {os.environ['DEVICE']}-{event} {stamp}", flush=True)
++
++
++def launch(role, command):
++    # Both arms get line-buffered terminal stdout. Disable terminal LF to CRLF rewriting.
++    reader, writer = pty.openpty()
++    try:
++        attrs = termios.tcgetattr(writer)
++        attrs[1] &= ~termios.OPOST
++        termios.tcsetattr(writer, termios.TCSANOW, attrs)
++        mark("test-invoked" if role == "xcode" else "boot-start")
++        process = subprocess.Popen(command, stdout=writer, stderr=subprocess.PIPE)
++        return process, os.fdopen(reader, "rb")
++    except BaseException:
++        os.close(reader)
++        raise
++    finally:
++        os.close(writer)
++
++
++def run(udid, command):
++    order = os.getenv("XCODE_FIRST", "false")
++    if order not in ("true", "false"):
++        sys.exit("XCODE_FIRST must be true or false")
++    first, second = ("xcode", "boot") if order == "true" else ("boot", "xcode")
++    commands = {"boot": ["xcrun", "simctl", "bootstatus", udid, "-b"], "xcode": command}
++    processes, codes, tails, deadlines = {}, {}, {}, {}
++    banner = booting = triggered = result_path = False
++    measure = os.getenv("DEVICE") == "ipad"
++    writes = {}
++
++    def start(role):
++        try:
++            proc, stdout = launch(role, commands[role])
++        except OSError as error:
++            print(f"::error::Cannot start {role}: {error}", file=sys.stderr, flush=True)
++            codes[role] = 127 if isinstance(error, FileNotFoundError) else 126
++            return
++        processes[role] = proc
++        for stream, dest in ((stdout, sys.stdout.buffer), (proc.stderr, sys.stderr.buffer)):
++            streams.register(stream, selectors.EVENT_READ, (role, dest))
++            tails[stream] = b""
++
++    def receive(key, *, final=False):
++        nonlocal banner, booting, triggered, result_path
++        role, dest = key.data
++        source = key.fileobj
++        try:
++            block = b"" if final else os.read(key.fd, 65536)
++        except OSError as exc:
++            if exc.errno != errno.EIO or dest is not sys.stdout.buffer:
++                raise
++            block = b""  # Linux PTYs report EIO when the last writer closes.
++        lines = (tails.pop(source) + block).split(b"\n")
++        if block:
++            tails[source] = lines.pop()
++        else:
++            streams.unregister(source)
++            source.close()
++        for line in lines:
++            if not block and not line:
++                continue
++            # End an unterminated stdout tail before printing another timing record.
++            payload = line + (b"\n" if block or dest is sys.stdout.buffer else b"")
++            if measure:
++                began = time.monotonic()
++            dest.write(payload)
++            dest.flush()
++            if measure:
++                elapsed = time.monotonic() - began
++                channel = "stdout" if dest is sys.stdout.buffer else "stderr"
++                stat = writes.setdefault((role, channel), [0, 0.0, 0.0, "-"])
++                stat[0] += len(payload)
++                stat[1] += elapsed
++                if elapsed > stat[2]:
++                    stat[2] = elapsed
++                    stat[3] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
++                if role == "xcode" and not result_path and line.startswith(b"Writing result bundle at path:"):
++                    result_path = True
++                    mark("result-observed")
++            if banner and booting:
++                continue
++            heading = re.sub(rb"\x1b\[[0-9;]*m", b"", line).strip()
++            if role == "xcode" and not banner and heading == b"Command line invocation:":
++                banner = True
++                mark("banner-observed")
++            if role == "boot" and re.match(rb"(?:\[[^]]+\]\s*)?Status=0,\s*isTerminal=NO\b", heading):
++                booting = True
++            if second not in processes and second not in codes and (banner if first == "xcode" else booting):
++                triggered = processes[first].poll() is None
++                start(second)
++
++    with selectors.DefaultSelector() as streams:
++        start(first)
++        if first in codes:
++            start(second)
++        while len(codes) < 2 or streams.get_map():
++            for key, _ in streams.select(timeout=0.05):
++                receive(key)
++            now = time.monotonic()
++            for role, proc in list(processes.items()):
++                if role in codes or proc.poll() is None:
++                    continue
++                codes[role] = proc.returncode
++                deadlines[role] = now + 1.0
++                if measure and role == "xcode":
++                    mark("xcode-exited")
++                if role == "boot" and proc.returncode == 0:
++                    mark("ready")
++                if second not in processes and second not in codes:
++                    start(second)  # Missing marker: still run both commands; exclude the measurement.
++
++            # A service may retain a descriptor after the CLI exits. Drain late output
++            # for at most one second, without treating an inherited open FD as a live CLI.
++            for key in list(streams.get_map().values()):
++                role = key.data[0]
++                if role in deadlines and now >= deadlines[role]:
++                    receive(key, final=True)
++                    print(f"::warning::{role} output remained open after exit", flush=True)
++
++    valid = triggered and banner and not any(codes.values())
++    if not valid:
++        print("::warning::Startup order unverified or a command failed. Exclude this timing.", flush=True)
++    print(f"LAUNCH_ORDER first={first} triggered={triggered} banner={banner} status0={booting} "
++          f"boot_rc={codes['boot']} xcode_rc={codes['xcode']} valid={valid}", flush=True)
++    for (role, channel), (length, total, longest, end) in sorted(writes.items()):
++        print(f"OUTPUT_WRITE role={role} channel={channel} bytes={length} "
++              f"total_s={total:.6f} longest_s={longest:.6f} longest_end={end}", flush=True)
++    rc = codes["xcode"] or codes["boot"]
++    return 128 - rc if rc < 0 else rc
++
++
++if __name__ == "__main__":
++    if len(sys.argv) < 3:
++        sys.exit("usage: boot-and-test.py DEVICE_ID XCODEBUILD [ARGS...]")
++    sys.exit(run(sys.argv[1], sys.argv[2:]))
+diff --git a/ios/scripts/run-interactive.sh b/ios/scripts/run-interactive.sh
+new file mode 100755
+index 000000000..9a34207d1
+--- /dev/null
++++ b/ios/scripts/run-interactive.sh
+@@ -0,0 +1,94 @@
++#!/usr/bin/env bash
++# usage: run-interactive.sh LABEL COMMAND [ARGS...]
++#
++# Runs COMMAND as a launchd agent with ProcessType=Interactive. On the hosted
++# macOS runner every step descends from a launchd job that runs at QoS base
++# priority 20, while the simulator's services run at 31 and above, so a
++# booting simulator starves xcodebuild. An Interactive agent runs at 31.
++# The command gets this shell's environment and working directory. Its
++# output is streamed here and its exit status becomes ours. If this script
++# is interrupted (a cancelled job), the command and everything it started
++# are killed before the agent is removed.
++set -uo pipefail
++label=$1
++shift
++uid=$(id -u)
++dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/interactive.XXXXXX")
++: > "$dir/out"
++{
++    export -p
++    printf 'cd %q\n' "$PWD"
++    printf 'echo $$ > %q\n' "$dir/pid"
++    printf 'exec > %q 2>&1 < /dev/null\n' "$dir/out"
++    printf '%q ' "$@"
++    printf '\necho $? > %q.tmp && mv %q.tmp %q\n' "$dir/rc" "$dir/rc" "$dir/rc"
++} > "$dir/run.sh"
++cat > "$dir/job.plist" << PLIST
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>Label</key><string>$label</string>
++<key>ProgramArguments</key><array><string>/bin/bash</string><string>$dir/run.sh</string></array>
++<key>ProcessType</key><string>Interactive</string>
++<key>RunAtLoad</key><true/>
++</dict></plist>
++PLIST
++
++tree() {
++    local child
++    for child in $(pgrep -P "$1"); do tree "$child"; done
++    echo "$1"
++}
++pump_pid=
++stop() {
++    trap - EXIT INT TERM
++    [[ -n $pump_pid ]] && kill "$pump_pid" 2> /dev/null
++    if [[ -s $dir/pid && ! -s $dir/rc ]]; then
++        # shellcheck disable=SC2046
++        kill -9 $(tree "$(cat "$dir/pid")") 2> /dev/null || true
++        echo "run-interactive: stopped $label" >&2
++    fi
++    launchctl bootout "gui/$uid/$label" 2> /dev/null || true
++    return 0
++}
++trap stop EXIT
++trap 'stop; exit 130' INT TERM
++
++launchctl bootstrap "gui/$uid" "$dir/job.plist" || { echo "run-interactive: cannot start $label" >&2; exit 125; }
++# Copy the output until the command has written its status and the output
++# is drained, so nothing is lost even when this side lags behind. Runs in
++# the background because bash only handles a signal once a foreground
++# child returns, but interrupts `wait` at once.
++python3 - "$dir" << 'PUMP' &
++import os, sys, time
++d = sys.argv[1]
++out, rc, pid = (os.path.join(d, n) for n in ("out", "rc", "pid"))
++src, dst, start, gone = open(out, "rb"), sys.stdout.buffer, time.time(), None
++while True:
++    chunk = src.read(1 << 16)
++    if chunk:
++        dst.write(chunk); dst.flush(); continue
++    if os.path.exists(rc):
++        rest = src.read()
++        if not rest:
++            sys.exit(0)
++        dst.write(rest); dst.flush(); continue
++    try:
++        os.kill(int(open(pid).read()), 0)
++        gone = None
++    except (OSError, ValueError):
++        if os.path.exists(pid) or time.time() - start > 60:
++            gone = gone or time.time()
++            if time.time() - gone > 3:
++                sys.exit(125)
++    time.sleep(0.2)
++PUMP
++pump_pid=$!
++wait "$pump_pid"
++pump_status=$?
++pump_pid=
++if [[ ! -s $dir/rc ]]; then
++    echo "run-interactive: $label exited without a status ($pump_status)" >&2
++    exit 125
++fi
++exit "$(cat "$dir/rc")"
+diff --git a/ios/scripts/simulator-products.py b/ios/scripts/simulator-products.py
+new file mode 100644
+index 000000000..919be3f99
+--- /dev/null
++++ b/ios/scripts/simulator-products.py
+@@ -0,0 +1,110 @@
++#!/usr/bin/env python3
++"""Stage or validate a complete, native Build/Products in a disposable runner's temp area."""
++
++import hashlib
++import json
++import os
++import plistlib
++import shutil
++import stat
++import sys
++from pathlib import Path
++
++
++def require(condition, message):
++    if not condition:
++        raise ValueError(message)
++
++
++def fingerprint(root, key):
++    # Hash the original tree including dotfiles, directory entries, permissions and link targets.
++    # Never follow links while walking. Relative framework links must resolve within Products.
++    digest = hashlib.sha256(key.encode() + b"\0")
++
++    def visit(path):
++        st = path.lstat()
++        name = str(path.relative_to(root))
++        link = ""
++        size = 0
++        if stat.S_ISLNK(st.st_mode):
++            link = os.readlink(path)
++            require(not os.path.isabs(link), "absolute product link")
++            depth = len(path.parent.relative_to(root).parts)
++            for part in Path(link).parts:
++                depth += -1 if part == ".." else 1
++                require(depth >= 0, "product link leaves the snapshot")
++            path.resolve(strict=True).relative_to(root)
++        elif stat.S_ISREG(st.st_mode):
++            size = st.st_size
++        else:
++            require(stat.S_ISDIR(st.st_mode), "unexpected product file type")
++        digest.update(json.dumps([name, st.st_mode, size, link]).encode() + b"\0")
++        if stat.S_ISDIR(st.st_mode):
++            for child in sorted(path.iterdir()):
++                visit(child)
++        elif stat.S_ISREG(st.st_mode):
++            with path.open("rb") as source:
++                for data in iter(lambda: source.read(1024 * 1024), b""):
++                    digest.update(data)
++
++    visit(root)
++    return digest.hexdigest()
++
++
++def validate(root, key):
++    require(root.resolve(strict=True) == root and root.is_dir(), "unexpected Products root")
++    checksum = fingerprint(root, key)
++    plan, = root.glob("*.xctestrun")
++    config, = plistlib.loads(plan.read_bytes())["TestConfigurations"]
++    target, = config["TestTargets"]
++    require(config["IsEnabled"] is True and target.get("IsEnabled", True) is True and
++            not any(value.get(k) for value in (config, target)
++                    for k in ("OnlyTestIdentifiers", "SkipTestIdentifiers")), "filtered or disabled tests")
++    require(target["BlueprintName"] == "HapiTests" and
++            target["TestHostBundleIdentifier"] == "run.hapi.app" and
++            target["TestHostPath"] == "__TESTROOT__/Debug-iphonesimulator/Hapi.app" and
++            target["TestBundlePath"] == "__TESTHOST__/PlugIns/HapiTests.xctest", "wrong test plan")
++
++    # The build uses ARCHS=$(uname -m), so require a native 64-bit simulator executable.
++    cpu = {"ARM64": 12, "X64": 7}[os.environ["RUNNER_ARCH"]]
++    header = b"\xcf\xfa\xed\xfe" + bytes([cpu, 0, 0, 1])
++    debug = root / "Debug-iphonesimulator"
++    host = debug / "Hapi.app"
++    for bundle in (host, host / "PlugIns/HapiTests.xctest", host / "PlugIns/HapiNotificationService.appex",
++                   debug / "HapiNotificationService.appex"):
++        info = plistlib.loads((bundle / "Info.plist").read_bytes())
++        if bundle == host:
++            require(info["CFBundleIdentifier"] == target["TestHostBundleIdentifier"], "wrong host identifier")
++        require(info["CFBundleExecutable"] == bundle.stem and
++                "iPhoneSimulator" in info["CFBundleSupportedPlatforms"], "wrong simulator bundle")
++        executable = bundle / bundle.stem
++        with executable.open("rb") as binary:
++            require(os.access(executable, os.X_OK) and binary.read(8) == header, "wrong native executable")
++    return checksum
++
++
++def main(mode, key):
++    require(key and mode in ("stage", "restore"), "expected stage or restore and a cache key")
++    temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
++    local = temp / "hapi-test-build/Build/Products"
++    stage = temp / "hapi-simulator-snapshot"
++    cached = stage / "Products"
++    manifest = stage / "SHA256"
++    require(local.resolve() == local and stage.resolve() == stage, "unexpected runner path")
++    if mode == "stage":
++        checksum = validate(local, key)
++        stage.mkdir()
++        shutil.copytree(local, cached, symlinks=True)
++        manifest.write_text(checksum + "\n", encoding="ascii")
++    else:
++        require(stat.S_ISREG(manifest.lstat().st_mode), "invalid manifest")
++        checksum = validate(cached, key)
++        require(manifest.read_text(encoding="ascii") == checksum + "\n", "checksum or key mismatch")
++        require(not local.exists(), "will not overwrite products")
++        local.parent.mkdir(parents=True, exist_ok=True)
++        cached.rename(local)
++    print(f"PRODUCTS {mode} {checksum}")
++
++
++if __name__ == "__main__":
++    main(*sys.argv[1:])
+diff --git a/ios/scripts/test-transcript.sh b/ios/scripts/test-transcript.sh
+index d28dce155..0dec675ee 100755
+--- a/ios/scripts/test-transcript.sh
++++ b/ios/scripts/test-transcript.sh
+@@ -14,7 +14,30 @@ items = [x for x in json.load(sys.stdin)["runtimes"]
+          and any(d["identifier"] == device_type for d in x.get("supportedDeviceTypes", []))]
+ print(max(items, key=lambda x: tuple(map(int, x["version"].split("."))))["identifier"])
+ ' "$device_type")
++if [[ ${1:-} == --reuse-device ]]; then
++    existing=$(xcrun simctl list devices available -j | python3 -c '
++import json, sys
++runtime, device_type = sys.argv[1:]
++devices = json.load(sys.stdin)["devices"].get(runtime, [])
++matching = [d for d in devices if d.get("deviceTypeIdentifier") == device_type]
++print(f"SIMULATOR inventory {runtime}: " + ", ".join("{}={}".format(d["name"], d["state"]) for d in devices), file=sys.stderr)
++if matching:
++    device = sorted(matching, key=lambda d: (d["state"] != "Booted", d["udid"]))[0]
++    print(device["udid"])
++' "$runtime" "$device_type")
++    if [[ -n $existing ]]; then
++        printf 'SIMULATOR existing %s %s %s\n' "$runtime" "$device_type" "$existing" >&2
++        printf '%s\n' "$existing"
++        exit 0
++    fi
++fi
++
+ device=$(xcrun simctl create "HAPI Transcript Tests" "$device_type" "$runtime")
++if [[ ${1:-} == --reuse-device ]]; then
++    printf 'SIMULATOR created %s %s %s\n' "$runtime" "$device_type" "$device" >&2
++    printf '%s\n' "$device"
++    exit 0
++fi
+ trap 'xcrun simctl delete "$device" >/dev/null 2>&1 || true' EXIT
+ 
+ result_bundle_args=()
+diff --git a/ios/scripts/tests/test_boot_and_test.py b/ios/scripts/tests/test_boot_and_test.py
+new file mode 100644
+index 000000000..12b5b36ca
+--- /dev/null
++++ b/ios/scripts/tests/test_boot_and_test.py
+@@ -0,0 +1,138 @@
++"""Exercise the actual subprocess boundary on macOS or Linux, without Xcode."""
++import json
++import os
++import re
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++
++HELPER = Path(__file__).resolve().parents[1] / "boot-and-test.py"
++ARGS = ["test-without-building", "-destination", "platform=iOS Simulator,id=abc", "", "$literal *"]
++FAKE = r'''#!/usr/bin/env python3
++import json, os, signal, subprocess, sys, time
++from pathlib import Path
++
++role = "boot" if Path(sys.argv[0]).name == "xcrun" else "xcode"
++first = "xcode" if os.environ["XCODE_FIRST"] == "true" else "boot"
++mode = os.environ["MODE"]
++peer = Path("boot" if role == "xcode" else "xcode")
++with Path(role).open("x") as fp:
++    json.dump(sys.argv[1:], fp)
++if role != first:
++    assert peer.exists()
++start = "[2026-12-12 01:23:27 +0000] Status=0, isTerminal=NO, Elapsed=00:00."
++banner = "  Command line invocation:  "
++if role == "boot":
++    print("Command line invocation:")  # never count the other command's text
++    print("warning: Status=0, isTerminal=NO")
++    print("Status=2, isTerminal=NO" if mode == "already" else "Monitoring boot")
++    if mode not in ("already", "missing-boot"):
++        if mode == "stderr":
++            print(start, file=sys.stderr)
++        else:
++            print(start)
++            print(start)
++else:
++    print("warning: Command line invocation: extra text")
++    if mode != "missing-xcode":
++        if mode == "ansi":
++            print("\x1b[1m  Command line invocation:  \x1b[0m")
++        elif mode == "split":
++            os.write(1, b"Command line invo")
++            os.write(2, b"chunk between pieces\n")
++            os.write(1, b"cation:\n")
++        else:
++            print(banner)  # deliberately no flush
++            print(banner)
++if role == first and mode != "missing-" + role:
++    deadline = time.monotonic() + 3
++    while not peer.exists() and time.monotonic() < deadline:
++        time.sleep(.005)
++    assert peer.exists(), "second process didn't launch on the marker"
++if mode == "pressure":
++    for fd in (2, 1):
++        for index in range(128):
++            os.write(fd, role.encode() + b"\xff" + b"x"*4096 + b"\n")
++if mode == "inherited":
++    subprocess.Popen([sys.executable, "-c",
++        "import sys,time; time.sleep(.15); print(sys.argv[1]+' late', flush=True); "
++        "print(sys.argv[1]+' err late', file=sys.stderr); time.sleep(4)", role])
++if role == "boot":
++    print("Status=4294967295, isTerminal=YES")
++print(role + " complete")
++print(role + " error stream", file=sys.stderr)
++code = int(os.environ[role.upper() + "_RC"])
++if code < 0:
++    signal.raise_signal(-code)
++sys.exit(code)
++'''
++
++
++class BootAndTestTests(unittest.TestCase):
++    def invoke(self, first, mode="normal", boot=0, xcode=0, device="ipad"):
++        with tempfile.TemporaryDirectory() as tmp:
++            d = Path(tmp)
++            for name in ("xcrun", "Fake Xcode"):
++                f = d / name
++                f.write_text(FAKE)
++                f.chmod(0o755)
++            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], DEVICE=device,
++                       BOOT_RC=str(boot), XCODE_RC=str(xcode), MODE=mode, XCODE_FIRST=str(first).lower())
++            env.pop("PYTHONUNBUFFERED", None)
++            p = subprocess.run([sys.executable, str(HELPER), "abc", str(d / "Fake Xcode"), *ARGS],
++                               env=env, cwd=d, capture_output=True, timeout=3 if mode == "inherited" else 9)
++            rc = xcode or boot
++            self.assertEqual(p.returncode, 128 - rc if rc < 0 else rc, p.stderr[-900:])
++            self.assertEqual(json.loads((d / "xcode").read_text()), ARGS)
++            self.assertEqual(json.loads((d / "boot").read_text()), ["simctl", "bootstatus", "abc", "-b"])
++        for role in (b"xcode", b"boot"):
++            self.assertEqual(p.stdout.count(role + b" complete\n"), 1)
++            self.assertEqual(p.stderr.count(role + b" error stream\n"), 1)
++        text = p.stdout.decode(errors="replace")
++        marks = re.findall(rf"^TIMING {device}-(\S+) \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{{6}}Z$", text, re.M)
++        self.assertEqual(len(marks), text.count("TIMING "))
++        self.assertEqual(marks.count("test-invoked"), 1)
++        self.assertEqual(marks.count("boot-start"), 1)
++        self.assertEqual(marks.count("ready"), int(not boot))
++        self.assertEqual(marks.count("banner-observed"), int(mode != "missing-xcode"))
++        self.assertEqual(marks[0], "test-invoked" if first else "boot-start")
++        if first and mode != "missing-xcode":
++            self.assertLess(marks.index("banner-observed"), marks.index("boot-start"))
++        self.assertIn(f"boot_rc={boot} xcode_rc={xcode}", text)
++        return p
++
++    def test_order_and_real_markers(self):
++        for first in (False, True):
++            for mode in ("normal", "split", "stderr", "ansi"):
++                with self.subTest(first=first, mode=mode):
++                    p = self.invoke(first, mode, device="iphone-a" if first else "iphone-b")
++                    self.assertIn(b"valid=True", p.stdout)
++        self.assertIn(b"status0=False boot_rc=0 xcode_rc=0 valid=True", self.invoke(True, "already").stdout)
++
++    def test_missing_marker_runs_both_commands_but_rejects_measurement(self):
++        for first, mode in ((False, "missing-boot"), (False, "missing-xcode"), (True, "missing-xcode")):
++            self.assertIn(b"valid=False", self.invoke(first, mode).stdout)
++
++    def test_failures(self):
++        for first in (False, True):
++            for boot, xcode in ((37, 0), (0, 65), (37, 65), (0, -15)):
++                self.assertIn(b"valid=False", self.invoke(first, boot=boot, xcode=xcode).stdout)
++
++        self.assertIn(b"valid=False", self.invoke(True, "missing-xcode", xcode=65).stdout)
++        self.assertIn(b"valid=False", self.invoke(False, "missing-boot", boot=37).stdout)
++
++    def test_drain_stdout_and_stderr(self):
++        for first in (False, True):
++            p = self.invoke(first, "pressure")
++            for role in (b"xcode", b"boot"):
++                for stream in (p.stdout, p.stderr):
++                    self.assertEqual(stream.count(role + b"\xff" + b"x"*4096 + b"\n"), 128)
++
++    def test_inherited_descriptors_do_not_hold_the_runner(self):
++        p = self.invoke(True, "inherited", xcode=65)
++        for role in (b"xcode", b"boot"):
++            self.assertIn(role + b" late\n", p.stdout)
++            self.assertIn(role + b" err late\n", p.stderr)
+diff --git a/ios/scripts/tests/test_simulator_products.py b/ios/scripts/tests/test_simulator_products.py
+new file mode 100644
+index 000000000..54a524917
+--- /dev/null
++++ b/ios/scripts/tests/test_simulator_products.py
+@@ -0,0 +1,115 @@
++import importlib.util
++import os
++import plistlib
++import tempfile
++import unittest
++from contextlib import redirect_stdout
++from io import StringIO
++from pathlib import Path
++from unittest.mock import patch
++
++
++script = Path(__file__).resolve().parents[1] / "simulator-products.py"
++spec = importlib.util.spec_from_file_location("simulator_products", script)
++products = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(products)
++
++
++class SimulatorProductsTests(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.ipad = Path(temp.name) / "iPad runner"
++        self.phone = Path(temp.name) / "iPhone runner"
++        self.phone.mkdir()
++        relative = Path("hapi-test-build/Build/Products")
++        self.source = self.ipad / relative
++        self.output = self.phone / relative
++        self.snapshot = self.phone / "hapi-simulator-snapshot"
++        debug = self.source / "Debug-iphonesimulator"
++        host = debug / "Hapi.app"
++        self.tests = host / "PlugIns/HapiTests.xctest"
++        for bundle in (host, self.tests, host / "PlugIns/HapiNotificationService.appex",
++                       debug / "HapiNotificationService.appex"):
++            bundle.mkdir(parents=True)
++            info = {"CFBundleExecutable": bundle.stem, "CFBundleSupportedPlatforms": ["iPhoneSimulator"]}
++            if bundle == host:
++                info["CFBundleIdentifier"] = "run.hapi.app"
++            (bundle / "Info.plist").write_bytes(plistlib.dumps(info))
++            binary = bundle / bundle.stem
++            binary.write_bytes(bytes.fromhex("cffaedfe0c000001"))
++            binary.chmod(0o755)
++        target = {"BlueprintName": "HapiTests", "TestHostBundleIdentifier": "run.hapi.app",
++                  "TestHostPath": "__TESTROOT__/Debug-iphonesimulator/Hapi.app",
++                  "TestBundlePath": "__TESTHOST__/PlugIns/HapiTests.xctest"}
++        plan = {"TestConfigurations": [{"IsEnabled": True, "TestTargets": [target]}]}
++        (self.source / "Hapi.xctestrun").write_bytes(plistlib.dumps(plan))
++        (self.source / ".fixture").write_bytes(b"original")
++
++    def invoke(self, mode, key="exact-key", arch="ARM64"):
++        temp = self.ipad if mode == "stage" else self.phone
++        with patch.dict(os.environ, RUNNER_TEMP=str(temp), RUNNER_ARCH=arch), redirect_stdout(StringIO()):
++            products.main(mode, key)
++
++    def stage(self):
++        self.invoke("stage")
++        (self.ipad / self.snapshot.name).rename(self.snapshot)
++
++    def test_round_trip_preserves_files_links_and_executable_mode(self):
++        (self.source / "alias").symlink_to(".fixture")
++        self.stage()
++        self.invoke("restore")
++        self.assertEqual((self.output / "alias").read_bytes(), b"original")
++        self.assertTrue((self.output / "alias").is_symlink())
++        self.assertTrue(os.access(self.output / self.tests.relative_to(self.source) / "HapiTests", os.X_OK))
++        self.assertTrue((self.source / "Hapi.xctestrun").is_file())
++
++    def test_wrong_key_architecture_or_modified_contents_never_install(self):
++        self.stage()
++        with self.assertRaisesRegex(ValueError, "key mismatch"):
++            self.invoke("restore", key="exact-key-other")
++        with self.assertRaisesRegex(ValueError, "native executable"):
++            self.invoke("restore", arch="X64")
++        (self.snapshot / "Products/.fixture").write_bytes(b"modified")
++        with self.assertRaisesRegex(ValueError, "checksum"):
++            self.invoke("restore")
++        self.assertFalse(self.output.exists())
++
++    def test_rejects_device_bundle_before_staging(self):
++        info = self.tests / "Info.plist"
++        data = plistlib.loads(info.read_bytes())
++        data["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
++        info.write_bytes(plistlib.dumps(data))
++        with self.assertRaisesRegex(ValueError, "simulator bundle"):
++            self.invoke("stage")
++
++    def test_rejects_disabled_filtered_or_retargeted_plan(self):
++        file = self.source / "Hapi.xctestrun"
++        original = file.read_bytes()
++        for edits in ({"IsEnabled": False}, {"SkipTestIdentifiers": ["OneTest"]},
++                      {"OnlyTestIdentifiers": ["OneTest"]}, {"TestHostBundleIdentifier": "another.app"}):
++            with self.subTest(edits=edits), self.assertRaises(ValueError):
++                plan = plistlib.loads(original)
++                config = plan["TestConfigurations"][0]
++                (config if "IsEnabled" in edits else config["TestTargets"][0]).update(edits)
++                file.write_bytes(plistlib.dumps(plan))
++                self.invoke("stage")
++        self.assertFalse((self.ipad / self.snapshot.name).exists())
++
++    def test_rejects_links_outside_products(self):
++        external = self.source.parent / "external"
++        external.touch()
++        for target in ("../external", str(external)):
++            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "link"):
++                (self.source / "link").symlink_to(target)
++                self.invoke("stage")
++            (self.source / "link").unlink()
++
++    def test_existing_output_is_untouched(self):
++        self.stage()
++        self.output.mkdir(parents=True)
++        marker = self.output / "keep"
++        marker.touch()
++        with self.assertRaisesRegex(ValueError, "overwrite"):
++            self.invoke("restore")
++        self.assertEqual(list(self.output.iterdir()), [marker])

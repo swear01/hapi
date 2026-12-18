@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 18 Dec 2026 23:12:50 +0800
+Subject: [PATCH 72/84] Carry upstream PR #2987: fix(web): preserve live
+ session additions and removals during list refetches
+
+---
+ web/src/hooks/queries/useSessions.ts |  14 ++--
+ web/src/hooks/useSSE.test.ts         | 112 ++++++++++++++++++++++++++-
+ web/src/hooks/useSSE.ts              |   7 +-
+ web/src/lib/sessionListRead.ts       |  76 ++++++++++++++++++
+ 4 files changed, 197 insertions(+), 12 deletions(-)
+ create mode 100644 web/src/lib/sessionListRead.ts
+
+diff --git a/web/src/hooks/queries/useSessions.ts b/web/src/hooks/queries/useSessions.ts
+index c58710b36..2016797b6 100644
+--- a/web/src/hooks/queries/useSessions.ts
++++ b/web/src/hooks/queries/useSessions.ts
+@@ -3,6 +3,7 @@ import { compareSessionSummaries } from '@hapi/protocol'
+ import type { ApiClient } from '@/api/client'
+ import type { SessionsResponse, SessionSummary } from '@/types/api'
+ import { queryKeys } from '@/lib/query-keys'
++import { applySessionMembership, readSessionList } from '@/lib/sessionListRead'
+ import { reconcileDelayedListSession } from '@/lib/sessionPatch'
+ import { reconcileAttachedJobsFromCache } from './reconcileAttachedJobs'
+ 
+@@ -23,18 +24,15 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
+             if (!api) {
+                 throw new Error('API unavailable')
+             }
+-            const response = await api.getSessions()
++            const { response, events } = await readSessionList(queryClient, () => api.getSessions())
+             // SSE may have delivered newer input while this GET was in flight.
+             // Retain its monotonic ordering clock, not deleted rows or stale data.
+             const current = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)
+             const cached = new Map(current?.sessions.map(s => [s.id, s]))
+-            const withClocks: SessionsResponse = {
+-                ...response,
+-                sessions: response.sessions
+-                    .map(session => reconcileDelayedListSession(cached.get(session.id), session))
+-                    .sort(compareSessionSummaries)
+-            }
+-            return reconcileAttachedJobsFromCache(withClocks, current)
++            const fetched = response.sessions.map(session => reconcileDelayedListSession(cached.get(session.id), session))
++            const sessions = applySessionMembership(queryClient, fetched, cached, events)
++            sessions.sort(compareSessionSummaries)
++            return reconcileAttachedJobsFromCache({ ...response, sessions }, current)
+         },
+         enabled: Boolean(api) && (options.enabled ?? true),
+     })
+diff --git a/web/src/hooks/useSSE.test.ts b/web/src/hooks/useSSE.test.ts
+index bcdcdaebd..2425ba11b 100644
+--- a/web/src/hooks/useSSE.test.ts
++++ b/web/src/hooks/useSSE.test.ts
+@@ -6,6 +6,9 @@ import type { SessionSummary } from '@/types/api'
+ import type { Session } from '@/types/api'
+ import { readSessionWithLiveUpdates } from '@/lib/sessionDetailRead'
+ import { queryKeys } from '@/lib/query-keys'
++import { useSessions } from './queries/useSessions'
++import type { ApiClient } from '@/api/client'
++import type { SessionsResponse } from '@/types/api'
+ import { reconcileDelayedListSession } from '@/lib/sessionPatch'
+ import { findLatestCompletedBoundaryId } from '@/lib/assistant-runtime'
+ import type { VisibleChatBlock } from '@/chat/toolGroups'
+@@ -64,8 +67,8 @@ class FakeEventSource {
+         this.onopen?.()
+     }
+ 
+-    simulateMessage(data: unknown): void {
+-        this.onmessage?.({ data: JSON.stringify(data) } as MessageEvent<string>)
++    simulateMessage(data: unknown, lastEventId = ''): void {
++        this.onmessage?.({ data: JSON.stringify(data), lastEventId } as MessageEvent<string>)
+     }
+ }
+ 
+@@ -98,6 +101,111 @@ describe('useSSE connection liveness (mobile suspend/resume)', () => {
+         vi.useRealTimers()
+     })
+ 
++    it.each(['add then remove', 'add and remove different rows'])(
++        'preserves SSE membership during a delayed list refetch: %s', async scenario => {
++            const { queryClient } = renderUseSSE()
++            const source = FakeEventSource.instances[0]!
++            source.simulateOpen()
++            const leader = makeSummary({ id: 'leader', pinned: true })
++            const child = makeSummary({ id: 'child', metadata: { path: '/project', groupLeaderId: leader.id } })
++            const transient = scenario === 'add then remove'
++            const removed = transient ? child : makeSummary({ id: 'removed' })
++            const discovered = makeSummary({ id: 'discovered' })
++            queryClient.setQueryData(queryKeys.sessions, { sessions: transient ? [leader] : [leader, removed] })
++            let resolve!: (response: SessionsResponse) => void
++            const getSessions = () => new Promise<SessionsResponse>(done => { resolve = done })
++            const api = { getSessions } as unknown as ApiClient
++            const wrapper = ({ children }: { children: ReactNode }) =>
++                createElement(QueryClientProvider, { client: queryClient }, children)
++            const { result } = renderHook(() => useSessions(api, { enabled: false }), { wrapper })
++            const ids = () => queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)!.sessions.map(s => s.id)
++
++            await act(async () => {
++                const pending = result.current.refetch()
++                source.simulateMessage({
++                    type: 'session-added', sessionId: child.id,
++                    data: {
++                        ...child, namespace: 'test', seq: 1, createdAt: 1, thinkingAt: 0,
++                        metadata: { ...child.metadata, host: 'test' }, agentState: null
++                    }
++                })
++                expect(ids()).toContain(child.id)
++                source.simulateMessage({ type: 'session-removed', sessionId: removed.id })
++                expect(ids()).not.toContain(removed.id)
++                resolve({ sessions: [leader, removed, discovered] })
++                await pending
++            })
++            expect(ids().sort()).toEqual(transient ? ['discovered', 'leader'] : ['child', 'discovered', 'leader'])
++        }
++    )
++
++    it.each(['missing', 'inactive'])('keeps a live addition active on first load when REST reports it as %s', async state => {
++        const { queryClient } = renderUseSSE()
++        const source = FakeEventSource.instances[0]!
++        source.simulateOpen()
++        const child = makeSummary({ id: 'child', active: false, thinkingRevision: 1, hubGeneration: 'hub' })
++        let resolve!: (response: SessionsResponse) => void
++        const getSessions = () => new Promise<SessionsResponse>(done => { resolve = done })
++        const api = { getSessions } as unknown as ApiClient
++        const wrapper = ({ children }: { children: ReactNode }) =>
++            createElement(QueryClientProvider, { client: queryClient }, children)
++        const { result } = renderHook(() => useSessions(api, { enabled: false }), { wrapper })
++
++        await act(async () => {
++            const pending = result.current.refetch()
++            source.simulateMessage({
++                type: 'session-added', sessionId: child.id,
++                data: { ...child, namespace: 'test', seq: 1, createdAt: 1, thinkingAt: 0, agentState: null }
++            })
++            source.simulateMessage({
++                type: 'session-updated', sessionId: child.id,
++                data: { active: true, activeAt: 3000, thinkingRevision: 2, hubGeneration: 'hub' }
++            })
++            expect(queryClient.getQueryData(queryKeys.sessions)).toBeUndefined()
++            resolve({ sessions: state === 'missing' ? [] : [child] })
++            await pending
++        })
++        expect(queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)?.sessions).toMatchObject([
++            { id: child.id, active: true, activeAt: 3000, thinkingRevision: 2 }
++        ])
++    })
++
++    it.each([
++        ['aaaaaaaa:9:cccccccc', false],
++        ['aaaaaaaa:11:cccccccc', true],
++        ['bbbbbbbb:1:dddddddd', true]
++    ] as const)('orders membership across two streams during refetch (add %s)', async (cursor, present) => {
++        const { queryClient } = renderUseSSE()
++        queryClient.setQueryData(queryKeys.sessions, { sessions: [] })
++        let resolve!: (response: SessionsResponse) => void
++        const getSessions = () => new Promise<SessionsResponse>(done => { resolve = done })
++        const api = { getSessions } as unknown as ApiClient
++        const wrapper = ({ children }: { children: ReactNode }) =>
++            createElement(QueryClientProvider, { client: queryClient }, children)
++        const { result } = renderHook(() => {
++            useSSE({
++                enabled: true, token: 'test-token', baseUrl: 'http://hub.test',
++                subscription: { sessionId: 'child' }, onEvent: () => {}
++            })
++            return useSessions(api, { enabled: false })
++        }, { wrapper })
++        const [globalStream, selectedStream] = FakeEventSource.instances
++        globalStream!.simulateOpen()
++        selectedStream!.simulateOpen()
++        const ids = () => queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)!.sessions.map(s => s.id)
++        await act(async () => {
++            const pending = result.current.refetch()
++            selectedStream!.simulateMessage({ type: 'session-removed', sessionId: 'child' }, 'aaaaaaaa:10:cccccccc')
++            globalStream!.simulateMessage({
++                type: 'session-added', sessionId: 'child',
++                data: { ...makeSummary({ id: 'child' }), namespace: 'test', seq: 1, createdAt: 1, thinkingAt: 0, agentState: null }
++            }, cursor)
++            resolve({ sessions: [] })
++            await pending
++        })
++        expect(ids()).toEqual(present ? ['child'] : [])
++    })
++
+     it('reconnects on visibility resume when a heartbeat interval was missed', () => {
+         const onDisconnect = vi.fn()
+         const { unmount } = renderUseSSE({ onDisconnect })
+diff --git a/web/src/hooks/useSSE.ts b/web/src/hooks/useSSE.ts
+index 457bfc209..25e0222cf 100644
+--- a/web/src/hooks/useSSE.ts
++++ b/web/src/hooks/useSSE.ts
+@@ -26,6 +26,7 @@ import type {
+     SyncEvent
+ } from '@/types/api'
+ import { observeSessionDetail } from '@/lib/sessionDetailRead'
++import { observeSessionMembership } from '@/lib/sessionListRead'
+ import { queryKeys } from '@/lib/query-keys'
+ import { applyAgyCatalogAnnouncement } from '@/lib/agyCatalogAnnouncement'
+ import { clearMessageWindow, getMessageWindowState, ingestIncomingMessages, markMessagesConsumed, markMessagesIndeterminate, markMessagesDispatching, markMessagesRequeued, removeOptimisticMessage, updateMessageStatus } from '@/lib/message-window-store'
+@@ -892,7 +893,7 @@ export function useSSE(options: {
+             })
+         }
+ 
+-        const handleSyncEvent = (event: SyncEvent) => {
++        const handleSyncEvent = (event: SyncEvent, cursor: string) => {
+             lastActivityAtRef.current = Date.now()
+ 
+             if (event.type === 'heartbeat') {
+@@ -987,12 +988,14 @@ export function useSSE(options: {
+ 
+             if (event.type === 'session-added' || event.type === 'session-updated' || event.type === 'session-removed') {
+                 if (event.type === 'session-removed') {
++                    if (!observeSessionMembership(queryClient, event.sessionId, null, cursor)) return
+                     removeSessionSummary(event.sessionId)
+                     void queryClient.removeQueries({ queryKey: queryKeys.session(event.sessionId) })
+                     clearMessageWindow(event.sessionId)
+                     queueScratchlistStatusInvalidation()
+                 } else if (isSessionRecord(event.data) && event.data.id === event.sessionId) {
+                     const incoming = event.data
++                    if (event.type === 'session-added' && !observeSessionMembership(queryClient, event.sessionId, incoming, cursor)) return
+                     observeSessionDetail(queryClient, event.sessionId, incoming)
+                     queryClient.setQueryData<SessionResponse>(queryKeys.session(event.sessionId), previous => ({ session: {
+                         ...incoming,
+@@ -1075,7 +1078,7 @@ export function useSSE(options: {
+                 return
+             }
+ 
+-            handleSyncEvent(parsed as SyncEvent)
++            handleSyncEvent(parsed as SyncEvent, message.lastEventId)
+ 
+             // Track the hub's replay cursor - after handling, so a throwing
+             // handler leaves the cursor behind the event and the hub replays
+diff --git a/web/src/lib/sessionListRead.ts b/web/src/lib/sessionListRead.ts
+new file mode 100644
+index 000000000..d01777da9
+--- /dev/null
++++ b/web/src/lib/sessionListRead.ts
+@@ -0,0 +1,76 @@
++import type { QueryClient } from '@tanstack/react-query'
++import { toSessionSummary } from '@hapi/protocol'
++import type { Session, SessionResponse, SessionsResponse, SessionSummary } from '@/types/api'
++import { queryKeys } from '@/lib/query-keys'
++import { reconcileDelayedListSession } from '@/lib/sessionPatch'
++
++// A row can appear and disappear between two cache snapshots. Track the
++// last explicit membership event for each ID over each request's lifetime.
++type Membership = Map<string, { session: Session | null; cursor?: string }>
++const pending = new WeakMap<QueryClient, Set<Membership>>()
++
++// SSEManager assigns epoch:sequence:namespaceTag across both streams.
++// Without comparable cursors (including a restart), use arrival order.
++function isOlderCursor(cursor?: string, previous?: string): boolean {
++    if (!cursor || !previous) return false
++    const [epoch, seq, tag] = cursor.split(':')
++    const [priorEpoch, priorSeq, priorTag] = previous.split(':')
++    return Boolean(epoch && tag && epoch === priorEpoch && tag === priorTag)
++        && Number.isSafeInteger(Number(seq)) && Number(seq) > 0
++        && Number.isSafeInteger(Number(priorSeq)) && Number(seq) < Number(priorSeq)
++}
++
++export function observeSessionMembership(client: QueryClient, id: string, session: Session | null, cursor?: string): boolean {
++    const requests = pending.get(client)
++    if (!requests) return true
++    // Reject before mutating either cache or any overlapping read.
++    for (const events of requests) {
++        if (isOlderCursor(cursor, events.get(id)?.cursor)) return false
++    }
++    for (const events of requests) events.set(id, { session, cursor })
++    return true
++}
++
++export async function readSessionList(client: QueryClient, read: () => Promise<SessionsResponse>) {
++    const requests = pending.get(client) ?? new Set<Membership>()
++    pending.set(client, requests)
++    const events: Membership = new Map()
++    requests.add(events)
++    try {
++        const response = await read()
++        return { response, events }
++    } finally {
++        requests.delete(events)
++        if (!requests.size) pending.delete(client)
++    }
++}
++
++export function applySessionMembership(
++    client: QueryClient,
++    sessions: SessionSummary[],
++    cached: ReadonlyMap<string, SessionSummary>,
++    events: Membership
++): SessionSummary[] {
++    if (!events.size) return sessions
++    const rows = new Map(sessions.map(session => [session.id, session]))
++    for (const [id, { session }] of events) {
++        if (!session) {
++            rows.delete(id)
++            continue
++        }
++        // On first load, only the detail cache receives patches after the add.
++        // Use it as the live side of the usual revision check even if REST
++        // already includes an older snapshot of this session.
++        const fetched = rows.get(id)
++        const summary = cached.get(id)
++        if (summary) {
++            if (!fetched) rows.set(id, summary)
++            continue
++        }
++        const live = toSessionSummary(
++            client.getQueryData<SessionResponse>(queryKeys.session(id))?.session ?? session
++        )
++        rows.set(id, fetched ? reconcileDelayedListSession(live, fetched) : live)
++    }
++    return [...rows.values()]
++}

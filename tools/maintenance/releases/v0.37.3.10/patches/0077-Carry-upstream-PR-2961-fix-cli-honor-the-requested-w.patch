@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 18 Dec 2026 23:12:58 +0800
+Subject: [PATCH 77/84] Carry upstream PR #2961: fix(cli): honor the requested
+ workspace in compiled child sessions
+
+---
+ cli/src/commands/runCli.test.ts     | 24 +++++++++
+ cli/src/commands/runCli.ts          |  2 +
+ cli/src/utils/invokedCwd.ts         | 11 ++++-
+ cli/src/utils/spawnHappyCLI.test.ts | 76 +++++++++++++++++------------
+ cli/src/utils/spawnHappyCLI.ts      | 37 ++++++--------
+ 5 files changed, 94 insertions(+), 56 deletions(-)
+
+diff --git a/cli/src/commands/runCli.test.ts b/cli/src/commands/runCli.test.ts
+index 6f4ed64d9..7a0f4385e 100644
+--- a/cli/src/commands/runCli.test.ts
++++ b/cli/src/commands/runCli.test.ts
+@@ -64,6 +64,30 @@ describe('CLI entrypoint', () => {
+         vi.restoreAllMocks()
+     })
+ 
++    it('keeps the launch directory local to this CLI when a terminal changes directory', async () => {
++        const { getInvokedCwd } = await import('@/utils/invokedCwd')
++        const { buildFilteredEnv } = await import('@/terminal/TerminalManager')
++        const { execFileSync } = await import('node:child_process')
++        const { resolve } = await import('node:path')
++        const workspace = resolve('project A ')
++        vi.stubEnv('HAPI_INVOKED_CWD', workspace)
++        try {
++            getCliArgsMock.mockReturnValue(['codex'])
++            await runCli()
++
++            expect(getInvokedCwd()).toBe(workspace)
++            expect(process.env.HAPI_INVOKED_CWD).toBeUndefined()
++            const cwd = resolve('src')
++            const modulePath = resolve('src/utils/invokedCwd.ts')
++            const reported = execFileSync('bun', ['-e',
++                `import { getInvokedCwd } from ${JSON.stringify(modulePath)}; process.stdout.write(getInvokedCwd())`
++            ], { cwd, env: buildFilteredEnv(), encoding: 'utf8' })
++            expect(reported).toBe(cwd)
++        } finally {
++            vi.unstubAllEnvs()
++        }
++    })
++
+     it.each(['--help', '-h', 'help', '--version', '-v'])('handles top-level %s without session initialization', async (arg) => {
+         getCliArgsMock.mockReturnValue([arg])
+         await runCli()
+diff --git a/cli/src/commands/runCli.ts b/cli/src/commands/runCli.ts
+index 3ded3bac7..fa0feeb18 100644
+--- a/cli/src/commands/runCli.ts
++++ b/cli/src/commands/runCli.ts
+@@ -1,5 +1,6 @@
+ import packageJson from '../../package.json'
+ import { clearInheritedCursorOrigin } from '@/agent/cursorOriginEnv'
++import { captureInvokedCwd } from '@/utils/invokedCwd'
+ import { getCliArgs } from '@/utils/cliArgs'
+ import { ensureLoopbackProxyBypass } from '@/utils/proxyEnv'
+ import { printCliHelp } from './help'
+@@ -20,6 +21,7 @@ const PRESERVE_CURSOR_ORIGIN_COMMANDS = new Set([
+ ])
+ 
+ export async function runCli(): Promise<void> {
++    captureInvokedCwd()
+     const args = getCliArgs()
+ 
+     if (args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
+diff --git a/cli/src/utils/invokedCwd.ts b/cli/src/utils/invokedCwd.ts
+index 115f86e64..66c01fd01 100644
+--- a/cli/src/utils/invokedCwd.ts
++++ b/cli/src/utils/invokedCwd.ts
+@@ -1,7 +1,16 @@
+ import { isAbsolute } from 'node:path';
+ 
++let launchCwd: string | undefined;
++
++// Only this CLI invocation owns the override. A terminal or agent may change
++// directories before launching another HAPI process.
++export function captureInvokedCwd(): void {
++    launchCwd = process.env.HAPI_INVOKED_CWD;
++    delete process.env.HAPI_INVOKED_CWD;
++}
++
+ export function getInvokedCwd(): string {
+-    const invokedCwd = process.env.HAPI_INVOKED_CWD?.trim();
++    const invokedCwd = launchCwd ?? process.env.HAPI_INVOKED_CWD;
+     if (invokedCwd && isAbsolute(invokedCwd)) {
+         return invokedCwd;
+     }
+diff --git a/cli/src/utils/spawnHappyCLI.test.ts b/cli/src/utils/spawnHappyCLI.test.ts
+index 78de8ca11..b325cd276 100644
+--- a/cli/src/utils/spawnHappyCLI.test.ts
++++ b/cli/src/utils/spawnHappyCLI.test.ts
+@@ -287,49 +287,61 @@ describe('spawnHappyCLI windowsHide behavior', () => {
+     expect((options as SpawnOptions | undefined)?.env?.HAPI_CLI_EXECUTABLE).toBe(process.env.HAPI_CLI_EXECUTABLE);
+   });
+ 
+-  it('passes invoked workspace cwd to child processes when cwd is provided', async () => {
+-    const { spawnHappyCLI } = await import('./spawnHappyCLI');
+-    const childCwd = 'C:\\workspace\\project';
++  describe.each([false, true])('invoked cwd (compiled=%s)', (compiled) => {
++    beforeEach(() => {
++      isBunCompiledMock.mockReturnValue(compiled);
++    });
+ 
+-    spawnHappyCLI(['runner', 'start-sync'], {
+-      cwd: childCwd,
+-      stdio: 'ignore'
++    it('preserves a logical workspace path through a symlink', async () => {
++      const { mkdtemp, mkdir, symlink, rm } = await import('node:fs/promises');
++      const { tmpdir } = await import('node:os');
++      const { join } = await import('node:path');
++      const { spawnHappyCLI } = await import('./spawnHappyCLI');
++      delete process.env.HAPI_INVOKED_CWD;
++      const root = await mkdtemp(join(tmpdir(), 'hapi-cwd-'));
++      try {
++        const target = join(root, 'project');
++        const cwd = join(root, 'link');
++        await mkdir(target);
++        await symlink(target, cwd, 'junction');
++
++        spawnHappyCLI(['codex', '--started-by', 'runner'], { cwd });
++
++        const options = getSpawnOptionsOrThrow();
++        expect(options.cwd).toBe(cwd);
++        expect(options.env?.HAPI_INVOKED_CWD).toBe(cwd);
++      } finally {
++        await rm(root, { recursive: true, force: true });
++      }
+     });
+ 
+-    const options = getSpawnOptionsOrThrow();
+-    expect(options.env?.HAPI_INVOKED_CWD).toBe(childCwd);
+-  });
++    it('preserves spaces in an explicit POSIX workspace name', async () => {
++      const { spawnHappyCLI } = await import('./spawnHappyCLI');
++      const cwd = '/workspace/project ';
+ 
+-  it('prefers the explicit child cwd over an inherited HAPI_INVOKED_CWD', async () => {
+-    const { spawnHappyCLI } = await import('./spawnHappyCLI');
+-    const inheritedInvokedCwd = 'C:\\workspace\\other-project';
+-    const childCwd = 'C:\\workspace\\project';
++      spawnHappyCLI(['codex', '--started-by', 'runner'], { cwd });
+ 
+-    spawnHappyCLI(['runner', 'start-sync'], {
+-      cwd: childCwd,
+-      env: {
+-        HAPI_INVOKED_CWD: inheritedInvokedCwd
+-      },
+-      stdio: 'ignore'
++      expect(getSpawnOptionsOrThrow().env?.HAPI_INVOKED_CWD).toBe(cwd);
+     });
+ 
+-    const options = getSpawnOptionsOrThrow();
+-    expect(options.env?.HAPI_INVOKED_CWD).toBe(childCwd);
+-  });
++    it('prefers the explicit child cwd over an inherited HAPI_INVOKED_CWD', async () => {
++      const { spawnHappyCLI } = await import('./spawnHappyCLI');
++      const cwd = 'C:\\workspace\\project';
++      const env = { HAPI_INVOKED_CWD: 'C:\\workspace\\other-project' };
+ 
+-  it('keeps an existing absolute HAPI_INVOKED_CWD when no child cwd is provided', async () => {
+-    const { spawnHappyCLI } = await import('./spawnHappyCLI');
+-    const inheritedInvokedCwd = 'C:\\workspace\\other-project';
++      spawnHappyCLI(['codex', '--started-by', 'runner'], { cwd, env });
+ 
+-    spawnHappyCLI(['runner', 'start-sync'], {
+-      env: {
+-        HAPI_INVOKED_CWD: inheritedInvokedCwd
+-      },
+-      stdio: 'ignore'
++      expect(getSpawnOptionsOrThrow().env?.HAPI_INVOKED_CWD).toBe(cwd);
+     });
+ 
+-    const options = getSpawnOptionsOrThrow();
+-    expect(options.env?.HAPI_INVOKED_CWD).toBe(inheritedInvokedCwd);
++    it('keeps an existing absolute HAPI_INVOKED_CWD when no child cwd is provided', async () => {
++      const { spawnHappyCLI } = await import('./spawnHappyCLI');
++      const inherited = 'C:\\workspace\\other-project';
++
++      spawnHappyCLI(['runner', 'start-sync'], { env: { HAPI_INVOKED_CWD: inherited } });
++
++      expect(getSpawnOptionsOrThrow().env?.HAPI_INVOKED_CWD).toBe(inherited);
++    });
+   });
+ });
+ 
+diff --git a/cli/src/utils/spawnHappyCLI.ts b/cli/src/utils/spawnHappyCLI.ts
+index 2462cabd1..6efc88df6 100644
+--- a/cli/src/utils/spawnHappyCLI.ts
++++ b/cli/src/utils/spawnHappyCLI.ts
+@@ -29,6 +29,7 @@ import { spawn, spawnSync, SpawnOptions, type ChildProcess } from 'child_process
+ import { join, isAbsolute, resolve, win32 } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import { isBunCompiled, projectPath } from '@/projectPath';
++import { getInvokedCwd } from '@/utils/invokedCwd';
+ import { logger } from '@/ui/logger';
+ import { existsSync } from 'node:fs';
+ import { DISCLAIM_RESPONSIBILITY_ENV, shouldDisclaimResponsibility } from '@/runtime/disclaimExec';
+@@ -157,17 +158,11 @@ function resolveInvokedCwd(cwd: SpawnOptions['cwd']): string {
+     return fileURLToPath(cwd);
+   }
+ 
+-  if (typeof cwd === 'string' && cwd.trim().length > 0) {
+-    const normalizedCwd = cwd.trim();
+-    return isCrossPlatformAbsolutePath(normalizedCwd) ? normalizedCwd : resolve(normalizedCwd);
++  if (typeof cwd === 'string' && cwd.length > 0) {
++    return isCrossPlatformAbsolutePath(cwd) ? cwd : resolve(cwd);
+   }
+ 
+-  const inheritedInvokedCwd = process.env.HAPI_INVOKED_CWD?.trim();
+-  if (inheritedInvokedCwd && isCrossPlatformAbsolutePath(inheritedInvokedCwd)) {
+-    return inheritedInvokedCwd;
+-  }
+-
+-  return process.cwd();
++  return getInvokedCwd();
+ }
+ 
+ export function resolveHappyCliExecutable(): string {
+@@ -267,19 +262,17 @@ export function spawnHappyCLI(args: string[], options: SpawnOptions = {}): Child
+   // windowsHide: true suppresses this to prevent cmd windows from accumulating.
+   const finalOptions: SpawnOptions = { ...options };
+   const finalEnv = { ...process.env, ...options.env };
+-  let shouldSetEnv = false;
+   if (compiledMode) {
+     finalEnv[HAPI_CLI_EXECUTABLE_ENV] = spawnCommand;
+-    shouldSetEnv = true;
+-  } else {
+-    const invokedCwd = finalEnv.HAPI_INVOKED_CWD?.trim();
+-    const hasExplicitCwd = 'cwd' in options && options.cwd !== undefined;
+-    finalEnv.HAPI_INVOKED_CWD = hasExplicitCwd
+-      ? resolveInvokedCwd(options.cwd)
+-      : invokedCwd && isCrossPlatformAbsolutePath(invokedCwd)
+-        ? invokedCwd
+-        : resolveInvokedCwd(options.cwd);
+-    shouldSetEnv = true;
++  }
++  // An explicit child workspace takes precedence over the runner's launch directory.
++  if (options.cwd !== undefined) {
++    finalEnv.HAPI_INVOKED_CWD = resolveInvokedCwd(options.cwd);
++  } else if (!compiledMode) {
++    const invokedCwd = finalEnv.HAPI_INVOKED_CWD;
++    finalEnv.HAPI_INVOKED_CWD = invokedCwd && isCrossPlatformAbsolutePath(invokedCwd)
++      ? invokedCwd
++      : getInvokedCwd();
+   }
+   // Set or cleared explicitly so an inherited request never leaks to a child.
+   if (disclaimResponsibility) {
+@@ -287,9 +280,7 @@ export function spawnHappyCLI(args: string[], options: SpawnOptions = {}): Child
+   } else {
+     delete finalEnv[DISCLAIM_RESPONSIBILITY_ENV];
+   }
+-  if (shouldSetEnv) {
+-    finalOptions.env = finalEnv;
+-  }
++  finalOptions.env = finalEnv;
+   if (process.platform === 'win32' && options.detached) {
+     finalOptions.windowsHide = true;
+   }

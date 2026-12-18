@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 18 Dec 2026 23:12:57 +0800
+Subject: [PATCH 76/84] Carry upstream PR #2956: fix(web): open the path menu
+ on folders in the directory tree
+
+---
+ web/README.md                                 |  1 +
+ web/src/components/FileActionMenu.tsx         | 34 ++++++----
+ .../SessionFiles/DirectoryTree.test.tsx       | 38 ++++++++++-
+ .../components/SessionFiles/DirectoryTree.tsx | 14 ++--
+ web/src/hooks/useAnchoredMenu.ts              | 31 +++++++--
+ web/src/lib/locales/en.ts                     |  2 +-
+ web/src/lib/locales/ja.ts                     |  2 +-
+ web/src/lib/locales/ru.ts                     |  2 +-
+ web/src/lib/locales/zh-CN.ts                  |  2 +-
+ web/src/routes/sessions/files.test.tsx        | 68 +++++++++++++++++--
+ web/src/routes/sessions/files.tsx             | 12 +++-
+ 11 files changed, 169 insertions(+), 37 deletions(-)
+
+diff --git a/web/README.md b/web/README.md
+index 404077a6a..4c310a9fa 100644
+--- a/web/README.md
++++ b/web/README.md
+@@ -122,6 +122,7 @@ hatch for another agent naming.
+ 
+ - Git status view (staged/unstaged files).
+ - File search with ripgrep.
++- In the Directories tab, right-click or long-press a file or folder to copy its path or add it to the chat composer. The workspace root uses `.` as its relative path. Absolute paths are available when the session has a working directory.
+ - Navigate to file viewer.
+ 
+ ### File viewer (`src/routes/sessions/file.tsx`)
+diff --git a/web/src/components/FileActionMenu.tsx b/web/src/components/FileActionMenu.tsx
+index b304c1947..bf7f1a774 100644
+--- a/web/src/components/FileActionMenu.tsx
++++ b/web/src/components/FileActionMenu.tsx
+@@ -11,7 +11,7 @@ type FileActionMenuProps = {
+     /** Workspace-relative path, e.g. `src/routes/sessions/file.tsx`. */
+     relativePath: string
+     /** Absolute path resolved against the session working directory. */
+-    absolutePath: string
++    absolutePath: string | null
+     anchorPoint: AnchoredMenuPoint
+     onAddToComposer: () => void
+     menuId?: string
+@@ -29,13 +29,19 @@ export function FileActionMenu(props: FileActionMenuProps) {
+         onAddToComposer,
+         menuId,
+     } = props
+-    const { menuRef, menuStyle } = useAnchoredMenu({ isOpen, onClose, anchorPoint, align: 'start' })
++    const { menuRef, menuStyle, dismiss } = useAnchoredMenu({
++        isOpen,
++        onClose,
++        anchorPoint,
++        align: 'start',
++        restoreFocus: true,
++    })
+     const internalId = useId()
+     const resolvedMenuId = menuId ?? `file-action-menu-${internalId}`
+     const headingId = `${resolvedMenuId}-heading`
+ 
+     const handleCopy = async (value: string) => {
+-        onClose()
++        dismiss()
+         try {
+             await safeCopyToClipboard(value)
+             haptic.notification('success')
+@@ -83,16 +89,18 @@ export function FileActionMenu(props: FileActionMenuProps) {
+                     {t('file.menu.copyPath')}
+                 </button>
+ 
+-                <button
+-                    type="button"
+-                    role="menuitem"
+-                    className={itemClassName}
+-                    title={absolutePath}
+-                    onClick={() => void handleCopy(absolutePath)}
+-                >
+-                    <CopyIcon className="h-[18px] w-[18px] text-[var(--app-hint)]" />
+-                    {t('file.menu.copyAbsolutePath')}
+-                </button>
++                {absolutePath ? (
++                    <button
++                        type="button"
++                        role="menuitem"
++                        className={itemClassName}
++                        title={absolutePath}
++                        onClick={() => void handleCopy(absolutePath)}
++                    >
++                        <CopyIcon className="h-[18px] w-[18px] text-[var(--app-hint)]" />
++                        {t('file.menu.copyAbsolutePath')}
++                    </button>
++                ) : null}
+ 
+                 <button
+                     type="button"
+diff --git a/web/src/components/SessionFiles/DirectoryTree.test.tsx b/web/src/components/SessionFiles/DirectoryTree.test.tsx
+index 4da15a112..1886b0490 100644
+--- a/web/src/components/SessionFiles/DirectoryTree.test.tsx
++++ b/web/src/components/SessionFiles/DirectoryTree.test.tsx
+@@ -13,8 +13,8 @@ const mocks = vi.hoisted(() => ({
+ }))
+ 
+ vi.mock('@/hooks/queries/useSessionDirectory', () => ({
+-    useSessionDirectory: () => ({
+-        entries: mocks.entries,
++    useSessionDirectory: (_api: unknown, _sessionId: string, path: string) => ({
++        entries: path === 'src' ? [{ name: 'lib', type: 'directory' }] : mocks.entries,
+         error: null,
+         isLoading: false,
+         refetch: vi.fn(),
+@@ -58,7 +58,39 @@ beforeEach(() => {
+ 
+ afterEach(() => cleanup())
+ 
+-describe('DirectoryTree file context menu', () => {
++describe('DirectoryTree context menu', () => {
++    it('opens the menu for a nested folder without toggling it and keeps normal clicks working', () => {
++        const { onRequestFileMenu } = renderTree()
++        const folder = screen.getByRole('button', { name: 'src' })
++
++        fireEvent.click(folder)
++        const nested = screen.getByRole('button', { name: 'lib' })
++        fireEvent.contextMenu(nested, { clientX: 32, clientY: 12 })
++
++        expect(onRequestFileMenu).toHaveBeenCalledWith('src/lib', { x: 32, y: 12 })
++        expect(nested).toHaveAttribute('aria-expanded', 'false')
++        fireEvent.click(folder)
++        expect(nested).not.toBeInTheDocument()
++    })
++
++    it('ignores the compatibility click after a folder long-press', () => {
++        vi.useFakeTimers()
++        try {
++            const { onRequestFileMenu } = renderTree()
++            const folder = screen.getByRole('button', { name: 'src' })
++
++            fireEvent.touchStart(folder, { touches: [{ clientX: 44, clientY: 55 }] })
++            act(() => { vi.advanceTimersByTime(600) })
++            fireEvent.touchEnd(folder)
++            fireEvent.click(folder, { detail: 1 })
++
++            expect(onRequestFileMenu).toHaveBeenCalledWith('src', { x: 44, y: 55 })
++            expect(folder).toHaveAttribute('aria-expanded', 'false')
++        } finally {
++            vi.useRealTimers()
++        }
++    })
++
+     it('requests the menu on right-click with the entry path and pointer', () => {
+         const { onRequestFileMenu } = renderTree()
+ 
+diff --git a/web/src/components/SessionFiles/DirectoryTree.tsx b/web/src/components/SessionFiles/DirectoryTree.tsx
+index 80e716532..d246c4055 100644
+--- a/web/src/components/SessionFiles/DirectoryTree.tsx
++++ b/web/src/components/SessionFiles/DirectoryTree.tsx
+@@ -154,6 +154,11 @@ function DirectoryNode(props: {
+     const toast = useToast()
+     const [downloadingPath, setDownloadingPath] = useState<string | null>(null)
+     const isExpanded = props.expanded.has(props.path)
++    const { onRequestFileMenu } = props
++    const rowHandlers = useFileMenuTrigger({
++        onOpen: () => props.onToggle(props.path),
++        onOpenMenu: onRequestFileMenu ? (point) => onRequestFileMenu(props.path, point) : undefined,
++    })
+     const { entries, error, isLoading } = useSessionDirectory(props.api, props.sessionId, props.path, {
+         enabled: isExpanded
+     })
+@@ -194,7 +199,8 @@ function DirectoryNode(props: {
+         <div>
+             <button
+                 type="button"
+-                onClick={() => props.onToggle(props.path)}
++                {...rowHandlers}
++                aria-expanded={isExpanded}
+                 className="flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-[var(--app-subtle-bg)] transition-colors"
+                 style={{ paddingLeft: indent }}
+             >
+@@ -223,7 +229,7 @@ function DirectoryNode(props: {
+                                     label={entry.name}
+                                     depth={childDepth}
+                                     onOpenFile={props.onOpenFile}
+-                                    onRequestFileMenu={props.onRequestFileMenu}
++                                    onRequestFileMenu={onRequestFileMenu}
+                                     expanded={props.expanded}
+                                     onToggle={props.onToggle}
+                                     sort={props.sort}
+@@ -245,8 +251,8 @@ function DirectoryNode(props: {
+                                     downloadDisabled={Boolean(downloadingPath)}
+                                     onOpen={() => props.onOpenFile(filePath)}
+                                     onDownload={() => void handleDownload(filePath, entry.name)}
+-                                    onOpenMenu={props.onRequestFileMenu
+-                                        ? (point) => props.onRequestFileMenu!(filePath, point)
++                                    onOpenMenu={onRequestFileMenu
++                                        ? (point) => onRequestFileMenu(filePath, point)
+                                         : undefined}
+                                 />
+                             )
+diff --git a/web/src/hooks/useAnchoredMenu.ts b/web/src/hooks/useAnchoredMenu.ts
+index 3243c48f4..f6064837f 100644
+--- a/web/src/hooks/useAnchoredMenu.ts
++++ b/web/src/hooks/useAnchoredMenu.ts
+@@ -28,6 +28,8 @@ export function useAnchoredMenu(options: {
+     isOpen: boolean
+     onClose: () => void
+     anchorPoint: AnchoredMenuPoint
++    /** Return focus on Escape or explicit dismissal. Pass a fresh anchor point for each opening. */
++    restoreFocus?: boolean
+     /**
+      * Horizontal alignment relative to the anchor. `center` suits a trigger
+      * button (menu centered under it); `start` suits a pointer/context menu
+@@ -37,11 +39,20 @@ export function useAnchoredMenu(options: {
+ }): {
+     menuRef: RefObject<HTMLDivElement | null>
+     menuStyle: CSSProperties | undefined
++    dismiss: () => void
+ } {
+-    const { isOpen, onClose, anchorPoint, align = 'center' } = options
++    const { isOpen, onClose, anchorPoint, align = 'center', restoreFocus } = options
+     const menuRef = useRef<HTMLDivElement | null>(null)
++    const previousFocus = useRef<HTMLElement | null>(null)
+     const [menuPosition, setMenuPosition] = useState<MenuPosition | null>(null)
+ 
++    const dismiss = useCallback(() => {
++        if (previousFocus.current && menuRef.current?.contains(document.activeElement)) {
++            previousFocus.current.focus({ preventScroll: true })
++        }
++        onClose()
++    }, [onClose])
++
+     const updatePosition = useCallback(() => {
+         const menuEl = menuRef.current
+         if (!menuEl) return
+@@ -95,7 +106,7 @@ export function useAnchoredMenu(options: {
+ 
+         const handleKeyDown = (event: KeyboardEvent) => {
+             if (event.key === 'Escape') {
+-                onClose()
++                dismiss()
+             }
+         }
+ 
+@@ -114,18 +125,26 @@ export function useAnchoredMenu(options: {
+             window.removeEventListener('resize', handleReflow)
+             window.removeEventListener('scroll', handleReflow, true)
+         }
+-    }, [isOpen, onClose, updatePosition])
++    }, [isOpen, onClose, dismiss, updatePosition])
+ 
++    // A keyboard user can invoke another row's menu while the first is still open.
++    const focusRequest = restoreFocus ? anchorPoint : null
+     useEffect(() => {
+         if (!isOpen) return
+ 
++        if (focusRequest && document.activeElement instanceof HTMLElement) {
++            previousFocus.current = document.activeElement
++        }
+         const frame = window.requestAnimationFrame(() => {
+             const firstItem = menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')
+             firstItem?.focus()
+         })
+ 
+-        return () => window.cancelAnimationFrame(frame)
+-    }, [isOpen])
++        return () => {
++            window.cancelAnimationFrame(frame)
++            previousFocus.current = null
++        }
++    }, [isOpen, focusRequest])
+ 
+     const menuStyle: CSSProperties | undefined = menuPosition
+         ? {
+@@ -135,5 +154,5 @@ export function useAnchoredMenu(options: {
+         }
+         : undefined
+ 
+-    return { menuRef, menuStyle }
++    return { menuRef, menuStyle, dismiss }
+ }
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index 7b4fb831a..794e25fe4 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -833,7 +833,7 @@ export default {
+   'files.sort.largest': 'Largest first',
+ 
+   // File context menu
+-  'file.menu.title': 'File actions',
++  'file.menu.title': 'Path actions',
+   'file.menu.copyPath': 'Copy path',
+   'file.menu.copyAbsolutePath': 'Copy absolute path',
+   'file.menu.addToComposer': 'Add to composer',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index e76d3b8da..265f547c9 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -762,7 +762,7 @@ export default {
+   'files.sort.largest': '大きい順',
+ 
+   // ファイルのコンテキストメニュー
+-  'file.menu.title': 'ファイル操作',
++  'file.menu.title': 'パス操作',
+   'file.menu.copyPath': 'パスをコピー',
+   'file.menu.copyAbsolutePath': '絶対パスをコピー',
+   'file.menu.addToComposer': '入力欄に追加',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index 9bf4d89af..2cc560fc1 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -680,7 +680,7 @@ export default {
+   'files.sort.largest': 'Сначала большие',
+ 
+   // Контекстное меню файла
+-  'file.menu.title': 'Действия с файлом',
++  'file.menu.title': 'Действия с путём',
+   'file.menu.copyPath': 'Копировать путь',
+   'file.menu.copyAbsolutePath': 'Копировать абсолютный путь',
+   'file.menu.addToComposer': 'Добавить в редактор',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 7b8d803e0..cc0e98e03 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -831,7 +831,7 @@ export default {
+   'files.sort.largest': '最大优先',
+ 
+   // 文件右键菜单
+-  'file.menu.title': '文件操作',
++  'file.menu.title': '路径操作',
+   'file.menu.copyPath': '复制路径',
+   'file.menu.copyAbsolutePath': '复制绝对路径',
+   'file.menu.addToComposer': '添加到对话框',
+diff --git a/web/src/routes/sessions/files.test.tsx b/web/src/routes/sessions/files.test.tsx
+index 6ba9f5fdb..903b25f24 100644
+--- a/web/src/routes/sessions/files.test.tsx
++++ b/web/src/routes/sessions/files.test.tsx
+@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
+ import { fireEvent, render, screen, act } from '@testing-library/react'
+ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+ import { I18nProvider } from '@/lib/i18n-context'
++import { ToastProvider } from '@/lib/toast-context'
+ import { clearDraft, getDraft } from '@/lib/composer-drafts'
+ import { encodeBase64 } from '@/lib/utils'
+ import FilesPage from './files'
+@@ -10,6 +11,7 @@ const mocks = vi.hoisted(() => ({
+     navigate: vi.fn(),
+     fileSearch: vi.fn(),
+     sessionId: 'session-1',
++    workspacePath: '/workspace/project' as string | undefined,
+     transferComposerDraftThenNavigate: vi.fn(async (
+         _source: string,
+         _target: string,
+@@ -57,7 +59,7 @@ vi.mock('@/hooks/queries/useSession', () => ({
+     useSession: () => ({
+         session: {
+             id: mocks.sessionId,
+-            metadata: { path: '/workspace/project' },
++            metadata: { path: mocks.workspacePath },
+         },
+     }),
+ }))
+@@ -97,8 +99,12 @@ vi.mock('@/components/SessionHeader', () => ({
+     },
+ }))
+ 
+-vi.mock('@/components/SessionFiles/DirectoryTree', () => ({
+-    DirectoryTree: () => null,
++vi.mock('@/hooks/queries/useSessionDirectory', () => ({
++    useSessionDirectory: (_api: unknown, _sessionId: string, path: string) => ({
++        entries: path ? [] : [{ name: 'src', type: 'directory' }],
++        isLoading: false,
++        error: null,
++    }),
+ }))
+ 
+ function renderFilesPage() {
+@@ -111,7 +117,9 @@ function renderFilesPage() {
+     return render(
+         <QueryClientProvider client={queryClient}>
+             <I18nProvider>
+-                <FilesPage />
++                <ToastProvider>
++                    <FilesPage />
++                </ToastProvider>
+             </I18nProvider>
+         </QueryClientProvider>
+     )
+@@ -121,6 +129,7 @@ function renderFilesPage() {
+ beforeEach(() => {
+     mocks.gitStatus = { status: null, error: null, isLoading: false, refetch: vi.fn() }
+     mocks.fileSearchResult = null
++    mocks.workspacePath = '/workspace/project'
+ })
+ 
+ describe('FilesPage search navigation', () => {
+@@ -334,6 +343,57 @@ describe('FilesPage file context menu', () => {
+         clearDraft('session-1')
+     })
+ 
++    it('uses dot for the workspace root and keeps its absolute path intact', () => {
++        mocks.search = { tab: 'directories' }
++        renderFilesPage()
++
++        fireEvent.contextMenu(screen.getByRole('button', { name: 'project' }))
++        expect(screen.getByRole('menuitem', { name: 'Copy path' })).toHaveAttribute('title', '.')
++        expect(screen.getByRole('menuitem', { name: 'Copy absolute path' })).toHaveAttribute('title', '/workspace/project')
++
++        fireEvent.click(screen.getByRole('menuitem', { name: 'Add to composer' }))
++        expect(getDraft('session-1')).toBe('`.`')
++    })
++
++    it.each(['Escape', 'Copy path', 'Copy absolute path'])('returns focus to the folder after %s', async (action) => {
++        mocks.search = { tab: 'directories' }
++        renderFilesPage()
++        const root = screen.getByRole('button', { name: 'project' })
++        root.focus()
++        fireEvent.contextMenu(root)
++        const item = screen.getByRole('menuitem', { name: 'Copy path' })
++        await vi.waitFor(() => expect(item).toHaveFocus())
++
++        // Shift+Tab back into the tree and open another folder's menu without closing the first.
++        const folder = screen.getByRole('button', { name: 'src' })
++        folder.focus()
++        fireEvent.contextMenu(folder)
++        expect(item).toHaveAttribute('title', 'src')
++        await vi.waitFor(() => expect(item).toHaveFocus())
++        if (action === 'Escape') {
++            fireEvent.keyDown(item, { key: 'Escape' })
++        } else {
++            const copy = screen.getByRole('menuitem', { name: action })
++            copy.focus()
++            fireEvent.click(copy, { detail: 0 })
++        }
++
++        expect(screen.queryByRole('menu')).not.toBeInTheDocument()
++        expect(folder).toHaveFocus()
++    })
++
++    it('omits absolute copy when the session has no workspace path', () => {
++        mocks.search = { tab: 'directories' }
++        mocks.workspacePath = undefined
++        renderFilesPage()
++
++        fireEvent.contextMenu(screen.getByRole('button', { name: 'session-1' }))
++        expect(screen.queryByRole('menuitem', { name: 'Copy absolute path' })).not.toBeInTheDocument()
++        expect(screen.getByRole('menuitem', { name: 'Copy path' })).toHaveAttribute('title', '.')
++        fireEvent.click(screen.getByRole('menuitem', { name: 'Add to composer' }))
++        expect(getDraft('session-1')).toBe('`.`')
++    })
++
+     it('adds a file to the composer draft and navigates back to the chat', () => {
+         renderFilesPage()
+ 
+diff --git a/web/src/routes/sessions/files.tsx b/web/src/routes/sessions/files.tsx
+index 5f6b58521..5ac76afe8 100644
+--- a/web/src/routes/sessions/files.tsx
++++ b/web/src/routes/sessions/files.tsx
+@@ -362,6 +362,12 @@ export default function FilesPage() {
+     const [activeTab, setActiveTab] = useState<FilesTab>(() => search.tab ?? readFilesTab())
+     const [directorySort, setDirectorySort] = useState<DirectorySort>(readDirectorySort)
+     const [fileMenu, setFileMenu] = useState<{ path: string; point: AnchoredMenuPoint } | null>(null)
++    // The tree uses an empty path for the root. Keep it for absolute resolution only.
++    const menuPath = fileMenu?.path ?? ''
++    const menuRelativePath = menuPath || '.'
++    const menuAbsolutePath = session?.metadata?.path
++        ? resolveAbsoluteFilePath(session.metadata.path, menuPath)
++        : null
+     const searchQuery = search.query ?? ''
+ 
+     const openFileMenu = useCallback((path: string, point: AnchoredMenuPoint) => {
+@@ -767,11 +773,11 @@ export default function FilesPage() {
+             <FileActionMenu
+                 isOpen={fileMenu !== null}
+                 onClose={closeFileMenu}
+-                relativePath={fileMenu?.path ?? ''}
+-                absolutePath={resolveAbsoluteFilePath(session.metadata?.path, fileMenu?.path ?? '')}
++                relativePath={menuRelativePath}
++                absolutePath={menuAbsolutePath}
+                 anchorPoint={fileMenu?.point ?? { x: 0, y: 0 }}
+                 onAddToComposer={() => {
+-                    if (fileMenu) handleAddFileToComposer(fileMenu.path)
++                    if (fileMenu) handleAddFileToComposer(menuRelativePath)
+                 }}
+             />
+         </div>
