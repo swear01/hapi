@@ -1,0 +1,366 @@
+From caaf673e7cefce944ff9bcd15de081ab863a40a7 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 05:14:11 +0800
+Subject: [PATCH 45/52] Carry upstream PR #2854: feat(cli,shared): preserve
+ Claude user uuid/parentUuid in projection meta
+
+Source-PR: tiann/hapi#2854 @ 93543527d8d606e3a956aa945dea575d91ad2494
+---
+ cli/src/api/apiSession.createdAt.test.ts      | 62 +++++++++++++++++--
+ cli/src/api/apiSession.ts                     | 22 ++++++-
+ cli/src/api/types.ts                          |  5 ++
+ cli/src/claude/claudeLocalLauncher.ts         |  3 +-
+ cli/src/claude/claudeRemoteLauncher.ts        |  2 +
+ cli/src/claude/utils/toolResultImages.test.ts |  4 +-
+ cli/src/claude/utils/toolResultImages.ts      | 14 ++++-
+ shared/src/apiTypes.test.ts                   | 28 +++++++++
+ shared/src/apiTypes.ts                        | 18 ++++--
+ shared/src/localTranscript.ts                 |  3 +-
+ 10 files changed, 144 insertions(+), 17 deletions(-)
+
+diff --git a/cli/src/api/apiSession.createdAt.test.ts b/cli/src/api/apiSession.createdAt.test.ts
+index ce4739c74..74f657d8b 100644
+--- a/cli/src/api/apiSession.createdAt.test.ts
++++ b/cli/src/api/apiSession.createdAt.test.ts
+@@ -128,13 +128,14 @@ describe('sendClaudeSessionMessage createdAt propagation', () => {
+         const body = {
+             type: 'user',
+             uuid: 'user-1',
++            parentUuid: null,
+             userType: 'external',
+             isSidechain: false,
+             timestamp: '2024-03-10T00:00:00.000Z',
+             message: { role: 'user', content: 'hello' }
+         } as unknown as RawJSONLines
+ 
+-        client.sendClaudeSessionMessage(body)
++        client.sendClaudeSessionMessage(body, { nativeChainIds: true })
+ 
+         expect(fakeSocket.emit).toHaveBeenCalledTimes(1)
+         const [, payload] = fakeSocket.emit.mock.calls[0] as [string, Record<string, unknown>]
+@@ -142,12 +143,59 @@ describe('sendClaudeSessionMessage createdAt propagation', () => {
+         expect(payload.createdAt).toBe(Date.parse(body.timestamp!))
+         expect(payload.message).toMatchObject({
+             role: 'user',
+-            meta: { sentFrom: 'cli' }
++            meta: { sentFrom: 'cli', uuid: 'user-1', parentUuid: null }
+         })
+         expect((payload.message as { meta?: { isTranscriptEcho?: boolean } }).meta?.isTranscriptEcho)
+             .not.toBe(true)
+     })
+ 
++    it('projects native uuid/parentUuid onto user meta when nativeChainIds is set (#2853)', () => {
++        const { client, fakeSocket } = makeClient()
++        const body = {
++            type: 'user',
++            uuid: '11111111-1111-1111-1111-111111111111',
++            parentUuid: '00000000-0000-0000-0000-000000000000',
++            userType: 'external',
++            isSidechain: false,
++            timestamp: '2024-03-10T00:00:00.000Z',
++            message: { role: 'user', content: 'say lol' }
++        } as unknown as RawJSONLines
++
++        client.sendClaudeSessionMessage(body, { nativeChainIds: true })
++
++        const [, payload] = fakeSocket.emit.mock.calls[0] as [string, Record<string, unknown>]
++        expect(payload.message).toMatchObject({
++            role: 'user',
++            content: { type: 'text', text: 'say lol' },
++            meta: {
++                sentFrom: 'cli',
++                uuid: '11111111-1111-1111-1111-111111111111',
++                parentUuid: '00000000-0000-0000-0000-000000000000'
++            }
++        })
++    })
++
++    it('omits chain ids for SDK-converted rows without nativeChainIds (#2853)', () => {
++        const { client, fakeSocket } = makeClient()
++        client.sendClaudeSessionMessage({
++            type: 'user',
++            uuid: 'sdk-generated-uuid',
++            parentUuid: 'sdk-generated-parent',
++            userType: 'external',
++            isSidechain: false,
++            timestamp: '2024-03-10T00:00:00.000Z',
++            message: { role: 'user', content: 'from remote sdk' }
++        } as unknown as RawJSONLines)
++
++        const [, payload] = fakeSocket.emit.mock.calls[0] as [string, Record<string, unknown>]
++        expect(payload.message).toMatchObject({
++            role: 'user',
++            meta: { sentFrom: 'cli' }
++        })
++        expect((payload.message as { meta?: Record<string, unknown> }).meta).not.toHaveProperty('uuid')
++        expect((payload.message as { meta?: Record<string, unknown> }).meta).not.toHaveProperty('parentUuid')
++    })
++
+     it('remote hub prompt: matching Claude transcript row stamps isTranscriptEcho', () => {
+         const { client, fakeSocket } = makeClient()
+         client.notePendingHubPromptEcho('hello from web', 'local-1')
+@@ -155,16 +203,22 @@ describe('sendClaudeSessionMessage createdAt propagation', () => {
+         client.sendClaudeSessionMessage({
+             type: 'user',
+             uuid: 'user-echo-1',
++            parentUuid: null,
+             userType: 'external',
+             isSidechain: false,
+             timestamp: '2024-03-10T00:00:00.000Z',
+             message: { role: 'user', content: 'hello from web' }
+-        } as unknown as RawJSONLines)
++        } as unknown as RawJSONLines, { nativeChainIds: true })
+ 
+         const [, payload] = fakeSocket.emit.mock.calls[0] as [string, Record<string, unknown>]
+         expect(payload.message).toMatchObject({
+             role: 'user',
+-            meta: { sentFrom: 'cli', isTranscriptEcho: true }
++            meta: {
++                sentFrom: 'cli',
++                isTranscriptEcho: true,
++                uuid: 'user-echo-1',
++                parentUuid: null
++            }
+         })
+     })
+ 
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index eafcc0ebe..8f7de66df 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -1131,7 +1131,14 @@ if (isReconnect) {
+         await this.backfillInFlight
+     }
+ 
+-    sendClaudeSessionMessage(body: RawJSONLines): void {
++    /**
++     * Project a Claude transcript row to the hub.
++     * @param opts.nativeChainIds When true, copy uuid/parentUuid into message
++     *   meta for cold resume (#2853). Only pass for rows read from Claude's
++     *   native JSONL — SDK-converted rows use generated IDs that must not be
++     *   stored as native chain identity.
++     */
++    sendClaudeSessionMessage(body: RawJSONLines, opts?: { nativeChainIds?: boolean }): void {
+         let content: MessageContent
+         // Preserve transcript time for agent output and genuine local input.
+         // Replaying a historical user row must not promote the session as if
+@@ -1153,7 +1160,18 @@ if (isReconnect) {
+                 },
+                 meta: {
+                     sentFrom: 'cli',
+-                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {})
++                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {}),
++                    // Declared on MessageMetaSchema — Zod would strip undeclared keys.
++                    ...(opts?.nativeChainIds === true && typeof body.uuid === 'string'
++                        ? { uuid: body.uuid }
++                        : {}),
++                    ...(opts?.nativeChainIds === true && 'parentUuid' in body
++                        ? {
++                            parentUuid: typeof body.parentUuid === 'string'
++                                ? body.parentUuid
++                                : null
++                        }
++                        : {})
+                 }
+             }
+         } else {
+diff --git a/cli/src/api/types.ts b/cli/src/api/types.ts
+index a452b5857..89e488d98 100644
+--- a/cli/src/api/types.ts
++++ b/cli/src/api/types.ts
+@@ -78,6 +78,11 @@ export const MessageMetaSchema = z.object({
+     // Claude jsonl echoes the remote (web/telegram) prompt as a second user row.
+     // Hub notify ingest skips these so they do not consume a work_ad cause slot.
+     isTranscriptEcho: z.boolean().optional(),
++    // Native Claude transcript chain ids for projected external user rows.
++    // Zod object schemas strip unknown keys, so these must be declared or
++    // sendClaudeSessionMessage cannot preserve them for cold resume (#2853).
++    uuid: z.string().optional(),
++    parentUuid: z.string().nullable().optional(),
+     // Queue remains the default for existing clients. Pi-aware callers may
+     // explicitly request native steering while a turn is streaming.
+     deliveryMode: z.enum(['queue', 'steer']).optional(),
+diff --git a/cli/src/claude/claudeLocalLauncher.ts b/cli/src/claude/claudeLocalLauncher.ts
+index 940fe9d61..52c2db419 100644
+--- a/cli/src/claude/claudeLocalLauncher.ts
++++ b/cli/src/claude/claudeLocalLauncher.ts
+@@ -64,7 +64,8 @@ export async function claudeLocalLauncher(session: Session): Promise<'switch' |
+                 return
+             }
+             stampContextWindow(message, session.localContextModel)
+-            toolResultImages.send(session.client, message)
++            // Native JSONL from the local scanner — preserve chain ids (#2853).
++            toolResultImages.send(session.client, message, { nativeChainIds: true })
+         }
+     });
+ 
+diff --git a/cli/src/claude/claudeRemoteLauncher.ts b/cli/src/claude/claudeRemoteLauncher.ts
+index e28e7136e..037ff8336 100644
+--- a/cli/src/claude/claudeRemoteLauncher.ts
++++ b/cli/src/claude/claudeRemoteLauncher.ts
+@@ -163,6 +163,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+         this.permissionHandler = permissionHandler;
+ 
+         const toolResultImages = new ClaudeToolResultImages();
++        // SDK-converted rows (sdkToLogConverter) — do NOT pass nativeChainIds;
++        // those uuids are generated and must not look native for cold resume (#2853).
+         const messageQueue = new OutgoingMessageQueue(
+             (logMessage) => toolResultImages.send(session.client, logMessage)
+         );
+diff --git a/cli/src/claude/utils/toolResultImages.test.ts b/cli/src/claude/utils/toolResultImages.test.ts
+index 0c5c0d0f1..d05acab4a 100644
+--- a/cli/src/claude/utils/toolResultImages.test.ts
++++ b/cli/src/claude/utils/toolResultImages.test.ts
+@@ -37,9 +37,11 @@ describe('ClaudeToolResultImages', () => {
+         const client = { sendClaudeSessionMessage: vi.fn(), sendAgentMessage: vi.fn() };
+ 
+         images.send(client, readCall());
+-        images.send(client, readResult());
++        images.send(client, readResult(), { nativeChainIds: true });
+ 
+         expect(client.sendClaudeSessionMessage).toHaveBeenCalledTimes(2);
++        expect(client.sendClaudeSessionMessage.mock.calls[0][1]).toBeUndefined();
++        expect(client.sendClaudeSessionMessage.mock.calls[1][1]).toEqual({ nativeChainIds: true });
+         const forwarded = client.sendClaudeSessionMessage.mock.calls[1][0];
+         expect(JSON.stringify(forwarded)).not.toContain(DATA);
+         expect(forwarded.message.content[0].content[0]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png' } });
+diff --git a/cli/src/claude/utils/toolResultImages.ts b/cli/src/claude/utils/toolResultImages.ts
+index 38008afc6..e5ee308aa 100644
+--- a/cli/src/claude/utils/toolResultImages.ts
++++ b/cli/src/claude/utils/toolResultImages.ts
+@@ -30,10 +30,18 @@ const MAX_TRACKED_TOOL_USES = 500;
+ export class ClaudeToolResultImages {
+     private readonly toolUses = new Map<string, ToolUse>();
+ 
+-    /** Forward a transcript line, followed by the images its tool results returned. */
+-    send(client: Pick<ApiSessionClient, 'sendClaudeSessionMessage' | 'sendAgentMessage'>, message: RawJSONLines): void {
++    /**
++     * Forward a transcript line, followed by the images its tool results returned.
++     * Callers that read Claude's native JSONL must pass `nativeChainIds: true`.
++     * SDK-converted rows must omit it — this helper cannot know provenance (#2853).
++     */
++    send(
++        client: Pick<ApiSessionClient, 'sendClaudeSessionMessage' | 'sendAgentMessage'>,
++        message: RawJSONLines,
++        opts?: { nativeChainIds?: boolean }
++    ): void {
+         const processed = this.process(message);
+-        client.sendClaudeSessionMessage(processed.message);
++        client.sendClaudeSessionMessage(processed.message, opts);
+         for (const image of processed.images) {
+             client.sendAgentMessage(image);
+         }
+diff --git a/shared/src/apiTypes.test.ts b/shared/src/apiTypes.test.ts
+index 2c7bddce2..8619c90ec 100644
+--- a/shared/src/apiTypes.test.ts
++++ b/shared/src/apiTypes.test.ts
+@@ -40,6 +40,34 @@ describe('ListCodexSessionsRpcResponseSchema', () => {
+     })
+ })
+ 
++describe('CliImportedMessageMetaSchema (#2853)', () => {
++    it('preserves optional uuid/parentUuid on user projection meta', async () => {
++        const { CliImportedMessageMetaSchema, CodexImportedMessageSchema } = await import('./apiTypes')
++        expect(CliImportedMessageMetaSchema.parse({
++            sentFrom: 'cli',
++            uuid: '11111111-1111-1111-1111-111111111111',
++            parentUuid: null
++        })).toEqual({
++            sentFrom: 'cli',
++            uuid: '11111111-1111-1111-1111-111111111111',
++            parentUuid: null
++        })
++        expect(CodexImportedMessageSchema.parse({
++            role: 'user',
++            content: { type: 'text', text: 'hi' },
++            meta: {
++                sentFrom: 'cli',
++                uuid: '11111111-1111-1111-1111-111111111111',
++                parentUuid: '00000000-0000-0000-0000-000000000000'
++            }
++        }).meta).toEqual({
++            sentFrom: 'cli',
++            uuid: '11111111-1111-1111-1111-111111111111',
++            parentUuid: '00000000-0000-0000-0000-000000000000'
++        })
++    })
++})
++
+ describe('ListPiSessionsRpcResponseSchema', () => {
+     it('preserves stable Pi entry and local ids', () => {
+         const parsed = ListPiSessionsRpcResponseSchema.parse({
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index d338757ac..c796de30b 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -269,21 +269,29 @@ export const CursorChatStoreStatusSchema = z.object({
+ 
+ export type CursorChatStoreStatus = z.infer<typeof CursorChatStoreStatusSchema>
+ 
++/** CLI-authored import/projection meta. Closed Zod object — declare fields or they strip. */
++export const CliImportedMessageMetaSchema = z.object({
++    sentFrom: z.literal('cli'),
++    // Optional Claude chain ids when a projected/imported user row carries them (#2853).
++    uuid: z.string().optional(),
++    parentUuid: z.string().nullable().optional()
++})
++
+ export const CodexImportedMessageSchema = z.union([
+     z.object({
+         role: z.literal('user'),
+         content: z.object({ type: z.literal('text'), text: z.string() }),
+-        meta: z.object({ sentFrom: z.literal('cli') })
++        meta: CliImportedMessageMetaSchema
+     }),
+     z.object({
+         role: z.literal('agent'),
+         content: z.object({ type: z.literal('codex'), data: z.unknown() }),
+-        meta: z.object({ sentFrom: z.literal('cli') })
++        meta: CliImportedMessageMetaSchema
+     }),
+     z.object({
+         role: z.literal('agent'),
+         content: z.object({ type: z.literal('event'), data: z.unknown() }),
+-        meta: z.object({ sentFrom: z.literal('cli') })
++        meta: CliImportedMessageMetaSchema
+     })
+ ])
+ 
+@@ -407,12 +415,12 @@ export const ClaudeImportedMessageSchema = z.object({
+         z.object({
+             role: z.literal('user'),
+             content: z.object({ type: z.literal('text'), text: z.string() }),
+-            meta: z.object({ sentFrom: z.literal('cli') })
++            meta: CliImportedMessageMetaSchema
+         }),
+         z.object({
+             role: z.literal('agent'),
+             content: z.object({ type: z.literal('output'), data: z.unknown() }),
+-            meta: z.object({ sentFrom: z.literal('cli') })
++            meta: CliImportedMessageMetaSchema
+         })
+     ])
+ })
+diff --git a/shared/src/localTranscript.ts b/shared/src/localTranscript.ts
+index 8607db58e..588bd8564 100644
+--- a/shared/src/localTranscript.ts
++++ b/shared/src/localTranscript.ts
+@@ -1,5 +1,6 @@
+ import { z } from 'zod'
+ import {
++    CliImportedMessageMetaSchema,
+     CodexImportedMessageSchema,
+     CodexLocalSessionSummarySchema,
+     CodexLocalSessionWithMessagesSchema,
+@@ -35,7 +36,7 @@ export const LocalImportedMessageContentSchema = z.union([
+     z.object({
+         role: z.literal('agent'),
+         content: z.object({ type: z.literal('output'), data: z.unknown() }),
+-        meta: z.object({ sentFrom: z.literal('cli') })
++        meta: CliImportedMessageMetaSchema
+     })
+ ])
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,471 @@
+From b3a025158c02aeede70f049e83a2950e12372256 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 05:14:08 +0800
+Subject: [PATCH 39/62] Carry upstream PR #2858: feat(agy): expose HAPI peer
+ tools on Antigravity ACP sessions
+
+Source-PR: tiann/hapi#2858 @ 50c700a16166e992df9059f03fc0317d9ee0f99d
+---
+ cli/src/agy/agyAcpRemoteLauncher.test.ts | 117 ++++++++++++++++++++---
+ cli/src/agy/agyAcpRemoteLauncher.ts      |  48 +++++++---
+ cli/src/agy/utils/systemPrompt.test.ts   |  33 +++++--
+ cli/src/agy/utils/systemPrompt.ts        |  36 ++++++-
+ docs/guide/agents.md                     |   8 +-
+ docs/guide/peer-sessions.md              |   4 +-
+ 6 files changed, 206 insertions(+), 40 deletions(-)
+
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.test.ts b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+index c8397cdd2..875aa3e68 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.test.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+@@ -94,8 +94,12 @@ class FakeAgyBackend {
+     isTransportAlive(): boolean {
+         return this.alive;
+     }
++    agentVersion: string | null = null;
+     getAgentVersion(): string | null {
+-        return null;
++        return this.agentVersion;
++    }
++    hasMessageHandler(): boolean {
++        return false;
+     }
+     async flushPendingMessageBuffers(): Promise<void> {}
+     supportsSessionResume(): boolean {
+@@ -415,7 +419,7 @@ describe('AgyAcpRemoteLauncher', () => {
+             const { session, queue, client } = makeSession();
+             const backend = new FakeAgyBackend();
+             client.updateMetadata((metadata: object) => ({ ...metadata, hapiMcpUrl: storedUrl }));
+-            backend.initialize = async () => { throw new Error('startup failed'); };
++            backend.newSessionError = new Error('startup failed');
+             await expect(launch(session, [backend]).run).rejects.toThrow('startup failed');
+             const metadata = client.updateMetadata.mock.calls
+                 .reduce((current, [update]) => (update as (m: object) => object)(current), {}) as { hapiMcpUrl?: string };
+@@ -1880,14 +1884,15 @@ describe('AgyAcpRemoteLauncher delivery and recovery', () => {
+         expect(sessionEvents(client).filter((event) => (event as { type: string }).type === 'error')).toEqual([]);
+     });
+ 
+-    it('unpublishes its MCP URL before kill returns while ACP initialization is still waiting', async () => {
++    it('unpublishes its MCP URL before kill returns while ACP session start is still waiting', async () => {
+         const { session, queue, client } = makeSession();
+         const backend = new FakeAgyBackend();
+         let failStart!: (error: Error) => void;
+-        backend.initializeGate = new Promise((_resolve, reject) => { failStart = reject; });
++        const gate = new Promise<void>((_resolve, reject) => { failStart = reject; });
++        backend.newSessionGate = () => gate;
+         const { run } = launch(session, [backend]);
+         const stopsBefore = mcpBridgeHarness.stop.mock.calls.length;
+-        await vi.waitFor(() => expect(backend.calls).toEqual(['initialize']));
++        await vi.waitFor(() => expect(backend.calls).toEqual(['initialize', 'newSession']));
+         // What startHappyServer published once the bridge was listening.
+         client.updateMetadata((metadata: object) => ({ ...metadata, hapiMcpUrl: 'http://127.0.0.1:0/mcp' }));
+         expect(metadataOf(client).hapiMcpUrl).toBe('http://127.0.0.1:0/mcp');
+@@ -3141,27 +3146,35 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+     beforeEach(() => {
+         mcpBridgeHarness.calls.length = 0;
+         mcpBridgeHarness.stop.mockClear();
++        // Peer guidance in the prompt follows the runner's opt-out.
++        vi.stubEnv('HAPI_DISABLE_PEER_TOOLS', '');
++    });
++
++    afterEach(() => {
++        vi.unstubAllEnvs();
+     });
+ 
+     it('wires buildHapiMcpBridge with agy skillLookup, passes mcpServers across new/resume/relaunch, protects manual titles, and stops bridge on cleanup', async () => {
+         const { session, queue, client } = makeSession();
+         const backend1 = new FakeAgyBackend();
+         backend1.supportsSystemPromptAppend = true;
++        backend1.agentVersion = '1.5.27';
+         backend1.promptScripts.push(async () => {
+             backend1.alive = false;
+             throw new Error('acp crashed');
+         });
+         const backend2 = new FakeAgyBackend();
+         backend2.supportsSystemPromptAppend = true;
++        backend2.agentVersion = '1.5.30';
+ 
+         const { run } = launch(session, [backend1, backend2]);
+-        await vi.waitFor(() => expect(client.emitSessionReady).toHaveBeenCalledOnce());
++        await vi.waitFor(() => expect(backend1.newSessionConfigs).toHaveLength(1));
+ 
+         expect(mcpBridgeHarness.calls).toHaveLength(1);
+         expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
+             workingDirectory: '/tmp/agy-project',
+             skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' },
+-            enabledTools: ['change_title', 'session_job', 'skill_lookup']
++            enabledTools: ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer']
+         });
+ 
+         const expectedMcpServers = [{
+@@ -3175,10 +3188,8 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('change_title');
+         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('skill_lookup');
+         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('Session jobs (`hapi job run`)');
+-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"spawn_peer"');
+-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"ping_peer"');
+-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"inspect_peer"');
+-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"list_peers"');
++        expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('read it with inspect_peer');
++        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('Peer session MCP tools are not exposed');
+ 
+         // Calling onChangeTitle locks manual title so native ACP updates cannot overwrite it.
+         const bridgeOpts = mcpBridgeHarness.calls[0]?.options as { onChangeTitle?: (title: string) => void };
+@@ -3211,6 +3222,90 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+         expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(1);
+     });
+ 
++    it('replaces the bridge with self-session tools when a relaunched agy acp is older', async () => {
++        const { session, queue } = makeSession();
++        const backend1 = new FakeAgyBackend();
++        backend1.supportsSystemPromptAppend = true;
++        backend1.agentVersion = '1.5.27';
++        backend1.promptScripts.push(async () => {
++            backend1.alive = false;
++            throw new Error('acp crashed');
++        });
++        const backend2 = new FakeAgyBackend();
++        backend2.supportsSystemPromptAppend = true;
++        backend2.agentVersion = '1.5.2';
++
++        const { run } = launch(session, [backend1, backend2]);
++        queue.push('crash turn', REVIEW, 'msg-1');
++        await vi.waitFor(() => expect(backend1.alive).toBe(false));
++        queue.push('after crash', REVIEW, 'msg-2');
++        await vi.waitFor(() => expect(backend2.resumeSessionConfigs).toHaveLength(1));
++
++        expect(mcpBridgeHarness.calls.map((call) => (call.options as { enabledTools: string[] }).enabledTools)).toEqual([
++            ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
++            ['change_title', 'session_job', 'skill_lookup']
++        ]);
++        // The peer-enabled bridge is gone before the older runtime starts.
++        expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(1);
++        const meta = backend2.resumeSessionConfigs[0]?.meta as { antigravity?: { systemPrompt?: { append?: string } } };
++        expect(meta?.antigravity?.systemPrompt?.append).toContain('Peer session MCP tools are not exposed');
++        expect(meta?.antigravity?.systemPrompt?.append).not.toContain('read it with inspect_peer');
++
++        queue.close();
++        await run;
++        expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(2);
++    });
++
++    it.each([['1.5.26'], ['1.5.27-beta.1'], [null]])('keeps peer tools off agy acp %s, which is not verified to ask before MCP calls', async (version) => {
++        const { session, queue } = makeSession();
++        const backend = new FakeAgyBackend();
++        backend.supportsSystemPromptAppend = true;
++        backend.agentVersion = version;
++        queue.close();
++        await launch(session, [backend]).run;
++
++        expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
++            enabledTools: ['change_title', 'session_job', 'skill_lookup']
++        });
++        const meta = backend.newSessionConfigs[0]?.meta as { antigravity?: { systemPrompt?: { append?: string } } };
++        expect(meta?.antigravity?.systemPrompt?.append).toContain('Peer session MCP tools are not exposed');
++        expect(meta?.antigravity?.systemPrompt?.append).not.toContain('read it with inspect_peer');
++    });
++
++    it('sends a denied peer call back to agy as a rejection', async () => {
++        const { session, queue, client } = makeSession();
++        const backend = new FakeAgyBackend();
++        backend.agentVersion = '1.5.27';
++        let finish!: () => void;
++        backend.promptScripts.push(async () => {
++            backend.permissionHandler!({
++                id: 'p-peer',
++                sessionId: 'agy-conv-new',
++                toolCallId: 'call_peer',
++                title: 'MCP hapi:ping_peer',
++                kind: 'other',
++                rawInput: { ServerName: 'hapi', ToolName: 'ping_peer', Arguments: { sessionId: 'abc', message: 'hi' } },
++                options: [
++                    { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
++                    { optionId: 'deny', name: 'Deny', kind: 'reject_once' }
++                ]
++            });
++            await new Promise<void>((resolve) => { finish = resolve; });
++        });
++        queue.push('message a peer', REVIEW, 'a');
++        const { run } = launch(session, [backend]);
++        await vi.waitFor(() => expect(Object.keys(agentState(client).requests ?? {})).toContain('p-peer'));
++
++        const handlers = client.rpcHandlerManager.handlers as Map<string, (payload?: unknown) => Promise<unknown>>;
++        await handlers.get(RPC_METHODS.Permission)!({ id: 'p-peer', approved: false, decision: 'denied' });
++        await vi.waitFor(() => expect(backend.permissionResponses).toContainEqual({ outcome: 'selected', optionId: 'deny' }));
++        expect(backend.permissionResponses).not.toContainEqual({ outcome: 'selected', optionId: 'allow' });
++
++        finish();
++        queue.close();
++        await run;
++    });
++
+     it('omits _meta when supportsAntigravitySystemPromptAppend is false and stops happyServer if startBackend fails', async () => {
+         const { session, queue } = makeSession();
+         const broken = new FakeAgyBackend();
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index e727c963f..7e9adc4ce 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -16,6 +16,7 @@ import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, Mcp
+ import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
+ import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
+ import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
++import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
+ import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
+ import type { AutoApprovalDecision } from '@/modules/common/permission/BasePermissionHandler';
+ import {
+@@ -55,7 +56,7 @@ import { AGY_SIGN_IN_REQUIRED_MESSAGE } from './agySignIn';
+ import { probeAgySignIn } from '@/modules/common/agyModels';
+ import { createAgyAcpBackend } from './utils/agyAcpBackend';
+ import { buildAgyPromptContent } from './utils/agyPromptContent';
+-import { AGY_SAFE_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './utils/systemPrompt';
++import { AGY_SAFE_HAPI_MCP_TOOLS, agyHapiMcpToolsFor, getAgySystemPromptAppend } from './utils/systemPrompt';
+ import { applyAgySessionTitleFallback } from './agySessionTitle';
+ import { readAgyConversationTitle } from './agyNativeTitle';
+ import {
+@@ -345,6 +346,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+     private readonly reactiveTimings: AgyReactiveTimingConfig;
+     private happyServer: HapiMcpBridge['server'] | null = null;
+     private acpMcpServers: McpServerStdio[] = [];
++    private hapiMcpTools: readonly HapiMcpToolName[] | null = null;
+     private titleSync: AcpSessionTitleController | null = null;
+     private turnSettled: Promise<void> | null = null;
+     // Option labels each question card showed, by agy tool call id.
+@@ -475,17 +477,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+             RPC_METHODS.ListSlashCommands,
+             async () => await this.handleListSlashCommands()
+         );
+-        const titleSync = createAcpSessionTitleSync(session.client);
+-        this.titleSync = titleSync;
+-        const { server: happyServer, mcpServers } = await this.buildMcpBridge(session.client, {
+-            onChangeTitle: () => titleSync.markManualTitle(),
+-            workingDirectory: session.path,
+-            skillLookup: { workingDirectory: session.path, flavor: 'agy' },
+-            enabledTools: AGY_SAFE_HAPI_MCP_TOOLS
+-        });
+-        this.happyServer = happyServer;
+-        this.acpMcpServers = toAcpMcpServers(mcpServers);
+-        if (this.shouldExit) return;
++        this.titleSync = createAcpSessionTitleSync(session.client);
+         // Registered before the start: a session that waits for the agy sign-in
+         // must still answer Stop.
+         this.setupAbortHandlers(session.client.rpcHandlerManager, {
+@@ -786,6 +778,32 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         });
+     }
+ 
++    /**
++     * Built after `initialize` so the tool list matches the runtime that will
++     * run the calls. A relaunched backend reuses the bridge only when its
++     * version selects the same tools; agy can change version mid-session.
++     */
++    private async ensureMcpBridge(backend: AcpSdkBackend): Promise<void> {
++        const enabledTools = agyHapiMcpToolsFor(backend.getAgentVersion());
++        if (this.happyServer && this.hapiMcpTools === enabledTools) return;
++        this.stopMcpBridge();
++        this.hapiMcpTools = null;
++        this.acpMcpServers = [];
++        const session = this.session;
++        const titleSync = this.titleSync;
++        const { server, mcpServers } = await this.buildMcpBridge(session.client, {
++            onChangeTitle: () => titleSync?.markManualTitle(),
++            workingDirectory: session.path,
++            skillLookup: { workingDirectory: session.path, flavor: 'agy' },
++            enabledTools
++        });
++        this.hapiMcpTools = enabledTools;
++        this.happyServer = server;
++        this.acpMcpServers = toAcpMcpServers(mcpServers);
++        // A kill during the build already ran its unpublish.
++        if (this.shouldExit) this.stopMcpBridge();
++    }
++
+     private sessionMetaForBackend(backend: AcpSdkBackend): Record<string, unknown> | undefined {
+         if (backend.supportsAntigravitySystemPromptAppend?.() !== true) {
+             return undefined;
+@@ -793,7 +811,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         return {
+             antigravity: {
+                 systemPrompt: {
+-                    append: getAgySystemPromptAppend(AGY_SAFE_HAPI_MCP_TOOLS)
++                    append: getAgySystemPromptAppend(this.hapiMcpTools ?? AGY_SAFE_HAPI_MCP_TOOLS)
+                 }
+             }
+         };
+@@ -1102,6 +1120,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+             if (this.shouldExit || signal.aborted) {
+                 throw new Error('ACP start aborted');
+             }
++            await this.ensureMcpBridge(backend);
++            if (this.shouldExit || signal.aborted) {
++                throw new Error('ACP start aborted');
++            }
+ 
+             const sessionMeta = this.sessionMetaForBackend(backend);
+             let acpSessionId: string | null = null;
+diff --git a/cli/src/agy/utils/systemPrompt.test.ts b/cli/src/agy/utils/systemPrompt.test.ts
+index 8017224dc..640689ecb 100644
+--- a/cli/src/agy/utils/systemPrompt.test.ts
++++ b/cli/src/agy/utils/systemPrompt.test.ts
+@@ -1,7 +1,7 @@
+-import { afterEach, describe, expect, it, vi } from 'vitest';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ import type { ApiSessionClient } from '@/api/apiSession';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+-import { AGY_SAFE_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './systemPrompt';
++import { AGY_HAPI_MCP_TOOLS, AGY_SAFE_HAPI_MCP_TOOLS, agyHapiMcpToolsFor, getAgySystemPromptAppend } from './systemPrompt';
+ 
+ function makeRealSessionClient(sessionId = 'agy-session-1'): ApiSessionClient {
+     return {
+@@ -19,7 +19,13 @@ function makeRealSessionClient(sessionId = 'agy-session-1'): ApiSessionClient {
+ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary', () => {
+     const cleanups: Array<() => void> = [];
+ 
++    beforeEach(() => {
++        // The bridge reads the runner's opt-out from process.env.
++        vi.stubEnv('HAPI_DISABLE_PEER_TOOLS', '');
++    });
++
+     afterEach(() => {
++        vi.unstubAllEnvs();
+         for (const stop of cleanups.splice(0)) {
+             stop();
+         }
+@@ -48,21 +54,34 @@ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary',
+         expect(prompt).toContain('Session jobs (`hapi job run`)');
+     });
+ 
+-    it('exposes only AGY_SAFE_HAPI_MCP_TOOLS on the real HTTP/stdio HAPI MCP bridge', async () => {
++    it('adds peer tools only from agy acp 1.5.27, the first runtime verified to ask before MCP calls', () => {
++        expect(agyHapiMcpToolsFor('1.5.27')).toEqual(AGY_HAPI_MCP_TOOLS);
++        expect(agyHapiMcpToolsFor('1.5.30+build.1')).toEqual(AGY_HAPI_MCP_TOOLS);
++        expect(agyHapiMcpToolsFor('1.6.0')).toEqual(AGY_HAPI_MCP_TOOLS);
++        expect(agyHapiMcpToolsFor('2.0.0')).toEqual(AGY_HAPI_MCP_TOOLS);
++        for (const version of ['1.5.26', '1.5.27-beta.1', '1.5.2', '1.4.99', '0.9.0', 'dev', '', null, undefined]) {
++            expect(agyHapiMcpToolsFor(version)).toEqual(AGY_SAFE_HAPI_MCP_TOOLS);
++        }
++    });
++
++    it('exposes only AGY_HAPI_MCP_TOOLS on the real HTTP/stdio HAPI MCP bridge', async () => {
+         const bridge = await buildHapiMcpBridge(makeRealSessionClient(), {
+             workingDirectory: process.cwd(),
+             skillLookup: { workingDirectory: process.cwd(), flavor: 'agy' },
+-            enabledTools: AGY_SAFE_HAPI_MCP_TOOLS
++            enabledTools: AGY_HAPI_MCP_TOOLS
+         });
+         cleanups.push(bridge.server.stop);
+ 
+         const toolsArgIdx = bridge.mcpServers.hapi.args.indexOf('--tools');
+         expect(toolsArgIdx).toBeGreaterThanOrEqual(0);
+-        expect(bridge.mcpServers.hapi.args[toolsArgIdx + 1]).toBe('change_title,session_job,skill_lookup');
+-        expect(Object.keys(bridge.mcpServers.hapi.tools ?? {}).sort()).toEqual([
++        expect(bridge.mcpServers.hapi.args[toolsArgIdx + 1]?.split(',').sort()).toEqual([
+             'change_title',
++            'inspect_peer',
++            'list_peers',
++            'ping_peer',
+             'session_job',
+-            'skill_lookup'
++            'skill_lookup',
++            'spawn_peer'
+         ]);
+     });
+ });
+diff --git a/cli/src/agy/utils/systemPrompt.ts b/cli/src/agy/utils/systemPrompt.ts
+index 88dc6f95f..62fcf926c 100644
+--- a/cli/src/agy/utils/systemPrompt.ts
++++ b/cli/src/agy/utils/systemPrompt.ts
+@@ -6,11 +6,9 @@ import { withSessionJobInstruction } from '@/modules/common/sessionJobInstructio
+ import { withSessionSummaryInstruction } from '@/modules/common/sessionSummaryInstruction';
+ 
+ /**
+- * Self-session HAPI MCP tools safe to expose on Antigravity runtimes that can
+- * invoke ACP-supplied MCP tools in default mode without requesting permission.
+- * Excludes cross-session peer tools (`list_peers`, `ping_peer`, `inspect_peer`,
+- * `spawn_peer`), metadata/external-ref mutations (`link_pr`), and arbitrary
+- * local media readers (`display_*`).
++ * Self-session HAPI MCP tools HAPI auto-approves on Antigravity. Excludes
++ * cross-session peer tools, metadata/external-ref mutations (`link_pr`), and
++ * arbitrary local media readers (`display_*`).
+  */
+ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+     'change_title',
+@@ -18,6 +16,34 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+     'skill_lookup'
+ ] as const;
+ 
++/**
++ * HAPI MCP tools exposed on an agy ACP runtime that asks before ACP-supplied
++ * MCP calls. Peer tools are not auto-approved, so they follow the session's
++ * permission mode like any other agy tool.
++ */
++export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
++    ...AGY_SAFE_HAPI_MCP_TOOLS,
++    'list_peers',
++    'ping_peer',
++    'inspect_peer',
++    'spawn_peer'
++] as const;
++
++/**
++ * agy 1.5.2 ran ACP-supplied MCP calls without `session/request_permission`
++ * (google-antigravity/antigravity-cli#1450). The request, and a rejection
++ * that stops the call, are verified on agy 1.5.26, whose `agy acp` reports
++ * 1.5.27 in `agentInfo`. Older or unknown runtimes keep the self-session tools.
++ */
++export function agyHapiMcpToolsFor(agentVersion: string | null | undefined): readonly HapiMcpToolName[] {
++    const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(agentVersion ?? '');
++    if (!match) return AGY_SAFE_HAPI_MCP_TOOLS;
++    const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
++    // 1.5.27-beta sorts below 1.5.27.
++    const verified = major !== 1 ? major > 1 : minor !== 5 ? minor > 5 : patch > 27 || (patch === 27 && !match[4]);
++    return verified ? AGY_HAPI_MCP_TOOLS : AGY_SAFE_HAPI_MCP_TOOLS;
++}
++
+ const SESSION_CITATION_UNEXPOSED_STEER =
+     'When the user cites another HAPI session as [title](/sessions/<id>), ' +
+     'Copy-reference prose See session "…" (/sessions/<id>) for context, ' +
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index 75482c338..4676525ae 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -470,8 +470,12 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
+   Remote-only — there is no local terminal input path or PTY/TUI wrapper. MCP
+   servers are loaded natively from `~/.gemini/config/mcp_config.json` or
+   workspace `.agents/mcp_config.json`, and over ACP HAPI attaches its own
+-  narrowed MCP bridge exposing self-session tools (`change_title`, `session_job`,
+-  `skill_lookup`). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
++  MCP bridge exposing `change_title`, `session_job`, and `skill_lookup`. When
++  `agy acp` reports 1.5.27 or newer (verified with agy 1.5.26), the bridge also
++  exposes the [peer tools](./peer-sessions.md), and their calls follow the
++  permission mode like any other agy tool. Older servers get no peer tools:
++  agy 1.5.2 ran MCP calls without asking
++  ([antigravity-cli#1450](https://github.com/google-antigravity/antigravity-cli/issues/1450)). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
+   inline image prompts (`promptCapabilities.image` with `@path` fallback), and
+   Antigravity manifest/plugin skill discovery are applied automatically when supported.
+   [Google Antigravity](https://antigravity.google)
+diff --git a/docs/guide/peer-sessions.md b/docs/guide/peer-sessions.md
+index d915f1d00..627f60995 100644
+--- a/docs/guide/peer-sessions.md
++++ b/docs/guide/peer-sessions.md
+@@ -133,7 +133,7 @@ In the web composer, type `$` to pick the skill from the list. The iOS and Andro
+ 
+ The skill is a plain `SKILL.md`. To change how your leaders work, edit your installed copy; `npx skills update` replaces it with the published version.
+ 
+-The leader needs the peer tools, so the skill does not work with Antigravity, or on a runner with `HAPI_DISABLE_PEER_TOOLS` set.
++The leader needs the peer tools, so the skill does not work on a runner with `HAPI_DISABLE_PEER_TOOLS` set.
+ 
+ ### Spawn defaults
+ 
+@@ -150,7 +150,7 @@ The leader needs the peer tools, so the skill does not work with Antigravity, or
+ | Cursor (ACP) | Remote |
+ | GitHub Copilot, Kimi, Grok | Remote |
+ | DeepSeek Harness | Offered over ACP; usable only if the configured DSH ACP server accepts MCP servers (see [Agents](./agents.md)) |
+-| Antigravity | Not offered. It can still receive messages, including steers, from other sessions. |
++| Antigravity | Remote (ACP), when the `agy acp` server reports 1.5.27 or newer (see [Agents](./agents.md)) |
+ 
+ Any session can be the target of `ping_peer` and `inspect_peer`, whatever its agent.
+ 
+-- 
+2.54.0 (Apple Git-157)
+

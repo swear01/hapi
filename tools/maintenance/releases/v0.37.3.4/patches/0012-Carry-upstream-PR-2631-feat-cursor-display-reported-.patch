@@ -1,0 +1,353 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:56:30 +0800
+Subject: [PATCH 12/42] Carry upstream PR #2631: feat(cursor): display reported
+ Cursor account quotas and billing-cycle reset
+
+Source-PR: tiann/hapi#2631 @ 3aa980a73bd762f4e4cebed18e9803f87fb3555f
+---
+ cli/src/agent/agentQuotas.test.ts             | 10 +--
+ cli/src/agent/agentQuotas.ts                  |  4 +-
+ cli/src/agent/cursorQuota.test.ts             | 39 +++++++++
+ cli/src/agent/cursorQuota.ts                  | 86 +++++++++++++++++++
+ docs/guide/usage-and-quotas.md                |  5 +-
+ .../AssistantChat/AgentQuotaStatus.test.tsx   |  8 ++
+ .../AssistantChat/AgentQuotaStatus.tsx        |  5 +-
+ web/src/lib/locales/en.ts                     |  1 +
+ web/src/lib/locales/ja.ts                     |  1 +
+ web/src/lib/locales/ru.ts                     |  1 +
+ web/src/lib/locales/zh-CN.ts                  |  1 +
+ web/src/routes/settings/usage.tsx             | 12 +++
+ 12 files changed, 163 insertions(+), 10 deletions(-)
+ create mode 100644 cli/src/agent/cursorQuota.test.ts
+ create mode 100644 cli/src/agent/cursorQuota.ts
+
+diff --git a/cli/src/agent/agentQuotas.test.ts b/cli/src/agent/agentQuotas.test.ts
+index 8655efa8e..c251b70e9 100644
+--- a/cli/src/agent/agentQuotas.test.ts
++++ b/cli/src/agent/agentQuotas.test.ts
+@@ -840,17 +840,17 @@ process.exit(2)
+         })
+ 
+         const first = await getAgentQuotasResponse({ env: {} })
+-        expect(first.accounts.map((a) => a.status)).toEqual(['unavailable', 'unavailable', 'unavailable'])
+-        expect(availabilitySpy).toHaveBeenCalledTimes(3)
++        expect(first.accounts.map((a) => a.status)).toEqual(Array(4).fill('unavailable'))
++        expect(availabilitySpy).toHaveBeenCalledTimes(4)
+ 
+         const second = await getAgentQuotasResponse({ env: {} })
+         expect(second.fetchedAt).toBe(first.fetchedAt)
+-        expect(availabilitySpy).toHaveBeenCalledTimes(3)
++        expect(availabilitySpy).toHaveBeenCalledTimes(4)
+ 
+         recordCodexRateLimitsUpdate({ rateLimits: {} })
+         const third = await getAgentQuotasResponse({ env: {} })
+-        expect(availabilitySpy).toHaveBeenCalledTimes(6)
+-        expect(third.accounts).toHaveLength(3)
++        expect(availabilitySpy).toHaveBeenCalledTimes(8)
++        expect(third.accounts).toHaveLength(4)
+     })
+ 
+     it('handles unavailable status in probeAgyQuota and probeClaudeQuota directly', async () => {
+diff --git a/cli/src/agent/agentQuotas.ts b/cli/src/agent/agentQuotas.ts
+index 945b87b88..aabaea177 100644
+--- a/cli/src/agent/agentQuotas.ts
++++ b/cli/src/agent/agentQuotas.ts
+@@ -23,6 +23,7 @@ import { withBunRuntimeEnv } from '@/utils/bunRuntime'
+ import { killProcessByChildProcess } from '@/utils/process'
+ import { getAgentAvailability } from './agentAvailability'
+ import { getAgentLaunchCommand } from './agentLaunchCommand'
++import { probeCursorQuota } from './cursorQuota'
+ 
+ const CACHE_TTL_MS = 60_000
+ const DEFAULT_PROVIDER_PROBE_TIMEOUT_MS = 5_000
+@@ -1426,7 +1427,8 @@ export async function getAgentQuotasResponse(options?: {
+         const accounts = await Promise.all([
+             probeCodexQuota(env, probeTimeoutMs),
+             probeAgyQuota(env, { refresh }),
+-            probeClaudeQuota(env)
++            probeClaudeQuota(env),
++            probeCursorQuota(env, probeTimeoutMs)
+         ])
+         const fetchedAt = Date.now()
+         const response: AgentQuotasResponse = {
+diff --git a/cli/src/agent/cursorQuota.test.ts b/cli/src/agent/cursorQuota.test.ts
+new file mode 100644
+index 000000000..462205b9f
+--- /dev/null
++++ b/cli/src/agent/cursorQuota.test.ts
+@@ -0,0 +1,39 @@
++import { describe, expect, it } from 'vitest'
++import { cursorQuotaBuckets } from './cursorQuota'
++
++describe('cursorQuotaBuckets', () => {
++    it('maps reported pools and the billing-cycle reset', () => {
++        const buckets = cursorQuotaBuckets({
++            billingCycleEnd: '1767225600000',
++            planUsage: { limit: 2000, totalPercentUsed: 42.5, autoPercentUsed: 0, apiPercentUsed: 130 }
++        })
++        expect(buckets).toEqual([
++            { id: 'included', label: 'Included plan usage', window: 'billing', usedPercent: 42.5, remainingPercent: 57.5, resetsAt: 1767225600000 },
++            { id: 'auto', label: 'Auto', usedPercent: 0, remainingPercent: 100, resetsAt: 1767225600000 },
++            { id: 'api', label: 'API', usedPercent: 100, remainingPercent: 0, resetsAt: 1767225600000 }
++        ])
++    })
++
++    it('accepts ISO resets and skips missing pools', () => {
++        expect(cursorQuotaBuckets({ billingCycleEnd: '2026-12-01T00:00:00Z', planUsage: { limit: '2000', totalPercentUsed: 1 } }))
++            .toEqual([{ id: 'included', label: 'Included plan usage', window: 'billing', usedPercent: 1, remainingPercent: 99, resetsAt: Date.parse('2026-12-01T00:00:00Z') }])
++        expect(cursorQuotaBuckets({})).toEqual([])
++    })
++
++    it('reports no pools for a plan without an included allowance', () => {
++        expect(cursorQuotaBuckets({ planUsage: { totalPercentUsed: 0, autoPercentUsed: 0, apiPercentUsed: 0 } })).toEqual([])
++        expect(cursorQuotaBuckets({ planUsage: { limit: 0, totalPercentUsed: 0 } })).toEqual([])
++    })
++
++    it('shows 0% for an allowance whose zero usage was omitted', () => {
++        expect(cursorQuotaBuckets({ planUsage: { limit: 2000 } }).map(b => [b.id, b.usedPercent])).toEqual([['included', 0]])
++    })
++
++    it('derives included usage from spend when the percent is omitted', () => {
++        expect(cursorQuotaBuckets({ planUsage: { limit: 2000, includedSpend: 1500 } })[0]?.usedPercent).toBe(75)
++    })
++
++    it('keeps reported usage from a unified plan without a limit', () => {
++        expect(cursorQuotaBuckets({ planUsage: { totalPercentUsed: 12 } }).map(b => [b.id, b.usedPercent])).toEqual([['included', 12]])
++    })
++})
+diff --git a/cli/src/agent/cursorQuota.ts b/cli/src/agent/cursorQuota.ts
+new file mode 100644
+index 000000000..70abe6ea9
+--- /dev/null
++++ b/cli/src/agent/cursorQuota.ts
+@@ -0,0 +1,86 @@
++import { execFile } from 'node:child_process'
++import { readFile } from 'node:fs/promises'
++import { homedir } from 'node:os'
++import { join } from 'node:path'
++import { promisify } from 'node:util'
++import type { AgentQuotaAccount, AgentQuotaBucket } from '@hapi/protocol/apiTypes'
++import { getAgentAvailability } from './agentAvailability'
++
++const USAGE_URL = 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage'
++
++type CursorUsage = {
++    billingCycleEnd?: string | number
++    planUsage?: { limit?: string | number; includedSpend?: string | number; totalPercentUsed?: number; autoPercentUsed?: number; apiPercentUsed?: number }
++}
++
++export function cursorQuotaBuckets(usage: CursorUsage): AgentQuotaBucket[] {
++    const end = usage.billingCycleEnd
++    const resetsAt = (Number(end) || Date.parse(String(end))) || null
++    const plan = usage.planUsage ?? {}
++    // Free plans report 0% of a missing limit (proto3 drops zeros). Unified paid plans
++    // also omit limit but report nonzero usage, so only all-zero, limitless data is dropped.
++    const used = [plan.totalPercentUsed, plan.autoPercentUsed, plan.apiPercentUsed].some(p => typeof p === 'number' && p > 0)
++    const limit = Number(plan.limit)
++    const hasLimit = limit > 0
++    if (!hasLimit && !used) return []
++    const pools = [
++        // A positive limit proves the allowance exists; without a percent, use spend / limit (omitted spend = 0).
++        ['included', 'Included plan usage', plan.totalPercentUsed ?? (hasLimit ? (Number(plan.includedSpend) || 0) / limit * 100 : undefined)],
++        ['auto', 'Auto', plan.autoPercentUsed],
++        ['api', 'API', plan.apiPercentUsed],
++    ] as const
++    return pools.flatMap(([id, label, percent]) => {
++        if (typeof percent !== 'number' || !Number.isFinite(percent)) return []
++        const usedPercent = Math.min(100, Math.max(0, percent))
++        const bucket: AgentQuotaBucket = { id, label, usedPercent, remainingPercent: 100 - usedPercent, resetsAt }
++        // The composer chip shows the included pool as its billing-cycle window.
++        return [id === 'included' ? { ...bucket, window: 'billing' } : bucket]
++    })
++}
++
++// ponytail: reads env/macOS keychain/auth.json only; Linux secret-tool and Windows DPAPI logins show as not signed in.
++async function readCursorToken(env: NodeJS.ProcessEnv): Promise<string | undefined> {
++    if (env.CURSOR_AUTH_TOKEN?.trim()) return env.CURSOR_AUTH_TOKEN.trim()
++    if (process.platform === 'darwin') {
++        const token = await promisify(execFile)('/usr/bin/security', [
++            'find-generic-password', '-s', 'cursor-access-token', '-a', 'cursor-user', '-w'
++        ], { timeout: 5_000 }).then(r => r.stdout.trim(), () => '')
++        if (token) return token
++    }
++    const home = env.HOME || env.USERPROFILE || homedir()
++    const dir = process.platform === 'darwin' ? join(home, '.cursor')
++        : process.platform === 'win32' ? join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Cursor')
++        : join(env.XDG_CONFIG_HOME || join(home, '.config'), 'cursor')
++    try {
++        const { accessToken } = JSON.parse(await readFile(join(dir, 'auth.json'), 'utf8'))
++        return typeof accessToken === 'string' && accessToken.trim() ? accessToken.trim() : undefined
++    } catch {
++        return undefined
++    }
++}
++
++export async function probeCursorQuota(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<AgentQuotaAccount> {
++    const available = getAgentAvailability('cursor', env).available
++    const account: AgentQuotaAccount = { agent: 'cursor', available, status: 'unavailable', buckets: [], updatedAt: Date.now() }
++    if (!available) return account
++    const token = await readCursorToken(env)
++    if (!token) return { ...account, status: 'unauthenticated', note: 'No readable Cursor login on this runner' }
++    try {
++        // Undocumented endpoint used by Cursor CLI; host is fixed so the token never leaves Cursor.
++        const res = await fetch(USAGE_URL, {
++            method: 'POST',
++            redirect: 'error',
++            signal: AbortSignal.timeout(timeoutMs),
++            headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'connect-protocol-version': '1' },
++            body: '{}'
++        })
++        if (res.status === 401) return { ...account, status: 'unauthenticated', note: 'Sign in to Cursor on the runner' }
++        if (!res.ok) return { ...account, status: 'error', note: `Cursor usage service returned HTTP ${res.status}` }
++        const buckets = cursorQuotaBuckets(await res.json() as CursorUsage)
++        return buckets.length
++            ? { ...account, status: 'ok', buckets }
++            : { ...account, note: 'Cursor did not report included usage for this plan' }
++    } catch {
++        return { ...account, status: 'error', note: 'Could not read quota from the Cursor usage service' }
++    }
++}
+diff --git a/docs/guide/usage-and-quotas.md b/docs/guide/usage-and-quotas.md
+index 067566e6d..19b4e8a95 100644
+--- a/docs/guide/usage-and-quotas.md
++++ b/docs/guide/usage-and-quotas.md
+@@ -1,5 +1,5 @@
+ ---
+-description: "Track agent working time with hapi usage, token usage per session, and Claude, Codex and Antigravity plan quotas and rate limits."
++description: "Track agent working time with hapi usage, token usage per session, and Claude, Codex, Cursor and Antigravity plan quotas and rate limits."
+ ---
+ 
+ # Usage and quotas
+@@ -82,6 +82,7 @@ On Android, open **Settings → Usage → CLI account quotas** and tap **Refresh
+ |-------|--------|-------|
+ | Claude Code | Reads the plan's 5-hour and 7-day windows on demand from Claude Code (the same data as its `/usage` command), plus `rate_limit` events observed during Claude turns | Expired login shows **Not signed in**. A custom endpoint or API key with no plan window shows **Custom endpoint / API key** |
+ | Codex | Asks the Codex app-server for the account and its rate limits, plus rate-limit updates observed during Codex turns | Shows plan and credits; additional named limits appear as separate groups. API-key accounts without plan windows show **Custom endpoint / API key** |
++| Cursor | Reads current billing-cycle usage from the Dashboard service Cursor CLI uses, with the runner's existing Cursor login (`CURSOR_AUTH_TOKEN`, macOS keychain, or `auth.json`) | Shows the included pool plus Auto and API pools. Free plans, which report 0% with no included limit, show no pools. Logins kept only in the Linux keyring or Windows credential store show **Not signed in**; the card links to Cursor's usage dashboard |
+ | Antigravity | Runs Antigravity's `/usage` command headlessly | Windows are grouped by model group |
+ 
+ Other agents do not report account quotas. Agents that are not installed on a machine are hidden from the list.
+@@ -94,7 +95,7 @@ In a web chat, a compact chip next to the context meter shows the current agent'
+ 
+ - The chip turns amber at 20% remaining or less, and red at 5% or less.
+ - It refreshes every 2 minutes and hides itself if a read fails rather than show stale numbers.
+-- It appears only when the account reports an account-wide 5-hour or weekly window — in practice **Claude Code** and **Codex**. Antigravity's per-model-group windows stay in Settings.
++- It appears only when the account reports an account-wide 5-hour or weekly window — in practice **Claude Code** and **Codex** — or a billing-cycle pool (**Cursor**, shown as `Plan`). Antigravity's per-model-group windows stay in Settings.
+ - It needs a runner with quota support on the session's machine.
+ 
+ ## Related
+diff --git a/web/src/components/AssistantChat/AgentQuotaStatus.test.tsx b/web/src/components/AssistantChat/AgentQuotaStatus.test.tsx
+index 42a16f979..28a2ff69e 100644
+--- a/web/src/components/AssistantChat/AgentQuotaStatus.test.tsx
++++ b/web/src/components/AssistantChat/AgentQuotaStatus.test.tsx
+@@ -68,6 +68,14 @@ describe('selectComposerQuotaBuckets', () => {
+             .toEqual(['codex-primary'])
+     })
+ 
++    it('picks the Cursor billing-cycle pool', () => {
++        const included = bucket({ id: 'included', window: 'billing' })
++        const cursor: AgentQuotasResponse = { fetchedAt: 1, accounts: [
++            { agent: 'cursor', available: true, status: 'ok', updatedAt: 1, buckets: [bucket({ id: 'api' }), included] }
++        ] }
++        expect(selectComposerQuotaBuckets(cursor, 'cursor')).toEqual([included])
++    })
++
+     it('returns nothing for agents without an ok account', () => {
+         expect(selectComposerQuotaBuckets(response, 'agy')).toEqual([])
+         expect(selectComposerQuotaBuckets(response, 'pi')).toEqual([])
+diff --git a/web/src/components/AssistantChat/AgentQuotaStatus.tsx b/web/src/components/AssistantChat/AgentQuotaStatus.tsx
+index 58a118af3..0e74aacb6 100644
+--- a/web/src/components/AssistantChat/AgentQuotaStatus.tsx
++++ b/web/src/components/AssistantChat/AgentQuotaStatus.tsx
+@@ -14,10 +14,11 @@ const DAY_MS = 24 * HOUR_MS
+ 
+ const WINDOW_SHORT_LABELS: Record<string, string> = {
+     '5h': '5h',
+-    weekly: '7d'
++    weekly: '7d',
++    billing: 'Plan'
+ }
+ 
+-/** The account-wide 5h and weekly windows for this agent, in that order. */
++/** The account-wide 5h, weekly and billing-cycle windows for this agent, in that order. */
+ export function selectComposerQuotaBuckets(
+     response: AgentQuotasResponse | undefined,
+     agentFlavor: string | null | undefined
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index f15b05f26..cee297640 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -1148,6 +1148,7 @@ export default {
+   'settings.usage.bucketDetails': '{requests} requests · {input} in · {output} out',
+   'settings.usage.sessions': '{count} sessions with usage',
+   'settings.usage.quotas.title': 'CLI account quotas',
++  'settings.usage.quotas.cursorDashboard': 'Open Cursor usage dashboard',
+   'settings.usage.quotas.refresh': 'Refresh quotas',
+   'settings.usage.quotas.refreshing': 'Refreshing…',
+   'settings.usage.quotas.loading': 'Loading CLI account quotas…',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index a23ce2cce..7aea95e36 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -1074,6 +1074,7 @@ export default {
+   'settings.usage.bucketDetails': '{requests} リクエスト · 入力 {input} · 出力 {output}',
+   'settings.usage.sessions': '使用量のあるセッション {count} 件',
+   'settings.usage.quotas.title': 'CLI アカウントのクォータ',
++  'settings.usage.quotas.cursorDashboard': 'Cursor の使用量ダッシュボードを開く',
+   'settings.usage.quotas.refresh': 'クォータを更新',
+   'settings.usage.quotas.refreshing': '更新中…',
+   'settings.usage.quotas.loading': 'CLI アカウントのクォータを読み込み中…',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index 5957d9f2a..ee2e96904 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -988,6 +988,7 @@ export default {
+   'settings.usage.bucketDetails': '{requests} запросов · {input} вход · {output} выход',
+   'settings.usage.sessions': 'Сессий с расходом: {count}',
+   'settings.usage.quotas.title': 'Квоты аккаунтов CLI',
++  'settings.usage.quotas.cursorDashboard': 'Открыть панель расхода Cursor',
+   'settings.usage.quotas.refresh': 'Обновить квоты',
+   'settings.usage.quotas.refreshing': 'Обновление…',
+   'settings.usage.quotas.loading': 'Загрузка квот аккаунтов CLI…',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 3cafe8d1e..f54c5589b 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -1146,6 +1146,7 @@ export default {
+   'settings.usage.bucketDetails': '{requests} 次请求 · 输入 {input} · 输出 {output}',
+   'settings.usage.sessions': '{count} 个会话有用量记录',
+   'settings.usage.quotas.title': 'CLI 账号额度',
++  'settings.usage.quotas.cursorDashboard': '打开 Cursor 用量面板',
+   'settings.usage.quotas.refresh': '刷新额度',
+   'settings.usage.quotas.refreshing': '正在刷新…',
+   'settings.usage.quotas.loading': '正在读取 CLI 账号额度…',
+diff --git a/web/src/routes/settings/usage.tsx b/web/src/routes/settings/usage.tsx
+index c2744e47f..89dd7cf65 100644
+--- a/web/src/routes/settings/usage.tsx
++++ b/web/src/routes/settings/usage.tsx
+@@ -11,6 +11,7 @@ type UsageRange = '7d' | '30d' | 'all'
+ const AGENT_LABELS: Record<string, string> = {
+     codex: 'Codex',
+     agy: 'Antigravity (agy)',
++    cursor: 'Cursor',
+     claude: 'Claude Code',
+ }
+ 
+@@ -124,6 +125,17 @@ function AccountQuotaCard(props: { account: AgentQuotaAccount; machineLabel?: st
+                     {account.note ?? fallbackStatusNote}
+                 </div>
+             ) : null}
++
++            {account.agent === 'cursor' && account.buckets.length === 0 ? (
++                <a
++                    href="https://cursor.com/dashboard?tab=usage"
++                    target="_blank"
++                    rel="noopener noreferrer"
++                    className="inline-block text-xs text-[var(--app-link)] hover:underline"
++                >
++                    {t('settings.usage.quotas.cursorDashboard')}
++                </a>
++            ) : null}
+         </div>
+     )
+ }

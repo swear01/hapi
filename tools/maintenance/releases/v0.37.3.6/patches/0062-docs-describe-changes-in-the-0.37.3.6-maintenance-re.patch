@@ -1,0 +1,43 @@
+From 8196e97ab2c772ab539f9a69be6e7b761912313f Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:16:18 +0800
+Subject: [PATCH 62/62] docs: describe changes in the 0.37.3.6 maintenance
+ release
+
+---
+ .github/release-notes/v0.37.3.6.md | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.6.md
+
+diff --git a/.github/release-notes/v0.37.3.6.md b/.github/release-notes/v0.37.3.6.md
+new file mode 100644
+index 000000000..52b5f90c3
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.6.md
+@@ -0,0 +1,23 @@
++# HAPI v0.37.3.6
++
++## Compared with the previous maintained release
++
++- New base: upstream `main` at `bea661caa`, which adds blocked sessions to the session list (`#2520`). The hub database schema moves from `39` to `42` on first start; an older hub cannot open the upgraded database.
++- Web settings: each agent's default model can be set on its own, without switching the default agent first (new carry `#2876`).
++- Web composer: a long paste can be sent as a text attachment instead of filling the message (new carry `#2645`).
++- Web session list: search also matches a session's attached pull request (new carry `#2843`).
++- Hub: creating or adopting a session over REST can no longer mark it archived through forged metadata (new carry `#2839`).
++- Antigravity: ACP edit, read and background task tool calls render as cards (new carry `#2872`).
++- CLI: shared ACP shutdown timing, MCP server conversion and queued Steer reservation checks, with no behavior change (new carries `#2873`, `#2874`, `#2875`).
++- iOS: the diff review draft fix and the shell resize fix now ship as their upstream PRs (`#2815`, `#2816`) instead of the older fork-only patches.
++
++## Compared with the official release
++
++- Builds on upstream `main` at `bea661caae6d85f302b5b90e88cb81a5f8c915fe`, twelve commits past official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`), with 33 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#2342`, `#2459`, `#2628`, `#2629`, `#2631`, `#2645`, `#2649`, `#2735`, `#2737`, `#2780`, `#2781`, `#2784`, `#2790`, `#2815`, `#2816`, `#2839`, `#2841`, `#2843`, `#2854`, `#2855`, `#2856`, `#2858`, `#2868`, `#2872`, `#2873`, `#2874`, `#2875`, `#2876`) and reviewed maintenance overlays.
++- Uses four-part version `0.37.3.6` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases reach schema `42` on first start. A maintained v38 database is still reconciled before it moves on. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- New: Pinned section rows get the list's pending unpin and archive state. `#2780` moved that state to the list, and rebasing onto `#2520` left the pinned rows without it.
++- Unchanged from `v0.37.3.5`: the single Grok Build choice from `#2771` (at `cd4bccf2d`) and `#2869` (at `73910ca6e`) with its follow-up fix, the iOS Cursor model variant submenu (`#2647`), the always-visible per-directory "+" in the session list, and the iOS chat window cache fix.
+-- 
+2.54.0 (Apple Git-157)
+

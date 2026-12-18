@@ -1,0 +1,94 @@
+From 18265c5d4d1664276e94895ec01cb007cb924c8c Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:02 +0800
+Subject: [PATCH 51/62] Carry upstream PR #2843: fix(web): include attached PR
+ in session list search
+
+Source-PR: tiann/hapi#2843 @ e03078f1cd61d3f5e776f4783d2d4d92af5c6904
+---
+ web/src/lib/sessionListSearch.test.ts | 37 +++++++++++++++++++++++++++
+ web/src/lib/sessionListSearch.ts      |  7 ++++-
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/web/src/lib/sessionListSearch.test.ts b/web/src/lib/sessionListSearch.test.ts
+index 47dd8100a..95d9102c2 100644
+--- a/web/src/lib/sessionListSearch.test.ts
++++ b/web/src/lib/sessionListSearch.test.ts
+@@ -278,3 +278,40 @@ describe('sessionMatchesQuery multi-word inclusion (shared callers)', () => {
+         expect(sessionMatchesQuery(session, 'home assistant', 'oos')).toBe(false)
+     })
+ })
++
++describe('attached PR search', () => {
++    const prRef = {
++        kind: 'github_pr' as const,
++        repo: 'tiann/hapi',
++        number: 2831,
++        url: 'https://github.com/tiann/hapi/pull/2831',
++        role: 'primary' as const,
++    }
++
++    it('matches the PR number, #number and owner/repo#number', () => {
++        const session = makeSession({
++            id: 'pr-session',
++            metadata: { path: '/work/x', name: 'Unrelated title', externalRefs: [prRef] },
++        })
++        expect(sessionMatchesQuery(session, '2831', 'oos')).toBe(true)
++        expect(sessionMatchesQuery(session, '#2831', 'oos')).toBe(true)
++        expect(sessionMatchesQuery(session, 'tiann/hapi#2831', 'oos')).toBe(true)
++        expect(sessionMatchesQuery(session, '2832', 'oos')).toBe(false)
++    })
++
++    it('ranks the PR hit above an incidental digit run in the id', () => {
++        const withPr = makeSession({
++            id: 'aaaa',
++            updatedAt: 1,
++            metadata: { path: '/work/a', name: 'a', externalRefs: [prRef] },
++        })
++        const idOnly = makeSession({
++            id: 'ab2831cd',
++            updatedAt: 9_000,
++            metadata: { path: '/work/b', name: 'b' },
++        })
++        const index = buildSessionSearchScoreIndex([idOnly, withPr], '2831', () => 'oos')
++        const ranked = sortSessionsBySearchRelevance([idOnly, withPr], index)
++        expect(ranked.map((s) => s.id)).toEqual(['aaaa', 'ab2831cd'])
++    })
++})
+diff --git a/web/src/lib/sessionListSearch.ts b/web/src/lib/sessionListSearch.ts
+index b82ca00ac..7a2c9d490 100644
+--- a/web/src/lib/sessionListSearch.ts
++++ b/web/src/lib/sessionListSearch.ts
+@@ -1,5 +1,5 @@
+ import type { SessionSummary } from '@/types/api'
+-import { compareSessionsByOrderKeyDesc, isWildcardSearch, matchesSearchQuery } from '@hapi/protocol'
++import { compareSessionsByOrderKeyDesc, getPrimaryGithubPrRef, isWildcardSearch, matchesSearchQuery } from '@hapi/protocol'
+ import { getSessionTitle } from '@/lib/sessionTitle'
+ import { getWorktreeSessionLabel } from '@/lib/sessionWorktreeLabel'
+ 
+@@ -13,6 +13,7 @@ export const SESSION_SEARCH_FIELD_WEIGHTS = {
+     title: 10,
+     worktreeLabel: 5,
+     summary: 3,
++    pr: 3,
+     flavor: 2,
+     machine: 2,
+     path: 1,
+@@ -65,10 +66,14 @@ export function collectSessionSearchFields(
+         session.metadata?.worktree?.worktreePath,
+     ].filter((part): part is string => typeof part === 'string' && part.length > 0)
+ 
++    const prRef = getPrimaryGithubPrRef(session.metadata?.externalRefs)
++
+     return {
+         title: [getSessionTitle(session)].filter(Boolean),
+         worktreeLabel: [getWorktreeSessionLabel(session) ?? ''].filter(Boolean),
+         summary: [session.metadata?.summary?.text ?? ''].filter(Boolean),
++        // `#N` gives a bare number a token boundary; `owner/repo#N` finds a repo's PRs.
++        pr: prRef ? [`#${prRef.number}`, `${prRef.repo}#${prRef.number}`] : [],
+         flavor: [session.metadata?.flavor ?? ''].filter(Boolean),
+         machine: [machineLabel].filter(Boolean),
+         path: pathParts,
+-- 
+2.54.0 (Apple Git-157)
+

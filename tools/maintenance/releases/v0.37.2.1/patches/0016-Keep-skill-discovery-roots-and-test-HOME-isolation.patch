@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:58:19 +0800
+Subject: [PATCH 16/28] Keep skill discovery roots and test HOME isolation
+
+Regenerated from origin/main commit 31695e032338cf22ae11e7e7a0f4073be824b213
+---
+ cli/src/agent/backends/acp/agentCliGuard.test.ts |  4 ++--
+ cli/src/modules/common/skills.ts                 | 14 ++++++++++++++
+ cli/src/test/setup.ts                            |  9 ++++++++-
+ 3 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/agentCliGuard.test.ts b/cli/src/agent/backends/acp/agentCliGuard.test.ts
+index f885d5c56..a65e42563 100644
+--- a/cli/src/agent/backends/acp/agentCliGuard.test.ts
++++ b/cli/src/agent/backends/acp/agentCliGuard.test.ts
+@@ -1,5 +1,5 @@
+ import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+-import { join } from 'node:path';
++import { join, sep } from 'node:path';
+ import { homedir, tmpdir } from 'node:os';
+ import { afterEach, describe, expect, test } from 'vitest';
+ import {
+@@ -190,7 +190,7 @@ describe('agentCliGuard', () => {
+         try {
+             const expected = join(homedir(), '.hapi', 'locks', 'agent-acp-active');
+             expect(getAgentAcpLockDir()).toBe(expected);
+-            expect(getAgentAcpLockDir()).not.toContain(join(tmpdir(), 'hapi'));
++            expect(getAgentAcpLockDir()).not.toContain(join(tmpdir(), 'hapi') + sep);
+         } finally {
+             // Restore isolated home before afterEach reset (belt + suspenders).
+             process.env.HAPI_HOME = testHome;
+diff --git a/cli/src/modules/common/skills.ts b/cli/src/modules/common/skills.ts
+index 456a5bac5..0db1e918f 100644
+--- a/cli/src/modules/common/skills.ts
++++ b/cli/src/modules/common/skills.ts
+@@ -60,8 +60,12 @@ function getAgentConfigDir(flavor?: string): string {
+         case 'dsh':
+             // DSH resolves its harness home from $DSH_HOME, then ~/.dsh.
+             return process.env.DSH_HOME || join(getHomeDirectory(), '.dsh');
++        case 'opencode':
++            return process.env.OPENCODE_CONFIG_DIR || join(getHomeDirectory(), '.config', 'opencode');
+         case 'agy':
+             return join(getHomeDirectory(), '.gemini', 'config');
++        case 'pi':
++            return join(getHomeDirectory(), '.pi', 'agent');
+         default:
+             return join(getHomeDirectory(), `.${normalizedFlavor}`);
+     }
+@@ -85,6 +89,10 @@ function getUserSkillsRoots(flavor?: string): string[] {
+             break;
+         case 'dsh':
+             // Mirrors DSH's own skill-filesystem provider: $DSH_HOME/skills.
++        case 'cursor':
++        case 'opencode':
++        case 'kimi':
++        case 'pi':
+             roots.push(join(getAgentConfigDir(flavor), 'skills'));
+             break;
+         case 'agy':
+@@ -124,6 +132,12 @@ function getProjectSkillsRoots(directory: string, flavor?: string): string[] {
+             roots.push(join(directory, '_agents', 'skills'));
+             roots.push(join(directory, '_agent', 'skills'));
+             break;
++        case 'cursor':
++        case 'opencode':
++        case 'kimi':
++        case 'pi':
++            roots.push(join(directory, `.${normalizeFlavor(flavor)}`, 'skills'));
++            break;
+     }
+     return roots;
+ }
+diff --git a/cli/src/test/setup.ts b/cli/src/test/setup.ts
+index 2471fb715..f3513852f 100644
+--- a/cli/src/test/setup.ts
++++ b/cli/src/test/setup.ts
+@@ -1,4 +1,5 @@
+-import { readFileSync, existsSync } from 'node:fs'
++import { mkdirSync, readFileSync, existsSync } from 'node:fs'
++import { join } from 'node:path'
+ import { inject } from 'vitest'
+ import { HAPI_TEST_CONFIG_PROVIDE_KEY, requireInjectedTestConfigFile } from './testConfigPath'
+ 
+@@ -28,6 +29,12 @@ try {
+ process.env.HAPI_API_URL = `http://127.0.0.1:${config.port}`
+ process.env.CLI_API_TOKEN = config.token
+ process.env.HAPI_HOME = config.tmpHome
++// Keep agent config writes out of the real home.
++const isolatedHome = join(config.tmpHome, 'home')
++mkdirSync(isolatedHome, { recursive: true })
++process.env.HOME = isolatedHome
++delete process.env.CLAUDE_CONFIG_DIR
++delete process.env.CODEX_HOME
+ process.env.HAPI_BUN_EXEC = config.bunExec
+ // The runner agent-availability preflight must see an installable Claude CLI
+ // even on machines (CI) without one; globalSetup provides a stub binary.
+-- 
+2.54.0 (Apple Git-157)
+

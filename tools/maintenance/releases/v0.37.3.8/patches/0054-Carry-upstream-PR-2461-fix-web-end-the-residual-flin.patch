@@ -1,0 +1,216 @@
+From 30b7a23acfab053a74b5153f7091722b1c34167a Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:10:03 +0800
+Subject: [PATCH 54/65] Carry upstream PR #2461: fix(web): end the residual
+ fling when a user-intent older page lands
+
+Upstream head: e0f55c2d3060ac7c3cd417d0fc54c62528691691
+
+Integration: the PR's unrelated bun.lock change is left out; scrollToBottomInstant keeps checkVisibleReceipt() and adds the momentum cancel.
+---
+ .../HappyThread.forward-scroll.test.ts        | 88 +++++++++++++++++++
+ .../AssistantChat/HappyThread.test.tsx        | 25 ++++++
+ .../components/AssistantChat/HappyThread.tsx  | 38 ++++++++
+ 3 files changed, 151 insertions(+)
+ create mode 100644 web/src/components/AssistantChat/HappyThread.forward-scroll.test.ts
+
+diff --git a/web/src/components/AssistantChat/HappyThread.forward-scroll.test.ts b/web/src/components/AssistantChat/HappyThread.forward-scroll.test.ts
+new file mode 100644
+index 000000000..ab9daceb6
+--- /dev/null
++++ b/web/src/components/AssistantChat/HappyThread.forward-scroll.test.ts
+@@ -0,0 +1,88 @@
++import { describe, expect, it } from 'vitest'
++import { readFileSync } from 'node:fs'
++import { resolve } from 'node:path'
++
++/**
++ * Reading forward past the window limit trims rows off the old end. Message
++ * CSS disables browser scroll anchoring, so without capturing an anchor before
++ * the page is applied and restoring it afterwards, the unchanged scrollTop
++ * lands roughly a page later and jumps past the newly loaded messages
++ * (tiann/hapi#1598 review).
++ *
++ * The behaviour itself needs a browser to assert end to end; this guards the
++ * wiring so the anchor cannot be dropped from the forward path unnoticed.
++ */
++describe('forward history load scroll anchoring', () => {
++    const source = readFileSync(resolve(__dirname, 'HappyThread.tsx'), 'utf8')
++
++    it('captures a scroll anchor before requesting a newer page', () => {
++        const trigger = source.slice(
++            source.indexOf('requestForwardPageRef.current = () => {'),
++            source.indexOf('.finally(() => { loadingNewerRef.current = false })')
++        )
++
++        expect(trigger).toContain('captureScrollAnchor')
++        expect(trigger).toContain('pendingForwardAnchorRef.current =')
++        // The protected row must be resolved when the page lands, not now.
++        expect(trigger).toContain('() => anchorMessageIdFromAnchor(pendingForwardAnchorRef.current)')
++    })
++
++    it('also requests a page when the context renders shorter than the viewport', () => {
++        // No scroll event ever fires in that case, so the scroll handler alone
++        // would strand the reader.
++        const effect = source.slice(
++            source.indexOf('if (props.hasMoreNewerMessages !== true) return'),
++            source.indexOf('}, [props.hasMoreNewerMessages,')
++        )
++
++        expect(effect).toContain('scrollHeight - viewport.clientHeight')
++        expect(effect).toContain('requestForwardPageRef.current()')
++    })
++
++    it('refreshes the pending anchor while the user scrolls during a load', () => {
++        const scrollHandler = source.slice(
++            source.indexOf('const pending = pendingScrollRef.current'),
++            source.indexOf('const needsCoverage = needsViewportCoverageRef.current()')
++        )
++
++        // Restoring the start-of-request anchor would drag a user who scrolled
++        // away back to where they were.
++        expect(scrollHandler).toContain('pendingForwardAnchorRef.current = captureScrollAnchor(viewport)')
++    })
++
++    it('restores that anchor once the loaded history version renders', () => {
++        const restoreEffect = source.slice(
++            source.indexOf('const forwardAnchor = pendingForwardAnchorRef.current'),
++            source.indexOf('}, [appliedHistoryVersion])')
++        )
++
++        expect(restoreEffect).toContain('restoreScrollAnchor')
++        // Clearing it matters: a stale anchor would fight the next scroll.
++        expect(restoreEffect).toContain('pendingForwardAnchorRef.current = null')
++    })
++})
++
++describe('programmatic jump momentum kill', () => {
++    const source = readFileSync(resolve(__dirname, 'HappyThread.tsx'), 'utf8')
++
++    it('scrollToBottomInstant ends residual scroll momentum', () => {
++        const fn = source.slice(
++            source.indexOf('const scrollToBottomInstant = useCallback'),
++            source.indexOf('}, [])', source.indexOf('const scrollToBottomInstant = useCallback'))
++        )
++        expect(fn).toContain('cancelResidualScrollMomentum(viewport)')
++    })
++})
++
++describe('older-page load residual momentum kill', () => {
++    const source = readFileSync(resolve(__dirname, 'HappyThread.tsx'), 'utf8')
++
++    it('kills the in-flight fling only for user-intent older pages', () => {
++        const apply = source.slice(
++            source.indexOf('const loaderState = historyLoaderRef.current'),
++            source.indexOf("settlePendingLoad('loaded')")
++        )
++        expect(apply).toContain("loaderState.source === 'user'")
++        expect(apply).toContain('cancelResidualScrollMomentum(viewport)')
++    })
++})
+diff --git a/web/src/components/AssistantChat/HappyThread.test.tsx b/web/src/components/AssistantChat/HappyThread.test.tsx
+index 5e5963e5f..ffbd17c5b 100644
+--- a/web/src/components/AssistantChat/HappyThread.test.tsx
++++ b/web/src/components/AssistantChat/HappyThread.test.tsx
+@@ -13,6 +13,7 @@ import {
+     isNestedScrollEvent,
+     locateOutlineTargetMessage,
+     prependMissingUserSnapshot,
++    cancelResidualScrollMomentum,
+     restoreScrollAnchor,
+     shouldLoadOlderForViewport,
+     shouldCancelInitialScrollSettling,
+@@ -645,3 +646,27 @@ describe('share turn snapshots', () => {
+         expect(prependMissingUserSnapshot([user], fallback)).toEqual([user])
+     })
+ })
++
++describe('residual scroll momentum after an older-page load', () => {
++    const frames = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
++
++    it('toggles the viewport to non-scrollable for one frame and restores it', async () => {
++        const element = document.createElement('div')
++        element.style.overflow = 'auto'
++        cancelResidualScrollMomentum(element)
++        expect(element.style.overflow).toBe('hidden')
++        await frames()
++        expect(element.style.overflow).toBe('auto')
++        expect(element.dataset.hapiMomentumKill).toBeUndefined()
++    })
++
++    it('a second call while the kill frame is pending keeps a single restore', async () => {
++        const element = document.createElement('div')
++        element.style.overflow = 'auto'
++        cancelResidualScrollMomentum(element)
++        cancelResidualScrollMomentum(element)
++        expect(element.style.overflow).toBe('hidden')
++        await frames()
++        expect(element.style.overflow).toBe('auto')
++    })
++})
+diff --git a/web/src/components/AssistantChat/HappyThread.tsx b/web/src/components/AssistantChat/HappyThread.tsx
+index d6e8e344f..9fc614527 100644
+--- a/web/src/components/AssistantChat/HappyThread.tsx
++++ b/web/src/components/AssistantChat/HappyThread.tsx
+@@ -322,6 +322,26 @@ export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor)
+     return true
+ }
+ 
++/**
++ * End an in-flight fling after programmatic scroll compensation. Native
++ * momentum keeps its velocity across a programmatic scrollTop change, so a
++ * fast upward fling that triggered an older-page load carries straight
++ * through the freshly prepended content once the anchor restore re-pins the
++ * viewport ("jumps to a distant top"). Toggling the scroll container to
++ * non-scrollable for one frame terminates the gesture; the viewport's
++ * scrollbars are auto-hidden, so the toggle is not visible.
++ */
++export function cancelResidualScrollMomentum(viewport: HTMLElement): void {
++    if (viewport.dataset.hapiMomentumKill === '1') return
++    viewport.dataset.hapiMomentumKill = '1'
++    const previous = viewport.style.overflow
++    viewport.style.overflow = 'hidden'
++    requestAnimationFrame(() => {
++        viewport.style.overflow = previous
++        delete viewport.dataset.hapiMomentumKill
++    })
++}
++
+ export async function locateOutlineTargetMessage(options: LocateOutlineTargetOptions): Promise<HTMLElement | null> {
+     const anchorId = getConversationMessageAnchorId(options.targetMessageId)
+     let target = options.findTarget(anchorId)
+@@ -1769,6 +1789,12 @@ export function HappyThread(props: {
+             viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'instant' })
+             lastScrollTopRef.current = viewport.scrollTop
+             checkVisibleReceipt()
++            // A programmatic relocation ends the gesture that caused it: the
++            // native fling momentum otherwise keeps scrolling from the NEW
++            // position (persisted-window re-entry swap -> jump to bottom ->
++            // residual upward fling carries the viewport deep into history,
++            // the same failure the older-page apply kill covers).
++            cancelResidualScrollMomentum(viewport)
+         }
+     }, [checkVisibleReceipt])
+ 
+@@ -2792,6 +2818,18 @@ export function HappyThread(props: {
+                 pendingScrollRef.current = null
+                 return
+             }
++            // A fast fling that hit the old edge of the window can still carry
++            // native scroll momentum when the older page finally lands. The
++            // compensation above re-pins the viewport to the row the user was
++            // reading, but the residual momentum keeps scrolling from the NEW
++            // position — straight through thousands of freshly prepended
++            // pixels and deep into old history ("jumps to a distant top").
++            // End the gesture with the page it asked for: user-intent loads
++            // kill the remaining momentum; coverage loads (passive, triggered
++            // while reading near the top with little velocity left) keep it.
++            if (loaderState.source === 'user') {
++                cancelResidualScrollMomentum(viewport)
++            }
+             lastScrollTopRef.current = viewport.scrollTop
+             pendingScrollRef.current = null
+             clearFailureRetryTimer()
+-- 
+2.54.0 (Apple Git-157)
+

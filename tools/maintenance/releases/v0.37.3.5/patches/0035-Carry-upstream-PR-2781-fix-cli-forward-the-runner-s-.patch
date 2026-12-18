@@ -1,0 +1,75 @@
+From f9903a0a3ae6432b330ecb13da61ff5e546106bc Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 14:59:32 +0800
+Subject: [PATCH 35/52] Carry upstream PR #2781: fix(cli): forward the runner's
+ childStarted:false on spawn errors
+
+Source-PR: tiann/hapi#2781 @ 6c8101df5e04aae6e770d9e9909a9f324a0a3fe4
+---
+ cli/src/api/apiMachine.test.ts | 35 ++++++++++++++++++++++++++++++++++
+ cli/src/api/apiMachine.ts      |  3 +++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/cli/src/api/apiMachine.test.ts b/cli/src/api/apiMachine.test.ts
+index 650293bbc..7ab67cfae 100644
+--- a/cli/src/api/apiMachine.test.ts
++++ b/cli/src/api/apiMachine.test.ts
+@@ -862,6 +862,41 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
+             client.shutdown()
+         }
+     })
++
++    it.each([
++        ['a runner rejection before exec', { childStarted: false }, { childStarted: false }],
++        ['an ambiguous runner failure', {}, {}],
++    ])('forwards childStarted for %s', async (_name, runnerExtra, expectedExtra) => {
++        const machine = makeMachine('machine-spawn-runner-error')
++        const client = new ApiMachineClient('cli-token', machine, [workspaceRoot])
++        const spawnSession = vi.fn(async () => ({
++            type: 'error' as const,
++            errorMessage: 'Path is not a Git repository',
++            ...runnerExtra,
++        }))
++
++        client.setRPCHandlers({
++            spawnSession,
++            stopSession: vi.fn(async () => 'stopped' as const),
++            requestShutdown: vi.fn()
++        })
++
++        try {
++            const result = await callSpawnHappySession(client, machine.id, {
++                directory: workspaceRoot,
++                agent: 'claude',
++                sessionType: 'worktree',
++            })
++
++            expect(result).toEqual({
++                type: 'error',
++                errorMessage: 'Path is not a Git repository',
++                ...expectedExtra,
++            })
++        } finally {
++            client.shutdown()
++        }
++    })
+ })
+ 
+ describe('ApiMachineClient keepAlive lifecycle', () => {
+diff --git a/cli/src/api/apiMachine.ts b/cli/src/api/apiMachine.ts
+index d0c23d40f..aa1fc2894 100644
+--- a/cli/src/api/apiMachine.ts
++++ b/cli/src/api/apiMachine.ts
+@@ -694,6 +694,9 @@ export class ApiMachineClient {
+                         errorMessage: result.errorMessage,
+                         code: result.code,
+                         agent: result.agent,
++                        // Only an explicit false lets the hub delete the
++                        // preallocated stub; omitted means a child may exist.
++                        ...(result.childStarted === false ? { childStarted: false } : {}),
+                     }
+             }
+         })
+-- 
+2.54.0 (Apple Git-157)
+
