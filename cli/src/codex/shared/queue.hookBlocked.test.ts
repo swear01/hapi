@@ -68,6 +68,7 @@ describe('hook-blocked queue turns', () => {
         await g.queue.enqueue('a', input('A'), false, 'key'); await g.queue.enqueue('b', input('B'), false, 'key');
         g.native.splice(0); await g.queue.reconcile();
         await expect(g.queue.hookBlocked(['a'], reason)).resolves.toEqual([]);
+        await expect(g.queue.hookBlocked(['a', 'a'], reason)).resolves.toEqual([]);
     });
 
     it('never overrides a consumed submission', async () => {

@@ -875,7 +875,7 @@ export class SharedCodexQueue {
      */
     hookBlocked(ids: string[], reason: string | null): Promise<string[]> {
         return this.serial(async () => {
-            if (ids.length === 0) return [];
+            if (ids.length === 0 || new Set(ids).size !== ids.length) return [];
             const natives = new Set<string | undefined>();
             for (const id of ids) {
                 const entry = this.entries[id];

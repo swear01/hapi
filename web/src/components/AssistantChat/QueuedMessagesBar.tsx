@@ -185,13 +185,6 @@ export function computeCanCancel({
     return hasServerEcho && !isPending
 }
 
-/**
- * Floating bar above the composer showing queued (pending invocation) messages.
- * Each item has an edit button (✎) and a cancel button (✕).
- *
- * Edit = client-side cancel + prefill composer with message text (Codex dialect).
- * Cancel = DELETE /sessions/:id/messages/:messageId with optimistic removal.
- */
 function deliveryStatusText(
     t: (key: string, params?: Record<string, string | number>) => string,
     hookRejection: { reason: string | null } | undefined,
@@ -205,6 +198,13 @@ function deliveryStatusText(
     return t('queuedMessages.steerOutcomeUnknown')
 }
 
+/**
+ * Floating bar above the composer showing queued (pending invocation) messages.
+ * Each item has an edit button (✎) and a cancel button (✕).
+ *
+ * Edit = client-side cancel + prefill composer with message text (Codex dialect).
+ * Cancel = DELETE /sessions/:id/messages/:messageId with optimistic removal.
+ */
 export function QueuedMessagesBar({
     sessionId,
     api,
