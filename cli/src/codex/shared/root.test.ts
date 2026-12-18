@@ -2516,4 +2516,3 @@ describe('prompt hook block', () => {
             expect(f.events.mock.calls.map(([event]) => event).filter(event => String(event.message ?? '').includes('prompt hook'))).toEqual([]);
         });
 });
-
