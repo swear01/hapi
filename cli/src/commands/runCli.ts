@@ -1,5 +1,6 @@
 import packageJson from '../../package.json'
 import { clearInheritedCursorOrigin } from '@/agent/cursorOriginEnv'
+import { captureInvokedCwd } from '@/utils/invokedCwd'
 import { getCliArgs } from '@/utils/cliArgs'
 import { ensureLoopbackProxyBypass } from '@/utils/proxyEnv'
 import { printCliHelp } from './help'
@@ -20,6 +21,7 @@ const PRESERVE_CURSOR_ORIGIN_COMMANDS = new Set([
 ])
 
 export async function runCli(): Promise<void> {
+    captureInvokedCwd()
     const args = getCliArgs()
 
     if (args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
