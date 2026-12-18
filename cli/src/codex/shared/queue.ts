@@ -8,9 +8,11 @@ import { isIndeterminateError } from '../codexAppServerClient';
 const InputSchema = z.array(z.object({ type: z.string() }).passthrough());
 export const SubmissionSchema = z.object({ id: z.string(), input: InputSchema, clientUserMessageId: z.string() });
 const StateSchema = z.enum(['unknown', 'queued', 'consumed', 'canceled', 'rejected', 'released']);
+// Proof that native input never reached the model, with the reason shown to the user.
+const RejectionSchema = z.object({ source: z.literal('hook'), reason: z.string().nullable() });
 const EntrySchema = z.object({
     input: InputSchema, state: StateSchema, nativeId: z.string().optional(), batchId: z.string().optional(),
-    detachedSteer: z.boolean().optional()
+    detachedSteer: z.boolean().optional(), rejection: RejectionSchema.optional()
 });
 const MemberSchema = z.object({ id: z.string(), input: InputSchema });
 const RemovalSchema = z.object({
@@ -35,7 +37,10 @@ type Removal = z.infer<typeof RemovalSchema>;
 type Version = z.infer<typeof VersionSchema>;
 type Batch = z.infer<typeof BatchSchema>;
 type Submission = z.infer<typeof SubmissionSchema>;
-type EntryTransition = { id: string; state: Entry['state']; confirmed: boolean; live?: boolean; turnId?: string };
+export type QueueRejection = z.infer<typeof RejectionSchema>;
+type EntryTransition = {
+    id: string; state: Entry['state']; confirmed: boolean; live?: boolean; turnId?: string; rejection?: QueueRejection
+};
 
 const NATIVE_MUTATIONS = new Set([
     'thread/queue/add', 'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder', 'thread/queue/start'
@@ -142,10 +147,12 @@ export class SharedCodexQueue {
         return sample;
     }
 
-    private setEntryState(id: string, entry: Entry, state: Entry['state'], evidence?: { live?: boolean; turnId?: string }): void {
+    private setEntryState(id: string, entry: Entry, state: Entry['state'], evidence?: { live?: boolean; turnId?: string; rejection?: QueueRejection }): void {
         if (entry.state === state) return;
         const confirmed = entry.state === 'queued' || this.confirmedUnknown.has(entry);
         entry.state = state;
+        if (state === 'rejected' && evidence?.rejection) entry.rejection = evidence.rejection;
+        else delete entry.rejection;
         // A queue read can lose sight of input before history identifies its destination.
         if (state === 'unknown' && confirmed) this.confirmedUnknown.add(entry);
         else this.confirmedUnknown.delete(entry);
@@ -851,6 +858,46 @@ export class SharedCodexQueue {
         entry.input = input; this.setEntryState(id, entry, 'released'); await this.save();
         try { await this.enqueueLegacy(id, input, false); }
         catch { if (this.state(id) === 'unknown') this.uncertain([id]); }
+    }
+
+    /** Entries a hook proved undelivered, for republishing after bind. */
+    hookRejections(): Array<{ id: string; rejection: QueueRejection }> {
+        return Object.entries(this.entries).flatMap(([id, entry]) =>
+            entry.state === 'rejected' && entry.rejection ? [{ id, rejection: entry.rejection }] : []);
+    }
+
+    /**
+     * A UserPromptSubmit hook blocked a turn, so Codex discarded its prompt.
+     * The engine drains one submission per idle turn, so `ids` are the entries
+     * the drainer took since the previous turn ended. Reject only when they are
+     * exactly one native submission, all still unresolved; anything else keeps
+     * its unknown outcome rather than guess which input the hook saw.
+     */
+    hookBlocked(ids: string[], reason: string | null): Promise<string[]> {
+        return this.serial(async () => {
+            if (ids.length === 0) return [];
+            const natives = new Set<string | undefined>();
+            for (const id of ids) {
+                const entry = this.entries[id];
+                if (!entry || entry.state !== 'unknown') return [];
+                natives.add(this.nativeIdFor(entry));
+            }
+            const [nativeId] = natives;
+            if (natives.size !== 1 || !nativeId) return [];
+            // Every unresolved member of that submission must be accounted for.
+            const members = Object.entries(this.entries).filter(([, entry]) => this.nativeIdFor(entry) === nativeId
+                && (entry.state === 'queued' || entry.state === 'unknown')).map(([id]) => id);
+            if (members.length !== ids.length || members.some(id => !ids.includes(id))) return [];
+            const rejection: QueueRejection = { source: 'hook', reason };
+            for (const id of ids) this.setEntryState(id, this.entries[id], 'rejected', { rejection });
+            for (const batch of Object.values(this.batches)) {
+                if (batch.nativeId === nativeId && batch.state === 'unknown') batch.state = 'rejected';
+            }
+            await this.save();
+            // Hold the hub row for an explicit retry or cancel; never auto-replay it.
+            this.uncertain(ids);
+            return ids;
+        });
     }
 
     async flush(): Promise<void> { await this.operations.catch(() => {}); await this.writes; }
