@@ -4342,10 +4342,11 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
 
             const wakeupMessages = client.sendAgentMessage.mock.calls.map(([msg]) => msg as {
                 type?: string;
+                live?: boolean;
                 message?: string;
                 output?: { stdout?: string };
                 summary?: { model?: string; num_turns?: number };
-            });
+            }).filter((m) => !m.live);
             expect(wakeupMessages.filter((m) => m.type === 'message').map((m) => m.message?.trim())).toEqual(['FINISHED:DONE_BG']);
             expect(wakeupMessages.filter((m) => m.type === 'tool-call-result' && m.output?.stdout === 'DONE_BG')).toHaveLength(1);
             expect(wakeupMessages.find((m) => m.type === 'round-summary')?.summary).toMatchObject({

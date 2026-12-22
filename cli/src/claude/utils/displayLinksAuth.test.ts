@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -26,7 +26,7 @@ describe('display-links credential home', () => {
     })
 
     it('resolves a relative HAPI_HOME to an absolute path independent of cwd', () => {
-        root = mkdtempSync(join(tmpdir(), 'hapi-home-rel-'))
+        root = mkdtempSync(join(realpathSync(tmpdir()), 'hapi-home-rel-'))
         const homeName = 'rel-hapi-home'
         mkdirSync(join(root, homeName), { recursive: true })
         const previousCwd = process.cwd()
