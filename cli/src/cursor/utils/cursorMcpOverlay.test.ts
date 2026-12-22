@@ -76,7 +76,7 @@ describe('installCursorMcpOverlay', () => {
     });
 
     it('resolves a relative CURSOR_CONFIG_DIR against the install cwd', () => {
-        const root = join(tmpdir(), `hapi-cursor-rel-${randomUUID()}`);
+        const root = join(realpathSync(tmpdir()), `hapi-cursor-rel-${randomUUID()}`);
         const configDir = join(root, 'cursor-home');
         mkdirSync(configDir, { recursive: true });
         roots.push(root);
