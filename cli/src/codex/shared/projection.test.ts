@@ -17,6 +17,7 @@ describe('shared history projection', () => {
         const sendUserMessage = vi.fn();
         const projection = new SharedCodexProjection({
             getMetadata: () => metadata,
+            liveText: { interrupt: () => [] },
             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
             sendUserMessage
         } as unknown as ApiSessionClient, 'thread', async () => {});
@@ -56,6 +57,7 @@ describe('shared history projection', () => {
 
         const projection = new SharedCodexProjection({
             getMetadata: () => metadata,
+            liveText: { interrupt: () => [] },
             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
             sendUserMessage: (_text: string, _meta?: unknown, localId?: string) => {
                 if (localId) sentUsers.add(localId);
@@ -69,7 +71,7 @@ describe('shared history projection', () => {
         ];
 
         const replayPromise = projection.history({ id: 'thread', turns });
-        await vi.waitFor(() => expect(committed).toHaveBeenCalledWith('u-2', expect.anything()));
+        await vi.waitFor(() => expect(committed).toHaveBeenCalledWith('u-2', expect.anything(), 'turn-2'));
         expect([...sentUsers]).toEqual(['u-1']);
         expect(updates).toHaveLength(1);
 
@@ -101,6 +103,7 @@ describe('shared history projection', () => {
         const sendAgentMessage = vi.fn();
         const projection = new SharedCodexProjection({
             getMetadata: () => metadata,
+            liveText: { interrupt: () => [] },
             updateMetadata,
             sendUserMessage: vi.fn(),
             sendAgentMessage
