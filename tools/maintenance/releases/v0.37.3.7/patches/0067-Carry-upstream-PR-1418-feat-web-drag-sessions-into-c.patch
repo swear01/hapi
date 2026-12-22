@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:41:34 +0800
+Subject: [PATCH 67/87] Carry upstream PR #1418: feat(web): drag sessions into
+ composer mentions
+
+Upstream head: b7f0a54a092a26904cb31a2c6e0a75b2a18e0431
+---
+ docs/guide/composer.md                        |  2 +-
+ .../AssistantChat/HappyComposer.tsx           |  7 +++
+ .../AssistantChat/RichComposerInput.test.tsx  | 44 +++++++++++++++++++
+ .../AssistantChat/RichComposerInput.tsx       | 34 +++++++++++++-
+ .../components/SessionList.groups.test.tsx    | 19 ++++++++
+ web/src/components/SessionList.tsx            |  9 +++-
+ web/src/lib/sessionReference.ts               |  3 ++
+ 7 files changed, 114 insertions(+), 4 deletions(-)
+
+diff --git a/docs/guide/composer.md b/docs/guide/composer.md
+index 341dbd762..1ac48971d 100644
+--- a/docs/guide/composer.md
++++ b/docs/guide/composer.md
+@@ -115,7 +115,7 @@ The hub owner can enable one automatic retry after a transient Cursor model erro
+ Typing a trigger character opens a suggestion list.
+ 
+ - **`/` slash commands** — the agent's built-in commands plus user, project, and plugin commands the CLI discovers. Codex built-ins that HAPI cannot run remotely (for example `/review`, `/undo`, `/diff`) show a notice instead; use natural language or run them in the local Codex TUI.
+-- **`@` session mentions** — mention another HAPI session. In the web app it becomes a chip; on send, the message includes that session's full ID so the agent can `inspect_peer` or `ping_peer` it (see [Peer sessions](./peer-sessions.md)). Inactive sessions are grouped in a collapsible section.
++- **`@` session mentions** — mention another HAPI session. In the web app it becomes a chip; on send, the message includes that session's full ID so the agent can `inspect_peer` or `ping_peer` it (see [Peer sessions](./peer-sessions.md)). Inactive sessions are grouped in a collapsible section. On desktop you can also drag a session from the sidebar into the composer.
+ - **`@` file mentions** — Codex and Copilot sessions also list files from the session's working directory.
+ - **`$` skills** — skills available to the session.
+ 
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index 06ccd9b6b..d5562795e 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -1085,6 +1085,12 @@ export function HappyComposer(props: {
+         haptic('light')
+     }, [api, suggestions, inputState, autocompletePrefixes, autocompleteSkillNames, haptic, richMentionsEnabled, handleUserEdit])
+ 
++    const handleSessionMentionDrop = useCallback((mention: { id: string; title: string }) => {
++        if (mention.id === sessionId) return
++        handleUserEdit()
++        richInputRef.current?.insertSessionMention(mention, [])
++    }, [handleUserEdit, sessionId])
++
+     const abortDisabled = controlsDisabled || isAborting || !threadIsRunning
+     const switchDisabled = controlsDisabled || isSwitching || !controlledByUser
+     const showSwitchButton = Boolean(controlledByUser && onSwitchToRemote)
+@@ -2666,6 +2672,7 @@ export function HappyComposer(props: {
+                                             onKeyDown={handleKeyDown}
+                                             onPaste={handlePaste}
+                                             onTextPaste={handleRichTextPaste}
++                                            onSessionMentionDrop={handleSessionMentionDrop}
+                                             onFocus={() => engageRichComposerFue()}
+                                             resolveSessionMentionTooltip={resolveSessionMentionTooltip}
+                                             onEdit={handleRichEdit}
+diff --git a/web/src/components/AssistantChat/RichComposerInput.test.tsx b/web/src/components/AssistantChat/RichComposerInput.test.tsx
+index 82037ecfe..62d86cb59 100644
+--- a/web/src/components/AssistantChat/RichComposerInput.test.tsx
++++ b/web/src/components/AssistantChat/RichComposerInput.test.tsx
+@@ -513,3 +513,47 @@ describe('RichComposerInput undo history', () => {
+         expect(value.textContent).toBe('ab')
+     })
+ })
++
++describe('RichComposerInput session drop', () => {
++    function DropHarness(props: { onValue: (value: string) => void }) {
++        const [value, setValue] = useState('ab')
++        const ref = useRef<RichComposerInputHandle>(null)
++        return (
++            <RichComposerInput
++                ref={ref}
++                value={value}
++                onValueChange={(next) => { setValue(next); props.onValue(next) }}
++                onMirrorChange={() => {}}
++                onSessionMentionDrop={(mention) => ref.current?.insertSessionMention(mention, [])}
++            />
++        )
++    }
++
++    afterEach(() => {
++        Reflect.deleteProperty(document, 'caretRangeFromPoint')
++    })
++
++    it('accepts a sidebar session drag and inserts the mention at the drop point', () => {
++        const onValue = vi.fn()
++        render(<DropHarness onValue={onValue} />)
++        const editor = screen.getByTestId('rich-composer-input')
++        const text = editor.firstChild as Text
++        Object.defineProperty(document, 'caretRangeFromPoint', {
++            configurable: true,
++            value: () => {
++                const range = document.createRange()
++                range.setStart(text, 1)
++                return range
++            },
++        })
++        const dataTransfer = {
++            types: ['application/x-hapi-session-mention'],
++            getData: () => JSON.stringify({ id: 'sid-1', title: 'Fix login' }),
++        }
++
++        expect(fireEvent.dragOver(editor, { dataTransfer })).toBe(false)
++        fireEvent.drop(editor, { dataTransfer })
++
++        expect(onValue).toHaveBeenLastCalledWith('a[Fix login](/sessions/sid-1) b')
++    })
++})
+diff --git a/web/src/components/AssistantChat/RichComposerInput.tsx b/web/src/components/AssistantChat/RichComposerInput.tsx
+index cecaf30ad..747520415 100644
+--- a/web/src/components/AssistantChat/RichComposerInput.tsx
++++ b/web/src/components/AssistantChat/RichComposerInput.tsx
+@@ -7,6 +7,7 @@ import {
+     useRef,
+     useState,
+     type ClipboardEvent as ReactClipboardEvent,
++    type DragEvent as ReactDragEvent,
+     type FocusEvent as ReactFocusEvent,
+     type FormEvent as ReactFormEvent,
+     type KeyboardEvent as ReactKeyboardEvent,
+@@ -29,6 +30,7 @@ import {
+ } from '@/lib/composerSegments'
+ import {
+     formatSessionMentionTooltip,
++    SESSION_MENTION_DRAG_MIME,
+     type SessionMentionTooltipModel,
+ } from '@/lib/sessionReference'
+ import { SessionRowSummary } from '@/components/SessionRowSummary'
+@@ -78,6 +80,8 @@ type Props = {
+     onTextPaste?: (paste: LongPaste | null) => void
+     onFocus?: (e: ReactFocusEvent<HTMLDivElement>) => void
+     onEdit?: () => void
++    /** A sidebar session row was dropped; the caret is already at the drop point. */
++    onSessionMentionDrop?: (mention: { id: string; title: string }) => void
+     /** Live session meta for chip hover / aria-label (from useSessions). */
+     resolveSessionMentionTooltip?: ResolveSessionMentionTooltip
+ }
+@@ -690,6 +694,7 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+         onTextPaste,
+         onFocus,
+         onEdit,
++        onSessionMentionDrop,
+         resolveSessionMentionTooltip,
+     },
+     ref
+@@ -1075,8 +1080,31 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+         return () => root.removeEventListener('beforeinput', handleBeforeInput)
+     }, [applyBackwardDelete, applyHistory, recordNativeEdit])
+ 
+-    // No onDrop: intercepting without caretRangeFromPoint appends at EOF / no-ops
+-    // in-editor moves. Native CE drop + plaintext-only / paste path is enough for #1215.
++    // Only sidebar session drags are intercepted; text and file drops keep their native paths.
++    const acceptsSessionDrag = (e: ReactDragEvent<HTMLDivElement>) =>
++        !disabled && Boolean(onSessionMentionDrop) && e.dataTransfer.types.includes(SESSION_MENTION_DRAG_MIME)
++
++    const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
++        const root = rootRef.current
++        if (!root || !acceptsSessionDrag(e)) return
++        e.preventDefault()
++        let mention: { id?: unknown; title?: unknown }
++        try {
++            mention = JSON.parse(e.dataTransfer.getData(SESSION_MENTION_DRAG_MIME))
++        } catch {
++            return
++        }
++        if (typeof mention?.id !== 'string' || !mention.id || typeof mention.title !== 'string') return
++        // Caret at the drop point (caretRangeFromPoint for Safari); a miss falls back to the end.
++        const position = document.caretPositionFromPoint?.(e.clientX, e.clientY)
++        const range = position ? document.createRange() : document.caretRangeFromPoint?.(e.clientX, e.clientY)
++        if (position && range) range.setStart(position.offsetNode, position.offset)
++        root.focus()
++        const selection = window.getSelection()
++        selection?.removeAllRanges()
++        if (range && root.contains(range.startContainer)) selection?.addRange(range)
++        onSessionMentionDrop?.({ id: mention.id, title: mention.title })
++    }
+ 
+     const placeholderRef = useRef<HTMLDivElement>(null)
+ 
+@@ -1207,6 +1235,8 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+                 onCopy={(e) => handleCopyOrCut(e, false)}
+                 onCut={(e) => handleCopyOrCut(e, true)}
+                 onPaste={handlePaste}
++                onDragOver={(e) => { if (acceptsSessionDrag(e)) e.preventDefault() }}
++                onDrop={handleDrop}
+                 onCompositionStart={() => {
+                     const root = rootRef.current
+                     if (root) recordUndo(segmentsFromEditor(root), getMirrorSelection(root))
+diff --git a/web/src/components/SessionList.groups.test.tsx b/web/src/components/SessionList.groups.test.tsx
+index 3281e5457..153dcbec0 100644
+--- a/web/src/components/SessionList.groups.test.tsx
++++ b/web/src/components/SessionList.groups.test.tsx
+@@ -612,3 +612,22 @@ describe('SessionList dissolve group', () => {
+         expect(screen.queryByRole('menuitem', { name: 'Dissolve group' })).not.toBeInTheDocument()
+     })
+ })
++
++describe('SessionList session drag', () => {
++    it('lets a session with a conversation be dragged as a mention', () => {
++        renderList([
++            makeSession({ id: 'chat', hasConversationContent: true, metadata: { path: PROJECT_PATH, name: 'Fix login' } }),
++            makeSession({ id: 'empty', active: true, metadata: { path: PROJECT_PATH, name: 'Empty stub' } }),
++        ])
++        expect(screen.getByRole('button', { name: /Empty stub/ })).toHaveAttribute('draggable', 'false')
++
++        const row = screen.getByRole('button', { name: /Fix login/ })
++        expect(row).toHaveAttribute('draggable', 'true')
++        const setData = vi.fn()
++        fireEvent.dragStart(row, { dataTransfer: { setData } })
++        expect(setData).toHaveBeenCalledWith(
++            'application/x-hapi-session-mention',
++            JSON.stringify({ id: 'chat', title: 'Fix login' })
++        )
++    })
++})
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index fae1d1f6a..225537540 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -148,6 +148,7 @@ import { useSessionRowTooltipIds } from '@/components/HoverTooltip'
+ import { formatReopenError } from '@/lib/reopenError'
+ import { resolveCursorReopenGate } from '@/lib/sessionResume'
+ import { getSessionTitle, hasSessionTitleSignal } from '@/lib/sessionTitle'
++import { isMentionableSession, SESSION_MENTION_DRAG_MIME } from '@/lib/sessionReference'
+ import { getWorktreeSessionLabel } from '@/lib/sessionWorktreeLabel'
+ import {
+     disambiguateProjectGroupTitles,
+@@ -2109,7 +2110,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+         quickUnpinPending,
+         quickArchivePending
+     } = props
+-    const { haptic } = usePlatform()
++    const { haptic, isTouch } = usePlatform()
+     const [menuOpen, setMenuOpen] = useState(false)
+     const [menuAnchorPoint, setMenuAnchorPoint] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+     const [renameOpen, setRenameOpen] = useState(false)
+@@ -2414,6 +2415,12 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+                         pendingRequestPressedRef.current = event.target instanceof Element
+                             && event.target.closest('[data-session-pending-request-id]') !== null
+                     }}
++                    draggable={!isTouch && isMentionableSession(s)}
++                    onDragStart={(event) => {
++                        // Native drag swallows mouseup; stop the long-press menu.
++                        longPressHandlers.onMouseLeave(event)
++                        event.dataTransfer.setData(SESSION_MENTION_DRAG_MIME, JSON.stringify({ id: s.id, title: sessionName }))
++                    }}
+                     data-session-scroll-anchor
+                     data-session-id={s.id}
+                     data-session-blocked={blocked ? (blocked.stale ? 'stale' : 'active') : undefined}
+diff --git a/web/src/lib/sessionReference.ts b/web/src/lib/sessionReference.ts
+index 68fa18010..b98bbaa19 100644
+--- a/web/src/lib/sessionReference.ts
++++ b/web/src/lib/sessionReference.ts
+@@ -54,6 +54,9 @@ function scoreMatchedSession(session: SessionSummary, query: string): number {
+ }
+ 
+ /** Empty stubs are not reference targets, regardless of their display title. */
++/** Drag type for a sidebar session row dropped into the composer as a mention. */
++export const SESSION_MENTION_DRAG_MIME = 'application/x-hapi-session-mention'
++
+ export function isMentionableSession(session: SessionSummary): boolean {
+     return session.hasConversationContent === true
+ }

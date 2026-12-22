@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:36:55 +0800
+Subject: [PATCH 62/87] Carry upstream PR #2892: fix(cli): mint URL-safe ACP
+ permission request ids
+
+Upstream head: fda960fa0b479eee6edc6945ebb00f4c5de3467e
+---
+ .../acp/AcpSdkBackend.elicitation.test.ts     |  4 +--
+ .../agent/backends/acp/AcpSdkBackend.test.ts  |  2 +-
+ .../AcpSdkBackend.toolCallLifetimes.test.ts   | 31 ++++++++++---------
+ .../backends/acp/toolCallLifetimes.test.ts    | 25 +++++++++++++--
+ .../agent/backends/acp/toolCallLifetimes.ts   | 11 +++++--
+ ...yAcpRemoteLauncher.question.replay.test.ts | 12 ++++---
+ .../utils/cursorExtensionAdapter.test.ts      |  7 +++--
+ 7 files changed, 62 insertions(+), 30 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts
+index dc0c79e33..490b38c2d 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts
+@@ -39,8 +39,8 @@ describe('AcpSdkBackend form elicitation', () => {
+             sessionId: 'session-1',
+             // The call's lifetime id, so the card shows on that call.
+             toolCallId: expect.stringMatching(/^call-1#[0-9a-f-]{36}$/),
+-            // The first question of a call uses the call's id.
+-            requestId: expect.stringMatching(/^call-1#[0-9a-f-]{36}$/),
++            // The first question's request id is the lifetime id made URL-safe (no `#`).
++            requestId: expect.stringMatching(/^call-1_[0-9a-f-]{36}$/),
+             message: 'Questions',
+             requestedSchema: formParams.requestedSchema
+         });
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+index a85c62426..84f49c8f7 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+@@ -350,7 +350,7 @@ describe('AcpSdkBackend', () => {
+             }
+         });
+ 
+-        expect(capturedRequestId).toMatch(/^tool-approve#[0-9a-f-]{36}$/);
++        expect(capturedRequestId).toMatch(/^tool-approve_[0-9a-f-]{36}$/);
+     });
+ 
+     it('uses session/set_model by default (gemini flavor)', async () => {
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts
+index a7008e00e..1225b7c67 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts
+@@ -10,6 +10,7 @@ import { createFileToolCallLifetimeStore, type ToolCallLifetimeStore } from './t
+ import { mkdtempSync, rmSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
++import { toUrlSafeRequestId as rid } from './toolCallLifetimes';
+ import type { StoredToolCallLifetime } from './toolCallLifetimes';
+ 
+ // Some agents reuse tool call ids every turn (`question:0`,
+@@ -239,14 +240,14 @@ describe('AcpSdkBackend tool call lifetimes', () => {
+         expect(reusedId).not.toBe(abortedId);
+ 
+         // The new question is pending under its own id; the aborted one stays settled.
+-        expect(state().requests?.[reusedId!]).toMatchObject({ tool: expect.any(String), toolCallId: reusedId });
+-        expect(state().completedRequests?.[reusedId!]).toBeUndefined();
+-        expect(state().completedRequests?.[abortedId!]).toMatchObject({ status: 'canceled', decision: 'abort' });
++        expect(state().requests?.[rid(reusedId!)]).toMatchObject({ tool: expect.any(String), toolCallId: reusedId });
++        expect(state().completedRequests?.[rid(reusedId!)]).toBeUndefined();
++        expect(state().completedRequests?.[rid(abortedId!)]).toMatchObject({ status: 'canceled', decision: 'abort' });
+ 
+-        await answer({ id: reusedId, approved: true, answers: { 0: ['b'] } });
++        await answer({ id: rid(reusedId!), approved: true, answers: { 0: ['b'] } });
+         await expect(reusedForm).resolves.toEqual({ action: 'accept', content: { choice: 'b' } });
+-        expect(state().completedRequests?.[reusedId!]).toMatchObject({ status: 'approved', answers: { 0: ['b'] } });
+-        expect(state().completedRequests?.[abortedId!]).toMatchObject({ status: 'canceled' });
++        expect(state().completedRequests?.[rid(reusedId!)]).toMatchObject({ status: 'approved', answers: { 0: ['b'] } });
++        expect(state().completedRequests?.[rid(abortedId!)]).toMatchObject({ status: 'canceled' });
+     });
+ 
+     it('makes a reused question:0 answerable after an answered one whose result never arrived', async () => {
+@@ -279,9 +280,9 @@ describe('AcpSdkBackend tool call lifetimes', () => {
+ 
+         const calls = [...new Set(toolIds(messages, 'tool_call'))];
+         expect(calls).toHaveLength(2);
+-        expect(state().completedRequests?.[calls[0]]).toMatchObject({ status: 'approved' });
+-        expect(state().requests?.[calls[1]]).toMatchObject({ toolCallId: calls[1] });
+-        expect(state().completedRequests?.[calls[1]]).toBeUndefined();
++        expect(state().completedRequests?.[rid(calls[0])]).toMatchObject({ status: 'approved' });
++        expect(state().requests?.[rid(calls[1])]).toMatchObject({ toolCallId: calls[1] });
++        expect(state().completedRequests?.[rid(calls[1])]).toBeUndefined();
+     });
+ 
+     it('gives two shell:0 calls in different prompts two ids, each with its own result', async () => {
+@@ -449,7 +450,7 @@ describe('AcpSdkBackend tool call lifetimes', () => {
+ 
+         const calls = [...new Set(toolIds(messages, 'tool_call'))];
+         expect(calls).toHaveLength(2);
+-        expect(requests.map((request) => request.id)).toEqual(calls);
++        expect(requests.map((request) => request.id)).toEqual(calls.map(rid));
+         expect(requests.map((request) => request.toolCallId)).toEqual(calls);
+         await expect(Promise.all(agentAnswers)).resolves.toEqual([
+             { outcome: { outcome: 'selected', optionId: 'once' } },
+@@ -626,14 +627,14 @@ describe('AcpSdkBackend tool call lifetimes', () => {
+         await prompt(before.backend, first);
+         // The HAPI process dies without a clean exit.
+         const [card] = toolIds(first, 'tool_call');
+-        expect(Object.keys(stored.state().requests ?? {})).toEqual([card]);
++        expect(Object.keys(stored.state().requests ?? {})).toEqual([rid(card)]);
+ 
+         // Restart: a new backend and writer bind to the stored session state.
+         const after = makeBackend({ flavor: 'opencode', elicitationForm: true, toolCallLifetimeStore: store });
+         new OpencodePermissionHandler(stored.session, after.backend, () => 'default');
+         // No live buttons for a request nobody can answer any more.
+         expect(stored.state().requests).toEqual({});
+-        expect(stored.state().completedRequests?.[card]).toMatchObject({ status: 'canceled', toolCallId: card });
++        expect(stored.state().completedRequests?.[rid(card)]).toMatchObject({ status: 'canceled', toolCallId: card });
+ 
+         let reAsked: Promise<FormElicitationResponse> | null = null;
+         after.scriptPrompts(async () => {
+@@ -644,7 +645,7 @@ describe('AcpSdkBackend tool call lifetimes', () => {
+         await prompt(after.backend, []);
+ 
+         const [pendingId] = Object.keys(stored.state().requests ?? {});
+-        expect(pendingId).toMatch(new RegExp(`^${card}~`));
++        expect(pendingId).toMatch(new RegExp(`^${rid(card)}~`));
+         expect(stored.state().requests?.[pendingId]).toMatchObject({ toolCallId: card });
+         expect(stored.state().completedRequests?.[pendingId]).toBeUndefined();
+         await stored.answer({ id: pendingId, approved: true, answers: { 0: ['b'] } });
+@@ -718,8 +719,8 @@ describe('AcpSdkBackend tool call lifetimes', () => {
+ 
+         const [card] = toolIds(messages, 'tool_call');
+         expect(requests.map((request) => request.toolCallId)).toEqual([card, card]);
+-        expect(requests[0].id).toBe(card);
+-        expect(requests[1].id).not.toBe(card);
++        expect(requests[0].id).toBe(rid(card));
++        expect(requests[1].id).not.toBe(rid(card));
+     });
+ 
+     it('starts lifetimes afresh when the connection switches to another ACP session', async () => {
+diff --git a/cli/src/agent/backends/acp/toolCallLifetimes.test.ts b/cli/src/agent/backends/acp/toolCallLifetimes.test.ts
+index 306c610ce..00044b784 100644
+--- a/cli/src/agent/backends/acp/toolCallLifetimes.test.ts
++++ b/cli/src/agent/backends/acp/toolCallLifetimes.test.ts
+@@ -179,9 +179,28 @@ describe('AcpToolCallLifetimes', () => {
+         const lifetime = lifetimes.resolve('edit:1', 'request');
+         expect(lifetime).toBe(call);
+         const second = lifetimes.allocateRequestId(lifetime);
+-        expect(first).toBe(call);
++        expect(first).toBe('edit:1_L1');
+         // URL-safe suffix: the request id travels in permission routes.
+-        expect(second).toMatch(/^edit:1#L1~[0-9a-f-]{36}$/);
++        expect(second).toMatch(/^edit:1_L1~[0-9a-f-]{36}$/);
++    });
++
++    it('mints request ids that survive an unencoded URL path segment', () => {
++        const lifetimes = new AcpToolCallLifetimes();
++        lifetimes.beginGeneration();
++        const call = lifetimes.resolve('call-1e7823ff0a5a', 'start');
++        const first = lifetimes.allocateRequestId(call);
++        lifetimes.settleRequest(call);
++        const second = lifetimes.allocateRequestId(call);
++        for (const id of [first, second]) {
++            const url = new URL(`http://hub/api/sessions/s/permissions/${id}/approve`);
++            expect(url.hash).toBe('');
++            expect(url.pathname).toBe(`/api/sessions/s/permissions/${id}/approve`);
++        }
++        expect(first).toMatch(/^call-1e7823ff0a5a_[0-9a-f-]{36}$/);
++        expect(second).toMatch(/^call-1e7823ff0a5a_[0-9a-f-]{36}~[0-9a-f-]{36}$/);
++        // Other unsafe characters in an agent id are neutralised too.
++        const odd = lifetimes.resolve('a/b?c%d', 'start');
++        expect(lifetimes.allocateRequestId(odd)).toMatch(/^a_b_c_d_[0-9a-f-]{36}$/);
+     });
+ 
+     it('rebuilds stored open lifetimes: their events and requests keep the stored id, a fresh start does not', () => {
+@@ -194,7 +213,7 @@ describe('AcpToolCallLifetimes', () => {
+         expect(lifetimes.resolve('question:0', 'update')).toBe(stored);
+         expect(lifetimes.resolve('question:0', 'request')).toBe(stored);
+         // The earlier request died with the old process: the re-ask gets its own id.
+-        expect(lifetimes.allocateRequestId(stored)).toMatch(new RegExp(`^${stored}~`));
++        expect(lifetimes.allocateRequestId(stored)).toMatch(/^question:0_3f0e8b9a-1d2c-4e5f-8a9b-0c1d2e3f4a5b~/);
+         expect(lifetimes.resolve('shell:0', 'terminal', childToolCallScope('ses_child'))).toBe('shell:0#S');
+         // A fresh start comes from the new process: never the stored lifetime.
+         expect(lifetimes.resolve('question:0', 'start')).toBe('question:0#L1');
+diff --git a/cli/src/agent/backends/acp/toolCallLifetimes.ts b/cli/src/agent/backends/acp/toolCallLifetimes.ts
+index 9ef704050..331272522 100644
+--- a/cli/src/agent/backends/acp/toolCallLifetimes.ts
++++ b/cli/src/agent/backends/acp/toolCallLifetimes.ts
+@@ -33,6 +33,11 @@ export function formatToolCallLifetimeId(agentToolCallId: string, uuid: string =
+     return `${agentToolCallId}${LIFETIME_SEPARATOR}${uuid}`;
+ }
+ 
++/** Replaces every character that is not safe in a URL path segment (`#`, `/`, `?`, `%`, ...) with `_`. */
++export function toUrlSafeRequestId(id: string): string {
++    return id.replace(/[^A-Za-z0-9._~:-]/g, '_');
++}
++
+ /** The agent id inside a lifetime id, or null for any other (legacy) id. */
+ export function parseToolCallLifetimeId(id: string): string | null {
+     const match = LIFETIME_ID_PATTERN.exec(id);
+@@ -171,8 +176,10 @@ export class AcpToolCallLifetimes {
+     allocateRequestId(lifetimeId: string): string {
+         const lifetime = this.byId(lifetimeId);
+         const index = lifetime ? lifetime.requests++ : 1;
+-        // `~` is unreserved in URLs; request ids travel in permission routes.
+-        return index === 0 ? lifetimeId : `${lifetimeId}~${randomUUID()}`;
++        // Request ids travel as a path segment in permission routes, so keep them
++        // to URL-safe characters (`#` would start a fragment). `~` is unreserved.
++        const base = toUrlSafeRequestId(lifetimeId);
++        return index === 0 ? base : `${base}~${randomUUID()}`;
+     }
+ 
+     /**
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.question.replay.test.ts b/cli/src/agy/agyAcpRemoteLauncher.question.replay.test.ts
+index 956113aa5..030f900d1 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.question.replay.test.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.question.replay.test.ts
+@@ -97,9 +97,9 @@ function makeClient() {
+     };
+ }
+ 
+-function agentRequests(client: ReturnType<typeof makeClient>): Record<string, { tool: string; arguments: unknown }> {
++function agentRequests(client: ReturnType<typeof makeClient>): Record<string, { tool: string; arguments: unknown; toolCallId?: string }> {
+     const state = client.updateAgentState.mock.calls
+-        .reduce((current, [update]) => (update as (s: object) => object)(current), {} as object) as { requests?: Record<string, { tool: string; arguments: unknown }> };
++        .reduce((current, [update]) => (update as (s: object) => object)(current), {} as object) as { requests?: Record<string, { tool: string; arguments: unknown; toolCallId?: string }> };
+     return state.requests ?? {};
+ }
+ 
+@@ -130,14 +130,16 @@ describe('AgyAcpRemoteLauncher replaying a recorded agy 1.5.3 question', () => {
+         const launcher = new AgyAcpRemoteLauncher(session, { createBackend: createAgyAcpBackend });
+         const run = launcher.launch();
+ 
+-        // HAPI shows agy's call_q under that call's lifetime id.
+-        const questionId = (): string => Object.keys(agentRequests(client)).find((id) => id.startsWith('call_q#')) ?? 'missing';
++        // The request has its own URL-safe key; its toolCallId is agy's call_q lifetime id (the card).
++        const questionId = (): string => Object.entries(agentRequests(client))
++            .find(([, request]) => request.toolCallId?.startsWith('call_q#'))?.[0] ?? 'missing';
+         await vi.waitFor(() => expect(agentRequests(client)[questionId()]).toMatchObject({
+             tool: 'AskUserQuestion',
+             arguments: { questions: [{ question: 'Do you prefer RED or BLUE?', multiSelect: false, allowFreeText: true, options: [{ label: '(Recommended) RED' }, { label: 'BLUE' }] }] }
+         }), { timeout: 5000 });
++        expect(questionId()).toMatch(/^call_q_[0-9a-f-]{36}$/);
+         expect(transport.initializeParams).toMatchObject({ clientCapabilities: { elicitation: { form: {} } } });
+-        expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call', callId: questionId(), name: 'AskUserQuestion' }));
++        expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call', callId: expect.stringMatching(/^call_q#/), name: 'AskUserQuestion' }));
+ 
+         await client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({ id: questionId(), approved: true, answers: { '0': ['BLUE'] } });
+         await vi.waitFor(() => expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }), { timeout: 10_000 });
+diff --git a/cli/src/cursor/utils/cursorExtensionAdapter.test.ts b/cli/src/cursor/utils/cursorExtensionAdapter.test.ts
+index 92963c355..3fd49bf78 100644
+--- a/cli/src/cursor/utils/cursorExtensionAdapter.test.ts
++++ b/cli/src/cursor/utils/cursorExtensionAdapter.test.ts
+@@ -505,8 +505,11 @@ describe('CursorExtensionAdapter with the ACP backend', () => {
+ 
+         const callId = promptMessages.find((message) => message.type === 'tool_call')?.id;
+         expect(callId).toMatch(/^call-ask#/);
+-        expect(Object.keys(agentState.requests ?? {})).toEqual([callId]);
+-        expect(agentState.requests?.[callId!]).toMatchObject({ toolCallId: callId });
++        // The pending request has its own URL-safe key; toolCallId ties it to the card.
++        const requestKeys = Object.keys(agentState.requests ?? {});
++        expect(requestKeys).toHaveLength(1);
++        expect(requestKeys[0]).toMatch(/^call-ask_[0-9a-f-]{36}$/);
++        expect(agentState.requests?.[requestKeys[0]!]).toMatchObject({ toolCallId: callId });
+ 
+         await handlers.get('cursor/task')!({ toolCallId: 'task-a', status: 'running' }, null);
+         await handlers.get('cursor/task')!({ toolCallId: 'task-a', status: 'completed' }, null);
