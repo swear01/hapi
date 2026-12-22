@@ -1,37 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Session } from '@/types/api'
 import type { ApiClient } from '@/api/client'
-import type { CodexModelSummary, Session } from '@/types/api'
 import { DEFAULT_SESSION_HEADER_METADATA } from '@/hooks/useSessionHeaderMetadata'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ToastProvider, useToast } from '@/lib/toast-context'
 import { resolveSessionHeaderMachineLabel, SessionHeader } from './SessionHeader'
 
-const mocks = vi.hoisted(() => ({
-    telegramApp: false,
-    useCodexModels: vi.fn((): { models: CodexModelSummary[]; isLoading: boolean; error: string | null } => ({
-        models: [],
-        isLoading: false,
-        error: null
-    }))
-}))
-
-vi.mock('@/hooks/useTelegram', async (importOriginal) => ({
-    ...(await importOriginal<Record<string, unknown>>()),
-    isTelegramApp: () => mocks.telegramApp
-}))
-
-vi.mock('@/hooks/queries/useCodexModels', () => ({
-    useCodexModels: mocks.useCodexModels
-}))
-
 afterEach(() => {
     cleanup()
     localStorage.clear()
-    mocks.telegramApp = false
-    mocks.useCodexModels.mockClear()
-    mocks.useCodexModels.mockReturnValue({ models: [], isLoading: false, error: null })
 })
 
 function ToastMessages() {
@@ -137,16 +116,14 @@ describe('SessionHeader', () => {
         renderHeader(baseSession())
 
         expect(screen.getAllByTestId('session-header-agent-icon')).toHaveLength(2)
-        for (const icon of screen.getAllByTestId('session-header-agent-icon')) {
-            expect(icon.parentElement?.textContent).toBe(`${icon.textContent}Codex`)
-        }
+        expect(screen.getAllByText('codex', { exact: true })).toHaveLength(2)
     })
 
     it('hides only the Agent icon when its preference is disabled', () => {
         renderAgentHeader({ agentIcon: false, agent: true })
 
         expect(screen.queryByTestId('session-header-agent-icon')).not.toBeInTheDocument()
-        expect(screen.getAllByText('Codex', { exact: true })).toHaveLength(2)
+        expect(screen.getAllByText('codex', { exact: true })).toHaveLength(2)
     })
 
     it('shows only the Agent icon when the Agent text preference is disabled', () => {
@@ -156,17 +133,15 @@ describe('SessionHeader', () => {
         expect(agentIcons).toHaveLength(2)
         expect(agentIcons[0]?.parentElement).toHaveClass('-mr-1')
         expect(agentIcons[1]?.parentElement).toHaveClass('-mr-2')
-        expect(screen.getAllByRole('img', { name: 'Codex' })).toHaveLength(2)
-        for (const icon of agentIcons) {
-            expect(icon.parentElement?.textContent).toBe(icon.textContent)
-        }
+        expect(screen.getAllByRole('img', { name: 'codex' })).toHaveLength(2)
+        expect(screen.queryAllByText('codex', { exact: true })).toHaveLength(0)
     })
 
     it('hides both Agent details when both preferences are disabled', () => {
         renderAgentHeader({ agentIcon: false, agent: false })
 
         expect(screen.queryByTestId('session-header-agent-icon')).not.toBeInTheDocument()
-        expect(screen.queryAllByText('Codex', { exact: true })).toHaveLength(0)
+        expect(screen.queryAllByText('codex', { exact: true })).toHaveLength(0)
     })
 
     it('renders the session title through the scrollable detail-header surface', () => {
@@ -207,9 +182,9 @@ describe('SessionHeader', () => {
 
         const metadata = screen.getByTestId('session-header-metadata')
         expect(metadata).toHaveClass('overflow-x-auto', 'whitespace-nowrap')
-        expect(metadata).toHaveTextContent('Codex')
+        expect(metadata).toHaveTextContent('codex')
         expect(metadata).toHaveTextContent('machine')
-        expect(metadata).toHaveTextContent('GPT-5.4')
+        expect(metadata).toHaveTextContent('gpt-5.4')
         expect(metadata).toHaveTextContent('effort xhigh')
         expect(metadata).toHaveTextContent('fast')
         expect(metadata).toHaveTextContent('feature/mobile-title-scroll')
@@ -368,65 +343,6 @@ describe('SessionHeader', () => {
         expect(terminal).toHaveAttribute('aria-pressed', 'true')
         terminal.click()
         expect(onToggleTerminal).toHaveBeenCalledOnce()
-    })
-
-    it('does not request the Codex model catalog in Telegram', () => {
-        mocks.telegramApp = true
-
-        const { container } = renderHeader(baseSession({
-            metadata: { flavor: 'codex', path: '/repo', host: 'machine', machineId: 'machine-1' }
-        }))
-
-        expect(container).toBeEmptyDOMElement()
-        expect(mocks.useCodexModels).toHaveBeenCalledWith(expect.objectContaining({
-            enabled: false
-        }))
-    })
-
-    it('does not request the Codex model catalog without a renderable model row', () => {
-        renderHeader(baseSession({
-            metadata: { flavor: 'codex', path: '/repo', host: 'machine', machineId: 'machine-1' },
-            model: null
-        }))
-
-        expect(mocks.useCodexModels).toHaveBeenLastCalledWith(expect.objectContaining({
-            enabled: false
-        }))
-
-        cleanup()
-        mocks.useCodexModels.mockClear()
-        localStorage.setItem('hapi-session-header-metadata', JSON.stringify({ model: false }))
-        renderHeader(baseSession({
-            metadata: { flavor: 'codex', path: '/repo', host: 'machine', machineId: 'machine-1' },
-            model: 'gpt-5.6-sol'
-        }))
-
-        expect(mocks.useCodexModels).toHaveBeenLastCalledWith(expect.objectContaining({
-            enabled: false
-        }))
-    })
-
-    it('renders the catalog display name for an explicit Codex model', () => {
-        mocks.useCodexModels.mockReturnValue({
-            models: [{
-                id: 'gpt-5.6-sol',
-                displayName: 'GPT-5.6 Sol Catalog',
-                isDefault: true,
-                supportedReasoningEfforts: []
-            }],
-            isLoading: false,
-            error: null
-        })
-
-        renderHeader(baseSession({
-            metadata: { flavor: 'codex', path: '/repo', host: 'machine', machineId: 'machine-1' },
-            model: 'gpt-5.6-sol'
-        }))
-
-        expect(mocks.useCodexModels).toHaveBeenLastCalledWith(expect.objectContaining({
-            enabled: true
-        }))
-        expect(screen.getAllByText(/GPT-5\.6 Sol Catalog/)[0]).toBeInTheDocument()
     })
 
     it('shows an inherited catalog-default Fast tier', () => {

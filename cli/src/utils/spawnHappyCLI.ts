@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { isBunCompiled, projectPath } from '@/projectPath';
 import { getInvokedCwd } from '@/utils/invokedCwd';
 import { logger } from '@/ui/logger';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { DISCLAIM_RESPONSIBILITY_ENV, shouldDisclaimResponsibility } from '@/runtime/disclaimExec';
 import { canDisclaimForChildren } from '@/runtime/responsibility';
 
@@ -159,7 +159,28 @@ function resolveInvokedCwd(cwd: SpawnOptions['cwd']): string {
   }
 
   if (typeof cwd === 'string' && cwd.length > 0) {
-    return isCrossPlatformAbsolutePath(cwd) ? cwd : resolve(cwd);
+    // The OS follows a symlink before applying `..`; path.resolve() in the agent
+    // would collapse the pair and could name a different project.
+    if (process.platform !== 'win32' && cwd.split('/').includes('..')) {
+      const logical = resolve(cwd);
+      let physical: string;
+      try {
+        physical = realpathSync.native(cwd);
+      } catch {
+        // Missing or unreadable: spawn itself reports the bad cwd.
+        return logical;
+      }
+      try {
+        // Collapsing `..` was harmless: keep the path the user knows.
+        if (realpathSync.native(logical) === physical) return logical;
+      } catch {
+        // The collapsed path does not exist, so it names something else.
+      }
+      return physical;
+    }
+    // resolve() also drops `/.` and extra separators, as process.cwd() would, so
+    // one project keeps one path. A foreign Windows path must stay as it is.
+    return !isAbsolute(cwd) && win32.isAbsolute(cwd) ? cwd : resolve(cwd);
   }
 
   return getInvokedCwd();

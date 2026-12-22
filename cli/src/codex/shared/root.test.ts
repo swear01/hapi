@@ -1,3 +1,4 @@
+import { idleLiveText } from '@/test/idleLiveText'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -5,6 +6,8 @@ import { join } from 'node:path';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { AgentState, Metadata } from '@/api/types';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
+import { registerSkillsHandlers } from '@/modules/common/handlers/skills';
+import * as skills from '@/modules/common/skills';
 import { SharedCodexRoot, latestCompletedForkCutoff, type RootHost } from './root';
 import { createRootArchive } from './archive';
 import { codexPlanProposalId } from './plan';
@@ -34,6 +37,7 @@ vi.mock('../codexAppServerClient', () => ({
         async connect() {}
         async initialize() { this.initialized = true; }
         isInitialized() { return this.initialized; }
+        listSkills = vi.fn<CodexAppServerClient['listSkills']>();
         async disconnect() { this.initialized = false; }
         async request(method: string, params: Record<string, unknown> = {}) {
             const gate = this.gate?.(method);
@@ -110,10 +114,11 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; co
             if (event === 'hub-archived') hubArchivedListeners.push(listener);
         },
         rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
-        sendSessionEvent: events, sendAgentMessage: send, emitSessionReady: sessionReady,
+        sendSessionEvent: events, liveText: idleLiveText(), sendAgentMessage: send, emitSessionReady: sessionReady,
         sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
         sendSessionDeath() {}, async flush() {}, async flushMetadata() { return opts?.metadataFlushed ?? true; }, close() {}
     } as unknown as ApiSessionClient;
+    registerSkillsHandlers(session.rpcHandlerManager, directory);
     const end = opts?.end ?? (async () => { throw new Error('Unexpected root archive'); });
     const root = new SharedCodexRoot({ session, sessionInfo: { agentState: state }, workingDirectory: directory } as SessionBootstrapResult, {
         directory, generation: 'test', endpoint: 'mock', settingsFor: () => undefined,
@@ -248,6 +253,812 @@ describe('ready events', () => {
         expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
         await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
         expect(f.consumed).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        { outcome: 'the native history stays behind', fail: false },
+        { outcome: 'a history read fails', fail: true }
+    ])('announces ready when $outcome after the desktop deletes the last queued prompt', async ({ fail }) => {
+        const f = await fixture({ attached: true });
+        await f.root.activate();
+        const first = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [first];
+        f.native.notify('turn/started', { threadId: 'thread', turn: first });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        first.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        const request = f.root.client.request.bind(f.root.client);
+        const history = vi.fn();
+        const staleRead = Promise.withResolvers<void>();
+        const releaseStaleRead = Promise.withResolvers<void>();
+        let staleReadParked = false;
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
+                history();
+                if (!staleReadParked) {
+                    staleReadParked = true;
+                    staleRead.resolve();
+                    await releaseStaleRead.promise;
+                }
+                if (fail) throw new Error('History timed out');
+                return { thread: { id: 'thread', turns: [] } } as never;
+            }
+            return request(method, params) as never;
+        });
+        try {
+            f.native.queue = [];
+            f.native.notify('thread/queue/changed', { threadId: 'thread' });
+            await f.drain();
+            await staleRead.promise;
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+            releaseStaleRead.resolve();
+            // The spent retry budget must not strand the owed push.
+            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+            expect(history).toHaveBeenCalledTimes(2);
+        } finally {
+            releaseStaleRead.resolve();
+            await f.drain();
+            spy.mockRestore();
+        }
+    });
+
+    it('announces ready once when the queue list rejects during fail-open', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        await loseDeleteResponse(f, 'b-1');
+
+        const c = { id: 'c', status: 'completed', items: [] };
+        f.native.thread.turns = [c];
+        const request = f.root.client.request.bind(f.root.client);
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/queue/list') throw new Error('Queue list unavailable');
+            return request(method, params) as never;
+        });
+        try {
+            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
+            await f.drain();
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+            // The spent retry budget must not strand the owed push.
+            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+        } finally { spy.mockRestore(); }
+    });
+
+    it('keeps ready silent when the ledger still holds queued input and the queue list rejects', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+
+        const c = { id: 'c', status: 'completed', items: [] };
+        f.native.thread.turns = [c];
+        const request = f.root.client.request.bind(f.root.client);
+        const root = f.root as unknown as { failOpenReady: (check: unknown) => Promise<void> };
+        const failOpen = vi.spyOn(root, 'failOpenReady');
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/queue/list') throw new Error('Queue list unavailable');
+            return request(method, params) as never;
+        });
+        try {
+            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
+            await f.drain();
+            await vi.waitFor(() => expect(failOpen).toHaveBeenCalled());
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+            expect((await f.ledger()).entries['b-1']?.state).toBe('queued');
+        } finally { spy.mockRestore(); }
+    });
+
+    it('suppresses the fail-open ready when a destination turn turns pending and the queue list rejects', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        await loseDeleteResponse(f, 'b-1');
+
+        const c = { id: 'c', status: 'completed', items: [] };
+        f.native.thread.turns = [c];
+        const request = f.root.client.request.bind(f.root.client);
+        const parked = Promise.withResolvers<void>();
+        const releaseQueueList = Promise.withResolvers<void>();
+        let listCalls = 0;
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
+                return { thread: { id: 'thread', turns: [] } } as never;
+            }
+            if (method === 'thread/queue/list') {
+                listCalls += 1;
+                if (listCalls === 1 || listCalls === 2) throw new Error('Queue list unavailable');
+                if (listCalls === 3) {
+                    parked.resolve();
+                    await releaseQueueList.promise;
+                    throw new Error('Queue list unavailable');
+                }
+            }
+            return request(method, params) as never;
+        });
+        try {
+            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
+            await f.drain();
+            await parked.promise;
+            // The drainer takes the uncertain input into a later turn while the
+            // fail-open queue read is parked.
+            f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
+                id: 'input', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+            } });
+            await f.drain();
+            releaseQueueList.resolve();
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            // The parked read rejects after the destination became pending, so
+            // the catch path must not announce.
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+            // The destination turn owns the owed push and announces it once.
+            const t2 = { id: 't2', status: 'completed', items: [] };
+            f.native.thread.turns.push(t2);
+            f.native.notify('turn/completed', { threadId: 'thread', turn: t2 });
+            await f.drain();
+            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+        } finally {
+            releaseQueueList.resolve();
+            await f.drain();
+            spy.mockRestore();
+        }
+    });
+
+    it('waits for a destination turn that becomes pending while the fail-open queue read is parked', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        await loseDeleteResponse(f, 'b-1');
+
+        const c = { id: 'c', status: 'completed', items: [] };
+        f.native.thread.turns = [c];
+        const request = f.root.client.request.bind(f.root.client);
+        const parked = Promise.withResolvers<void>();
+        const releaseQueueList = Promise.withResolvers<void>();
+        let listCalls = 0;
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
+                return { thread: { id: 'thread', turns: [] } } as never;
+            }
+            if (method === 'thread/queue/list') {
+                listCalls += 1;
+                if (listCalls === 1 || listCalls === 2) throw new Error('Queue list unavailable');
+                if (listCalls === 3) {
+                    parked.resolve();
+                    await releaseQueueList.promise;
+                }
+            }
+            return request(method, params) as never;
+        });
+        try {
+            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
+            await f.drain();
+            await parked.promise;
+            // The drainer takes the uncertain input into a later turn while the
+            // fail-open queue read is parked.
+            f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
+                id: 'input', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+            } });
+            await f.drain();
+            releaseQueueList.resolve();
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+            // The destination turn owns the owed push and announces it once.
+            const t2 = { id: 't2', status: 'completed', items: [] };
+            f.native.thread.turns.push(t2);
+            f.native.notify('turn/completed', { threadId: 'thread', turn: t2 });
+            await f.drain();
+            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+        } finally {
+            releaseQueueList.resolve();
+            await f.drain();
+            spy.mockRestore();
+        }
+    });
+
+    it('keeps a stale readiness check silent when a newer turn starts first', async () => {
+        const f = await fixture({ attached: true });
+        await f.root.activate();
+        const first = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [first];
+        f.native.notify('turn/started', { threadId: 'thread', turn: first });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        first.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        const request = f.root.client.request.bind(f.root.client);
+        const history = vi.fn();
+        const staleRead = Promise.withResolvers<void>();
+        const releaseStaleRead = Promise.withResolvers<void>();
+        let staleReadParked = false;
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
+                history();
+                if (!staleReadParked) {
+                    staleReadParked = true;
+                    staleRead.resolve();
+                    await releaseStaleRead.promise;
+                }
+                return { thread: { id: 'thread', turns: [] } } as never;
+            }
+            return request(method, params) as never;
+        });
+        try {
+            f.native.queue = [];
+            f.native.notify('thread/queue/changed', { threadId: 'thread' });
+            await f.drain();
+            await staleRead.promise;
+
+            // A newer turn starts while the stale check still reads history.
+            const second = { id: 't2', status: 'inProgress', items: [] };
+            f.native.thread.turns.push(second);
+            f.native.notify('turn/started', { threadId: 'thread', turn: second });
+            await f.drain();
+            releaseStaleRead.resolve();
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+            // The newer turn owns the owed push and announces it once.
+            second.status = 'completed';
+            f.native.notify('turn/completed', { threadId: 'thread', turn: second });
+            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+        } finally {
+            releaseStaleRead.resolve();
+            await f.drain();
+            spy.mockRestore();
+        }
+    });
+
+    it('does not fail open when the ledger still holds queued input but the native queue is empty', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        f.native.queue = [];
+
+        const root = f.root as unknown as {
+            readyOwed: boolean;
+            readyCheck: { liveTurnId?: string; revision: number; retried?: boolean; checking?: boolean; checkAgain?: boolean };
+            turnRevision: number;
+            pendingDestinations: Set<string>;
+            failOpenReady(check: unknown): Promise<void>;
+        };
+        root.readyOwed = true;
+        root.readyCheck = { revision: root.turnRevision, retried: true };
+
+        await root.failOpenReady(root.readyCheck);
+
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+        expect((await f.ledger()).entries['b-1']?.state).toBe('queued');
+    });
+
+    it('does not fail open when a queued ledger entry appears after the drain sample', async () => {
+        const f = await fixture({ attached: true });
+        await f.root.activate();
+        const first = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [first];
+        f.native.notify('turn/started', { threadId: 'thread', turn: first });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        await loseDeleteResponse(f, 'b-1');
+        expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
+
+        first.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
+        await f.drain();
+
+        const request = f.root.client.request.bind(f.root.client);
+        const history = vi.fn();
+        const parkedHistory = Promise.withResolvers<void>();
+        const releaseHistory = Promise.withResolvers<void>();
+        const historyResumed = Promise.withResolvers<void>();
+        let historyParked = false;
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
+                history();
+                if (!historyParked) {
+                    historyParked = true;
+                    parkedHistory.resolve();
+                    await releaseHistory.promise;
+                    historyResumed.resolve();
+                }
+                return { thread: { id: 'thread', turns: [] } } as never;
+            }
+            return request(method, params) as never;
+        });
+        try {
+            f.native.queue = [];
+            f.native.notify('thread/queue/changed', { threadId: 'thread' });
+            await f.drain();
+            await parkedHistory.promise;
+
+            const root = f.root as unknown as {
+                readyCheck?: { retried?: boolean };
+                queue: { entries: Record<string, { state: string; input: unknown[] }> };
+            };
+            if (root.readyCheck) root.readyCheck.retried = true;
+            root.queue.entries['b-1'].state = 'queued';
+
+            releaseHistory.resolve();
+            await historyResumed.promise;
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+        } finally {
+            releaseHistory.resolve();
+            await f.drain();
+            spy.mockRestore();
+        }
+    });
+
+    it('does not fail open when queued input appears while the fail-open queue read is parked', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        await loseDeleteResponse(f, 'b-1');
+        f.native.queue = [];
+
+        const root = f.root as unknown as {
+            readyOwed: boolean;
+            readyCheck: { liveTurnId?: string; revision: number; retried?: boolean; checking?: boolean; checkAgain?: boolean };
+            turnRevision: number;
+            failOpenReady(check: unknown): Promise<void>;
+            queue: { entries: Record<string, { state: string; input: unknown[]; nativeId?: string }> };
+        };
+        root.readyOwed = true;
+        root.readyCheck = { revision: root.turnRevision, retried: true };
+
+        const request = f.root.client.request.bind(f.root.client);
+        const parked = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/queue/list') {
+                parked.resolve();
+                await release.promise;
+                return { data: [] } as never;
+            }
+            return request(method, params) as never;
+        });
+        try {
+            const pending = root.failOpenReady(root.readyCheck);
+            await parked.promise;
+            root.queue.entries['b-1'] = { state: 'queued', input: [{ type: 'text', text: 'B' }], nativeId: 'queued-b' };
+            f.native.queue = [{ id: 'queued-b', clientUserMessageId: 'b-1', input: [{ type: 'text', text: 'B' }] }];
+            release.resolve();
+            await pending;
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+        } finally {
+            release.resolve();
+            spy.mockRestore();
+        }
+    });
+
+    it('announces ready when the queue list is empty and only an unknown ledger entry remains', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        await loseDeleteResponse(f, 'b-1');
+        expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
+
+        const c = { id: 'c', status: 'completed', items: [] };
+        // No terminal native turn in history: the drain must fail open, not announce from history.
+        f.native.thread.turns = [];
+        f.native.notify('turn/completed', { threadId: 'thread', turn: c });
+        await f.drain();
+
+        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+    });
+
+    it('holds ready while a destination turn was already pending before the drain sample', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'completed', items: [] };
+        f.native.thread.turns = [t1];
+
+        const root = f.root as unknown as {
+            readyOwed: boolean;
+            readyCheck: { liveTurnId?: string; revision: number; retried?: boolean; checking?: boolean; checkAgain?: boolean };
+            turnRevision: number;
+            pendingDestinations: Set<string>;
+            checkReadinessDrain(check: unknown): Promise<string>;
+        };
+        root.readyOwed = true;
+        root.pendingDestinations.add('t2');
+        root.readyCheck = { liveTurnId: 't1', revision: root.turnRevision, retried: true };
+
+        const outcome = await root.checkReadinessDrain(root.readyCheck);
+
+        expect(outcome).toBe('holding');
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+        expect(root.pendingDestinations.has('t2')).toBe(true);
+    });
+
+    it('does not announce ready before a destination turn starts when queue removal precedes turn start', async () => {
+        const f = await fixture({ attached: true });
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        t1.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        f.native.queue = [];
+        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: {
+            id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+        } });
+        await f.drain();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await f.drain();
+        expect((await f.ledger()).entries['b-1']?.state).toBe('consumed');
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        const t2 = { id: 't2', status: 'completed', items: [] };
+        f.native.thread.turns.push(t2);
+        f.native.notify('turn/started', { threadId: 'thread', turn: t2 });
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t2 });
+        await f.drain();
+        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+    });
+
+    it('announces ready once after a pending destination completes when the drain saw it before sampling', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'completed', items: [] };
+        f.native.thread.turns = [t1];
+
+        const root = f.root as unknown as {
+            readyOwed: boolean;
+            readyCheck: { liveTurnId?: string; revision: number; retried?: boolean; checking?: boolean; checkAgain?: boolean };
+            turnRevision: number;
+            pendingDestinations: Set<string>;
+            checkReadinessDrain(check: unknown): Promise<string>;
+        };
+        root.readyOwed = true;
+        root.pendingDestinations.add('t2');
+        root.readyCheck = { liveTurnId: 't1', revision: root.turnRevision, retried: true };
+
+        await root.checkReadinessDrain(root.readyCheck);
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+        expect(root.pendingDestinations.has('t2')).toBe(true);
+
+        const t2 = { id: 't2', status: 'completed', items: [] };
+        f.native.thread.turns.push(t2);
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t2 });
+        await f.drain();
+        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+    });
+
+    it('reconnect preserves a destination whose turn has not started yet', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        t1.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        // Queue removal commits the input to t2 before t2's turn/started arrives.
+        f.native.queue = [];
+        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: {
+            id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+        } });
+        await f.drain();
+        expect((await f.ledger()).entries['b-1']?.state).toBe('consumed');
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        // History still only shows terminal t1; t2 has not started yet.
+        f.native.thread.turns = [t1];
+        await (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
+        await f.drain();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await f.drain();
+
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+        expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+
+        const t2 = { id: 't2', status: 'completed', items: [] };
+        f.native.thread.turns = [t1, t2];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t2 });
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t2 });
+        await f.drain();
+        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+    });
+
+    it('retires a stale destination when a later live turn completes after the destination never completed', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        t1.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        // Commit the queued input to t2, but t2 never completes.
+        f.native.queue = [];
+        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: {
+            id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+        } });
+        await f.drain();
+        expect((await f.ledger()).entries['b-1']?.state).toBe('consumed');
+        expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+
+        // t2 disappears without a turn/completed; a later live turn t3 starts and completes.
+        const t3 = { id: 't3', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1, t3];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t3 });
+        t3.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t3 });
+        await f.drain();
+
+        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+        expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(false);
+    });
+
+    it('announces ready once when the idle check reads the pending destination itself as terminal', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'completed', items: [] };
+        f.native.thread.turns = [t1];
+
+        const root = f.root as unknown as {
+            readyOwed: boolean;
+            readyCheck: { liveTurnId?: string; revision: number; retried?: boolean; checking?: boolean; checkAgain?: boolean };
+            turnRevision: number;
+            pendingDestinations: Set<string>;
+            checkReadinessDrain(check: unknown): Promise<string>;
+        };
+        root.readyOwed = true;
+        root.pendingDestinations.add('t1');
+        root.readyCheck = { liveTurnId: 't1', revision: root.turnRevision, retried: true };
+
+        const outcome = await root.checkReadinessDrain(root.readyCheck);
+
+        expect(outcome).toBe('announced');
+        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
+        expect(root.pendingDestinations.has('t1')).toBe(false);
+    });
+
+    it('announces ready once when a held destination and a later turn both finished offline and lazy reconnect reads only the later turn', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        t1.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        f.native.queue = [];
+        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: {
+            id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+        } });
+        await f.drain();
+        expect((await f.ledger()).entries['b-1']?.state).toBe('consumed');
+        expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+
+        const t2 = { id: 't2', status: 'completed', items: [
+            { id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }] }
+        ] };
+        const t3 = { id: 't3', status: 'completed', items: [] };
+        f.native.thread.turns = [t1, t2, t3];
+
+        const request = f.root.client.request.bind(f.root.client);
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read') {
+                return { thread: { id: 'thread', historyMode: 'paginated' } } as never;
+            }
+            if (method === 'thread/turns/list') {
+                const p = params as { cursor?: string; sortDirection?: string; limit?: number };
+                if (p.sortDirection === 'desc' && !p.cursor) return { data: [structuredClone(t3)], nextCursor: 'older' } as never;
+                if (p.cursor === 'older') return { data: [structuredClone(t2), structuredClone(t1)], nextCursor: undefined } as never;
+                return { data: [], nextCursor: undefined } as never;
+            }
+            return request(method, params) as never;
+        });
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            f.native.initialized = false;
+            await (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
+            await f.drain();
+            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+        } finally {
+            spy.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('keeps a pending destination held when no history page contains it', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        t1.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        f.native.queue = [];
+        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: {
+            id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+        } });
+        await f.drain();
+        expect((await f.ledger()).entries['b-1']?.state).toBe('consumed');
+        expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+
+        f.native.thread.turns = [t1];
+        const request = f.root.client.request.bind(f.root.client);
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read') {
+                return { thread: { id: 'thread', historyMode: 'paginated' } } as never;
+            }
+            if (method === 'thread/turns/list') {
+                const p = params as { cursor?: string; sortDirection?: string; limit?: number };
+                if (p.sortDirection === 'desc' && !p.cursor) return { data: [structuredClone(t1)], nextCursor: 'older' } as never;
+                if (p.cursor === 'older') return { data: [], nextCursor: undefined } as never;
+                return { data: [], nextCursor: undefined } as never;
+            }
+            return request(method, params) as never;
+        });
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            f.native.initialized = false;
+            await (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+            expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+        } finally {
+            spy.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('keeps a pending destination held on a legacy server without paginated history', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        t1.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        f.native.queue = [];
+        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: {
+            id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+        } });
+        await f.drain();
+        expect((await f.ledger()).entries['b-1']?.state).toBe('consumed');
+        expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+
+        f.native.thread.turns = [t1];
+        const request = f.root.client.request.bind(f.root.client);
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read') {
+                return { thread: { id: 'thread', turns: [structuredClone(t1)] } } as never;
+            }
+            if (method === 'thread/turns/list') throw new Error('unsupported method');
+            return request(method, params) as never;
+        });
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            f.native.initialized = false;
+            await (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+            expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+        } finally {
+            spy.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('fails open with one ready and completes reconnect when the older history walk fails', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const t1 = { id: 't1', status: 'inProgress', items: [] };
+        f.native.thread.turns = [t1];
+        f.native.notify('turn/started', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        f.submit('B', 'b-1');
+        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
+        t1.status = 'completed';
+        f.native.notify('turn/completed', { threadId: 'thread', turn: t1 });
+        await f.drain();
+        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
+
+        f.native.queue = [];
+        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: {
+            id: 'input-b', type: 'userMessage', clientId: 'b-1', content: [{ type: 'text', text: 'B' }]
+        } });
+        await f.drain();
+        expect((await f.ledger()).entries['b-1']?.state).toBe('consumed');
+        expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(true);
+
+        f.native.thread.turns = [t1];
+        const request = f.root.client.request.bind(f.root.client);
+        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/read') {
+                return { thread: { id: 'thread', historyMode: 'paginated' } } as never;
+            }
+            if (method === 'thread/turns/list') {
+                const p = params as { cursor?: string; sortDirection?: string; limit?: number };
+                if (p.sortDirection === 'desc' && !p.cursor) return { data: [structuredClone(t1)], nextCursor: 'older' } as never;
+                if (p.cursor === 'older') throw new Error('history page unavailable');
+                return { data: [], nextCursor: undefined } as never;
+            }
+            return request(method, params) as never;
+        });
+        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
+        try {
+            f.native.initialized = false;
+            await expect((f.root as unknown as { reconnect(): Promise<void> }).reconnect()).resolves.toBeUndefined();
+            await f.drain();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await f.drain();
+            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
+            expect((f.root as unknown as { pendingDestinations: Set<string> }).pendingDestinations.has('t2')).toBe(false);
+        } finally {
+            spy.mockRestore();
+            vi.unstubAllEnvs();
+        }
     });
 
     it('announces ready after reconnect when the last queued prompt was deleted while disconnected', async () => {
@@ -539,10 +1350,12 @@ describe('ready events', () => {
         f.native.thread.turns = [c];
         const request = f.root.client.request.bind(f.root.client);
         const history = vi.fn();
+        let firstHistoryRead = true;
         const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
             if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
                 history();
-                if (history.mock.calls.length === 1) {
+                if (firstHistoryRead) {
+                    firstHistoryRead = false;
                     if (outcome === 'request failed') throw new Error('History timed out');
                     return { thread: { id: 'thread', turns: [] } } as never;
                 }
@@ -574,14 +1387,19 @@ describe('ready events', () => {
         const history = vi.fn();
         const retryRead = Promise.withResolvers<void>();
         const releaseRetryRead = Promise.withResolvers<void>();
+        const historyReads: Array<() => Promise<{ thread: { id: string; turns: unknown[] } }>> = [
+            async () => ({ thread: { id: 'thread', turns: [] } }),
+            async () => {
+                retryRead.resolve();
+                await releaseRetryRead.promise;
+                return { thread: { id: 'thread', turns: [] } };
+            },
+        ];
         const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
             if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
                 history();
-                if (history.mock.calls.length === 1) return { thread: { id: 'thread', turns: [] } } as never;
-                if (history.mock.calls.length === 2) {
-                    retryRead.resolve();
-                    await releaseRetryRead.promise;
-                }
+                const next = historyReads.shift();
+                if (next) return next() as never;
             }
             return request(method, params) as never;
         });
@@ -1099,6 +1917,127 @@ it.each([['completed'], ['completed', 'failed'], ['failed', 'completed']])(
     f.native.notify('turn/started', { threadId: 'child', turn: { id: 'next-turn', status: 'inProgress' } });
     await f.drain();
     expect(f.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'agent-run-update', status: 'running' });
+});
+
+describe('shared Codex skills', () => {
+    const plugin = { name: 'tools:review', description: 'Review code', enabled: true, scope: 'user',
+        path: '/plugins/cache/tools/1.0/codex/skills/review/SKILL.md' };
+    const local = { name: 'local-test-skill', description: 'Local' };
+    const summary = { name: plugin.name, description: plugin.description };
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('uses the activated directory for both skill sources on an early picker request', async () => {
+        const f = await fixture();
+        const cwd = join(f.metadata().path, 'activated');
+        vi.spyOn(skills, 'listSkills').mockImplementation(async dir => dir === cwd ? [local] : [{ name: 'wrong-dir' }]);
+        const list = vi.mocked(f.root.client.listSkills).mockResolvedValue({ data: [{ cwd, skills: [
+            plugin, { ...plugin, path: '/duplicate/SKILL.md' }, { ...plugin, name: 'tools:disabled', enabled: false }
+        ] }] });
+        // The composer can request skills before the session-ready event.
+        const response = f.rpc.get(RPC_METHODS.ListSkills)!({ flavor: 'codex' });
+        f.root.acceptSettings({ model: 'mock', cwd });
+        await f.root.activate();
+        expect(await response).toEqual({ success: true, skills: [local, summary] });
+        expect(list).toHaveBeenCalledWith(expect.objectContaining({ cwds: [cwd] }));
+        expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps local skills when native listing fails and respects disabled matches after recovery', async () => {
+        const f = await fixture();
+        const cwd = f.metadata().path;
+        vi.spyOn(skills, 'listSkills').mockResolvedValue([local]);
+        vi.mocked(f.root.client.listSkills).mockRejectedValueOnce(new Error('unavailable'))
+            .mockResolvedValue({ data: [{ cwd, skills: [{ ...plugin, name: 'local-test-skill', enabled: false }] }] });
+        await f.root.activate();
+        const list = f.rpc.get(RPC_METHODS.ListSkills)!;
+        expect(await list({})).toEqual({ success: true, skills: [local] });
+        expect(await list({})).toEqual({ success: true, skills: [] });
+    });
+
+    it('returns local skills before the Hub deadline if Codex stalls', async () => {
+        const f = await fixture({ attached: true });
+        vi.spyOn(skills, 'listSkills').mockResolvedValue([local]);
+        vi.mocked(f.root.client.listSkills).mockImplementation(() => new Promise(() => {}));
+        await f.root.activate();
+        vi.useFakeTimers();
+        const result = f.rpc.get(RPC_METHODS.ListSkills)!({});
+        await vi.advanceTimersByTimeAsync(7_999);
+        expect(await Promise.race([result, Promise.resolve('pending')])).toEqual({ success: true, skills: [local] });
+    });
+
+    it('retains enabled and disabled names across failures until a successful empty inventory', async () => {
+        const f = await fixture();
+        const cwd = f.metadata().path;
+        vi.spyOn(skills, 'listSkills').mockResolvedValue([local]);
+        vi.mocked(f.root.client.listSkills)
+            .mockResolvedValueOnce({ data: [{ cwd, skills: [plugin, { ...plugin, name: local.name, enabled: false }] }] })
+            .mockRejectedValueOnce(new Error('offline'))
+            .mockResolvedValueOnce({ data: [{ cwd, skills: [], errors: ['unavailable'] }] })
+            .mockResolvedValueOnce({ data: [{ cwd, skills: [] }] })
+            .mockRejectedValue(new Error('offline'));
+        await f.root.activate();
+        const list = f.rpc.get(RPC_METHODS.ListSkills)!;
+        const expected = { success: true, skills: [summary] };
+        expect(await list({})).toEqual(expected);
+        expect(await list({})).toEqual(expected);
+        expect(await list({})).toEqual(expected);
+        expect(await list({})).toEqual({ success: true, skills: [local] });
+        expect(await list({})).toEqual({ success: true, skills: [local] });
+    });
+
+    it('isolates local scan errors and never falls back to another working directory', async () => {
+        const f = await fixture();
+        const cwd = f.metadata().path;
+        vi.spyOn(skills, 'listSkills').mockRejectedValue(new Error('invalid manifest'));
+        vi.mocked(f.root.client.listSkills).mockResolvedValueOnce({ data: [{ cwd, skills: [plugin] }] })
+            .mockRejectedValue(new Error('offline'));
+        await f.root.activate();
+        const list = f.rpc.get(RPC_METHODS.ListSkills)!;
+        expect(await list({})).toEqual({ success: true, skills: [summary] });
+        f.root.acceptSettings({ model: 'mock', cwd: join(cwd, 'other') });
+        expect(await list({})).toEqual({ success: false, error: expect.any(String) });
+    });
+
+    it('does not start a native request after the picker timed out waiting for activation', async () => {
+        const f = await fixture();
+        vi.spyOn(skills, 'listSkills').mockResolvedValue([local]);
+        vi.useFakeTimers();
+        const result = f.rpc.get(RPC_METHODS.ListSkills)!({});
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await result).toEqual({ success: true, skills: [local] });
+        await f.root.activate();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.root.client.listSkills).not.toHaveBeenCalled();
+    });
+
+    it('uses late native results without letting an older response overwrite a newer one', async () => {
+        const f = await fixture();
+        const cwd = f.metadata().path;
+        vi.spyOn(skills, 'listSkills').mockResolvedValue([]);
+        type Response = Awaited<ReturnType<CodexAppServerClient['listSkills']>>;
+        let finish!: (result: Response) => void;
+        const slow = () => new Promise<Response>(resolve => { finish = resolve; });
+        vi.mocked(f.root.client.listSkills).mockImplementationOnce(slow)
+            .mockRejectedValueOnce(new Error('offline')).mockImplementationOnce(slow)
+            .mockResolvedValueOnce({ data: [{ cwd, skills: [] }] }).mockRejectedValue(new Error('offline'));
+        await f.root.activate();
+        vi.useFakeTimers();
+        const list = f.rpc.get(RPC_METHODS.ListSkills)!;
+        const first = list({});
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await first).toEqual({ success: true, skills: [] });
+        finish({ data: [{ cwd, skills: [plugin] }] });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await list({})).toEqual({ success: true, skills: [summary] });
+        const second = list({});
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await second).toEqual({ success: true, skills: [summary] });
+        expect(await list({})).toEqual({ success: true, skills: [] });
+        finish({ data: [{ cwd, skills: [plugin] }] });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await list({})).toEqual({ success: true, skills: [] });
+    });
 });
 
 describe('shared root startup collaboration mode', () => {

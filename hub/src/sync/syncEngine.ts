@@ -7,7 +7,7 @@
  * - No E2E encryption; data is stored as JSON in SQLite
  */
 
-import { BLOCKED_NOTIFY_STALE_MS, getNativeChatStore, getNativeIdDedupPolicy, getNativeIdRecoverySource, getNativeSessionId, getNativeSessionIdField, NativeIdRecovery, type NativeIdRecoverySource, notifyBlockerKey, isBlockedNotifyStatus, type SessionReadStateRequest, isKnownFlavor, isSameNativeIdDedupIdentity, matchesClaudeSessionId, resolveNativeIdDedupIdentity, isLiveLifecycleState, isSteeringSupportedForSession, hasActiveSteeringTurn, MACHINE_CAPABILITIES, type LocalResumeTarget, type NativeSessionIdField, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+import { BLOCKED_NOTIFY_STALE_MS, getNativeChatStore, getNativeIdDedupPolicy, getNativeIdRecoverySource, getNativeSessionId, getNativeSessionIdField, getRewindHistoryRestore, getRewindProtocol, getRewindStopPreparation, NativeIdRecovery, type NativeIdRecoverySource, notifyBlockerKey, isBlockedNotifyStatus, type SessionReadStateRequest, isKnownFlavor, isSameNativeIdDedupIdentity, matchesClaudeSessionId, resolveNativeIdDedupIdentity, isLiveLifecycleState, isSteeringSupportedForSession, hasActiveSteeringTurn, MACHINE_CAPABILITIES, type LocalResumeTarget, type NativeSessionIdField, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
 import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
@@ -44,6 +44,7 @@ import {
     waitUntilSessionActive,
 } from './sessionJobWake'
 import { SessionReceiptService } from './sessionReceiptService'
+import { forgetSessionSteerSentAt, rememberSteerSentAt } from './steerSentAt'
 
 import { isUserInputMessage } from '../store/sessionUserActivity'
 import { EventPublisher, type SyncEventListener } from './eventPublisher'
@@ -2176,6 +2177,8 @@ export class SyncEngine {
     }
 
     handleSessionEnd(payload: { sid: string; time: number; reason?: SessionEndReason }): void {
+        // A session's unanswered steers die with it; nothing can confirm them.
+        forgetSessionSteerSentAt(payload.sid)
         const before = this.sessionCache.getSession(payload.sid)
         if (before?.metadata?.opencodeClearOperation?.state === 'reserved' && payload.reason !== 'cleared') {
             const operation = before.metadata.opencodeClearOperation
@@ -3399,6 +3402,13 @@ export class SyncEngine {
             const settled = this.store.messages.lookupQueuedMessage(sessionId, messageId)
             if (settled.status === 'invoked') return { status: 'invoked', message: settled.message }
             if (result.steered) {
+                // The CLI answered after writing the steer request: the earliest
+                // hub-observable send moment. agy never echoes steers, so its
+                // confirmation only arrives at turn end; remembering the send
+                // moment stamps `invoked_at` above the reply it caused.
+                if (session.metadata?.flavor === 'agy') {
+                    rememberSteerSentAt(sessionId, localId)
+                }
                 return { status: 'steered', localId }
             }
             failure = result.error ?? 'Steer failed'
@@ -3861,8 +3871,8 @@ export class SyncEngine {
                         ? { warning: 'Launch outcome is uncertain. Inspect this child before starting another branch.' } : {}) }
             }
             this.assertConversationHistoryIdle(source, false, false)
-            if (!['claude', 'codex', 'cursor'].includes(source.metadata?.flavor ?? 'claude')) {
-                throw new Error('Portable branches currently support Claude Code, Codex, and Cursor source sessions')
+            if (!['claude', 'codex', 'cursor', 'pi'].includes(source.metadata?.flavor ?? 'claude')) {
+                throw new Error("This session's agent cannot be a portable branch source")
             }
             const machineId = source.metadata?.machineId
             // Cursor-native worktrees keep metadata.path at the base checkout.
@@ -3896,7 +3906,8 @@ export class SyncEngine {
             }
             // Freeze the invoked prefix before any asynchronous spawn work. Pending
             // inputs and subsequent source events can never enter this reference.
-            const reference = buildBranchPrompt(this.store.messages.getAllMessages(sessionId), request)
+            const reference = buildBranchPrompt(this.store.messages.getAllMessages(sessionId), request,
+                source.metadata?.flavor ?? 'claude')
             const branch = {
                 sourceSessionId: sessionId, messageLocalId: request.messageLocalId, messageId: request.messageId,
                 boundary: request.boundary, mode: 'visible-text' as const,
@@ -4685,8 +4696,8 @@ export class SyncEngine {
         const hasUninvokedMessages = discardedThroughSeq === undefined
             ? uninvokedMessages.length > 0
             : uninvokedMessages.some((message) => message.seq <= discardedThroughSeq)
-        const isClaudeSession = session.metadata?.flavor === undefined || session.metadata.flavor === 'claude'
-        if (!isClaudeSession || targetState?.invokedAt == null || hasUninvokedMessages) {
+        const canRestoreRewindHistory = getRewindHistoryRestore(session.metadata?.flavor) === 'pending-intent'
+        if (!canRestoreRewindHistory || targetState?.invokedAt == null || hasUninvokedMessages) {
             this.markConversationHistoryDiverged(session.id, session.namespace)
             return
         }
@@ -4858,7 +4869,7 @@ export class SyncEngine {
             return { type: 'error', message: error instanceof Error ? error.message : String(error) }
         }
 
-        if (session.metadata?.flavor === 'opencode') return await this.rewindOpenCode(session, namespace, messageLocalId)
+        if (getRewindProtocol(session.metadata?.flavor) === 'opencode-reconciled') return await this.rewindOpenCode(session, namespace, messageLocalId)
 
         this.claudeRewindRpcsInFlight.set(sessionId, messageLocalId)
         // The CLI persists this bound with its intent, so recovery after a
@@ -5075,7 +5086,7 @@ export class SyncEngine {
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
         const metadata = this.sessionCache.getSession(sessionId)?.metadata
         if (metadata?.machineId !== machineId) throw new Error('Session machine does not match runner')
-        if (metadata?.flavor !== 'opencode') return 'not_required'
+        if (getRewindStopPreparation(metadata?.flavor) !== 'prepare-lease') return 'not_required'
         // Only request the session RPC here. Calling archiveSession would
         // recurse into the runner's StopSession handler that is awaiting us.
         const requestPreparation = async () => this.rpcGateway.killSession(sessionId, {

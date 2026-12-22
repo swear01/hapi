@@ -6,12 +6,14 @@ import type { NotificationChannel } from './notifications/notificationTypes'
 import { HappyBot } from './telegram/bot'
 import { startWebServer } from './web/server'
 import { readAgentTitlePolicy } from './config/agentTitlePolicy'
+import { startGithubCredentialRecheckTimer } from './config/githubCredential'
 import { clearNameOnceTitleLocks } from './config/clearNameOnceTitleLocks'
 import { getOrCreateHubId } from './config/hubId'
 import { getOrCreateJwtSecret } from './config/jwtSecret'
 import { getOrCreateOwnerId } from './config/ownerId'
 import { createSocketServer } from './socket/server'
 import { SSEManager } from './sse/sseManager'
+import { LiveTextRelay } from './sse/liveTextRelay'
 import { getOrCreateVapidKeys } from './config/vapidKeys'
 import { PushService } from './push/pushService'
 import { PushNotificationChannel } from './push/pushNotificationChannel'
@@ -120,6 +122,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     let visibilityTracker: VisibilityTracker | null = null
     let notificationHub: NotificationHub | null = null
     let tunnelManager: TunnelManager | null = null
+    let stopGithubCredentialRecheck: (() => void) | null = null
 
     // Load configuration (async - loads from env/file with persistence)
     const relayApiDomain = process.env.HAPI_RELAY_API || 'relay.hapi.run'
@@ -185,6 +188,10 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     const agentTitlePolicy = await readAgentTitlePolicy(config.dataDir)
     console.log(`[Hub] agentTitlePolicy: ${agentTitlePolicy}`)
 
+    // Re-validate a saved GitHub credential periodically so expiry/scope
+    // drift surfaces on its own rather than only at the next settings visit.
+    stopGithubCredentialRecheck = startGithubCredentialRecheckTimer(config.dataDir)
+
     const store = new Store(config.dbPath)
     const hubId = await getOrCreateHubId()
     const jwtSecret = await getOrCreateJwtSecret()
@@ -195,8 +202,13 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     visibilityTracker = new VisibilityTracker()
     sseManager = new SSEManager(30_000, visibilityTracker)
 
+    const liveText = new LiveTextRelay(sseManager, (sessionId, active) => {
+        socketServer.io.of('/cli').to(`session:${sessionId}`).emit('live-text:watch', { sessionId, active })
+    })
+
     const socketServer = createSocketServer({
         store,
+        liveText,
         jwtSecret,
         corsOrigins,
         getSession: (sessionId) => {
@@ -222,6 +234,9 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     })
 
     syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
+    syncEngine.subscribe((event) => {
+        if (event.type === 'session-ended' || event.type === 'session-removed') liveText.clear(event.sessionId)
+    })
     // Accountable principal for A2A work-graph notify ingest (P3).
     syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
     // #1717: hubs upgraded mid-flight would otherwise show no blocked chrome
@@ -432,10 +447,12 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
 
     return {
         stop: async () => {
+            stopGithubCredentialRecheck?.()
             await tunnelManager?.stop()
             await happyBot?.stop()
             notificationHub?.stop()
             syncEngine?.stop()
+            liveText.stop()
             sseManager?.stop()
             webServer?.stop()
         }

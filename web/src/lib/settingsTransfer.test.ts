@@ -17,6 +17,10 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi.push.disabled',
     'hapi.push.vapidKey',
     'hapi-sidebar-width',
+    'hapi-share-preview-fullscreen', // Last preview layout on this device
+    'hapi-static-',
+    'hapi:static-cache-version',
+    'hapi:hub-web-build',
     // Trust grant: an imported file must not be able to allow link schemes
     'hapi-allowed-schemes',
     // Data, drafts, history, last-used values
@@ -46,6 +50,7 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi-mention-inactive-collapsed',
     'hapi-session-list-machine-filter',
     'hapi.scratchlist-collapsed.v1.',
+    'hapi-share-preview-fullscreen',
     // Onboarding and dismissals
     'hapi.nativeAppPromo.v1',
     'hapi.fue.v1.',
@@ -53,6 +58,11 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi-voice-context-notice',
     'hapi.scratchlist.v2.banner-dismissed.',
     'hapi.scratchlist.v2.migrated.',
+    // Not storage keys: CSS class names
+    'hapi-share-export-root',
+    'hapi-share-hidden-content-spacer',
+    'hapi-share-preview-root',
+    'hapi-share-preview-scroll',
     // Not storage keys: event names and the export file format tag
     // Share-preview CSS class names (#1695)
     'hapi-share-preview-fullscreen',

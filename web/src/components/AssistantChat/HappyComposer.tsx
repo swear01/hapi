@@ -101,7 +101,7 @@ export function getComposerEscapeAction(input: {
 }
 
 /**
- * Enter key after IME / Shift+Enter / suggestions are handled.
+ * Enter key after IME / Shift+Enter / suggestions / Alt+Enter queue are handled.
  *
  * Expanded composer always uses newline semantics (long-form drafting) even when
  * Settings → Chat → Enter behavior is `send`. Collapsed honors that setting.
@@ -116,12 +116,6 @@ export function resolveComposerEnterKeyAction(input: {
     ctrlOrMeta: boolean
     altKey: boolean
 }): ComposerEnterKeyAction {
-    // The current main branch no longer has the old Pi Alt+Enter queue
-    // gesture (#1480). Preserve its existing send-mode modifier behavior
-    // rather than turning that shortcut into an unintended line break.
-    if (input.isExpanded && input.altKey && input.composerEnterBehavior === 'send') {
-        return 'ignore'
-    }
     const insertNewline = input.isExpanded || input.composerEnterBehavior === 'newline'
     if (insertNewline) {
         if (input.ctrlOrMeta && !input.altKey) return 'send'
@@ -1472,6 +1466,7 @@ export function HappyComposer(props: {
 
         // Collapsed: honor Settings Enter behavior. Expanded: always newline
         // (plain Enter inserts; Ctrl/Cmd+Enter or the send button submits).
+        // Chat shortcut send (above) still wins when configured.
         if (key === 'Enter') {
             const action = resolveComposerEnterKeyAction({
                 composerEnterBehavior,
@@ -1480,6 +1475,13 @@ export function HappyComposer(props: {
                 altKey: e.altKey,
             })
             if (action === 'newline') {
+                return
+            }
+            // Newline/expanded Ctrl/Cmd+Enter with canSend=false must not
+            // preventDefault — RichComposerInput inserts a <br> when the
+            // parent leaves Enter unhandled (pre-#1403 newline-mode behavior).
+            const newlineSemantics = isExpanded || composerEnterBehavior === 'newline'
+            if (action === 'send' && !canSend && newlineSemantics) {
                 return
             }
             e.preventDefault()

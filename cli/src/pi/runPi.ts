@@ -272,6 +272,7 @@ export async function runPi(opts: {
                 'session_waiting',
                 'link_pr',
                 'list_peers',
+                'search_peers',
                 'ping_peer',
                 'inspect_peer',
                 'spawn_peer',

@@ -45,10 +45,10 @@ Steer, effort and history controls apply to sessions under remote control. The w
 | OpenCode | ✓ | ✓ (reasoning effort) | Probed (OpenCode v2) | — | ✓ |
 | DeepSeek Harness | — | — | — | — | — |
 | Antigravity | ✓ (ACP sessions) | ✓ | — | — | — |
-| Pi | ✓ | ✓ | Probed | — | ✓ |
+| Pi | ✓ | ✓ | Probed | ✓ | ✓ |
 
 - **Steer** delivers a queued message into the running turn instead of waiting for it to end. See [Composer](./composer.md).
-- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code, Codex or Cursor session from a Claude Code, Codex or Cursor conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
+- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code, Codex or Cursor session from a Claude Code, Codex, Cursor or Pi conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
 - **Import local history** brings sessions started outside HAPI into the session list. See [Import local sessions](./import-local-sessions.md).
 
 Source: `STEERING_SUPPORTED_FLAVORS` in `shared/src/modes.ts`, `shared/src/flavors.ts`, and the per-agent history capabilities in `shared/src/conversationHistory.ts`.
@@ -122,7 +122,7 @@ Local images are read through the authenticated session file API. The referenced
 
 Reachable HTTP(S) images load directly in the browser. The 10 MiB session-file limit applies to local images, not remote image URLs.
 
-In Web/PWA, successfully loaded Markdown images can be clicked, tapped, or opened from the keyboard to launch the same zoomable fullscreen viewer used by `display_image`. Images keep their inline presentation and `no-referrer` behavior. Loading and failed-image fallbacks do not open a viewer.
+In Web/PWA, successfully loaded Markdown images can be clicked, tapped, or opened from the keyboard to launch the same zoomable fullscreen viewer used by `display_image`. Images keep their inline presentation and `no-referrer` behavior. Loading and failed-image fallbacks do not open a viewer. Failed images explain whether the file is missing, too large, unsupported, inaccessible, or temporarily unavailable. Recoverable failures offer a Retry action; unsafe or out-of-workspace paths do not.
 
 #### Using display_image
 
@@ -461,13 +461,10 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   HAPI cannot override this per session. `acceptEdits` is agy's
   `accept-edits` mode, which also runs edits without asking, and `plan` is
   agy's `plan` mode, which writes a plan instead of running commands or
-  edits. `always-proceed` runs each message in agy's `auto` mode when agy
-  offers it (agy runs safe commands without asking) and approves every
-  remaining request automatically, including one a PreToolUse hook marks
-  `force_ask` (agy does not tell HAPI a request came from a hook). After an
-  `auto` message agy returns to `default`, and HAPI answers requests from
-  work agy starts on its own in the session's current mode. On ACP, mode changes apply to the next message
-  without restarting agy. Conversation titles come from agy when available; otherwise
+  edits. `always-proceed` approves every request automatically, including
+  one a PreToolUse hook marks `force_ask` (agy does not tell HAPI a request
+  came from a hook). On ACP, mode changes apply to the next message without
+  restarting agy. Conversation titles come from agy when available; otherwise
   HAPI uses a cleaned first-prompt preview. On ACP each response's
   details show the turn's token usage.
 
@@ -514,7 +511,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
   Pi sessions include a `hapi_display_image` tool for showing local PNG, JPEG, GIF, or WebP images up to 25 MiB in the chat. Images returned by Pi tools render inline even when the selected model has no vision support. The display tool also returns image bytes to Pi's model context.
 
-  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its MCP tools through Pi: `display_media`, `display_video`, `session_job`, `session_waiting`, `link_pr` (when GitHub PR awareness is enabled on the hub), and the peer-session tools `list_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides only the peer tools and keeps the disabled citation guidance in the system prompt. Pi covers `change_title`, `display_image`, and `skill_lookup` with `hapi_change_title`, `hapi_display_image`, and `$skill-name`.
+  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its MCP tools through Pi: `display_media`, `display_video`, `session_job`, `session_waiting`, `link_pr` (when GitHub PR awareness is enabled on the hub), and the peer-session tools `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides only the peer tools and keeps the disabled citation guidance in the system prompt. Pi covers `change_title`, `display_image`, and `skill_lookup` with `hapi_change_title`, `hapi_display_image`, and `$skill-name`.
 
 ## Related
 

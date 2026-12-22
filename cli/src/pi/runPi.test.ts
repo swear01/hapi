@@ -78,7 +78,7 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
         harness.happyServerOptions = options;
         return {
             url: 'http://127.0.0.1:45678/',
-            toolNames: ['list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
+            toolNames: ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
             stop: () => {
                 harness.happyServerStopCount += 1;
             },
@@ -272,6 +272,7 @@ describe('runPi startup', () => {
                 'session_waiting',
                 'link_pr',
                 'list_peers',
+                'search_peers',
                 'ping_peer',
                 'inspect_peer',
                 'spawn_peer',

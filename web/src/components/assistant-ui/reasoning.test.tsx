@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { render, fireEvent, act, cleanup, screen } from '@testing-library/react'
 import React from 'react'
+import { applyLiveText, completeLiveText, rememberPanelOpen } from '@/lib/live-text-store'
 
 // ReasoningGroup consumes assistant-ui message state. Mock it so the message
 // status and per-part status can be controlled per test.
@@ -8,7 +9,7 @@ const { mockMessage, onNestedScrollFollowChange } = vi.hoisted(() => ({
     mockMessage: {
         status: null as { type: string } | null,
         content: [] as { type: string }[],
-        parts: [] as { type: string; status: { type: string } }[],
+        parts: [] as { type: string; status: { type: string }; sourceMessageId?: string }[],
     },
     onNestedScrollFollowChange: vi.fn(),
 }))
@@ -20,8 +21,12 @@ vi.mock('@assistant-ui/react', () => ({
 }))
 
 vi.mock('@assistant-ui/react-markdown', () => ({
-    MarkdownTextPrimitive: ({ smooth }: { smooth?: boolean }) => (
-        <div data-testid="reasoning-markdown" data-smooth={String(smooth)}>
+    MarkdownTextPrimitive: ({ smooth }: { smooth?: boolean | { minCommitMs?: number } }) => (
+        <div
+            data-testid="reasoning-markdown"
+            data-smooth={String(Boolean(smooth))}
+            data-min-commit-ms={typeof smooth === 'object' ? smooth.minCommitMs : undefined}
+        >
             reasoning text
         </div>
     )
@@ -32,6 +37,7 @@ vi.mock('@/components/assistant-ui/markdown-text', () => ({
     MARKDOWN_COMPONENTS_BY_LANGUAGE: {},
     MARKDOWN_PLUGINS: [],
     MARKDOWN_REHYPE_PLUGINS: [],
+    STREAMING_SMOOTH: { minCommitMs: 100 },
     defaultComponents: {},
     denyOnlyTransform: vi.fn(),
     UriConfirmProvider: ({ children }: React.PropsWithChildren) => <>{children}</>
@@ -121,6 +127,20 @@ describe('ReasoningGroup', () => {
             </ReasoningGroup>
         )
         expect(isCollapsed(container)).toBe(false)
+    })
+
+    it('opens as the reader left the live panel that it replaces', () => {
+        window.localStorage.setItem(STORAGE_KEY, 'true')
+        // The live panel was mounted first, so the shared preference is loaded.
+        renderGroup().unmount()
+        applyLiveText('s', { streamId: 'r', kind: 'reasoning', offset: 0, text: 'thinking' })
+        rememberPanelOpen('r', true)
+        completeLiveText('s', { id: 'm', content: { role: 'agent', content: { type: 'codex', data: { type: 'reasoning', id: 'r' } } } })
+        mockMessage.parts = [{ type: 'reasoning', status: { type: 'complete' }, sourceMessageId: 'm' }]
+        const { container } = renderGroup()
+        expect(isCollapsed(container)).toBe(false)
+        fireEvent.click(container.querySelector('button')!)
+        expect(isCollapsed(container)).toBe(true)
     })
 
     it('stays collapsed while streaming when the preference is enabled', () => {
@@ -328,6 +348,8 @@ describe('Reasoning', () => {
         const view = renderReasoning('Already thought.', 'running')
 
         expect(screen.getByTestId('reasoning-markdown')).toHaveAttribute('data-smooth', 'true')
+        // Without a commit limit it parses the whole part on every frame.
+        expect(screen.getByTestId('reasoning-markdown')).toHaveAttribute('data-min-commit-ms', '100')
 
         view.rerender(<Reasoning type="reasoning" text="Already thought with more." status={{ type: 'running' }} />)
 

@@ -22,6 +22,7 @@ import {
     addAgyUsage,
     agyAcpModeForPermission,
     agyRoundSummary,
+    isAgyQuestionRequest,
     resolveAgyAcpModelId,
     resolveAgyHapiMcpAutoApproval
 } from './agyAcpRemoteLauncher';
@@ -140,22 +141,8 @@ class FakeAgyBackend {
     getSessionModelsMetadata() {
         return { availableModels: [], currentModelId: this.currentModelId };
     }
-    setModeFailures: string[] = [];
-    resetGate: Promise<void> | null = null;
     async setMode(_sessionId: string, modeId: string): Promise<void> {
         this.setModeCalls.push(modeId);
-        if (this.resetGate && modeId === 'default' && this.setModeCalls.includes('auto')) await this.resetGate;
-        if (this.setModeHangs.includes(modeId)) await new Promise<never>(() => {});
-        if (this.setModeFailures.includes(modeId)) throw new Error('set_mode timed out');
-    }
-    modeValues = ['default', 'accept-edits', 'auto', 'plan'];
-    getConfigOptionByCategory(_sessionId: string, category: string) {
-        return category === 'mode'
-            ? {
-                id: 'mode', category: 'mode',
-                options: this.modeValues.map((value) => ({ value }))
-            }
-            : undefined;
     }
     setModelGate: Promise<void> | null = null;
     async setModel(_sessionId: string, modelId: string): Promise<void> {
@@ -168,8 +155,6 @@ class FakeAgyBackend {
     // it sends, and drains late output after the answer while still counting
     // as an open request (a steer is accepted then).
     preSendDelayMs = 0;
-    // setMode to these modes never answers.
-    setModeHangs: string[] = [];
     postResponseDrainMs = 0;
     private draining = false;
     private openSteers = 0;
@@ -356,14 +341,13 @@ function makeSession(sessionId: string | null = null) {
 function launch(
     session: AgySession,
     backends: FakeAgyBackend[],
-    opts: { cancelHardStopMs?: number; killSettleMs?: number; brainDir?: string; autoResetTimeoutMs?: number } = {}
+    opts: { cancelHardStopMs?: number; killSettleMs?: number; brainDir?: string } = {}
 ) {
     const created: FakeAgyBackend[] = [];
     const launcher = new AgyAcpRemoteLauncher(session, {
         steerCancelGraceMs: 50,
         cancelHardStopMs: opts.cancelHardStopMs ?? 2_000,
         killSettleMs: opts.killSettleMs,
-        autoResetTimeoutMs: opts.autoResetTimeoutMs,
         brainDir: opts.brainDir,
         createBackend: () => {
             const backend = backends.shift() ?? new FakeAgyBackend();
@@ -371,7 +355,7 @@ function launch(
             return backend as unknown as AcpSdkBackend;
         }
     });
-    return { run: launcher.launch(), created, launcher };
+    return { run: launcher.launch(), created };
 }
 
 function steeringStates(client: ReturnType<typeof makeClient>): boolean[] {
@@ -1100,146 +1084,8 @@ describe('AgyAcpRemoteLauncher', () => {
         await launch(session, [backend]).run;
 
         expect(backend.prompts).toHaveLength(5);
-        // The always-proceed turn runs in `auto` and leaves it when it ends.
-        expect(backend.setModeCalls).toEqual(['default', 'auto', 'default', 'default', 'plan', 'accept-edits']);
+        expect(backend.setModeCalls).toEqual(['default', 'default', 'default', 'plan', 'accept-edits']);
         expect(backend.setModelCalls).toEqual(['gemini-3.8-flash-low', 'gemini-3.8-flash-high']);
-    });
-
-    it('stops agy when it cannot leave auto, and restarts it for the next message', async () => {
-        const { session, queue, client } = makeSession();
-        const first = new FakeAgyBackend();
-        first.setModeFailures = ['default'];
-        const second = new FakeAgyBackend();
-        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
-        const { run, created } = launch(session, [first, second]);
-        await vi.waitFor(() => expect(first.disconnected).toBe(true));
-        expect(sessionEvents(client)).toContainEqual({
-            type: 'error',
-            message: 'Failed to take Antigravity out of auto mode; stopping it: set_mode timed out'
-        });
-
-        queue.push('two', REVIEW, 'b');
-        await vi.waitFor(() => expect(second.prompts).toHaveLength(1));
-        queue.close();
-        await run;
-
-        expect(created).toHaveLength(2);
-        expect(first.setModeCalls).toEqual(['auto', 'default']);
-        expect(second.setModeCalls).toEqual(['default']);
-    });
-
-    it('answers in the session mode once the turn has ended, while agy is still leaving auto', async () => {
-        const { session, queue, client } = makeSession();
-        const backend = new FakeAgyBackend();
-        let release!: () => void;
-        backend.resetGate = new Promise<void>((resolve) => { release = resolve; });
-        const push = (id: string) => backend.permissionHandler!({
-            id, sessionId: 'agy-conv-new', toolCallId: `call_${id}`, title: 'git push', kind: 'execute',
-            rawInput: { CommandLine: 'git push' },
-            options: [{ optionId: 'once', name: 'Allow', kind: 'allow_once' }]
-        });
-        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
-        const { run } = launch(session, [backend]);
-        await vi.waitFor(() => expect(backend.setModeCalls).toEqual(['auto', 'default']));
-
-        // The session is in request-review: a wakeup's request during the reset
-        // waits for the user, and the finished turn's cleanup does not close it.
-        push('during');
-        release();
-        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        expect(backend.permissionResponses).toEqual([]);
-        queue.close();
-        await run;
-    });
-
-    it('stops a stalled agy when it does not leave auto in time', async () => {
-        const { session, queue, client } = makeSession();
-        const first = new FakeAgyBackend();
-        first.setModeHangs = ['default'];
-        const second = new FakeAgyBackend();
-        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
-        const { run } = launch(session, [first, second], { autoResetTimeoutMs: 30 });
-        await vi.waitFor(() => expect(first.disconnected).toBe(true));
-        expect(sessionEvents(client)).toContainEqual({
-            type: 'error',
-            message: 'Failed to take Antigravity out of auto mode; stopping it: no answer'
-        });
-
-        queue.push('two', REVIEW, 'b');
-        await vi.waitFor(() => expect(second.prompts).toHaveLength(1));
-        queue.close();
-        await run;
-    });
-
-    it('lets Stop retire an agy whose reset out of auto is pending', async () => {
-        const { session, queue, client } = makeSession();
-        const backend = new FakeAgyBackend();
-        backend.setModeHangs = ['default'];
-        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
-        const { run } = launch(session, [backend], { autoResetTimeoutMs: 60_000 });
-        await vi.waitFor(() => expect(backend.setModeCalls).toEqual(['auto', 'default']));
-        await vi.waitFor(() => expect(client.rpcHandlerManager.handlers.has(RPC_METHODS.Abort)).toBe(true));
-
-        await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
-
-        await vi.waitFor(() => expect(backend.disconnected).toBe(true));
-        queue.close();
-        await run;
-        // The user asked for the stop: it is not reported as a failed reset.
-        expect(sessionEvents(client)).not.toContainEqual(expect.objectContaining({ type: 'error' }));
-    });
-
-    it('forgets the background commands of an agy stopped in auto', async () => {
-        const { session, queue, client } = makeSession();
-        const backend = new FakeAgyBackend();
-        backend.setModeFailures = ['default'];
-        const args = { CommandLine: 'sleep 30', WaitMsBeforeAsync: 5000 };
-        backend.promptScripts.push(async (onUpdate) => {
-            onUpdate({
-                type: 'tool_call', id: 'bg', name: 'sleep 30', input: args, status: 'in_progress',
-                kind: 'execute', nativeName: 'run_command', nativeArgs: args
-            });
-            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
-        });
-        queue.push('start it', { permissionMode: 'always-proceed' }, 'a');
-        const { run, launcher } = launch(session, [backend]);
-        await vi.waitFor(() => expect(backend.disconnected).toBe(true));
-        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
-
-        expect((launcher as unknown as { backgroundCommands: unknown[] }).backgroundCommands).toEqual([]);
-        queue.close();
-        await run;
-    });
-
-    it('stops an agy in auto whose connection was lost, before the next message', async () => {
-        const { session, queue, client } = makeSession();
-        const backend = new FakeAgyBackend();
-        backend.promptScripts.push(async () => {
-            const error = new Error('ACP transport closed');
-            Object.defineProperty(error, ACP_INDETERMINATE_SYMBOL, { value: true });
-            throw error;
-        });
-        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
-        const { run } = launch(session, [backend]);
-        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
-
-        expect(backend.disconnected).toBe(true);
-        expect(backend.setModeCalls).toEqual(['auto']);
-        queue.close();
-        await run;
-    });
-
-    it('keeps always-proceed in default mode on agy without auto', async () => {
-        const { session, queue } = makeSession();
-        const backend = new FakeAgyBackend();
-        backend.modeValues = ['default', 'accept-edits', 'plan'];
-        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
-        queue.close();
-
-        await launch(session, [backend]).run;
-
-        expect(backend.setModeCalls).toEqual(['default']);
     });
 
     it('switches back to agy default model when the selection is cleared', async () => {
@@ -1570,7 +1416,7 @@ describe('AgyAcpRemoteLauncher', () => {
 
         expect(created).toHaveLength(2);
         expect(second.resumeCalls).toEqual(['agy-conv-new']);
-        expect(second.setModeCalls).toEqual(['auto', 'default']);
+        expect(second.setModeCalls).toEqual(['default']);
         expect(second.prompts).toEqual([[{ type: 'text', text: 'after the crash' }]]);
         expect(sessionEvents(client)).not.toContainEqual({ type: 'abort-restore', text: 'after the crash' });
     });
@@ -2473,6 +2319,26 @@ describe('AgyAcpRemoteLauncher delivery and recovery', () => {
         expect(requested).toBe(true);
     });
 
+    it('auto-approves a run_command whose title merely contains ask_question in always-proceed', async () => {
+        const { session, queue } = makeSession();
+        const backend = new FakeAgyBackend();
+        backend.promptScripts.push(async () => {
+            backend.permissionHandler!({
+                id: 'p2', sessionId: 'agy-conv-new', toolCallId: 'call_p2',
+                title: 'grep -rn "ask_question" src', kind: 'execute',
+                rawInput: { CommandLine: 'grep -rn "ask_question" src' },
+                options: [{ optionId: 'once', name: 'Allow', kind: 'allow_once' }]
+            });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        queue.push('search it', { permissionMode: 'always-proceed' }, 'a');
+        queue.close();
+
+        await launch(session, [backend]).run;
+
+        expect(backend.permissionResponses).toEqual([{ outcome: 'selected', optionId: 'once' }]);
+    });
+
     it('matches a steer echo split across chunks and spacing', async () => {
         const backend = new FakeAgyBackend();
         const { queue, client, run, release } = await heldTurn(backend);
@@ -2825,8 +2691,6 @@ describe('agy ACP helpers', () => {
     it('maps HAPI permission modes to agy ACP modes', () => {
         expect(agyAcpModeForPermission('request-review')).toBe('default');
         expect(agyAcpModeForPermission('always-proceed')).toBe('default');
-        expect(agyAcpModeForPermission('always-proceed', true)).toBe('auto');
-        expect(agyAcpModeForPermission('request-review', true)).toBe('default');
         expect(agyAcpModeForPermission('acceptEdits')).toBe('accept-edits');
         expect(agyAcpModeForPermission('plan')).toBe('plan');
         expect(agyAcpModeForPermission(undefined)).toBe('default');
@@ -3743,6 +3607,32 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         expect(broken.newSessionConfigs[0]?.meta).toBeUndefined();
         expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(1);
         queue.close();
+    });
+
+    it('classifies agy question requests and excludes run_command by kind or command line', () => {
+        const options = [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }];
+        // A genuine question request: agy titles its question tool "Run ask_question".
+        expect(isAgyQuestionRequest({
+            id: 'q1', sessionId: 'agy-conv-new', toolCallId: 'call_q1',
+            title: 'Run ask_question', kind: 'other', rawInput: {}, options
+        })).toBe(true);
+        expect(isAgyQuestionRequest({
+            id: 'q2', sessionId: 'agy-conv-new', toolCallId: 'call_q2',
+            title: 'Ask the user', kind: 'other',
+            rawInput: { questions: [{ question: 'Proceed?', options: [] }] }, options
+        })).toBe(true);
+        // run_command must not read as a question, by kind or by command line.
+        expect(isAgyQuestionRequest({
+            id: 'cmd1', sessionId: 'agy-conv-new', toolCallId: 'call_cmd1',
+            title: 'grep -rn "ask_question" src', kind: 'execute',
+            rawInput: { CommandLine: 'grep -rn "ask_question" src' }, options
+        })).toBe(false);
+        // ACP kind is optional on permission requests; rawInput.CommandLine still identifies run_command.
+        expect(isAgyQuestionRequest({
+            id: 'cmd2', sessionId: 'agy-conv-new', toolCallId: 'call_cmd2',
+            title: 'grep -rn "ask_question" src',
+            rawInput: { CommandLine: 'grep -rn "ask_question" src' }, options
+        })).toBe(false);
     });
 
     it('auto-approves only verified safe HAPI MCP tools in request-review while gating sensitive peer/mutation/shell tools', async () => {

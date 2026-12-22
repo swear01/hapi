@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactNode, TextareaHTMLAttributes } from 'react'
 import { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -26,24 +26,6 @@ describe('resolveComposerEnterKeyAction', () => {
             ctrlOrMeta: true,
             altKey: false,
         })).toBe('send')
-    })
-
-    it('keeps expanded Alt+Enter ignored in the current send-mode main behavior', () => {
-        expect(resolveComposerEnterKeyAction({
-            composerEnterBehavior: 'send',
-            isExpanded: true,
-            ctrlOrMeta: false,
-            altKey: true,
-        })).toBe('ignore')
-    })
-
-    it('preserves newline-mode Alt+Enter behavior while expanded', () => {
-        expect(resolveComposerEnterKeyAction({
-            composerEnterBehavior: 'newline',
-            isExpanded: true,
-            ctrlOrMeta: false,
-            altKey: true,
-        })).toBe('newline')
     })
 
     it('honors collapsed send preference for plain Enter', () => {
@@ -178,15 +160,18 @@ vi.mock('@/components/ChatInput/Autocomplete', () => ({ Autocomplete: () => null
 vi.mock('@/components/AssistantChat/StatusBar', () => ({ StatusBar: () => null }))
 vi.mock('./PiModelPanel', () => ({ PiModelPanel: () => null }))
 vi.mock('./PiThinkingLevelPanel', () => ({ PiThinkingLevelPanel: () => null }))
-vi.mock('@/components/AssistantChat/ComposerButtons', async (importOriginal) => ({
-    ...(await importOriginal<Record<string, unknown>>()),
+vi.mock('@/components/AssistantChat/ComposerButtons', () => ({
+    isComposerPrimaryFillHeight: () => true,
+    UnifiedButton: (props: { onSend: () => void }) => (
+        <button type="button" onClick={() => props.onSend()}>send</button>
+    ),
+    DictationButton: () => null,
     ComposerButtons: (props: {
         onSend: () => void
         expanded: boolean
         onExpandedToggle: () => void
     }) => (
         <div>
-            <button type="button" onClick={props.onSend}>send</button>
             <button type="button" onClick={props.onExpandedToggle}>
                 {props.expanded ? 'collapse' : 'expand'}
             </button>
@@ -259,5 +244,21 @@ describe('HappyComposer expanded Enter (Settings Enter=send)', () => {
 
         fireEvent.keyDown(input(), { key: 'Enter' })
         expect(runtime.sentIntents).toEqual(['default'])
+    })
+
+    it('does not preventDefault on Ctrl+Enter while expanded when cannot send', async () => {
+        // Empty draft → canSend false. Pre-#1403 newline-mode left Enter unhandled
+        // so RichComposerInput could insert a <br>; do not swallow the keypress.
+        render(<ComposerHarness initialText="" />)
+
+        fireEvent.click(screen.getByRole('button', { name: 'expand' }))
+        await waitFor(() => {
+            expect(screen.getByTestId('composer-shell')).toHaveAttribute('data-expanded')
+        })
+
+        const event = createEvent.keyDown(input(), { key: 'Enter', ctrlKey: true })
+        fireEvent(input(), event)
+        expect(event.defaultPrevented).toBe(false)
+        expect(runtime.sentIntents).toEqual([])
     })
 })

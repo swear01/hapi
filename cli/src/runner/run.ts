@@ -21,6 +21,7 @@ import { getProcessStartMarker, getSystemBootId, getProcessThreadGroupId, normal
 import { findStopSessionOrphanTargets, listWindowsProcessesWithCommandLine, reapRunnerSpawnedOrphans } from '@/runner/orphanReap';
 import { decideUntrackedRunnerWebhook } from '@/runner/lateRunnerWebhook';
 import { cleanupFailedStartupAfterExit, sessionStartupTimeout, waitForRecoverableStartup } from './sessionStartup';
+import { resolveCodexLaunchModel } from './resolveCodexLaunchModel';
 import { buildChildExitNotices, type ChildExitNotice } from './childExitNotice';
 import {
     decideKeepWrapperArchive,
@@ -34,7 +35,7 @@ import {
     wrapperHasActiveSiblingRoots,
 } from '@/runner/sharedSessionStop';
 import { PERMISSION_MODES } from '@hapi/protocol/modes';
-import { RUNNER_CAPABILITIES } from '@hapi/protocol';
+import { getRewindStopPreparation, RUNNER_CAPABILITIES } from '@hapi/protocol';
 import { SAFE_WORKTREE_NAME } from '@hapi/protocol/apiTypes';
 import { monotonicTimeMs, withRetry } from '@/utils/time';
 import { isRetryableConnectionError } from '@/utils/errorUtils';
@@ -655,7 +656,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
     // Spawn a new session (sessionId reserved for future --resume functionality)
     let spawnSession!: SpawnDeduplicator;
-    const spawnSessionOnce = async (options: SpawnSessionOptions): Promise<SpawnSessionResult> => {
+    const spawnSessionOnce = async (requested: SpawnSessionOptions): Promise<SpawnSessionResult> => {
+      let options = requested;
       logger.debugLargeJson('[RUNNER RUN] Spawning session', options);
 
       const { directory, sessionId, machineId, approvedNewDirectoryCreation = true } = options;
@@ -683,6 +685,19 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           code: 'outside_workspace_roots',
           childStarted: false,
         };
+      }
+      if (agent === 'codex') {
+        try {
+          options = { ...options, model: await resolveCodexLaunchModel(options.model) };
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          logger.debug(`[RUNNER RUN] Codex model resolution failed: ${errorMessage}`);
+          reportSpawnOutcomeToHub?.({
+            type: 'error',
+            details: { message: errorMessage }
+          });
+          return { type: 'error', errorMessage, childStarted: false };
+        }
       }
       const yolo = options.yolo === true;
       const sessionType = options.sessionType ?? 'simple';
@@ -1261,7 +1276,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         if (!isProcessAlive(pid)) return true;
         const flavor = pidToTrackedSession.get(pid)?.happySessionMetadataFromLocalWebhook?.flavor
           ?? persistedResumeProcesses.get(pid)?.flavor;
-        if (flavor && flavor !== 'opencode') return true;
+        if (flavor && getRewindStopPreparation(flavor) !== 'prepare-lease') return true;
         const marker = expectedMarker ?? getProcessStartMarker(pid);
         if (!marker) return false;
         try {
@@ -1461,7 +1476,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           const logicalId = tracked?.happySessionId ?? pidToConfirmedSessionId.get(pid)
             ?? persistedResumeProcesses.get(pid)?.confirmedSessionId ?? pidToRequestedSessionId.get(pid);
           const flavor = tracked?.happySessionMetadataFromLocalWebhook?.flavor;
-          if (logicalId && (!flavor || flavor === 'opencode')
+          if (logicalId && (!flavor || getRewindStopPreparation(flavor) === 'prepare-lease')
             && !await prepareSessionStop(logicalId, pid, opts?.processStartMarker)) return 'still_alive';
           // Preparation can outlive the target generation. Recheck after that
           // await before signalling a raw PID that the OS may have reused.

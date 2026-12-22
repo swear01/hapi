@@ -9,6 +9,7 @@ vi.mock('@/agent/sessionFactory', () => ({ bootstrapExistingSession: vi.fn(), bo
 vi.mock('./loop', () => ({ grokLoop: vi.fn() }))
 vi.mock('@/claude/utils/startHappyServer', () => ({ startDisplayLinksLoopback: vi.fn(async () => null) }))
 vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }))
+vi.mock('@/claude/utils/startHappyServer', () => ({ startDisplayLinksLoopback: vi.fn() }))
 vi.mock('@/agent/localHandoff', () => ({ registerLocalHandoffHandler: vi.fn() }))
 vi.mock('@/agent/sessionConfigRpc', () => ({ registerSessionConfigRpc: vi.fn() }))
 vi.mock('@/agent/runnerLifecycle', () => ({
@@ -43,6 +44,15 @@ describe('Grok command selection', () => {
 
         expect(bootstrapSession).toHaveBeenCalledWith(expect.objectContaining({ metadataOverrides: { grokCommand: 'agent' } }))
         expect(grokLoop).toHaveBeenCalledWith(expect.objectContaining({ command: '/opt/unified/agent' }))
+    })
+
+    it('reports a missing CLI before creating a HAPI session', async () => {
+        vi.mocked(resolveNewGrokCommand).mockReturnValue(undefined)
+        vi.mocked(requireGrokExecutable).mockImplementation(() => { throw new Error('not installed') })
+
+        await expect(runGrok()).rejects.toThrow('not installed')
+
+        expect(bootstrapSession).not.toHaveBeenCalled()
     })
 
     it.each([

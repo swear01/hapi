@@ -1106,6 +1106,7 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                                                 role={item.showIcon !== false && item.showText === false ? 'img' : undefined}
                                                 aria-label={item.showIcon !== false && item.showText === false ? item.text : undefined}
                                                 className={`inline-flex items-center gap-1 ${item.showIcon !== false && item.showText === false ? '-mr-2' : ''}`}
+                                                title={item.title ?? undefined}
                                             >
                                                 {item.showIcon !== false ? (
                                                     <AgentFlavorIcon
@@ -1117,7 +1118,11 @@ export function ShareTurnDialog(props: ShareTurnDialogProps) {
                                                 {item.showText !== false ? item.text : null}
                                             </span>
                                         ) : (
-                                            <span key={item.key} className={item.key === 'fastMode' ? 'text-[#34C759]' : undefined}>
+                                            <span
+                                                key={item.key}
+                                                className={item.key === 'fastMode' ? 'text-[#34C759]' : undefined}
+                                                title={item.title ?? undefined}
+                                            >
                                                 {item.text}
                                             </span>
                                         ))}

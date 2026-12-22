@@ -1,6 +1,6 @@
 import packageJson from '../../package.json'
-import { clearInheritedCursorOrigin } from '@/agent/cursorOriginEnv'
 import { captureInvokedCwd } from '@/utils/invokedCwd'
+import { clearInheritedCursorOrigin } from '@/agent/cursorOriginEnv'
 import { getCliArgs } from '@/utils/cliArgs'
 import { ensureLoopbackProxyBypass } from '@/utils/proxyEnv'
 import { printCliHelp } from './help'

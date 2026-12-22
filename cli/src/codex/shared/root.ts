@@ -8,12 +8,14 @@ import { SESSION_KEEP_ALIVE_INTERVAL_MS } from '@/api/keepAlive';
 import { logger } from '@/ui/logger';
 import { withRetry } from '@/utils/time';
 import { listSlashCommands } from '@/modules/common/slashCommands';
+import { listSkills, type ListSkillsResponse } from '@/modules/common/skills';
 import { normalizeCodexModel } from '@/modules/common/codexModels';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { withNativeSessionId } from '@hapi/protocol';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { ImplementCodexPlanRequestSchema, type ImplementCodexPlanResult } from '@hapi/protocol/apiTypes';
 import { CodexAppServerClient, isIndeterminateError } from '../codexAppServerClient';
+import type { SkillMetadata } from '../appServerTypes';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '../utils/buildHapiMcpBridge';
 import { buildUserInputFromMessage } from '../utils/appServerConfig';
 import { resolveCodexPermissionModeConfig } from '../utils/permissionModeConfig';
@@ -48,6 +50,8 @@ type ReadyCheck = {
     retried?: boolean;
     retryTimer?: ReturnType<typeof setTimeout>;
 };
+/** Why a readiness drain ended: announced, no longer current, queue still holds input, or history unproven. */
+type DrainOutcome = 'announced' | 'stale' | 'holding' | 'inconclusive';
 const READY_HISTORY_RETRY_MS = 250;
 function isTerminalTurnStatus(status: unknown): boolean {
     return status === 'completed' || status === 'interrupted' || status === 'failed';
@@ -105,12 +109,16 @@ export class SharedCodexRoot {
     private settingsNative: Record<string, unknown> = {};
     private settingsNotification?: Record<string, unknown>;
     private readonly settingsListeners = new Set<() => void>();
+    private skillRequestId = 0;
+    private readonly nativeSkillsByCwd = new Map<string, { requestId: number; skills: SkillMetadata[] }>();
     private ready!: () => void;
     private readonly bound = new Promise<void>(resolve => { this.ready = resolve; });
 
     constructor(readonly bootstrap: SessionBootstrapResult, private readonly host: RootHost) {
         this.session = bootstrap.session;
         this.client = new CodexAppServerClient({ endpoint: host.endpoint, token: host.token, cwd: bootstrap.workingDirectory });
+        // The Hub can cache the first picker request before activate() registers controls.
+        this.session.rpcHandlerManager.registerHandler(RPC_METHODS.ListSkills, () => this.listSessionSkills());
         this.client.setNotificationHandler((method, params) => {
             if (this.closed) return;
             if (this.host.attached && ['thread/reverted', 'thread/rolledBack'].includes(method)
@@ -494,31 +502,61 @@ export class SharedCodexRoot {
         }
         clearTimeout(check.retryTimer);
         check.checking = true;
-        void this.checkReadinessDrain(check).then(inconclusive => {
+        void this.checkReadinessDrain(check).then(outcome => {
             check.checking = false;
             if (!this.isReadyCheckCurrent(check)) return;
             if (check.checkAgain) {
                 check.checkAgain = false;
                 this.checkDeferredCompletion();
-            } else if (inconclusive && !check.retried) {
+            } else if (outcome === 'inconclusive' && !check.retried) {
                 // The terminal notification can precede the native history flush.
                 check.retried = true;
                 check.retryTimer = setTimeout(() => this.checkDeferredCompletion(), READY_HISTORY_RETRY_MS);
                 check.retryTimer.unref();
+            } else if (outcome === 'inconclusive') {
+                // The retry budget is spent: fail open, because a missing push is worse than
+                // an early one, and an early one matches main's push on every completion.
+                void this.failOpenReady(check);
             }
         });
     }
 
-    private async checkReadinessDrain(check: ReadyCheck): Promise<boolean> {
+    /** Fail open for the owed push after the drain stayed inconclusive: announce
+     * unless the check went stale, a destination turn is pending, the native
+     * queue read proves it still holds input, or the ledger still holds queued
+     * input. An unreadable queue counts as an unconfirmed history and fails open
+     * the same way. */
+    private async failOpenReady(check: ReadyCheck): Promise<void> {
+        try {
+            if (!this.isReadyCheckCurrent(check) || this.pendingDestinations.size > 0
+                || this.queue.hasQueuedInput()) return;
+            if (!await this.queue.nativeQueueEmpty()) return;
+            if (!this.isReadyCheckCurrent(check) || this.pendingDestinations.size > 0
+                || this.queue.hasQueuedInput()) return;
+            this.announceReady();
+        } catch (error) {
+            logger.debug('[Codex shared] readiness fail-open unavailable', error);
+            if (this.isReadyCheckCurrent(check) && this.pendingDestinations.size === 0
+                && !this.queue.hasQueuedInput()) this.announceReady();
+        }
+    }
+
+    private async checkReadinessDrain(check: ReadyCheck): Promise<DrainOutcome> {
         try {
             for (;;) {
                 const releaseQueueHolds = await this.queue.sampleReadinessDrain();
-                if (!releaseQueueHolds || !this.isReadyCheckCurrent(check)) return false;
-                const destinations = new Set(this.pendingDestinations);
+                if (!releaseQueueHolds) return 'holding';
+                if (!this.isReadyCheckCurrent(check)) return 'stale';
                 const settledTurn = await this.readIdleHistoryTurn();
-                if (!settledTurn || (check.liveTurnId && settledTurn !== check.liveTurnId)) return true;
-                if (!this.isReadyCheckCurrent(check)) return false;
-                if ([...this.pendingDestinations].some(id => !destinations.has(id))) return true;
+                if (!settledTurn || (check.liveTurnId && settledTurn !== check.liveTurnId)) return 'inconclusive';
+                if (!this.isReadyCheckCurrent(check)) return 'stale';
+                // A terminal turn found by the idle check is no longer a pending destination.
+                if (this.pendingDestinations.has(settledTurn)) {
+                    this.pendingDestinations.delete(settledTurn);
+                    if (this.processedActiveTurn === settledTurn) this.processedActiveTurn = undefined;
+                }
+                // A destination still owns the ready boundary until its turn completes.
+                if (this.pendingDestinations.size > 0) return 'holding';
                 // A queue operation after the sample means the queue was never
                 // observed for this history read. Resample rather than spend the
                 // single history-lag retry on a changed queue.
@@ -526,11 +564,11 @@ export class SharedCodexRoot {
                 this.pendingDestinations.clear();
                 this.rememberCompletedTurn(settledTurn);
                 this.announceReady();
-                return false;
+                return 'announced';
             }
         } catch (error) {
             logger.debug('[Codex shared] readiness drain unavailable', error);
-            return true;
+            return 'inconclusive';
         }
     }
 
@@ -579,9 +617,6 @@ export class SharedCodexRoot {
             }
             await projection.notification(method, params); return;
         }
-        // Disconnect cancels pending reads. Drain accepted transcript events
-        // without starting lifecycle or queue work on a closing root.
-        if (this.closed) return this.projection.notification(method, params, modelAtReceipt, receivedAt);
         // Codex discards a prompt its UserPromptSubmit hook blocks. No native field
         // ties the turn to a queued submission, so the affected row keeps its
         // unknown outcome; show the hook's reason for the session instead.
@@ -593,6 +628,9 @@ export class SharedCodexRoot {
                 this.notice(reason ? `${blocked}: ${reason}` : `${blocked}.`);
             }
         }
+        // Disconnect cancels pending reads. Drain accepted transcript events
+        // without starting lifecycle or queue work on a closing root.
+        if (this.closed) return this.projection.notification(method, params, modelAtReceipt, receivedAt);
         // Decide once per completed turn: hold ready only when this turn completed
         // successfully while input may still run next: the native queue holds an
         // entry, or a reconciliation saw the drainer take a confirmed queued
@@ -646,6 +684,12 @@ export class SharedCodexRoot {
         if (method === 'turn/started') {
             const id = string(record(p.turn).id);
             if (this.processedActiveTurn && this.processedActiveTurn !== id) this.liveDequeues.clear();
+            if (id) {
+                for (const pendingId of [...this.pendingDestinations]) {
+                    // A later live turn proves an earlier pending destination no longer owns the boundary.
+                    if (pendingId !== id) this.pendingDestinations.delete(pendingId);
+                }
+            }
             this.processedActiveTurn = id;
             this.compactingTurn = undefined;
         }
@@ -712,11 +756,54 @@ export class SharedCodexRoot {
         const turns = Array.isArray(thread.turns) ? thread.turns.map(record) : [];
         if (this.reconnecting) {
             // A destination may have finished while its notifications were unavailable.
-            for (const turn of turns) {
+            for (const [index, turn] of turns.entries()) {
                 const id = string(turn.id);
-                if (id && isTerminalTurnStatus(turn.status)) {
+                if (!id || !this.pendingDestinations.has(id)) continue;
+                if (isTerminalTurnStatus(turn.status) || index < turns.length - 1) {
+                    // Terminal history, or a later thread turn, proves this destination no longer owns the boundary.
                     this.pendingDestinations.delete(id);
                     if (id === this.processedActiveTurn) this.processedActiveTurn = undefined;
+                }
+            }
+            const activeTurnId = string(turns.find(turn => turn.status === 'inProgress')?.id);
+            if (activeTurnId) {
+                for (const id of [...this.pendingDestinations]) {
+                    if (id === activeTurnId) continue;
+                    // A visible in-progress turn owns the running boundary, so an absent pending destination does not.
+                    this.pendingDestinations.delete(id);
+                    if (id === this.processedActiveTurn) this.processedActiveTurn = undefined;
+                }
+            }
+            // Only a paginated lazy read is truncated; a legacy thread/read already returned every turn.
+            if (this.lazyHistory() && thread.historyMode === 'paginated') {
+                const absent = new Set([...this.pendingDestinations].filter(id => !turns.some(turn => string(turn.id) === id)));
+                if (absent.size > 0) {
+                    // The lazy page holds only the newest turn, so a destination found in older
+                    // history has a later turn and no longer owns the boundary. One that appears
+                    // nowhere has yet to start and stays held; its own turn events release it.
+                    try {
+                        let cursor: string | undefined;
+                        do {
+                            const page = record(await this.client.request('thread/turns/list', {
+                                threadId: this.threadId, cursor, sortDirection: 'desc', itemsView: 'notLoaded'
+                            }));
+                            for (const turn of Array.isArray(page.data) ? page.data : []) {
+                                const id = string(record(turn).id);
+                                if (!id || !absent.delete(id)) continue;
+                                this.pendingDestinations.delete(id);
+                                if (id === this.processedActiveTurn) this.processedActiveTurn = undefined;
+                            }
+                            cursor = string(page.nextCursor);
+                        } while (cursor && absent.size > 0);
+                    } catch (error) {
+                        // Nothing retries a hold after reconnect, so fail open: an early push
+                        // matches main, while a kept hold could suppress the push indefinitely.
+                        logger.debug('[Codex shared] destination history walk unavailable', error);
+                        for (const id of absent) {
+                            this.pendingDestinations.delete(id);
+                            if (id === this.processedActiveTurn) this.processedActiveTurn = undefined;
+                        }
+                    }
                 }
             }
         }
@@ -802,7 +889,7 @@ export class SharedCodexRoot {
     }
     private async reconnect(): Promise<void> {
         if (this.closed || this.stopping || this.reconnecting || !this.threadId) return;
-        this.reconnecting = true;
+        this.reconnecting = true; this.projection?.freezeLiveText();
         this.resetReadyCheck();
         // A lazy snapshot can miss the turn that was active before the drop, so its
         // id is cleared here, as main cleared its delivery turn.
@@ -913,6 +1000,49 @@ export class SharedCodexRoot {
                 error: `Plan implementation was not confirmed: ${detail}. Check the mode, queue and conversation before retrying.` };
         } finally { this.submittingPlan = false; this.publishPlan(); }
     }
+
+    private async refreshNativeSkills(cwd: string): Promise<void> {
+        const requestId = ++this.skillRequestId;
+        const { data } = await this.client.listSkills({ cwds: [cwd], forceReload: true });
+        const inventory = data?.find(entry => entry.cwd === cwd);
+        if (!inventory || (!inventory.skills.length && inventory.errors?.length)) return;
+        // A dispatched request can finish after the deadline. Keep only the newest success.
+        if (requestId > (this.nativeSkillsByCwd.get(cwd)?.requestId ?? 0)) {
+            this.nativeSkillsByCwd.set(cwd, { requestId, skills: inventory.skills });
+        }
+    }
+
+    private async listSessionSkills(): Promise<ListSkillsResponse> {
+        // Bound startup and discovery together, below the Hub's 8s cold-fetch deadline.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 5_000); });
+        const scan = (directory: string) => listSkills(directory, { flavor: 'codex' }).catch(error => {
+            logger.debug('[Codex shared] local skill scan unavailable', error);
+        });
+        // Start the local fallback immediately, but discard it if activation selects another directory.
+        const initialCwd = string(this.settingsNative.cwd) ?? this.bootstrap.workingDirectory;
+        const initialScan = scan(initialCwd);
+        const ready = await Promise.race([this.bound.then(() => true), deadline]);
+        const cwd = string(this.settingsNative.cwd) ?? this.bootstrap.workingDirectory;
+        const localScan = cwd === initialCwd ? initialScan : scan(cwd);
+        const refresh = ready && !this.stopping ? this.refreshNativeSkills(cwd).catch(error => {
+            logger.debug('[Codex shared] skills/list unavailable', error);
+        }) : undefined;
+        const [local] = await Promise.all([
+            Promise.race([localScan, deadline]),
+            Promise.race([refresh, deadline])
+        ]).finally(() => clearTimeout(timer));
+        const native = this.nativeSkillsByCwd.get(cwd)?.skills;
+        if (!local && !native) return { success: false, error: 'Failed to list Codex skills' };
+        // Keep HAPI-only skills, but let Codex decide which native names are enabled.
+        const skills = new Map((local ?? []).map(skill => [skill.name, skill]));
+        for (const skill of native ?? []) skills.delete(skill.name);
+        for (const { name, description, enabled } of native ?? []) {
+            if (enabled && !skills.has(name)) skills.set(name, { name, description });
+        }
+        return { success: true, skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+    }
+
     private registerControls(): void {
         const rpc = { registerHandler: (method: string, handler: (raw: unknown) => Promise<unknown>) => {
             this.session.rpcHandlerManager.registerHandler(method, async (raw: unknown) => {
@@ -1174,6 +1304,7 @@ export class SharedCodexRoot {
             await this.client.disconnect();
             if (this.host.attached) { await this.work.catch(() => {}); await Promise.allSettled([...this.controls]); }
             await this.notifications; await this.queue?.flush(); this.bridge?.server.stop();
+            this.projection?.storeUnfinishedText();
             if (archived) this.session.updateMetadata(metadata => ({ ...metadata, lifecycleState: 'archived', lifecycleStateSince: Date.now() }));
             // Inactive is resumable; uploads referenced by pending input must survive.
             this.session.sendSessionDeath(undefined, { preserveUploads: !archived });

@@ -6,13 +6,14 @@ description: "Let agents list, inspect, message and spawn other HAPI sessions wi
 
 Agents running under HAPI can find, read, message, and start other HAPI sessions on the same hub and namespace. Use this to hand work to another agent, ask a session that already has the context, or split a task across several sessions and collect the answers.
 
-The agent does this through four MCP tools that HAPI adds to the session. The same actions are available as `hapi` shell commands.
+The agent does this through five MCP tools that HAPI adds to the session. The same actions are available as `hapi` shell commands.
 
 ## The tools
 
 | MCP tool | Shell fallback | What it does |
 |----------|----------------|--------------|
 | `list_peers` | `hapi ping-peer --list [--all]` | List peer sessions: id, active, busy/idle, agent, machine, working directory, name. Active sessions only unless `includeInactive` (`--all`). Default 30 rows, max 100. |
+| `search_peers` | `hapi search-peers <query>` | Keyword search across name, summary/displayed title, path, agentSessionId, and id. Not bounded by `list_peers` recency — finds quiet/aged sessions. Dense rows (`a`=active, `i`=inactive). |
 | `inspect_peer` | `hapi inspect-peer <id> [--limit N]` | Read a session's metadata and recent message text (default 30 messages, max 100). Read-only; it never resumes the session. |
 | `ping_peer` | `hapi ping-peer <id> <message>` | Send a message to another session. |
 | `spawn_peer` | `hapi spawn-peer --dir PATH --name TITLE <message>` | Create a new session and deliver its first message (the remit). |
@@ -21,7 +22,7 @@ Sessions are addressed by id or a unique id prefix (8 characters is usually enou
 
 Inside a session, prefer the MCP tools. The shell commands use the CLI's own hub URL and token (`HAPI_API_URL` / `CLI_API_TOKEN`, or `~/.hapi/settings.json` from `hapi auth login`); on a runner that talks to a hub on another host, `list_peers` already works with the session's credentials while `hapi ping-peer --list` needs that configuration. See [Installation → Split hub + remote runner](./installation.md#split-hub-remote-runner-peer-discovery).
 
-For Claude, `list_peers` is pre-approved; `inspect_peer`, `ping_peer`, and `spawn_peer` go through the normal permission prompt unless the session's permission mode auto-approves them.
+For Claude, `list_peers` and `search_peers` are pre-approved; `inspect_peer`, `ping_peer`, and `spawn_peer` go through the normal permission prompt unless the session's permission mode auto-approves them.
 
 ## Pointing an agent at another session
 
@@ -93,7 +94,7 @@ What the caller is told is the same as with `waitForReply`: a quote of the peer'
 | `name` | `--name` | Session title. Optional for MCP, required for the shell command. |
 | `machine` | `--machine` | Runner UUID or hostname. Defaults to this machine. |
 | `agent` | `--agent` | Agent to run. Defaults to the hub's peer spawn default, otherwise Claude. |
-| `model`, `effort` | `--model`, `--effort` | Overrides for the resolved agent. |
+| `model`, `effort` | `--model`, `--effort` | Overrides for the resolved agent. `model` also accepts a [Codex family](#default-models), such as `latest:astra`. |
 | `sessionType` | `--session-type` | `simple` (default) uses the directory as is; `worktree` creates a new git worktree from it, so the directory must be a git repository. |
 | `permissionMode` | `--permission-mode` | Defaults to the hub's peer spawn default (stock: yolo, mapped to each agent's auto-approve equivalent). Agents are told not to copy their own mode, only to tighten it or use one you name. |
 | `waitForReply` | — | See [Waiting for a reply](#waiting-for-a-reply). |
@@ -142,6 +143,20 @@ The leader needs the peer tools, so the skill does not work on a runner with `HA
 
 **Settings → General → Agents** in the web app sets hub-wide defaults used by both New Session and peer spawns when the caller omits them: default agent, default permission mode, and a default model per agent. Without settings, peers start as Claude with the `sonnet` model in yolo mode. These settings are web-only.
 
+#### Default models
+
+Each agent has one dropdown. For Claude and Codex it separates three choices:
+
+| Choice | Claude | Codex |
+|--------|--------|-------|
+| **Follow CLI** | Starts without a model, so the CLI's own default applies. | Same. |
+| **Latest** in a family | The CLI's own alias (`opus`, `sonnet`, …), which Claude Code resolves. | `latest:astra`, `latest:sol`, `latest:terra`, or `latest:luna`. The runner that starts the session picks the highest stable version in its own Codex model list. |
+| **Pinned** version | A full id such as `claude-opus-4-7`. | A full id such as `gpt-6.2-astra`. |
+
+For Claude, the entry marked **HAPI default** clears the setting and goes back to HAPI's stock `sonnet` alias. The dropdown shows the version a family resolves to on one machine and names that machine; another machine can resolve it differently. When no machine can list an agent's models, the dropdown becomes a text field. Leave it empty for the default shown, which for Codex is Follow CLI; for Claude, type `auto` to follow the CLI.
+
+A Codex family never resolves to a preview, a specialized variant, or another family. If the runner has no match or cannot read its model list, the session does not start and the error says why. A runner that predates Codex families must be upgraded first. Existing version ids stay pinned, and running or resumed sessions keep their model. When you import a Codex conversation in New Session, a family default gives way to **Conversation's model**, the one Codex recorded; pick an exact version to change it.
+
 ## Which agents get the tools
 
 | Agent | Peer tools |
@@ -159,7 +174,7 @@ Any session can be the target of `ping_peer` and `inspect_peer`, whatever its ag
 
 ## Disabling peer tools
 
-Set `HAPI_DISABLE_PEER_TOOLS=1` (or `true` / `yes`) in the runner's environment to keep agents out of other sessions. The four tools are not registered, the peer instructions are dropped from agent system prompts, and `hapi ping-peer` / `inspect-peer` / `spawn-peer` run from inside a wrapped agent fail with an explicit error. Agents that see a pasted `/sessions/<id>` are told to ask you for the context instead. Your own terminal, without the variable, keeps full CLI access. See [Installation → Disabling peer tools on a runner](./installation.md#disabling-peer-tools-on-a-runner).
+Set `HAPI_DISABLE_PEER_TOOLS=1` (or `true` / `yes`) in the runner's environment to keep agents out of other sessions. The peer tools are not registered, the peer instructions are dropped from agent system prompts, and `hapi ping-peer` / `inspect-peer` / `search-peers` / `spawn-peer` run from inside a wrapped agent fail with an explicit error. Agents that see a pasted `/sessions/<id>` are told to ask you for the context instead. Your own terminal, without the variable, keeps full CLI access. See [Installation → Disabling peer tools on a runner](./installation.md#disabling-peer-tools-on-a-runner).
 
 ## Limits
 

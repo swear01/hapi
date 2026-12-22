@@ -6,6 +6,7 @@ import type { ApiSessionClient } from '@/api/apiSession';
 import type { AgentState, Metadata } from '@/api/types';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
 import { SharedCodexRoot, type RootHost } from './root';
+import { idleLiveText } from '@/test/idleLiveText'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 
 type NativeTurn = { id: string; status: string; items: unknown[] };
@@ -80,7 +81,7 @@ describe('ready events', () => {
             onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
             onCancelQueuedMessage: () => {}, onRetryQueuedMessage: () => {}, onReconnect: () => {}, on() {},
             rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
-            sendSessionEvent: events, sendAgentMessage: vi.fn(), emitSessionReady: vi.fn(),
+            liveText: idleLiveText(), sendSessionEvent: events, sendAgentMessage: vi.fn(), emitSessionReady: vi.fn(),
             sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: vi.fn(), syncNativeQueuedMessage() {},
             sendSessionDeath() {}, async flush() {}, close() {}
         } as unknown as ApiSessionClient;
