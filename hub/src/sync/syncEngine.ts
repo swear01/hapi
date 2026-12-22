@@ -4412,6 +4412,7 @@ export class SyncEngine {
             childMetadata.opencodeForkPending = true
         } else if (flavor === 'grok') {
             childMetadata[nativeIdField] = rpcResult.nativeSessionId
+            childMetadata.grokCommand = source.metadata?.grokCommand
         } else if (flavor === 'pi') {
             childMetadata[nativeIdField] = rpcResult.nativeSessionId
         } else if (flavor === 'claude') {
