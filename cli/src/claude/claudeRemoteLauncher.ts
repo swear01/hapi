@@ -9,6 +9,7 @@ import { SDKAssistantMessage, SDKMessage, SDKUserMessage } from "./sdk";
 import { formatClaudeMessageForInk } from "@/ui/messageFormatterInk";
 import { logger } from "@/ui/logger";
 import { SDKToLogConverter } from "./utils/sdkToLogConverter";
+import { ClaudeLiveText } from "./utils/claudeLiveText";
 import { ClaudeBackgroundWorkTracker } from "./utils/backgroundWork";
 import { PLAN_FAKE_REJECT } from "./sdk/prompts";
 import { claudeProcessModeKey, claudeBatchModeHash, EnhancedMode } from "./loop";
@@ -312,7 +313,23 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
         const backgroundWork = new ClaudeBackgroundWorkTracker();
         const handledNoticeUuids = new Set<string>();
 
+        const liveText = session.client.liveText;
+        const claudeLiveText = new ClaudeLiveText(liveText);
+
+        /** Keep the partial answer the user already saw when no completed message will replace it. */
+        const storeInterruptedText = () => {
+            for (const { streamId, text } of liveText.interrupt()) {
+                const logMessage = sdkToLogConverter.convert({
+                    type: 'assistant',
+                    message: { role: 'assistant', content: [{ type: 'text', text }] }
+                } as SDKAssistantMessage);
+                if (logMessage) messageQueue.enqueue({ ...logMessage, liveStreamIds: [streamId] } as typeof logMessage);
+            }
+        };
+
         function onMessage(message: SDKMessage) {
+            claudeLiveText.observe(message);
+            if (message.type === 'result') storeInterruptedText();
             formatClaudeMessageForInk(message, messageBuffer);
             permissionHandler.onMessage(message);
 
@@ -413,14 +430,20 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 }
             }
 
+            const liveStreamIds = message.type === 'assistant' ? claudeLiveText.match(message as SDKAssistantMessage) : [];
             let logMessage = sdkToLogConverter.convert(msg);
             if (logMessage?.type === 'assistant' && logMessage.parentUuid
                 && handledNoticeUuids.has(logMessage.parentUuid)) {
                 const reply = logMessage.message?.content;
                 if (Array.isArray(reply) && reply.length === 1 && reply[0].type === 'text'
                     && /^No response requested\.?$/.test(reply[0].text.trim())) {
+                    for (const streamId of liveStreamIds) liveText.discard(streamId);
                     return;
                 }
+            }
+            if (logMessage?.type === 'assistant' && liveStreamIds.length > 0) {
+                logMessage = { ...logMessage, liveStreamIds };
+                liveText.complete(liveStreamIds);
             }
             if (logMessage) {
                 logMessage = backgroundWork.annotateLaunch(logMessage).logMessage;
@@ -838,6 +861,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         onThinkingChange: session.onThinkingChange,
                         claudeEnvVars: session.claudeEnvVars,
                         onMessage,
+                        onStreamEvent: (message) => claudeLiveText.observe(message),
                         onDroppedResult: (message) => sdkToLogConverter.consumeResultForAccounting(message),
                         onSpawn: (fresh) => {
                             if (fresh) sdkToLogConverter.startFreshProcessBaseline();
@@ -1069,6 +1093,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         }
                     }
                     ongoingToolCalls.clear();
+
+                    storeInterruptedText();
 
                     logger.debug('[remote]: flushing message queue');
                     await messageQueue.flush();
