@@ -105,6 +105,7 @@ import type { SendMessageAcceptance } from '@/hooks/mutations/useSendMessage'
 import { handoffComposerDraft, transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
 import { SessionHeader } from '@/components/SessionHeader'
 import { CursorMigrationBanner } from '@/components/CursorMigrationBanner'
+import { SessionBuildUpdateBanner } from '@/components/SessionBuildUpdateBanner'
 import { ModelErrorBanner, hasActiveModelError, isBridgeSettling, shouldKeepPendingBridge, visibleBridgeFailureReason } from '@/components/ModelErrorBanner'
 import { TeamPanel } from '@/components/TeamPanel'
 import { SessionStatusPanel } from '@/components/SessionStatusPanel'
@@ -2371,6 +2372,11 @@ function SessionChatInner(props: SessionChatProps) {
             />
 
             <CursorMigrationBanner metadata={props.session.metadata} />
+
+            <SessionBuildUpdateBanner
+                update={props.session.buildUpdate}
+                onRestart={() => props.api.restartSessionOnRunnerBuild(props.session.id)}
+            />
 
             {sessionStatus ? <SessionStatusPanel data={sessionStatus} /> : null}
 
