@@ -63,6 +63,18 @@ export class LiveTextPublisher {
         this.schedule()
     }
 
+    /** Like `append`, for agents that hand over the whole text so far, which may also be rewritten. */
+    update(streamId: string, kind: LiveTextKind, text: string): void {
+        const stream = this.streams.get(streamId)
+        if (stream?.muted) return
+        if (stream && !text.startsWith(stream.text)) {
+            // The hub keeps the longer copy of a stream, so close its copy just before the new text.
+            if (stream.announced) this.pendingEnds.add(streamId)
+            Object.assign(stream, { text: '', pending: '', sent: null, announced: false })
+        }
+        this.append(streamId, kind, text.slice(stream?.text.length ?? 0))
+    }
+
     /** The completed message is on its way and replaces these streams. */
     complete(streamIds: Iterable<string>): void {
         for (const streamId of streamIds) {
