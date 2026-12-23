@@ -167,6 +167,7 @@ export class SessionBuildRestarter {
         const machineId = session?.metadata?.machineId
         if (!session || !machineId || !this.eligible(session)) return 'unsupported'
         if (!this.deps.getMachine(machineId)?.active) return 'machine-offline'
+        if (this.isRunning(sessionId) || isBuildRestartInProgress(session.metadata)) return 'busy'
         if (session.metadata?.buildRestart?.state !== 'failed' && (!session.active || !this.outdated(session))) return 'not-outdated'
         if (this.deps.waitReasons(session).some((reason) => HARD_BUILD_WAIT_REASONS.includes(reason))) return 'unsupported'
         if (this.running.has(machineId)) return 'busy'
@@ -307,7 +308,7 @@ export class SessionBuildRestarter {
                 && (build === this.deps.getMachine(machineId)?.metadata?.startedCliMtimeMs || build !== record.fromCliMtimeMs)
         }, RETURN_WAIT_MS)
         if (interrupted()) return { type: 'canceled' }
-        if (!returned) return { type: 'failed', error: 'The session came back, but not on the new build' }
+        if (!returned) return { type: 'failed', error: 'The session did not come back on the new build in time' }
         // Resume can merge the row into another one.
         for (const id of new Set([sessionId, started.sessionId])) {
             const current = this.deps.getSession(id)
