@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { HARD_BUILD_WAIT_REASONS } from '@hapi/protocol/sessionBuild'
 import type { Session } from '@/types/api'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -27,6 +27,11 @@ export function SessionBuildUpdateBanner({ update, onRestart }: {
     const { t } = useTranslation()
     const [confirming, setConfirming] = useState(false)
     const [isPending, setIsPending] = useState(false)
+    const restartable = update != null && update.state !== 'restarting'
+    // The banner stays mounted: a dialog left open must not come back with the next upgrade.
+    useEffect(() => {
+        if (!restartable) setConfirming(false)
+    }, [restartable])
     if (!update) return null
 
     const failed = update.state === 'failed'

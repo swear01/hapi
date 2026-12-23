@@ -16,6 +16,7 @@ describe('SessionBuildUpdateBanner', () => {
         expect(onRestart).not.toHaveBeenCalled()
         fireEvent.click(screen.getAllByText('Restart now').at(-1)!)
         await waitFor(() => expect(onRestart).toHaveBeenCalledOnce())
+        fireEvent.click(screen.getAllByText('Restart now')[0]!)
 
         rerender(
             <I18nProvider>
@@ -23,5 +24,6 @@ describe('SessionBuildUpdateBanner', () => {
             </I18nProvider>
         )
         expect(screen.getByTestId('session-build-update').textContent).not.toContain('Restart now')
+        expect(screen.queryByText('Restart this session now?')).toBeNull()
     })
 })

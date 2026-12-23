@@ -3457,6 +3457,10 @@ export class SyncEngine {
         if (!session) {
             return { status: 'failed', error: 'Session not found', localId: null }
         }
+        // The process that would take it is about to be stopped.
+        if (this.buildRestarts.isRunning(sessionId) || isBuildRestartInProgress(session.metadata)) {
+            return { status: 'failed', error: 'Session is restarting; the message is delivered when it is back', localId: null }
+        }
         if (!isSteeringSupportedForSession(session.metadata)) {
             // An agy session gets its ACP marker only once its CLI has picked
             // the transport, a few seconds after spawn.

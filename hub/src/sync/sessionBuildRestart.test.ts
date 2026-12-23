@@ -247,15 +247,19 @@ describe('restarting sessions on their runner\'s build (tiann/hapi#2057)', () =>
         pastBoot()
         world.exitDelay = 2
         let sent = false
+        let steer: unknown
         world.onStep = () => {
             // The old process is stopped but not yet confirmed gone.
             if (sent || world.processes.has('a')) return
             sent = true
-            void world.engine.sendMessage('a', { text: 'hello', localId: 'l1' })
+            void world.engine.sendMessage('a', { text: 'hello', localId: 'l1' }).then(async () => {
+                steer = await world.engine.steerQueuedMessage('a', store.messages.getUninvokedLocalMessages('a')[0]!.id)
+            })
         }
         await world.settle()
         world.heartbeat('a')
         expect(sent).toBe(true)
+        expect(steer).toMatchObject({ status: 'failed', error: 'Session is restarting; the message is delivered when it is back' })
         expect(world.delivered).toEqual(['l1@2000'])
         expect(store.messages.lookupQueuedMessage('a', 'l1').status).toBe('queued')
     })
