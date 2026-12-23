@@ -16,7 +16,7 @@ import {
     ImplementCodexPlanRequestSchema,
     InitChunkedUploadRequestSchema,
     getPermissionModesForFlavor,
-    isLiveLifecycleState,
+    isBuildRestartInProgress, isLiveLifecycleState,
     isPermissionModeAllowedForFlavor,
     RenameSessionRequestSchema,
     resolveMaxUploadBytes,
@@ -1247,7 +1247,8 @@ export function createSessionsRoutes(
         // reconciled as keepalive-only must stay archivable once its socket
         // finally drops, exactly like a stale `running` row.
         if (!sessionResult.session.active && !isLiveLifecycleState(lifecycleState)
-            && !(runnerOwned && lifecycleState === 'archived')) {
+            && !(runnerOwned && lifecycleState === 'archived')
+            && !isBuildRestartInProgress(sessionResult.session.metadata)) {
             return c.json({ error: 'Session is inactive' }, 409)
         }
 
@@ -1260,6 +1261,24 @@ export function createSessionsRoutes(
             throw error
         }
         return c.json({ ok: true })
+    })
+
+    // Move a session to its runner's build without waiting for it to be idle (tiann/hapi#2057).
+    // Answers once the restart has begun; `session.buildUpdate` reports the rest.
+    app.post('/sessions/:id/restart-on-runner-build', (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        const sessionResult = requireSessionFromParam(c, engine)
+        if (sessionResult instanceof Response) return sessionResult
+        const result = engine.restartSessionOnRunnerBuild(sessionResult.sessionId)
+        if (result === 'started') return c.json({ ok: true })
+        const errors = {
+            'not-outdated': 'Session already runs its runner\'s build',
+            'machine-offline': 'Machine is offline',
+            busy: 'Another session on this machine is restarting; retry when it is back',
+            unsupported: 'This session cannot be restarted by the hub'
+        }
+        return c.json({ error: errors[result], code: `build-restart-${result}` }, 409)
     })
 
     app.post('/sessions/:id/model-error/acknowledge', async (c) => {
