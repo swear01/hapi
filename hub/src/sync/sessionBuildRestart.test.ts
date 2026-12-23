@@ -230,6 +230,11 @@ describe('restarting sessions on their runner\'s build (tiann/hapi#2057)', () =>
         const other = down === 'a' ? 'b' : 'a'
         expect(world.state(down)).toEqual({ state: 'failed', waitingFor: [], error: 'spawn failed' })
         expect(world.state(other)).toEqual({ state: 'pending', waitingFor: ['other-failed'] })
+        world.machine('gone', NEW)
+        world.engine.getMachine('gone')!.active = false
+        world.session('c', 'gone')
+        expect(world.engine.restartSessionOnRunnerBuild('c')).toBe('machine-offline')
+        world.processes.delete('c')
 
         world.spawnError = null
         expect(world.engine.restartSessionOnRunnerBuild(down)).toBe('started')
@@ -288,6 +293,18 @@ describe('restarting sessions on their runner\'s build (tiann/hapi#2057)', () =>
         pastBoot()
         await world.settle()
         expect(world.processes.get('a')).toBe(NEW)
+        expect(world.record('a')).toBeUndefined()
+
+        // The hub went down after the return and before it removed the record.
+        const row = store.sessions.getSession('a')!
+        store.sessions.updateSessionMetadata('a', { ...row.metadata as object, buildRestart: { state: 'starting', startedAt: 1 } }, row.metadataVersion, NS)
+        world.engine.stop()
+        world.boot()
+        world.machine('m1', NEW)
+        world.calls.length = 0
+        pastBoot()
+        await world.settle()
+        expect(world.calls).toEqual([])
         expect(world.record('a')).toBeUndefined()
     })
 

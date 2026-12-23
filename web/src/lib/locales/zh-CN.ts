@@ -430,7 +430,7 @@ export default {
   'session.cursorMigration.bannerAmbiguous.title': 'Cursor 会话升级需要人工处理',
   'session.cursorMigration.bannerAmbiguous.body': '此会话在磁盘上的多个工作区下存在，或本地存储大小与已同步的历史记录不匹配，因此 HAPI 拒绝自动迁移。请在 hub 日志中搜索 "[migrator] ambiguous legacy store" 或 "[migrator] size sanity check refused" 获取候选列表，删除 ~/.cursor/chats/ 下的陈旧目录后，再重新打开此会话。',
 
-  // Model error banner
+  // Session running an older build
   'session.buildUpdate.chip.pending': '旧版本',
   'session.buildUpdate.chip.restarting': '重启中',
   'session.buildUpdate.chip.failed': '重启失败',
@@ -454,10 +454,12 @@ export default {
   'session.buildUpdate.wait.upload': '已上传但未发送的文件',
   'session.buildUpdate.wait.settling': '短暂的空闲确认',
   'session.buildUpdate.wait.shared-process': '同一进程中的其他会话',
-  'session.buildUpdate.wait.not-resumable': '无法重启：hub 不能恢复此会话',
+  'session.buildUpdate.wait.not-resumable': '无（hub 不能恢复此会话）',
   'session.buildUpdate.wait.other-restarting': '正在重启的另一个会话',
   'session.buildUpdate.wait.other-failed': '这台机器上重启失败的另一个会话',
-  'session.buildUpdate.wait.automatic-off': '手动操作：自动重启已关闭',
+  'session.buildUpdate.wait.automatic-off': '手动重启（自动重启已关闭）',
+
+  // Model error banner
   'session.modelError.banner.title': '模型错误 — {kind}',
   'session.modelError.banner.subtitle.transient': '暂时性',
   'session.modelError.banner.subtitle.nonTransient': '非暂时性',

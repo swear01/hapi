@@ -16,7 +16,7 @@ import {
     ImplementCodexPlanRequestSchema,
     InitChunkedUploadRequestSchema,
     getPermissionModesForFlavor,
-    isBuildRestartInProgress, isLiveLifecycleState,
+    isLiveLifecycleState,
     isPermissionModeAllowedForFlavor,
     RenameSessionRequestSchema,
     resolveMaxUploadBytes,
@@ -1248,7 +1248,8 @@ export function createSessionsRoutes(
         // finally drops, exactly like a stale `running` row.
         if (!sessionResult.session.active && !isLiveLifecycleState(lifecycleState)
             && !(runnerOwned && lifecycleState === 'archived')
-            && !isBuildRestartInProgress(sessionResult.session.metadata)) {
+            // Stopped by the hub for a restart, or left down by one that failed.
+            && !sessionResult.session.metadata?.buildRestart) {
             return c.json({ error: 'Session is inactive' }, 409)
         }
 
@@ -1273,9 +1274,9 @@ export function createSessionsRoutes(
         const result = engine.restartSessionOnRunnerBuild(sessionResult.sessionId)
         if (result === 'started') return c.json({ ok: true })
         const errors = {
-            'not-outdated': 'Session already runs its runner\'s build',
+            'not-outdated': 'Session is not running an older build than its runner',
             'machine-offline': 'Machine is offline',
-            busy: 'Another session on this machine is restarting; retry when it is back',
+            busy: 'This session, or another on its machine, is being stopped or started; retry later',
             unsupported: 'This session cannot be restarted by the hub'
         }
         return c.json({ error: errors[result], code: `build-restart-${result}` }, 409)

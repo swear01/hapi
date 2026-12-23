@@ -358,6 +358,9 @@ function ownsSingleWorkerSteerDelivery(flavor: string | null | undefined): boole
     return flavor === 'opencode' || flavor === 'claude' || flavor === 'grok'
 }
 
+/** An upload that is still not sent after this long was given up. */
+const UNSENT_UPLOAD_HOLD_MS = 30 * 60_000
+
 export class SyncEngine {
     private readonly archiveRequests = new Map<string, Promise<void>>()
     // KillSession's beforeKill drain completes before the CLI's async cleanup
@@ -638,7 +641,7 @@ export class SyncEngine {
         if (session.derivedToolWork) reasons.push('tool-work')
         if ((metadata?.peerReplyWaits ?? 0) > 0) reasons.push('peer-reply')
         if (this.countOpenTerminals(id) > 0) reasons.push('terminal')
-        if (now - (this.unsentUploadAt.get(id) ?? 0) < 30 * 60_000) reasons.push('upload')
+        if (now - (this.unsentUploadAt.get(id) ?? 0) < UNSENT_UPLOAD_HOLD_MS) reasons.push('upload')
         // Already handed to the process, which has not said it took it.
         if (this.store.messages.getUninvokedLocalMessages(id).some((message) =>
             unwrapRoleWrappedRecordEnvelope(message.content)?.role === 'user'
@@ -3138,6 +3141,8 @@ export class SyncEngine {
         for (const id of expired) {
             this.receiptService?.onExpired(id)
             this.backgroundTasksKnown.delete(id)
+            this.unsentUploadAt.delete(id)
+            this.buildRestarts.forgetSession(id)
         }
         // Sort by most recent first so dedup keeps the newest session when multiple
         // duplicates for the same agent thread expire in the same sweep.
@@ -8122,6 +8127,7 @@ export class SyncEngine {
     }
 
     async finalizeChunkedUpload(sessionId: string, uploadId: string): Promise<RpcUploadFileResponse> {
+        this.unsentUploadAt.set(sessionId, Date.now())
         return await this.rpcGateway.finalizeChunkedUpload(sessionId, uploadId)
     }
 

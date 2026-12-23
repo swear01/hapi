@@ -374,7 +374,7 @@ export default {
   'session.cursorMigration.bannerAmbiguous.title': 'Cursor セッションのアップグレードには手動確認が必要です',
   'session.cursorMigration.bannerAmbiguous.body': 'このチャットが複数のワークスペースフォルダのディスク上に存在するか、ディスク上のサイズが同期済み履歴と一致しないため、HAPI は自動移行を行いませんでした。hub のログで候補リストを確認し（"[migrator] ambiguous legacy store" または "[migrator] size sanity check refused" で検索）、~/.cursor/chats/ 配下の古い drawer を削除してから、セッションを開き直してください。',
 
-  // モデルエラーバナー
+  // 旧ビルドで動作中のセッション
   'session.buildUpdate.chip.pending': '旧ビルド',
   'session.buildUpdate.chip.restarting': '再起動中',
   'session.buildUpdate.chip.failed': '再起動失敗',
@@ -389,7 +389,7 @@ export default {
   'session.buildUpdate.wait.background-tasks': 'バックグラウンドタスク',
   'session.buildUpdate.wait.background-unknown': '不明なバックグラウンド作業（旧バージョン、手動で再起動してください）',
   'session.buildUpdate.wait.request': '回答が必要なリクエスト',
-  'session.buildUpdate.wait.waiting': '待機中の外部作業',
+  'session.buildUpdate.wait.waiting': '外部の作業',
   'session.buildUpdate.wait.job': 'アタッチされたジョブ',
   'session.buildUpdate.wait.tool-work': '実行中のツール',
   'session.buildUpdate.wait.queued-message': 'キュー内のメッセージ',
@@ -398,10 +398,12 @@ export default {
   'session.buildUpdate.wait.upload': '未送信のアップロード済みファイル',
   'session.buildUpdate.wait.settling': '短い静止時間',
   'session.buildUpdate.wait.shared-process': '同じプロセス内の他のセッション',
-  'session.buildUpdate.wait.not-resumable': '再起動不可: hub はこのセッションを再開できません',
+  'session.buildUpdate.wait.not-resumable': 'なし（hub はこのセッションを再開できません）',
   'session.buildUpdate.wait.other-restarting': '再起動中の別のセッション',
   'session.buildUpdate.wait.other-failed': 'このマシンで再起動に失敗した別のセッション',
-  'session.buildUpdate.wait.automatic-off': '手動操作: 自動再起動はオフです',
+  'session.buildUpdate.wait.automatic-off': '手動での再起動（自動再起動はオフ）',
+
+  // モデルエラーバナー
   'session.modelError.banner.title': 'モデルエラー — {kind}',
   'session.modelError.banner.subtitle.transient': '一時的',
   'session.modelError.banner.subtitle.nonTransient': '永続的',

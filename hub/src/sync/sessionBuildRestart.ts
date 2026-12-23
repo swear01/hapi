@@ -17,7 +17,8 @@ import type { Machine } from './machineCache'
 export const BUILD_RESTART_SETTLE_MS = 15_000
 /** After a hub start, sessions get this long to reconnect and report what they are doing. */
 const BOOT_GRACE_MS = 60_000
-const HEARTBEAT_WAIT_MS = 10_000
+/** Sessions send one every ten seconds. */
+const HEARTBEAT_WAIT_MS = 25_000
 const STOP_RETRY_MS = 3_000
 /** An old process usually needs about ten seconds to exit. */
 const STOP_DEADLINE_MS = 3 * 60_000
@@ -114,7 +115,7 @@ export class SessionBuildRestarter {
             const machineId = session.metadata?.machineId
             if (session.metadata?.buildRestart?.state !== 'failed' || !machineId) continue
             // Brought back by hand since.
-            if (session.active && this.outdated(session) === false) this.deps.writeRecord(session, null)
+            if (session.active && this.outdated(session) === false) this.save(session, null)
             else failedByMachine.set(machineId, session.id)
         }
 
@@ -146,7 +147,7 @@ export class SessionBuildRestarter {
                 continue
             }
             const waitingFor = this.deps.waitReasons(session)
-            if (this.now() - this.startedAt < BOOT_GRACE_MS || waitingFor.length > 0) {
+            if (booting || waitingFor.length > 0) {
                 this.deps.publish(session.id, { state: 'pending', waitingFor: waitingFor.length > 0 ? waitingFor : ['settling'] })
                 continue
             }
@@ -165,11 +166,20 @@ export class SessionBuildRestarter {
         const session = this.deps.getSession(sessionId)
         const machineId = session?.metadata?.machineId
         if (!session || !machineId || !this.eligible(session)) return 'unsupported'
-        if (session.metadata?.buildRestart?.state !== 'failed' && (!session.active || !this.outdated(session))) return 'not-outdated'
         if (!this.deps.getMachine(machineId)?.active) return 'machine-offline'
+        if (session.metadata?.buildRestart?.state !== 'failed' && (!session.active || !this.outdated(session))) return 'not-outdated'
         if (this.deps.waitReasons(session).some((reason) => HARD_BUILD_WAIT_REASONS.includes(reason))) return 'unsupported'
         if (this.running.has(machineId)) return 'busy'
         return this.launch(session, machineId, true) ? 'started' : 'busy'
+    }
+
+    /** Outside a restart nobody is there to catch a failed write; the next tick meets the old record again. */
+    private save(session: Session, record: SessionBuildRestart | null): void {
+        try {
+            this.deps.writeRecord(session, record)
+        } catch (error) {
+            this.deps.log?.('[build-restart] could not save', { sessionId: session.id, error: String(error) })
+        }
     }
 
     private outdated(session: Session): boolean | null {
@@ -196,7 +206,7 @@ export class SessionBuildRestarter {
                 if (outcome.type === 'failed') {
                     const current = this.deps.getSession(session.id)
                     if (current && !this.canceled.has(session.id)) {
-                        this.deps.writeRecord(current, { ...this.record(current, false), state: 'failed', error: outcome.error })
+                        this.save(current, { ...this.record(current, false), state: 'failed', error: outcome.error })
                     }
                 }
                 this.deps.log?.('[build-restart] finished', { sessionId: session.id, machineId, ...outcome })
@@ -204,7 +214,8 @@ export class SessionBuildRestarter {
                 const current = this.deps.getSession(session.id)
                 // The next tick tries again; until then say what it turned out to be doing.
                 if (outcome.type === 'deferred' && current) {
-                    this.deps.publish(session.id, { state: 'pending', waitingFor: this.deps.waitReasons(current) })
+                    const waitingFor = this.deps.waitReasons(current)
+                    this.deps.publish(session.id, { state: 'pending', waitingFor: waitingFor.length > 0 ? waitingFor : ['settling'] })
                 } else if (outcome.type === 'canceled') {
                     this.deps.publish(session.id, null)
                 }
@@ -234,6 +245,11 @@ export class SessionBuildRestarter {
         if (!session) return { type: 'canceled' }
         // Left by a hub that stopped halfway: the stop may already be under way.
         const recovering = isBuildRestartInProgress(session.metadata)
+        if (recovering && session.active && this.outdated(session) === false) {
+            // It had already returned; only the record was left.
+            this.deps.writeRecord(session, null)
+            return { type: 'restarted', sessionId }
+        }
 
         // From here new prompts are stored and not handed to the old process.
         const record = this.record(session, force)

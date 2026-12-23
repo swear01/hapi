@@ -430,7 +430,7 @@ export default {
   'session.cursorMigration.bannerAmbiguous.title': 'Cursor session upgrade needs manual review',
   'session.cursorMigration.bannerAmbiguous.body': 'This chat exists on disk in multiple workspace folders or the on-disk size does not match the synced history, so HAPI refused to transplant it automatically. Check hub logs for the candidate list (search for "[migrator] ambiguous legacy store" or "[migrator] size sanity check refused"), delete the stale drawers under ~/.cursor/chats/, and reopen the session.',
 
-  // Model error banner
+  // Session running an older build
   'session.buildUpdate.chip.pending': 'old build',
   'session.buildUpdate.chip.restarting': 'restarting',
   'session.buildUpdate.chip.failed': 'restart failed',
@@ -454,10 +454,12 @@ export default {
   'session.buildUpdate.wait.upload': 'an uploaded file that is not sent yet',
   'session.buildUpdate.wait.settling': 'a short quiet period',
   'session.buildUpdate.wait.shared-process': 'other sessions in the same process',
-  'session.buildUpdate.wait.not-resumable': 'nothing: the hub cannot resume this session',
+  'session.buildUpdate.wait.not-resumable': 'nothing (the hub cannot resume this session)',
   'session.buildUpdate.wait.other-restarting': 'another session that is restarting',
   'session.buildUpdate.wait.other-failed': 'another session on this machine that failed to restart',
-  'session.buildUpdate.wait.automatic-off': 'you: automatic restarts are turned off',
+  'session.buildUpdate.wait.automatic-off': 'a manual restart (automatic restarts are off)',
+
+  // Model error banner
   'session.modelError.banner.title': 'MODEL ERROR \u2014 {kind}',
   'session.modelError.banner.subtitle.transient': 'transient',
   'session.modelError.banner.subtitle.nonTransient': 'non-transient',
