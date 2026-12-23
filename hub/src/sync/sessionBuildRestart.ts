@@ -24,6 +24,8 @@ const STOP_RETRY_MS = 3_000
 const STOP_DEADLINE_MS = 3 * 60_000
 const RETURN_WAIT_MS = 30_000
 const POLL_MS = 250
+/** While a runner is being replaced, a stop can still reach the old one, and the new one then refuses the start. */
+const RUNNER_HANDOFF_MS = 10_000
 
 export type SessionBuildRestartDeps = {
     getSessions: () => Session[]
@@ -58,6 +60,7 @@ export class SessionBuildRestarter {
     private readonly running = new Map<string, { sessionId: string; done: Promise<RestartOutcome> }>()
     private readonly canceled = new Set<string>()
     private readonly heartbeatAt = new Map<string, number>()
+    private readonly runners = new Map<string, { identity: string; since: number }>()
     private readonly startedAt: number
     private disposed = false
 
@@ -119,6 +122,8 @@ export class SessionBuildRestarter {
             else failedMachines.add(machineId)
         }
 
+        const settledMachines = new Set(sessions.flatMap((session) => session.metadata?.machineId ?? [])
+            .filter((machineId) => this.runnerSettled(machineId)))
         const booting = this.now() - this.startedAt < BOOT_GRACE_MS
         // A session that is already down comes before one that still works.
         const ordered = [...sessions].sort((a, b) =>
@@ -133,7 +138,7 @@ export class SessionBuildRestarter {
             }
             if (isBuildRestartInProgress(metadata)) {
                 this.deps.publish(session.id, { state: 'restarting', waitingFor: [] })
-                if (!booting && !this.running.has(machineId) && this.deps.getMachine(machineId)?.active) {
+                if (!booting && settledMachines.has(machineId) && !this.running.has(machineId) && this.deps.getMachine(machineId)?.active) {
                     this.launch(session, machineId, record?.force === true)
                 }
                 continue
@@ -147,7 +152,7 @@ export class SessionBuildRestarter {
                 continue
             }
             const waitingFor = this.deps.waitReasons(session)
-            if (booting || waitingFor.length > 0) {
+            if (booting || !settledMachines.has(machineId) || waitingFor.length > 0) {
                 this.deps.publish(session.id, { state: 'pending', waitingFor: waitingFor.length > 0 ? waitingFor : ['settling'] })
                 continue
             }
@@ -170,7 +175,7 @@ export class SessionBuildRestarter {
         if (this.isRunning(sessionId) || isBuildRestartInProgress(session.metadata)) return 'busy'
         if (session.metadata?.buildRestart?.state !== 'failed' && (!session.active || !this.outdated(session))) return 'not-outdated'
         if (this.deps.waitReasons(session).some((reason) => HARD_BUILD_WAIT_REASONS.includes(reason))) return 'unsupported'
-        if (this.running.has(machineId)) return 'busy'
+        if (this.running.has(machineId) || !this.runnerSettled(machineId)) return 'busy'
         return this.launch(session, machineId, true) ? 'started' : 'busy'
     }
 
@@ -187,6 +192,17 @@ export class SessionBuildRestarter {
         const machineId = session.metadata?.machineId
         const machine = machineId ? this.deps.getMachine(machineId) : undefined
         return machine?.active ? isSessionBuildOutdated(session.metadata, machine.metadata) : null
+    }
+
+    /** False for a while after another runner process took over the machine. */
+    private runnerSettled(machineId: string): boolean {
+        const machine = this.deps.getMachine(machineId)
+        if (!machine?.active) return false
+        const runner = machine.runnerState as { pid?: number } | null
+        const identity = `${machine.metadata?.startedCliMtimeMs}:${runner?.pid}`
+        const seen = this.runners.get(machineId)
+        if (seen?.identity !== identity) this.runners.set(machineId, { identity, since: seen ? this.now() : 0 })
+        return this.now() - this.runners.get(machineId)!.since >= RUNNER_HANDOFF_MS
     }
 
     /** Terminal-started and PTY sessions belong to a person at a terminal. */

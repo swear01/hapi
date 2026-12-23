@@ -344,7 +344,7 @@ You can run **one hub** and **runners on many machines** (each machine installs 
 
 ### Sessions after an upgrade
 
-A restarted runner leaves the sessions it already started running on the old build. The hub marks those **Old build** and, once a session has nothing running, stops it and resumes it with the same id, history and settings. It does so one session at a time per machine. If one does not come back, it stops there and shows the error. Prompts sent meanwhile are delivered to the new process.
+A restarted runner leaves the sessions it already started running on the old build. The hub marks those **Old build** and, once a session has nothing running, stops it and resumes it with the same id, history and settings. It does so one session at a time per machine. If one does not come back, it stops there and shows the error. A prompt sent meanwhile is kept and answered once. If it arrives before the old process is stopped, that one still answers it and the restart waits for the next quiet moment.
 
 The banner in the session says what the restart is waiting for: a running turn, background tasks, an open terminal, an [attached job](./session-jobs.md), a pending request and so on. **Restart now** does not wait and stops that work.
 

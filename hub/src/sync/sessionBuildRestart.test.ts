@@ -197,6 +197,21 @@ describe('restarting sessions on their runner\'s build (tiann/hapi#2057)', () =>
         expect(world.state('a')).toMatchObject({ state: 'pending', waitingFor: expect.arrayContaining([reason]) })
     })
 
+    it('leaves a runner that just took over alone until the old one is gone', async () => {
+        world.machine('m1', OLD)
+        world.session('a')
+        pastBoot()
+        await world.settle()
+        world.engine.getMachine('m1')!.metadata!.startedCliMtimeMs = NEW
+        world.engine.getMachine('m1')!.metadata!.installedCliMtimeMs = NEW
+        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('busy')
+        await world.settle(1)
+        expect(world.calls).toEqual([])
+        expect(world.state('a')).toEqual({ state: 'pending', waitingFor: ['settling'] })
+        await world.settle(3)
+        expect(world.processes.get('a')).toBe(NEW)
+    })
+
     it('does not trust an older Claude process whose background tasks a new hub never heard of', async () => {
         world.session('a')
         world.run('a', 'm1', undefined)
