@@ -156,7 +156,7 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
         }
 
         // Its files would be deleted together with the old process.
-        if (parsed.data.attachments?.length && isBuildRestartInProgress(sessionResult.session.metadata)) {
+        if (parsed.data.attachments?.length && isBuildRestartInProgress(engine.getSession(sessionId)?.metadata)) {
             return c.json({ error: 'Session is restarting; send attachments when it is back', code: 'session_restarting' }, 409)
         }
 

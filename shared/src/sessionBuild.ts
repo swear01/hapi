@@ -34,7 +34,8 @@ export const HARD_BUILD_WAIT_REASONS: readonly string[] = ['shared-process', 'no
  * children already come from the newer binary.
  *
  * Mtimes rather than versions, because a rebuild can keep the version. Any
- * difference counts, so a rollback is followed as well.
+ * difference counts, so a rollback is followed as well. A session that never
+ * reported one is from before builds were reported, and so outdated.
  */
 export function isSessionBuildOutdated(
     session: Pick<Metadata, 'startedCliMtimeMs'> | null | undefined,

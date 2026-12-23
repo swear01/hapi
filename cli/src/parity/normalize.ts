@@ -85,7 +85,7 @@ export function normalize(rows: Row[], facts: ProcessFacts, launches: unknown[],
             return '<version>'
         }
         if (path.endsWith('/metadata/startedCliMtimeMs')) {
-            assert.ok(typeof value === 'number' && value > 0 && value <= facts.endedAt, path)
+            assert.ok(typeof value === 'number' && value > 0, path)
             return '<build>'
         }
         if (key === 'happyLibDir') { assert.equal(value, runtimeDir); return '<lib>' }

@@ -97,9 +97,9 @@ export class SessionBuildRestarter {
     async cancel(sessionId: string): Promise<void> {
         const entry = [...this.running.values()].find((candidate) => candidate.sessionId === sessionId)
         if (entry) this.canceled.add(sessionId)
-        const session = this.deps.getSession(sessionId)
-        if (session?.metadata?.buildRestart) this.deps.writeRecord(session, null)
         try {
+            const session = this.deps.getSession(sessionId)
+            if (session?.metadata?.buildRestart) this.deps.writeRecord(session, null)
             await entry?.done
         } finally {
             this.canceled.delete(sessionId)
@@ -110,13 +110,13 @@ export class SessionBuildRestarter {
     tick(): void {
         if (this.disposed) return
         const sessions = this.deps.getSessions()
-        const failedByMachine = new Map<string, string>()
+        const failedMachines = new Set<string>()
         for (const session of sessions) {
             const machineId = session.metadata?.machineId
             if (session.metadata?.buildRestart?.state !== 'failed' || !machineId) continue
             // Brought back by hand since.
             if (session.active && this.outdated(session) === false) this.save(session, null)
-            else failedByMachine.set(machineId, session.id)
+            else failedMachines.add(machineId)
         }
 
         const booting = this.now() - this.startedAt < BOOT_GRACE_MS
@@ -152,7 +152,7 @@ export class SessionBuildRestarter {
                 continue
             }
             const blocked: SessionBuildWaitReason | null = !this.deps.automatic ? 'automatic-off'
-                : failedByMachine.has(machineId) ? 'other-failed'
+                : failedMachines.has(machineId) ? 'other-failed'
                     : this.running.has(machineId) ? 'other-restarting'
                         : null
             if (blocked || !this.launch(session, machineId, false)) {

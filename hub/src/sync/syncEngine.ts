@@ -605,8 +605,8 @@ export class SyncEngine {
                     ? { type: 'success', sessionId: outcome.sessionId }
                     : this.sessionCache.getSession(sessionId)?.active
                         ? { type: 'success', sessionId }
-                        : { type: 'error', message: outcome.type === 'failed' ? outcome.error : 'Session is not running', code: 'resume_failed' })
-                resumed.catch(() => {})
+                        : { type: 'error', message: outcome.type === 'failed' ? outcome.error : 'Session is not running', code: 'resume_failed' },
+                (error): ResumeSessionResult => ({ type: 'error', message: error instanceof Error ? error.message : String(error), code: 'resume_failed' }))
                 this.resumeTails.set(sessionId, resumed)
                 return done
             },
@@ -3332,7 +3332,6 @@ export class SyncEngine {
         if ((this.historyActionsInFlight.has(sessionId) && !heldForRestart) || this.openCodeRewindPending(sessionId)) {
             throw new Error('Conversation history action already in progress')
         }
-        if (payload.attachments?.length) this.unsentUploadAt.delete(sessionId)
         if (!this.sessionCache.getSession(sessionId)?.thinking) {
             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
         }
@@ -3341,6 +3340,7 @@ export class SyncEngine {
             ...payload,
             deliveryMode: steer || payload.deliveryMode === 'default' ? 'queue' : payload.deliveryMode
         })
+        if (payload.attachments?.length) this.unsentUploadAt.delete(sessionId)
         // A replayed localId reuses its row, which an earlier steer may already have delivered.
         if (steer && inserted) this.steerFollowUp(actualSessionId, payload.localId!)
         const current = this.store.sessions.getSession(actualSessionId)
@@ -8112,13 +8112,22 @@ export class SyncEngine {
         }
     }
 
-    async uploadFile(sessionId: string, filename: string, content: string, mimeType: string): Promise<RpcUploadFileResponse> {
+    /** Uploaded files are deleted with the session's process: keep it until they are sent, take none while it is replaced. */
+    private holdForUpload(sessionId: string): { success: false; error: string } | null {
+        if (this.buildRestarts.isRunning(sessionId)) return { success: false, error: 'Session is restarting; upload again when it is back' }
         this.unsentUploadAt.set(sessionId, Date.now())
+        return null
+    }
+
+    async uploadFile(sessionId: string, filename: string, content: string, mimeType: string): Promise<RpcUploadFileResponse> {
+        const refused = this.holdForUpload(sessionId)
+        if (refused) return refused
         return await this.rpcGateway.uploadFile(sessionId, filename, content, mimeType)
     }
 
     async initChunkedUpload(sessionId: string, request: InitChunkedUploadRequest): Promise<InitChunkedUploadResponse> {
-        this.unsentUploadAt.set(sessionId, Date.now())
+        const refused = this.holdForUpload(sessionId)
+        if (refused) return refused
         return await this.rpcGateway.initChunkedUpload(sessionId, request)
     }
 
@@ -8127,7 +8136,8 @@ export class SyncEngine {
     }
 
     async finalizeChunkedUpload(sessionId: string, uploadId: string): Promise<RpcUploadFileResponse> {
-        this.unsentUploadAt.set(sessionId, Date.now())
+        const refused = this.holdForUpload(sessionId)
+        if (refused) return refused
         return await this.rpcGateway.finalizeChunkedUpload(sessionId, uploadId)
     }
 
