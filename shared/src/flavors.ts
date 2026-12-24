@@ -479,7 +479,7 @@ const cursor = defineFlavor({
     archivedFork: null,
     forkWhileRunning: null,
     forkPreviewCut: null,
-    forkChild: null,
+    forkChild: { binding: 'rpc-native-id', readiness: { await: 'exact-native-id', sessionReady: true }, nativeSettings: null },
     sessionListFork: null,
     modelField: { kind: 'dependent-select', optionSource: 'machine' },
     settingsFields: [],
