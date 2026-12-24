@@ -648,7 +648,7 @@ export class SyncEngine {
                 // attempt first makes sure that no process is left from this one.
                 return result.type === 'error' && (!before || target() !== before) ? { ...result, code: 'no_machine_online' } : result
             },
-            automatic: process.env.HAPI_AUTO_RESTART_SESSIONS !== '0',
+            automatic: process.env.HAPI_AUTO_RESTART_SESSIONS === '1',
             log: (message, detail) => console.log(message, detail)
         })
     }

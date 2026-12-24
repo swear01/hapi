@@ -344,12 +344,14 @@ You can run **one hub** and **runners on many machines** (each machine installs 
 
 ### Sessions after an upgrade
 
-A restarted runner leaves the sessions it already started running on the old build. The hub marks those **Old build** and, once a session has nothing running, stops it and resumes it with the same id, history and settings. It does so one session at a time per machine. If one does not come back, it stops there and shows the error. A prompt sent meanwhile is kept and answered once. If it arrives before the old process is stopped, that one still answers it and the restart waits for the next quiet moment.
+A restarted runner leaves the sessions it already started running on the old build. The hub marks those **Old build**. **Restart now** in the session stops it and resumes it with the same id, history and settings.
+
+With `HAPI_AUTO_RESTART_SESSIONS=1` on the hub, this also happens without a click, once a session has nothing running and one session at a time per machine. If one does not come back, it stops there and shows the error. A prompt sent meanwhile is kept and answered once. If it arrives before the old process is stopped, that one still answers it and the restart waits for the next quiet moment.
 
 The banner in the session says what the restart is waiting for: a running turn, background tasks, an open terminal, an [attached job](./session-jobs.md), a pending request and so on. **Restart now** does not wait and stops that work.
 
 - Sessions started from a terminal, PTY sessions and archived sessions are left alone.
-- The hub cannot see everything: a timer or a background terminal inside an agent that does not report it is lost. Attach long work as a job, or set `HAPI_AUTO_RESTART_SESSIONS=0` on the hub and restart sessions by hand.
+- The hub cannot see everything: a timer or a background terminal inside an agent that does not report it is lost. Attach long work as a job, or keep automatic restarts off and restart sessions by hand.
 - Sessions started by a version before this feature wait for **Restart now**, because they cannot say what a restart would interrupt. It also deletes files uploaded to them that were not used yet. Later versions keep those files.
 
 ## Security notes
