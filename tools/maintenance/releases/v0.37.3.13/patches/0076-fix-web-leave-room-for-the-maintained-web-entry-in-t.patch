@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 14:20:21 +0800
+Subject: [PATCH 76/86] fix(web): leave room for the maintained web entry in
+ the offline cache
+
+Upstream's entry chunk is 3.09 MB. With the carried pull requests it passes
+the 3 MiB precache limit and the production build fails.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ web/vite.config.ts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/web/vite.config.ts b/web/vite.config.ts
+index 1d555fc569adc5a154e2329bed8557835221f473..c3362ef7c54e4d5014452f6558286d59fc5bb149 100644
+--- a/web/vite.config.ts
++++ b/web/vite.config.ts
+@@ -236,7 +236,7 @@ export default defineConfig({
+                 // The SPA entry contains the complete multi-agent control surface.
+                 // Keep it available offline after adding Pi history import instead
+                 // of silently dropping the entry chunk from the PWA precache.
+-                maximumFileSizeToCacheInBytes: 3 * 1024 * 1024
++                maximumFileSizeToCacheInBytes: 3.5 * 1024 * 1024
+             },
+             devOptions: {
+                 enabled: true,
