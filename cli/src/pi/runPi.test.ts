@@ -276,6 +276,8 @@ describe('runPi startup', () => {
                 'ping_peer',
                 'inspect_peer',
                 'spawn_peer',
+                'answer_peer_permission',
+                'delete_peer',
             ],
         });
         expect(harness.transportOptions?.env).toMatchObject({
@@ -295,15 +297,16 @@ describe('runPi startup', () => {
         expect(harness.permissionModeWrites[0]).toEqual([modeFile, expected]);
     });
 
-    it('uses shell-only loopback and clears HAPI_PI_MCP_URL when peer tools are disabled', async () => {
+    it('still starts the HAPI MCP server when HAPI_DISABLE_PEER_TOOLS is set', async () => {
+        // startHappyServer drops the peer tools itself; the rest stay available.
         process.env.HAPI_DISABLE_PEER_TOOLS = '1';
         process.env.HAPI_PI_MCP_URL = 'http://127.0.0.1:1/stale';
         await runPi({ workingDirectory: '/work' });
 
-        expect(startHappyServer).not.toHaveBeenCalled();
+        expect(startHappyServer).toHaveBeenCalledTimes(1);
         expect(startDisplayLinksLoopback).toHaveBeenCalledWith(harness.session);
-        expect(harness.transportOptions?.env?.HAPI_PI_MCP_URL).toBeUndefined();
-        expect(harness.happyServerStopCount).toBe(0);
+        expect(harness.transportOptions?.env?.HAPI_PI_MCP_URL).toBe('http://127.0.0.1:45678/');
+        expect(harness.happyServerStopCount).toBe(1);
     });
 
     it('resumes with --session and keeps the session selected by Pi', async () => {

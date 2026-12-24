@@ -29,6 +29,14 @@ Commands:
   hapi search-peers <query>  Find peers by keyword beyond list recency
   hapi inspect-peer <id>     Read another session's metadata and messages
   hapi set-mode <id> <mode>  Change a session's permission mode
+  hapi set-model <id> …      Change a session's model
+  hapi set-effort <id> …     Change a session's reasoning effort
+  hapi group <id>            Show or change a session's group
+  hapi rename <id> <title>   Change a session's title
+  hapi archive <id>          Stop a session and keep its history
+  hapi delete <id>           Permanently delete an inactive session
+  hapi approve <id> …        List or approve a session's permission requests
+  hapi deny <id> …           List or deny a session's permission requests
   hapi usage [--json]        When agents were working, across machines
   hapi mcp                   Start the MCP stdio bridge
 

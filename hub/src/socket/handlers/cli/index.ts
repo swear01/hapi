@@ -56,7 +56,7 @@ export type CliHandlersDeps = {
     onAgentProgress?: (sessionId: string, at: number) => void
     onSweepImmediateQueued?: (sessionId: string, now: number) => void
     onMessagesConsumed?: (sessionId: string) => void
-    onPromptDelivered?: (sessionId: string, deliveredAt: number) => void
+    onPromptDelivered?: (sessionId: string, deliveredAt: number, steered: boolean) => void
     onMaintenanceTurn?: (sessionId: string) => void
 }
 
@@ -178,7 +178,7 @@ export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlers
         socket.emit('error', { message, code: reason, scope, id })
     }
 
-    registerRpcHandlers(socket, rpcRegistry)
+    registerRpcHandlers(socket, { rpcRegistry, sessionId, machineId, resolveSessionAccess, resolveMachineAccess })
     registerSessionHandlers(socket, {
         store,
         liveText,

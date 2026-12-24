@@ -22,13 +22,13 @@ import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promp
 import { PiSteerDispatcher } from './steerDispatcher';
 import { materializePiExtension, PI_PEER_TOOL_CONFIRM_TITLE, writePiPermissionModeFile } from './hapiExtension';
 import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
-import { isPeerToolsDisabled } from '@/modules/common/peerTools';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { ListSkillsResponse, SkillSummary } from '@/modules/common/skills';
 import type { AttachmentMetadata } from '@/api/types';
 import { readBoundedAttachmentFile } from '@/modules/common/attachmentFile';
+import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import { MAX_UPLOAD_BYTES } from '@/modules/common/attachmentLimits';
 import { isAuthorizedUploadFile, isPathWithinUploadDir, type UploadFileIdentity } from '@/modules/common/handlers/uploads';
 
@@ -253,41 +253,30 @@ export async function runPi(opts: {
     const permissionModeFile = join(dirname(extensionPath), `permission-mode-${process.pid}-${randomUUID()}`);
     piSession.currentPermissionMode = opts.permissionMode ?? 'default';
     await writePiPermissionModeFile(permissionModeFile, piSession.currentPermissionMode);
-    // Always refresh the dedicated shell listener so a prior peer-tools-off URL
-    // cannot strand shell callers after reopen with peer tools enabled.
-    // Peer tools off: loopback only (no unauthenticated display_image MCP).
-    // Peer tools on: loopback + HappyServer for peer MCP and the HAPI tools Pi
-    // does not cover natively (change_title, display_image and skill_lookup are).
-    const peerToolsDisabled = isPeerToolsDisabled();
+    // Always refresh the dedicated shell listener so an earlier URL cannot
+    // strand shell callers after reopen.
     const displayLinksLoopback = await startDisplayLinksLoopback(apiSession);
-    const peerMcpServer = peerToolsDisabled
-        ? null
-        : await startHappyServer(apiSession, {
-            enableChangeTitle: false,
-            enableDisplayLinks: false,
-            enabledTools: [
-                'display_media',
-                'display_video',
-                'session_job',
-                'session_waiting',
-                'link_pr',
-                'list_peers',
-                'search_peers',
-                'ping_peer',
-                'inspect_peer',
-                'spawn_peer',
-            ],
-        });
+    // change_title, display_image and skill_lookup are covered natively or by
+    // the bundled extension. startHappyServer drops peer tools on its own when
+    // HAPI_DISABLE_PEER_TOOLS is set.
+    const hapiMcpServer = await startHappyServer(apiSession, {
+        enableChangeTitle: false,
+        enableDisplayLinks: false,
+        enabledTools: [
+            'display_media',
+            'display_video',
+            'session_job',
+            'session_waiting',
+            'link_pr',
+            ...PEER_TOOL_NAMES,
+        ],
+    });
     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];
     if (opts.resumeSessionId) {
         transportArgs.push('--session', opts.resumeSessionId);
     }
     const transportEnv: NodeJS.ProcessEnv = { ...process.env, HAPI_PI_PERMISSION_MODE_FILE: permissionModeFile };
-    if (peerMcpServer) {
-        transportEnv.HAPI_PI_MCP_URL = peerMcpServer.url;
-    } else {
-        delete transportEnv.HAPI_PI_MCP_URL;
-    }
+    transportEnv.HAPI_PI_MCP_URL = hapiMcpServer.url;
     const transport = new PiTransport({
         command: getAgentLaunchCommand('pi'),
         args: transportArgs,
@@ -357,7 +346,7 @@ export async function runPi(opts: {
         steerDispatcher?.stop();
         piSession.cancelReadyGate();
         displayLinksLoopback?.stop();
-        peerMcpServer?.stop();
+        hapiMcpServer.stop();
         await lifecycle.cleanupAndExit();
     };
 

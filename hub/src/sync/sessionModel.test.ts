@@ -2271,7 +2271,7 @@ describe('session model', () => {
         ]).toEqual([[], undefined, outcome.before.metadataVersion, outcome.before.updatedAt])
     })
 
-    it('does not let stale default resume option override persisted Codex yolo', async () => {
+    it('lets an explicit default resume option override persisted Codex yolo', async () => {
         const store = new Store(':memory:')
         const engine = new SyncEngine(
             store,
@@ -2325,7 +2325,7 @@ describe('session model', () => {
             const result = await engine.resumeSession(session.id, 'default', { permissionMode: 'default' })
 
             expect(result).toEqual({ type: 'success', sessionId: session.id })
-            expect(capturedPermissionMode).toBe('yolo')
+            expect(capturedPermissionMode).toBe('default')
         } finally {
             engine.stop()
         }
@@ -4863,6 +4863,7 @@ describe('session model', () => {
                 'tag-1',
                 { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 {
+                    piExtensionUi: { status: { old: 'from the stopped process' } },
                     requests: {
                         'req-1': { tool: 'Bash', arguments: {} },
                         'req-2': { tool: 'Bash', arguments: {} }
@@ -4898,6 +4899,8 @@ describe('session model', () => {
             expect(state.requests?.['req-3']).toBeDefined()
             // completedRequests has req-1
             expect(state.completedRequests?.['req-1']).toBeDefined()
+            // Display output of the stopped row's process is not carried over
+            expect(state.piExtensionUi).toBeUndefined()
         })
 
         it('merges gemini id duplicates across machines', async () => {

@@ -990,7 +990,8 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
         emitFromDom()
     }, [clearMentionTooltip, emitFromDom, onEdit])
 
-    const insertPlainClipboardText = useCallback((text: string) => {
+    const insertPlainClipboardText = useCallback((clipboardText: string) => {
+        const text = clipboardText.replace(/\r\n?/g, '\n')
         const root = rootRef.current
         if (!root || !text) return
         const segments = segmentsFromEditor(root)
@@ -1008,7 +1009,8 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
             return
         }
         const start = serializeComposerSelection(segments, { start: 0, end: selection.start })?.length ?? 0
-        onTextPaste({ text, draft, start, end: start + serializeComposerSegments(inserted).length })
+        // The editor stores LF only; the file keeps the clipboard's line endings.
+        onTextPaste({ text: clipboardText, draft, start, end: start + serializeComposerSegments(inserted).length })
     }, [commitSegments, onEdit, onTextPaste, recordUndo])
 
     const handleCopyOrCut = useCallback((e: ReactClipboardEvent<HTMLDivElement>, cut: boolean) => {
@@ -1037,7 +1039,7 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
         // Contenteditable default paste inserts HTML; nested blocks collapse in
         // segmentsFromEditor without depth-aware breaks. Force plain text.
         e.preventDefault()
-        insertPlainClipboardText((e.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n'))
+        insertPlainClipboardText(e.clipboardData?.getData('text/plain') ?? '')
     }, [insertPlainClipboardText, onPaste])
 
     const applyBackwardDelete = useCallback((

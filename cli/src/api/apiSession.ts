@@ -11,7 +11,10 @@ import { apiValidationError } from '@/utils/errorUtils'
 import { AsyncLock } from '@/utils/lock'
 import type { RawJSONLines } from '@/claude/types'
 import { configuration } from '@/configuration'
-import { AGENT_MESSAGE_PAYLOAD_TYPE } from "@hapi/protocol"
+import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject } from "@hapi/protocol"
+import { getCompletedLiveStreamIds } from '@hapi/protocol/liveText'
+import { getLiveReasoningStreamId, getTextLiveStreamId } from '@hapi/protocol/messages'
+import { holdsPromptsForBuildRestart } from '@hapi/protocol/sessionBuild'
 import type { SessionEndReason } from '@hapi/protocol'
 import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
 import {
@@ -37,7 +40,7 @@ import type {
 import { AgentStateSchema, CliMessagesResponseSchema, MetadataSchema, UserMessageSchema } from './types'
 import { RpcHandlerManager } from './rpc/RpcHandlerManager'
 import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
-import { cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
+import { adoptUploadDir, cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
 import { TerminalManager } from '@/terminal/TerminalManager'
 import { applyVersionedAck } from './versionedUpdate'
 import { buildHubRequestHeaders, buildSocketIoExtraHeaderOptions } from './hubExtraHeaders'
@@ -139,9 +142,23 @@ export { SESSION_KEEP_ALIVE_INTERVAL_MS }
 const MAX_PENDING_DROPPABLE_EVENTS = 256
 /** Socket frames still waiting to go out before live text pauses. */
 const MAX_LIVE_TEXT_BACKLOG = 16
+const IDLE_SNAPSHOT_STORE_MS = 1_000
 const MATERIALIZATION_RETRY_MIN_MS = 1_000
 const MATERIALIZATION_RETRY_MAX_MS = 30_000
 const UPDATE_METADATA_ACK_TIMEOUT_MS = 5_000
+
+function buildAgentMessageContent(body: unknown) {
+    return {
+        role: 'agent',
+        content: {
+            type: AGENT_MESSAGE_PAYLOAD_TYPE,
+            data: body
+        },
+        meta: {
+            sentFrom: 'cli'
+        }
+    }
+}
 
 function isTransientMaterializationError(error: unknown): boolean {
     if (!axios.isAxiosError(error)) {
@@ -227,6 +244,10 @@ export class ApiSessionClient extends EventEmitter {
     private hasConnectedOnce = false
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
+    private lastSentKeepAlive: string | null = null
+    /** Latest background-task snapshot, replayed on (re)connect. */
+    private backgroundTasksSnapshot: Parameters<ClientToServerEvents['message']>[0] | null = null
+    private peerReplyWaits = 0
     /**
      * Set once session-end is sent. The hub marks a session active on every
      * session-alive, so nothing may send one afterwards: not a late heartbeat,
@@ -237,6 +258,11 @@ export class ApiSessionClient extends EventEmitter {
     readonly rpcHandlerManager: RpcHandlerManager
     private readonly terminalManager: TerminalManager
     readonly liveText: LiveTextPublisher
+    /** Newest live body per message that has not settled yet. */
+    private readonly openSnapshots = new Map<string, unknown>()
+    /** Messages that were stored before they settled. */
+    private readonly storedSnapshotIds = new Set<string>()
+    private idleSnapshotTimer: ReturnType<typeof setTimeout> | null = null
     private agentTerminalResize: ((cols: number, rows: number) => void) | null = null
     // Writes raw keystroke(s) from a web viewer into the agent PTY (interactive
     // TUI navigation). Null until the agent is spawned and after it exits.
@@ -288,6 +314,7 @@ export class ApiSessionClient extends EventEmitter {
         if (this.metadata?.path) {
             registerCommonHandlers(this.rpcHandlerManager, this.metadata.path)
         }
+        adoptUploadDir(this.sessionId)
 
         this.socket = io(`${configuration.apiUrl}/cli`, {
             auth: {
@@ -354,6 +381,11 @@ if (isReconnect) {
             })
             this.hasConnectedOnce = true
             if (this.sessionEnded) return
+            this.lastSentKeepAlive = JSON.stringify(this.latestKeepAlive)
+            // The hub keeps the task list in memory and Claude reports it only
+            // on change, so a restarted hub would read this session as idle.
+            // Sent before the heartbeat that marks the session active.
+            if (this.backgroundTasksSnapshot) this.socket.emit('message', this.backgroundTasksSnapshot)
             this.socket.emit('session-alive', {
                 sid: this.sessionId,
                 time: Date.now(),
@@ -552,6 +584,14 @@ if (isReconnect) {
     /** The latest agent state this client holds (stored state right after a resume). */
     getAgentStateSnapshot(): AgentState | null {
         return this.agentState
+    }
+
+    /** Set by the owner of the mode: a mode change reaches the keep-alive only at the next heartbeat. */
+    permissionModeSource: (() => SessionPermissionMode | undefined) | null = null
+
+    /** The current permission mode of the agent; undefined until it is known. */
+    getPermissionMode(): SessionPermissionMode | undefined {
+        return this.permissionModeSource ? this.permissionModeSource() : this.latestKeepAlive?.permissionMode
     }
 
     isPending(): boolean {
@@ -1210,12 +1250,14 @@ if (isReconnect) {
             }
         }
 
+        const payload = {
+            sid: this.sessionId,
+            message: content,
+            ...(createdAt !== undefined ? { createdAt } : {})
+        }
+        if (body.type === 'system' && body.subtype === 'background_tasks_changed') this.backgroundTasksSnapshot = payload
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
-                sid: this.sessionId,
-                message: content,
-                ...(createdAt !== undefined ? { createdAt } : {})
-            })
+            this.socket.emit('message', payload)
         })
 
         if (body.type === 'summary' && 'summary' in body && 'leafUuid' in body) {
@@ -1265,17 +1307,58 @@ if (isReconnect) {
         void this.materialize()
     }
 
+    /**
+     * A `live: true` body is the text so far of a message still being written:
+     * it is shown live and not stored. The settled body with the same id is.
+     * An empty live body takes back what was shown.
+     * With a `localId`, a live body is stored instead: Codex keeps the text of an
+     * interrupted turn that way until its native history brings the full item.
+     */
     sendAgentMessage(body: unknown, localId?: string): void {
-        const content = {
-            role: 'agent',
-            content: {
-                type: AGENT_MESSAGE_PAYLOAD_TYPE,
-                data: body
-            },
-            meta: {
-                sentFrom: 'cli'
+        const content = buildAgentMessageContent(body)
+        const textId = getTextLiveStreamId(content)
+        const liveId = textId ?? getLiveReasoningStreamId(content)
+        if (liveId !== null && localId === undefined) {
+            const text = isObject(body) && typeof body.message === 'string' ? body.message : ''
+            if (text) {
+                this.openSnapshots.set(liveId, body)
+                // Once stored, showing it live as well would show it twice.
+                if (!this.storedSnapshotIds.has(liveId)) {
+                    this.liveText.update(liveId, textId === null ? 'reasoning' : 'text', text)
+                }
+                // Outside a turn (a background wakeup) nothing may settle the text for hours.
+                if (this.idleSnapshotTimer) clearTimeout(this.idleSnapshotTimer)
+                this.idleSnapshotTimer = setTimeout(() => {
+                    if (!this.latestKeepAlive?.thinking) this.storeOpenSnapshots()
+                }, IDLE_SNAPSHOT_STORE_MS)
+                this.idleSnapshotTimer.unref?.()
+            } else {
+                this.openSnapshots.delete(liveId)
+                this.liveText.discard(liveId)
             }
+            return
         }
+        const completed = getCompletedLiveStreamIds(content)
+        for (const id of completed) {
+            this.openSnapshots.delete(id)
+            this.storedSnapshotIds.delete(id)
+        }
+        this.liveText.complete(completed)
+        this.storeAgentMessage(content, localId)
+    }
+
+    /** Store text that was shown live but never settled, so that it stays in the chat. */
+    private storeOpenSnapshots(): void {
+        if (this.idleSnapshotTimer) clearTimeout(this.idleSnapshotTimer)
+        for (const [id, body] of this.openSnapshots) {
+            this.liveText.complete([id])
+            this.storedSnapshotIds.add(id)
+            this.storeAgentMessage(buildAgentMessageContent(body))
+        }
+        this.openSnapshots.clear()
+    }
+
+    private storeAgentMessage(content: ReturnType<typeof buildAgentMessageContent>, localId?: string): void {
         this.emitOrQueue(() => {
             this.socket.emit('message', {
                 sid: this.sessionId,
@@ -1430,11 +1513,18 @@ if (isReconnect) {
             copilotAgentMode?: import('@hapi/protocol').CopilotAgentMode
         }
     ): void {
+        if (this.latestKeepAlive?.thinking && !thinking) this.storeOpenSnapshots()
         this.latestKeepAlive = { thinking, mode, ...(runtime ?? {}) }
         if (this.sessionEnded || this.state !== 'active' || !this.socket.connected) {
             return
         }
-        this.socket.volatile.emit('session-alive', {
+        // Volatile packets are discarded whenever the transport is mid-write, which is
+        // usual at a turn's start and end. Only an unchanged repeat may be lost.
+        const key = JSON.stringify(this.latestKeepAlive)
+        const unchanged = key === this.lastSentKeepAlive
+        this.lastSentKeepAlive = key
+        const target = unchanged ? this.socket.volatile : this.socket
+        target.emit('session-alive', {
             sid: this.sessionId,
             time: Date.now(),
             ...this.latestKeepAlive
@@ -1514,13 +1604,26 @@ if (isReconnect) {
 
     sendSessionDeath(reason?: SessionEndReason, options?: { preserveUploads?: boolean }): void {
         if (this.state === 'active') {
-            if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
+            // The hub is replacing this process, and the next one takes the files over.
+            // That one never sees the stop itself, so an ordinary end still removes them.
+            if (options?.preserveUploads || holdsPromptsForBuildRestart(this.metadata)) preserveUploadDirOnExit(this.sessionId)
             else void cleanupUploadDir(this.sessionId)
         }
+        this.storeOpenSnapshots()
         this.sessionEnded = true
         this.emitOrQueue(() => {
             this.socket.emit('session-end', { sid: this.sessionId, time: Date.now(), reason })
         })
+    }
+
+    /** Tell the hub how many peer replies this process is watching for; they are lost if it stops. */
+    trackPeerReplyWait<T>(wait: Promise<T>): Promise<T> {
+        const report = (change: 1 | -1) => {
+            this.peerReplyWaits += change
+            this.updateMetadata((metadata) => ({ ...metadata, peerReplyWaits: this.peerReplyWaits }))
+        }
+        report(1)
+        return wait.finally(() => report(-1))
     }
 
     /**
@@ -1544,13 +1647,15 @@ if (isReconnect) {
         this.updateMetadata((metadata) => ({ ...metadata, waiting: null }), options)
     }
 
-    updateMetadata(handler: (metadata: Metadata) => Metadata, options?: { signal?: AbortSignal }): void {
+    updateMetadata(handler: (metadata: Metadata) => Metadata, options?: { signal?: AbortSignal; skipUnchanged?: boolean }): void {
         const signal = options?.signal
         if (signal?.aborted) return
         if (this.state !== 'active') {
             if (this.state === 'closed') return
             const current = this.metadata ?? ({} as Metadata)
-            this.metadata = handler(current)
+            const updated = handler(current)
+            if (options?.skipUnchanged && updated === current) return
+            this.metadata = updated
             if (this.state === 'materializing') {
                 this.metadataChangedDuringAttempt = true
             }
@@ -1568,6 +1673,7 @@ if (isReconnect) {
 
                 const current = this.metadata ?? ({} as Metadata)
                 const updated = handler(current)
+                if (options?.skipUnchanged && updated === current) return
                 if (!this.socket.connected) {
                     throw new Error('Socket not connected')
                 }
@@ -1836,6 +1942,7 @@ if (isReconnect) {
         if (this.state === 'closed') {
             return
         }
+        this.storeOpenSnapshots()
         this.state = 'closed'
         this.materializationAbortController?.abort()
         this.materializationAbortController = null

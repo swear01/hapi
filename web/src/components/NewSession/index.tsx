@@ -84,7 +84,7 @@ import {
     seedNewSessionFromPeerSpawnDefaults,
     isYoloStylePermissionMode,
 } from './preferences'
-import { resolvePermissionModeForFlavor } from '@hapi/protocol/peerSpawnDefaults'
+import { resolvePeerSpawnConfig, resolvePermissionModeForFlavor } from '@hapi/protocol/peerSpawnDefaults'
 import { SessionTypeSelector } from './SessionTypeSelector'
 import { PermissionField } from './PermissionField'
 import { CodexSessionSyncDialog } from '@/components/CodexSessionSyncDialog'
@@ -143,10 +143,10 @@ export function NewSession(props: {
             return { hasStickyAgent: false, hasStickyYolo: false }
         }
     })
-    // Hub permission mode for preferred-launch restore — read via ref so a
-    // late getHubSettings resolve does not re-run the effect and wipe edits.
-    const hubPermissionModeRef = useRef(hubPeerSpawnDefaults?.permissionMode)
-    hubPermissionModeRef.current = hubPeerSpawnDefaults?.permissionMode
+    // Hub defaults for preferred-launch restore — read via ref so a late
+    // getHubSettings resolve does not re-run the effect and wipe edits.
+    const hubPeerSpawnDefaultsRef = useRef(hubPeerSpawnDefaults)
+    hubPeerSpawnDefaultsRef.current = hubPeerSpawnDefaults
     const hubModelsRef = useRef(hubPeerSpawnDefaults?.models)
     hubModelsRef.current = hubPeerSpawnDefaults?.models
 
@@ -395,10 +395,10 @@ export function NewSession(props: {
             setAgent(seeded.agent)
         }
         const targetAgent: AgentType = applyHubAgent ? seeded.agent : agent
-        const remappedPermission = resolvePermissionModeForFlavor(
-            hubPeerSpawnDefaults.permissionMode,
-            targetAgent
-        )
+        const remappedPermission = resolvePeerSpawnConfig(
+            { agent: targetAgent },
+            hubPeerSpawnDefaults
+        ).permissionMode
         if (!editedPermissionRef.current) {
             if (usesSharedPermissionModeState(targetAgent)) {
                 setNativePermissionMode(remappedPermission)
@@ -467,8 +467,12 @@ export function NewSession(props: {
         const availabilityByAgent = new Map(
             agentAvailability.agents.map((entry) => [entry.agent, entry])
         )
-        // An agent the machine leaves out (Cursor replaced by unified Grok Build) is not offered at all.
-        return CREATABLE_AGENT_FLAVORS.flatMap((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? [])
+        return CREATABLE_AGENT_FLAVORS
+            .map((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? {
+                agent: agentFlavor,
+                available: false,
+                reason: 'not_found' as const,
+            })
     }, [agentAvailability.agents, agentAvailability.error, agentAvailability.isLoading, machineId])
     const availableAgents = useMemo(
         () => agentOptions
@@ -1116,10 +1120,11 @@ export function NewSession(props: {
         }
 
         const savedLaunch = loadPreferredLaunchSettings(machineId, agent)
+        const hubDefaults = hubPeerSpawnDefaultsRef.current
         const preferred = resolvePreferredLaunchSettings(
             agent,
             savedLaunch,
-            hubPermissionModeRef.current
+            hubDefaults && resolvePeerSpawnConfig({ agent }, hubDefaults).permissionMode
         )
 
         // Model always seeds from the hub flavor default (Settings → Agents), never last-used.
@@ -1134,7 +1139,7 @@ export function NewSession(props: {
             setNativePermissionMode(preferred.permissionMode ?? resolvePermissionModeForFlavor('default', agent))
         }
         if (agent === 'grok' && !editedPermissionRef.current) {
-            const hubMode = hubPermissionModeRef.current
+            const hubMode = hubDefaults?.permissionMode
             if (
                 hubMode === 'default'
                 || hubMode === 'auto'
@@ -2108,9 +2113,7 @@ export function NewSession(props: {
                     // 这里立刻 resume，避免进入会话页时先看到离线，等首条消息才触发启动。
                     const resumedSessionId = await props.api.resumeSession(
                         importedSessionId,
-                        nativePermissionMode !== 'default'
-                            ? { permissionMode: nativePermissionMode }
-                            : undefined
+                        { permissionMode: nativePermissionMode }
                     )
                     haptic.notification('success')
                     markCodexSessionsImported([selectedCodexImportSession.id])

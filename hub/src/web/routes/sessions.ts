@@ -1141,6 +1141,8 @@ export function createSessionsRoutes(
             return c.json({ error: 'Invalid body' }, 400)
         }
 
+        // Copying the history and starting the agent can outlast the idle timeout.
+        c.env?.disableRequestIdleTimeout?.(c.req.raw)
         const result = await engine.forkConversation(
             sessionResult.sessionId,
             c.get('namespace'),
@@ -1204,6 +1206,8 @@ export function createSessionsRoutes(
             return sessionResult
         }
 
+        // Copying the history and starting the agent can outlast the idle timeout.
+        c.env?.disableRequestIdleTimeout?.(c.req.raw)
         const result = await engine.rewindConversation(
             sessionResult.sessionId,
             c.get('namespace'),
@@ -1248,7 +1252,9 @@ export function createSessionsRoutes(
         // reconciled as keepalive-only must stay archivable once its socket
         // finally drops, exactly like a stale `running` row.
         if (!sessionResult.session.active && !isLiveLifecycleState(lifecycleState)
-            && !(runnerOwned && lifecycleState === 'archived')) {
+            && !(runnerOwned && lifecycleState === 'archived')
+            // Stopped by the hub for a restart, or left down by one that failed.
+            && !sessionResult.session.metadata?.buildRestart) {
             return c.json({ error: 'Session is inactive' }, 409)
         }
 
@@ -1261,6 +1267,24 @@ export function createSessionsRoutes(
             throw error
         }
         return c.json({ ok: true })
+    })
+
+    // Move a session to its runner's build without waiting for it to be idle (tiann/hapi#2057).
+    // Answers once the restart has begun; `session.buildUpdate` reports the rest.
+    app.post('/sessions/:id/restart-on-runner-build', (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        const sessionResult = requireSessionFromParam(c, engine)
+        if (sessionResult instanceof Response) return sessionResult
+        const result = engine.restartSessionOnRunnerBuild(sessionResult.sessionId)
+        if (result === 'started') return c.json({ ok: true })
+        const errors = {
+            'not-outdated': 'Session is not running an older build than its runner',
+            'machine-offline': 'Machine is offline',
+            busy: 'This session, or another on its machine, is being stopped or started; retry later',
+            unsupported: 'This session cannot be restarted by the hub'
+        }
+        return c.json({ error: errors[result], code: `build-restart-${result}` }, 409)
     })
 
     app.post('/sessions/:id/model-error/acknowledge', async (c) => {

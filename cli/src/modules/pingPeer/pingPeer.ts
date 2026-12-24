@@ -20,7 +20,8 @@ import {
     hasActiveSteeringTurn,
     type MessageDeliveryMode,
 } from '@hapi/protocol'
-import { normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
+import type { PermissionMode } from '@hapi/protocol/types'
+import { extractSessionCitationIds, normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
 import { configuration } from '@/configuration'
 import { isPeerToolsDisabled } from '@/modules/common/peerTools'
 import { normalizeDisplayedPeerTitle, stripTerminalControls } from '@hapi/protocol/peerDisplayTitle'
@@ -56,7 +57,7 @@ export class PingPeerError extends Error {
  * surface refuse earlier, but any other caller (stale --tools bridge, shell
  * `hapi ping-peer` from a wrapped agent) lands here and fails loudly.
  */
-function assertPeerToolsEnabled(): void {
+export function assertPeerToolsEnabled(): void {
     if (isPeerToolsDisabled()) {
         throw new PingPeerError(
             'disabled',
@@ -69,10 +70,15 @@ export type PingPeerSessionSummary = {
     id: string
     active: boolean
     thinking?: boolean
-    agentState?: { steeringActive?: boolean; controlledByUser?: boolean } | null
+    backgroundTaskCount?: number
+    derivedToolWork?: boolean
+    agentState?: { steeringActive?: boolean; controlledByUser?: boolean; requests?: Record<string, { tool: string; arguments?: unknown }> | null } | null
+    permissionMode?: PermissionMode
+    attachedJob?: unknown
     updatedAt?: number
     metadata?: {
         name?: string
+        groupLeaderId?: string | null
         flavor?: string | null
         path?: string | null
         machineId?: string | null
@@ -92,6 +98,8 @@ export type PingPeerOptions = {
     /** When set, skip list+prefix resolve and load this session directly. */
     sessionId?: string
     message: string
+    /** The sending session, when known. A message whose `From:` line names another session is refused. */
+    callerSessionId?: string
     deliveryMode?: PeerDeliveryMode
     /**
      * Resume an inactive target before sending. Default false: inactive
@@ -285,7 +293,7 @@ export function resolveSessionByPrefix(
     return matches[0]!
 }
 
-async function listSessions(
+export async function listSessions(
     apiUrl: string,
     jwt: string,
     http: AxiosInstance,
@@ -332,7 +340,7 @@ async function listSessions(
     return sessions as PingPeerSessionSummary[]
 }
 
-async function getSession(
+export async function getSession(
     apiUrl: string,
     jwt: string,
     sessionId: string,
@@ -898,6 +906,25 @@ function getSteeringUnavailableReason(session: PingPeerSessionSummary): string |
     return ineligibility === null ? null : EXPLICIT_STEER_REFUSAL[ineligibility]
 }
 
+// `From: /sessions/<id>` or `From: [title](/sessions/<id>)` opening the message. Titles may hold escaped brackets.
+const FROM_SESSION_LINE = /^\s*From:\s*(?:\[(?:\\.|[^\]\\\n])*\]\()?(\/sessions\/[^\s)]+)/i
+
+/**
+ * Recipients reply to the session a `From:` line names. Agents sometimes put a
+ * transcript or editor id there, so the reply goes nowhere (#3066). Only the
+ * caller's full id passes: a shortened one can match several sessions.
+ */
+function assertFromLineNamesCaller(message: string, callerSessionId: string | undefined): void {
+    const caller = callerSessionId?.trim()
+    const citation = FROM_SESSION_LINE.exec(message)?.[1]
+    if (!caller || !citation || extractSessionCitationIds(citation)[0] === caller) return
+    throw new PingPeerError(
+        'bad_args',
+        `message says From: ${citation}, but this session is /sessions/${caller}; replies may not reach you, no message sent. `
+        + `Use From: /sessions/${caller} or leave the line out`
+    )
+}
+
 export async function pingPeer(options: PingPeerOptions): Promise<PingPeerResult> {
     assertPeerToolsEnabled()
     const knownSessionId = (options.sessionId ?? '').trim()
@@ -909,6 +936,7 @@ export async function pingPeer(options: PingPeerOptions): Promise<PingPeerResult
     if (!message) {
         throw new PingPeerError('bad_args', 'message is required')
     }
+    assertFromLineNamesCaller(message, options.callerSessionId)
     const parsedDeliveryMode = PeerDeliveryModeSchema.safeParse(options.deliveryMode ?? 'auto')
     if (!parsedDeliveryMode.success) {
         throw new PingPeerError('bad_args', 'deliveryMode must be auto, queue or steer')
@@ -1037,6 +1065,25 @@ export function exitCodeForPingPeerError(error: PingPeerError): number {
 
 // ── inspect_peer (read twin; no resume) ─────────────────────────────────────
 
+/** Leader this session is a member under. A pointer to itself means it leads, as on the hub. */
+export function groupLeaderIdOf(session: PingPeerSessionSummary): string | null {
+    const leaderId = session.metadata?.groupLeaderId
+    return leaderId && leaderId !== session.id ? leaderId : null
+}
+
+/** As in the web list, a session whose leader is gone or is itself a member is on its own. */
+export function groupLeaderOf(sessions: PingPeerSessionSummary[], session: PingPeerSessionSummary): PingPeerSessionSummary | null {
+    const leaderId = groupLeaderIdOf(session)
+    const leader = leaderId ? sessions.find(({ id }) => id === leaderId) : undefined
+    return leader && !groupLeaderIdOf(leader) ? leader : null
+}
+
+export function groupMembersOf(sessions: PingPeerSessionSummary[], leaderId: string): PingPeerSessionSummary[] {
+    const leader = sessions.find(({ id }) => id === leaderId)
+    if (!leader || groupLeaderIdOf(leader)) return []
+    return sessions.filter((session) => groupLeaderIdOf(session) === leaderId)
+}
+
 export type InspectPeerOptions = {
     sessionIdPrefix: string
     /** Recent message page size (default 30, clamped 1..100). */
@@ -1066,6 +1113,11 @@ export type InspectPeerResult = {
     /** Hostname (or machine id prefix) the peer runs on. */
     machine: string | null
     lifecycleState: string | null
+    /** Leader of the session group this session is a member of. */
+    groupLeader: { id: string; name: string } | null
+    /** Members this session leads; 0 for a session that is a member itself. */
+    groupMemberCount: number
+    pendingRequests: Array<{ id: string; tool: string; arguments: string }>
     updatedAt: number | null
     messages: InspectPeerMessage[]
 }
@@ -1198,6 +1250,7 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
     const matched = resolveSessionByPrefix(sessions, prefix)
     const live = await getSession(apiUrl, jwt, matched.id, http)
     const meta = live.metadata ?? matched.metadata ?? null
+    const groupLeader = groupLeaderOf(sessions, { ...live, metadata: meta })
     const [{ messages }, machineLabels] = await Promise.all([
         fetchSessionMessages(apiUrl, jwt, matched.id, messageLimit, http),
         fetchMachineLabels(apiUrl, jwt, http)
@@ -1212,6 +1265,12 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
         path: typeof meta?.path === 'string' ? meta.path : null,
         machine: resolveMachineLabel(meta?.machineId, machineLabels) ?? null,
         lifecycleState: typeof meta?.lifecycleState === 'string' ? meta.lifecycleState : null,
+        groupLeader: groupLeader ? { id: groupLeader.id, name: resolvePeerSessionLabel(groupLeader) } : null,
+        groupMemberCount: groupMembersOf(sessions, matched.id).length,
+        pendingRequests: pendingPeerRequests(live).map((request) => ({
+            ...request,
+            arguments: formatRequestArguments(request.arguments)
+        })),
         updatedAt: typeof live.updatedAt === 'number'
             ? live.updatedAt
             : typeof matched.updatedAt === 'number'
@@ -1219,6 +1278,29 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
                 : null,
         messages
     }
+}
+
+export type PeerRequest = { id: string; tool: string; arguments: unknown }
+
+export function pendingPeerRequests(session: PingPeerSessionSummary): PeerRequest[] {
+    return Object.entries(session.agentState?.requests ?? {})
+        .map(([id, request]) => ({ id, tool: request.tool, arguments: request.arguments }))
+}
+
+const MAX_REQUEST_ARGUMENTS_CHARS = 4_000
+
+export function formatRequestArguments(value: unknown): string {
+    const text = JSON.stringify(value) ?? ''
+    // Whoever answers must know that part of the request is missing here.
+    return text.length > MAX_REQUEST_ARGUMENTS_CHARS
+        ? `${text.slice(0, MAX_REQUEST_ARGUMENTS_CHARS)} [cut: ${text.length} characters in total]`
+        : text
+}
+
+function formatGroupLines(result: InspectPeerResult): string[] {
+    if (result.groupLeader) return [`group: member of ${result.groupLeader.id} (${result.groupLeader.name})`]
+    if (result.groupMemberCount > 0) return [`group: leader, members: ${result.groupMemberCount}`]
+    return []
 }
 
 /** Human/agent-readable report for MCP tool results and CLI stdout. */
@@ -1233,7 +1315,10 @@ export function formatInspectPeerReport(result: InspectPeerResult): string {
         `lifecycle: ${result.lifecycleState ?? '(none)'}`,
         `machine: ${result.machine ?? '(unknown)'}`,
         `cwd: ${result.path ?? '(unknown)'}`,
+        ...formatGroupLines(result),
         `updatedAt: ${result.updatedAt ?? '(unknown)'}`,
+        ...result.pendingRequests.map((request) =>
+            `pending request ${JSON.stringify(request.id)}: ${JSON.stringify(request.tool)} ${request.arguments}`),
         `messages (text snippets, newest page): ${result.messages.length}`
     ]
     if (result.messages.length === 0) {

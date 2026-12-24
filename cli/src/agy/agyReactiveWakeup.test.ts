@@ -21,6 +21,7 @@ import {
     extractAgyBackgroundCommandRecords,
     extractKilledBackgroundTasks,
     inspectAgyReactiveSteps,
+    isAgyTurnDoneInTranscript,
     inspectSyntheticBackgroundCommandMatch,
     matchAgyBackgroundTaskId,
     matchesBackgroundTaskId,
@@ -250,6 +251,50 @@ describe('agyReactiveWakeup pure helpers', () => {
             Overwrite: false,
             Plain: 'raw-string'
         });
+    });
+
+    it('treats a turn as finished only when its DONE reply leaves agy nothing to wait for', () => {
+        const user: AgyTranscriptStep = { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' };
+        const reply: AgyTranscriptStep = { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE' };
+        const toolStep = (status: string): AgyTranscriptStep => ({ step_index: 3, source: 'MODEL', type: 'RUN_COMMAND', status });
+        const plannerCalling = (name: string): AgyTranscriptStep => ({
+            step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name, args: {} }]
+        });
+
+        expect(isAgyTurnDoneInTranscript([user, plannerCalling('view_file'), toolStep('DONE'), reply], 0)).toBe(true);
+        expect(isAgyTurnDoneInTranscript([], 0)).toBe(false);
+        expect(isAgyTurnDoneInTranscript([user, { ...reply, status: 'GENERATING' }], 0)).toBe(false);
+        expect(isAgyTurnDoneInTranscript([user, plannerCalling('view_file')], 0)).toBe(false);
+        // A background command keeps running after the reply.
+        expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), toolStep('RUNNING'), reply], 0)).toBe(false);
+        // agy keeps the prompt open while subagents, swarms or schedules work.
+        for (const name of ['invoke_subagent', 'manage_task', 'run_workflow', 'schedule', 'swarm', 'swarm_wait']) {
+            expect(isAgyTurnDoneInTranscript([user, plannerCalling(name), toolStep('DONE'), reply], 0)).toBe(false);
+        }
+        // A wakeup's reply before agy recorded the new prompt is not this turn's end.
+        const wakeup: AgyTranscriptStep = { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE' };
+        expect(isAgyTurnDoneInTranscript([wakeup, reply], 0)).toBe(false);
+        // Work an earlier turn left running in agy still counts.
+        const nextUser: AgyTranscriptStep = { ...user, step_index: 5 };
+        const nextReply: AgyTranscriptStep = { ...reply, step_index: 6 };
+        expect(isAgyTurnDoneInTranscript([user, plannerCalling('invoke_subagent'), toolStep('DONE'), reply, nextUser, nextReply], 4)).toBe(false);
+        expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), toolStep('RUNNING'), reply, nextUser, nextReply], 4)).toBe(false);
+        expect(isAgyTurnDoneInTranscript([user, plannerCalling('view_file'), toolStep('DONE'), reply, nextUser, nextReply], 4)).toBe(true);
+        // agy keeps the command's row RUNNING; only the end of the same task counts.
+        const background = { ...toolStep('RUNNING'), content: 'Tool is running as a background task with task id: conv/task-2' };
+        const ended = (task: string): AgyTranscriptStep => ({
+            step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+            content: `<SYSTEM_MESSAGE>\n[Message] sender=system content=Task id "conv/${task}" finished with result:\nok\n</SYSTEM_MESSAGE>`
+        });
+        for (const [task, done] of [['task-2', true], ['task-9', false]] as const) {
+            expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), background, ended(task), nextUser, nextReply], 4)).toBe(done);
+        }
+        // A pasted log is not a command of this conversation.
+        const pasted: AgyTranscriptStep = { ...user, content: 'Tool is running as a background task with task id: other/task-2' };
+        expect(isAgyTurnDoneInTranscript([pasted, reply], 0)).toBe(true);
+        // Unexpected rows are no evidence that agy is done.
+        const malformed = { ...plannerCalling('view_file'), tool_calls: 'view_file' } as unknown as AgyTranscriptStep;
+        expect(isAgyTurnDoneInTranscript([user, malformed, toolStep('DONE'), reply], 0)).toBe(false);
     });
 
     it('ignores incomplete trailing JSONL lines and upgrades truncated steps from transcript_full.jsonl', () => {
@@ -4342,10 +4387,11 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
 
             const wakeupMessages = client.sendAgentMessage.mock.calls.map(([msg]) => msg as {
                 type?: string;
+                live?: boolean;
                 message?: string;
                 output?: { stdout?: string };
                 summary?: { model?: string; num_turns?: number };
-            });
+            }).filter((m) => !m.live);
             expect(wakeupMessages.filter((m) => m.type === 'message').map((m) => m.message?.trim())).toEqual(['FINISHED:DONE_BG']);
             expect(wakeupMessages.filter((m) => m.type === 'tool-call-result' && m.output?.stdout === 'DONE_BG')).toHaveLength(1);
             expect(wakeupMessages.find((m) => m.type === 'round-summary')?.summary).toMatchObject({
@@ -4512,8 +4558,8 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             await new Promise((r) => setTimeout(r, 60));
 
             const texts = client.sendAgentMessage.mock.calls
-                .map(([msg]) => msg as { type?: string; message?: string })
-                .filter((m) => m.type === 'message')
+                .map(([msg]) => msg as { type?: string; message?: string; live?: boolean })
+                .filter((m) => m.type === 'message' && !m.live)
                 .map((m) => m.message?.trim());
             expect(texts).toEqual(['FINISHED:DURING_CONFIG\n\nFINISHED:QUIET_WINDOW', 'OK']);
 

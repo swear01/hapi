@@ -251,7 +251,7 @@ Cursor sometimes reports a transient model error inside a turn instead of failin
 
 - **Multitask UI** - `/multitask` is slash-driven; HAPI does not yet provide an Agents Window-style fleet pane. Subagent `cursor/task` notifications show as CursorTask cards when the agent emits them.
 - **Legacy sessions** - Resuming an inactive Cursor session created before the ACP migration upgrades it to ACP (permissions, plans, todos, questions). When the session lives on another machine than the hub, that machine's runner (`cursor-legacy-upgrade`) copies and verifies the store; the original is kept. If that fails, or an ACP copy already exists, the session keeps resuming via stream-json.
-- **Session resume** - ACP sessions resume through `session/load`. Old stream-json `session_id` values are not loadable via ACP; those sessions keep using the legacy path until you start fresh.
+- **Session resume** - ACP sessions resume through `session/load`. A stream-json `session_id` loads through ACP only after the upgrade above has copied its store. Without that copy, the session keeps using the legacy path.
 
 #### Legacy stream-json safety: AskQuestion behavior
 
@@ -432,7 +432,9 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 - **OpenCode** (`hapi opencode`) — the open-source OpenCode agent over ACP (`opencode acp`). Remote sessions support **Steer**; on OpenCode v2, steered messages are delivered at the next step boundary, and HAPI can fork and rewind the conversation through OpenCode's native history. Remote sessions on Windows with OpenCode v2 support `/compact` and show upstream retry status in the chat. Local OpenCode sessions can be imported into HAPI ([Import local sessions](./import-local-sessions.md)). [opencode.ai](https://opencode.ai)
 - **Antigravity** (`hapi agy`) — Google's Antigravity CLI (`agy`) over ACP
   (`agy acp`, added in agy 1.5.0; older agy releases are not supported). If
-  `agy acp` fails to start, the session reports the error and ends.
+  `agy acp` fails to start, the session reports the error and ends. If agy is
+  signed out, the session stays open: sign in, then send another message to
+  retry.
 
   **Experimental:** HAPI makes agy usable, but Antigravity/agy itself has
   protocol and runtime limitations that can affect reliability and usability.
@@ -474,7 +476,8 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   MCP bridge exposing `change_title`, `session_job`, and `skill_lookup`. When
   `agy acp` reports 1.5.27 or newer (verified with agy 1.5.26), the bridge also
   exposes the [peer tools](./peer-sessions.md), and their calls follow the
-  permission mode like any other agy tool. Older servers get no peer tools:
+  permission mode like any other agy tool, except that HAPI itself asks before
+  `answer_peer_permission` and `delete_peer` outside YOLO. Older servers get no peer tools:
   agy 1.5.2 ran MCP calls without asking
   ([antigravity-cli#1450](https://github.com/google-antigravity/antigravity-cli/issues/1450)). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
   inline image prompts (`promptCapabilities.image` with `@path` fallback), and

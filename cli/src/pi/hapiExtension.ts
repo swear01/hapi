@@ -16,6 +16,7 @@ import {
     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
 } from '@hapi/protocol/sessionCitation';
 import packageJson from '../../package.json';
+import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
 import { PI_DISPLAY_IMAGE_TOOL_DESCRIPTION } from '@/modules/common/displayToolDescriptions';
 
 // Switching the session to yolo approves dialogs with exactly this title (see runPi).
@@ -96,7 +97,9 @@ export default function hapiPiExtension(pi) {
                 pi.registerMcpServer(MCP_SERVER_NAME, {
                     url: mcpUrl,
                     exposure: 'direct',
-                    description: 'HAPI tools for this HAPI session'
+                    description: 'HAPI tools for this HAPI session',
+                    // Seconds. Pi's default of 60 is too short for a call that waits for the user.
+                    timeout: ${HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000}
                 });
                 peerToolsAvailable = !peerToolsDisabled;
             } catch (error) {
@@ -328,6 +331,10 @@ export default function hapiPiExtension(pi) {
                 return await executePeerTool('spawn_peer', params, extractSignal(third, fifth));
             }
         });
+
+        // answer_peer_permission and delete_peer are left out on purpose: this path
+        // cannot cancel a waiting call, so its approval card would outlive an aborted
+        // turn and a later click would still run it.
     }
 
     // The tool name is namespaced ('hapi_change_title', matching the OpenCode

@@ -10,7 +10,7 @@ import { getDefaultClaudeCodePath } from '@/claude/sdk/utils'
 import { resolveCodexCommand } from '@/codex/utils/codexExecutable'
 import { resolveDshAcpCommand } from '@/dsh/utils/dshBackend'
 import { getAgentLaunchCommand, resolveExecutable } from './agentLaunchCommand'
-import { isUnifiedGrokCli, resolveGrokExecutable, resolveNewGrokCommand } from './grokCommand'
+import { isGrokAvailable, isKnownUnifiedGrokCommand } from './grokCommand'
 
 type LaunchEnvironment = Record<string, string | undefined>
 type LaunchContext = 'runner' | 'terminal'
@@ -95,7 +95,7 @@ export function getAgentAvailability(
     }
 
     const available = agent === 'grok'
-        ? resolveGrokExecutable(spec.command, env) ?? resolveNewGrokCommand(env)
+        ? isGrokAvailable(env)
         : hasResolvableCommand(spec, env)
     if (available) {
         return { agent, available: true }
@@ -114,27 +114,8 @@ export function getAgentAvailability(
  * would start the same CLI. New-session pickers then offer only Grok Build;
  * the runner still launches Cursor to reopen existing Cursor chats.
  */
-// The picker RPC must not block on a `--version` spawn each time; re-probe only
-// when the resolved file changes.
-const unifiedCursorProbe = new Map<string, { stamp: string; unified: boolean }>()
-
 export function isNewSessionChoice(agent: AgentFlavor, env: LaunchEnvironment = process.env): boolean {
-    if (agent !== 'cursor') return true
-    const executable = resolveGrokExecutable(getAgentLaunchCommand('cursor', env), env)
-    if (!executable) return true
-    let stamp: string
-    try {
-        const stats = statSync(executable)
-        stamp = `${stats.mtimeMs}:${stats.size}`
-    } catch {
-        return true
-    }
-    let cached = unifiedCursorProbe.get(executable)
-    if (cached?.stamp !== stamp) {
-        cached = { stamp, unified: isUnifiedGrokCli(executable, env) }
-        unifiedCursorProbe.set(executable, cached)
-    }
-    return !cached.unified
+    return agent !== 'cursor' || !isKnownUnifiedGrokCommand(getAgentLaunchCommand('cursor', env), env)
 }
 
 export function getAgentAvailabilityResponse(

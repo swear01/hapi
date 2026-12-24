@@ -353,6 +353,8 @@ export function HappyComposer(props: {
     active?: boolean
     allowSendWhenInactive?: boolean
     thinking?: boolean
+    workingLabel?: string | null
+    activeTurnStartedAt?: number | null
     agentState?: AgentState | null
     onPendingRequestClick?: (requestId: string) => void
     /** Quick toggle for hub input translation; omitted when the hub has no provider. */
@@ -482,6 +484,8 @@ export function HappyComposer(props: {
         active = true,
         allowSendWhenInactive = false,
         thinking = false,
+        workingLabel,
+        activeTurnStartedAt,
         agentState,
         onPendingRequestClick,
         inputTranslation,
@@ -1618,8 +1622,22 @@ export function HappyComposer(props: {
         pasteUploadRef.current = upload
         setIsUploadingPaste(true)
         setLongPaste(null)
+        const releaseSend = () => {
+            if (pasteUploadRef.current !== upload) return
+            pasteUploadRef.current = null
+            setIsUploadingPaste(false)
+        }
+        let chipShown = false
         const unsubscribe = composer.subscribe(() => {
-            if (composer.getState().text !== draft) upload.cancelled = true
+            const state = composer.getState()
+            if (state.text !== draft) upload.cancelled = true
+            if (state.attachments.some((item) => item.file === file)) {
+                chipShown = true
+            } else if (chipShown) {
+                // The user removed the chip: the text stays inline and can be sent now.
+                upload.cancelled = true
+                releaseSend()
+            }
         })
         const draftUnchanged = () => !upload.cancelled && composer.getState().text === draft
             && generation === userEditGenerationRef.current
@@ -1647,8 +1665,7 @@ export function HappyComposer(props: {
             console.error('Error completing pasted text attachment:', error)
         } finally {
             unsubscribe()
-            pasteUploadRef.current = null
-            setIsUploadingPaste(false)
+            releaseSend()
         }
     }
 
@@ -1658,11 +1675,13 @@ export function HappyComposer(props: {
         if (files.length === 0) {
             const target = e.currentTarget
             if (!(target instanceof HTMLTextAreaElement)) return
-            const text = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n')
+            const text = e.clipboardData.getData('text/plain')
+            // The textarea stores LF only; the file keeps the clipboard's line endings.
+            const inserted = text.replace(/\r\n?/g, '\n')
             const start = target.selectionStart
-            const draft = target.value.slice(0, start) + text + target.value.slice(target.selectionEnd)
-            setLongPaste(textAttachmentsEnabled && isLongMessage(text)
-                ? { text, draft, start, end: start + text.length, generation: userEditGenerationRef.current + 1 }
+            const draft = target.value.slice(0, start) + inserted + target.value.slice(target.selectionEnd)
+            setLongPaste(textAttachmentsEnabled && isLongMessage(inserted)
+                ? { text, draft, start, end: start + inserted.length, generation: userEditGenerationRef.current + 1 }
                 : null)
             return
         }
@@ -2559,6 +2578,8 @@ export function HappyComposer(props: {
                         active={active}
                         machineId={machineId}
                         thinking={thinking}
+                        workingLabel={workingLabel}
+                        activeTurnStartedAt={activeTurnStartedAt}
                         agentState={agentState}
                         onPendingRequestClick={onPendingRequestClick}
                         inputTranslation={inputTranslation}
@@ -2685,8 +2706,8 @@ export function HappyComposer(props: {
                                             onMirrorChange={handleRichMirrorChange}
                                             onKeyDown={handleKeyDown}
                                             onPaste={handlePaste}
-                                            onSessionMentionDrop={handleSessionMentionDrop}
                                             onTextPaste={handleRichTextPaste}
+                                            onSessionMentionDrop={handleSessionMentionDrop}
                                             onFocus={() => engageRichComposerFue()}
                                             resolveSessionMentionTooltip={resolveSessionMentionTooltip}
                                             onEdit={handleRichEdit}

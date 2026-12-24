@@ -48,7 +48,7 @@ vi.mock('@/kimi/loop', () => ({ kimiLoop: harness.loop }))
 vi.mock('@/cursor/loop', () => ({ loop: harness.loop }))
 vi.mock('@/copilot/loop', () => ({ copilotLoop: harness.loop }))
 vi.mock('@/grok/loop', () => ({ grokLoop: harness.loop }))
-vi.mock('@/agent/grokCommand', () => ({ resolveNewGrokCommand: () => ({ executable: '/grok' }) }))
+vi.mock('@/agent/grokCommand', () => ({ resolveNewGrokCommand: async () => ({ executable: '/grok' }) }))
 
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler'
 import { runKimi } from '@/kimi/runKimi'
@@ -74,7 +74,7 @@ describe('ACP runner shutdown wiring', () => {
             await expect(lifecycle.cleanupAndExit()).resolves.toBeUndefined()
             expect(harness.kill).toHaveBeenCalledOnce()
             expect(harness.session.updateMetadata).toHaveBeenCalledWith(expect.any(Function))
-            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated')
+            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated', { preserveUploads: true })
             expect(harness.session.close).toHaveBeenCalledOnce()
         } finally {
             remoteLoop.resolve()
@@ -106,7 +106,7 @@ describe('ACP runner shutdown wiring', () => {
             disconnect.resolve()
             await cleaning
             await running
-            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated')
+            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated', { preserveUploads: true })
             expect(harness.session.close).toHaveBeenCalledOnce()
         } finally {
             remoteLoop.resolve()

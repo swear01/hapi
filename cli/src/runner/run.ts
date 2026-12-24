@@ -54,6 +54,7 @@ import { coalesceStopRequests } from './stopSessionRequests';
 import { scheduleCursorModelsPrewarm } from '@/modules/common/cursorModelsPrewarm';
 import { isLinkedGitWorktree } from '@/utils/isLinkedGitWorktree';
 import { agentUnavailableMessage, getAgentAvailability } from '@/agent/agentAvailability';
+import { identifyGrokAliases } from '@/agent/grokCommand';
 import { copyCodexConfigFile, resolveCodexHome } from '@/codex/utils/codexHome';
 
 /**
@@ -662,6 +663,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
       const { directory, sessionId, machineId, approvedNewDirectoryCreation = true } = options;
       const agent = options.agent ?? 'claude';
+      if (agent === 'grok') await identifyGrokAliases();
       const availability = getAgentAvailability(agent);
       if (!availability.available) {
         const errorMessage = agentUnavailableMessage(availability);
@@ -1785,6 +1787,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       } finally {
         for (const pid of intentional.marked) {
           if (!(intentional.withExitListener.has(pid) && terminated.has(pid))) intentionallyStoppedPids.delete(pid);
+          // An inherited child has no exit event, and it can exit by itself in the
+          // middle of a stop. Left until the next heartbeat, its remembered spawn
+          // result would answer the restart that follows without starting anything.
+          if (existingSessionIdByChildPid.has(pid) && (terminated.has(pid) || !isProcessAlive(pid))) {
+            releaseRecoveredSpawnDedupe(pid, existingSessionIdByChildPid, spawnSession);
+          }
         }
       }
     });
@@ -1952,6 +1960,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     });
 
     // Connect to server
+    // The availability RPC only reads this result, so have it before the first one.
+    await identifyGrokAliases();
     apiMachine.connect();
     // Route unexpected child exits to the hub on the same machine socket.
     reportChildExitToHub = (notice) => apiMachine.reportSessionChildExited(notice);
@@ -2024,6 +2034,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     let nextHandoffAttemptAt = 0;
     const HANDOFF_RETRY_BACKOFF_MS = 5 * 60_000;
     const restartOnStaleVersionAndHeartbeat = setInterval(async () => {
+      // Picks up an in-place upgrade; an unchanged CLI is not run again.
+      void identifyGrokAliases();
       if (heartbeatRunning) {
         return;
       }
@@ -2366,7 +2378,10 @@ export function buildCliArgs(
   }
   if (options.permissionMode && (PERMISSION_MODES as readonly string[]).includes(options.permissionMode)) {
     args.push('--permission-mode', options.permissionMode);
-  } else if (yolo) {
+  } else if (yolo && agent !== 'pi') {
+    // The native apps keep this toggle hidden but set when the agent changes to
+    // Pi, and tell the user that YOLO is not available there. Pi's yolo has to
+    // be chosen as a permission mode.
     args.push('--yolo');
   }
   if (options.sessionType === 'worktree' && usesCursorNativeWorktree(agent, options.directory)) {

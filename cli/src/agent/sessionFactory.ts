@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { ApiClient } from '@/api/api'
 import type { ApiSessionClient } from '@/api/apiSession'
 import type { AgentState, MachineMetadata, Metadata, Session } from '@/api/types'
-import { getInstalledCliMtimeMs, notifyRunnerSessionStarted } from '@/runner/controlClient'
+import { getInstalledCliMtimeMs, notifyRunnerSessionStarted, startedCliMtimeMs as processStartedCliMtimeMs } from '@/runner/controlClient'
 import { readSettings } from '@/persistence'
 import { configuration } from '@/configuration'
 import { logger } from '@/ui/logger'
@@ -15,7 +15,7 @@ import { runtimePath } from '@/projectPath'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { getProcessStartMarker } from '@/utils/process'
 import { readWorktreeEnv } from '@/utils/worktreeEnv'
-import { getNativeIdFields } from '@hapi/protocol'
+import { getArchivedFork, getNativeIdFields } from '@hapi/protocol'
 import { CURRENT_MACHINE_CAPABILITIES } from '@hapi/protocol/runnerCapabilities'
 import { exportHapiSessionEnv } from '@/agent/hapiSessionEnv'
 import packageJson from '../../package.json'
@@ -126,6 +126,7 @@ export function buildSessionMetadata(options: {
         path: options.workingDirectory,
         host: process.env.HAPI_HOSTNAME || os.hostname(),
         version: packageJson.version,
+        startedCliMtimeMs: processStartedCliMtimeMs,
         os: os.platform(),
         machineId: options.machineId,
         homeDir: os.homedir(),
@@ -446,7 +447,7 @@ export async function bootstrapExistingSession(options: {
     }
     // Shared Codex cold-resume calls bootstrap while holding native ownership.
     // The source reservation outlives the native fork through child startup.
-    if (options.flavor === 'codex' && sessionInfo.metadata?.codexArchivedFork) {
+    if (getArchivedFork(options.flavor) === 'codex-runner' && sessionInfo.metadata?.codexArchivedFork) {
         throw new Error(`HAPI session ${options.sessionId} has a pending archived fork; retry that fork before resuming the source`)
     }
     // Fail before the startup webhook, or the caller sees a successful reopen

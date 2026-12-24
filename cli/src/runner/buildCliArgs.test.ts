@@ -35,6 +35,12 @@ describe('buildCliArgs', () => {
             .toEqual(['--permission-mode', 'yolo'])
     })
 
+    it('ignores the yolo toggle the native apps leave set when the agent changes to Pi', () => {
+        const args = buildCliArgs('pi', { directory: '/tmp' }, true)
+        expect(args).not.toContain('--yolo')
+        expect(args).not.toContain('--permission-mode')
+    })
+
     it('ignores invalid permission mode and falls back to --yolo', () => {
         const args = buildCliArgs('claude', {
             directory: '/tmp',

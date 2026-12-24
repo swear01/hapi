@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from './types'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { mkdir, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -9,11 +10,13 @@ import type { OpenCodeRewindReport } from '@hapi/protocol/apiTypes'
 import { OpenCodeRewind, OpenCodeRuntimeGate } from '../opencode/rewind'
 import { MessageQueue2 } from '../utils/MessageQueue2'
 import { getProcessStartMarker } from '../utils/process'
+import { getHapiBlobsDir } from '../constants/uploadPaths'
 
 const socketHarness = vi.hoisted(() => ({
     sockets: [] as Array<{
         connected: boolean
         connectCalls: number
+        dropVolatile?: boolean
         connectImmediately: boolean
         emitted: Array<{ event: string; args: unknown[] }>
         listeners: Map<string, Array<(...args: any[]) => void>>
@@ -108,7 +111,11 @@ vi.mock('socket.io-client', () => ({
             }
         }
         Object.assign(socket, {
-            volatile: socket,
+            volatile: {
+                emit: (event: string, ...args: unknown[]) => {
+                    if (!state.dropVolatile) state.emitted.push({ event, args })
+                }
+            },
             io: { opts: { reconnection: true } }
         })
         socketHarness.sockets.push(state)
@@ -691,6 +698,81 @@ describe('ApiSessionClient lazy materialization', () => {
 
         await vi.waitFor(() => expect(archived).toBe(true))
         expect(client.getMetadata()?.archivedBy).toBe('hub')
+        client.close()
+    })
+})
+
+describe('ApiSessionClient live snapshots', () => {
+    beforeEach(() => { vi.useFakeTimers() })
+    afterEach(() => { vi.useRealTimers() })
+
+    function setup() {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession())
+        const stored = () => socketHarness.sockets[0]!.emitted
+            .filter((entry) => entry.event === 'message')
+            .map((entry) => (entry.args[0] as { message: { content: { data: { message: string; live?: boolean } } } }).message.content.data)
+            .map((data) => [data.message, data.live === true])
+        const send = (message: string, live: boolean) =>
+            client.sendAgentMessage({ type: 'message', id: 'a', message, streamSnapshot: true, ...(live ? { live } : {}) })
+        return { client, stored, send }
+    }
+
+    it('stores only the settled message', () => {
+        const { client, stored, send } = setup()
+        client.keepAlive(true, 'remote')
+        send('Hel', true)
+        send('Hello', true)
+        vi.advanceTimersByTime(5_000)
+        expect(stored()).toEqual([])
+        send('Hello!', false)
+        client.keepAlive(false, 'remote')
+        expect(stored()).toEqual([['Hello!', false]])
+        client.close()
+    })
+
+    it('stores text the turn never settled, unless it was taken back', () => {
+        const { client, stored, send } = setup()
+        client.keepAlive(true, 'remote')
+        send('Error: Retri', true)
+        send('', true)
+        client.keepAlive(false, 'remote')
+        expect(stored()).toEqual([])
+        client.keepAlive(true, 'remote')
+        send('partial', true)
+        client.keepAlive(false, 'remote')
+        expect(stored()).toEqual([['partial', true]])
+        client.close()
+    })
+
+    it('stores text written outside a turn once it pauses', () => {
+        const { client, stored, send } = setup()
+        client.keepAlive(false, 'remote')
+        send('Background', true)
+        send('Background job done', true)
+        vi.advanceTimersByTime(1_000)
+        expect(stored()).toEqual([['Background job done', true]])
+        // The stored copy is on screen now, so later text must not show up live next to it.
+        const live = vi.spyOn(client.liveText, 'update')
+        send('Background job done.', true)
+        expect(live).not.toHaveBeenCalled()
+        send('Background job done.', false)
+        expect(stored().at(-1)).toEqual(['Background job done.', false])
+        client.close()
+    })
+
+    it('stores the interrupted text Codex sends under its own local id', () => {
+        const { client } = setup()
+        const update = vi.spyOn(client.liveText, 'update')
+        const partial = { type: 'message', id: 'codex:t:item:agent_message', message: 'Half an ans', streamSnapshot: true, live: true }
+        client.keepAlive(true, 'remote')
+        client.sendAgentMessage(partial, `${partial.id}:partial`)
+        const sent = () => socketHarness.sockets[0]!.emitted.filter((entry) => entry.event === 'message').map((entry) => entry.args[0])
+        expect(sent()).toMatchObject([{ localId: `${partial.id}:partial`, message: { content: { data: partial } } }])
+        // The end of the turn must not store it a second time without its local id.
+        client.keepAlive(false, 'remote')
+        expect(sent()).toHaveLength(1)
+        expect(update).not.toHaveBeenCalled()
         client.close()
     })
 })
@@ -2101,6 +2183,29 @@ describe('ApiSessionClient runtime heartbeat', () => {
         client.close()
     })
 
+    it('delivers state changes when the transport is busy, and only lets repeated heartbeats drop', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets.at(-1)!
+        socket.connected = true
+        socket.dropVolatile = true
+        socket.emitted.length = 0
+
+        client.keepAlive(false, 'remote')
+        client.keepAlive(true, 'remote')
+        client.keepAlive(true, 'remote')
+        client.keepAlive(false, 'remote')
+        // A turn that starts offline is replayed on connect; its end must still arrive.
+        socket.connected = false
+        client.keepAlive(true, 'remote')
+        socket.triggerConnect()
+        client.keepAlive(false, 'remote')
+
+        expect(socket.emitted
+            .filter((entry) => entry.event === 'session-alive')
+            .map((entry) => (entry.args[0] as { thinking: boolean }).thinking)).toEqual([false, true, false, true, false])
+        client.close()
+    })
+
     it('releases queued messages, latestKeepAlive, and terminal replay buffer on close()', () => {
         const client = new ApiSessionClient('token', createSession())
         client.emitAgentTerminalOutput('x'.repeat(4096))
@@ -2136,6 +2241,20 @@ describe('ApiSessionClient durable status identity', () => {
 });
 
 describe('ApiSessionClient metadata cancellation and reconnect ordering', () => {
+    it('skips an opted-in no-op without emitting a metadata update', async () => {
+        const client = new ApiSessionClient('token', createSession({
+            namespace: 'default', metadata: { path: '/tmp', host: 'fixture' }
+        }))
+        const socket = socketHarness.sockets.at(-1)!
+        try {
+            client.updateMetadata(current => current, { skipUnchanged: true })
+            expect(await client.flushMetadata()).toBe(true)
+            expect(socket.timeoutEmits.some(({ event }) => event === 'update-metadata')).toBe(false)
+        } finally {
+            client.close()
+        }
+    })
+
     it('abandons a retrying updateMetadata write without sending when signal aborts', async () => {
         socketHarness.sockets.length = 0
         axiosHarness.get.mockResolvedValue({ data: { messages: [] } })
@@ -2545,5 +2664,71 @@ describe('ApiSessionClient after session-end', () => {
         } finally {
             client.close()
         }
+    })
+})
+
+describe('ApiSessionClient background task snapshot', () => {
+    it('repeats the latest snapshot before the heartbeat when it reconnects', () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        client.keepAlive(false, 'remote')
+        client.sendClaudeSessionMessage({
+            type: 'system',
+            subtype: 'background_tasks_changed',
+            uuid: 'snapshot-1',
+            tasks: [{ task_id: 'bg-1', task_type: 'shell', description: 'build' }]
+        } as never)
+        socket.connected = false
+        socket.trigger('disconnect', 'transport close')
+        socket.emitted.length = 0
+        socket.triggerConnect()
+
+        try {
+            expect(socket.emitted.map((entry) => entry.event)
+                .filter((event) => event === 'message' || event === 'session-alive')).toEqual(['message', 'session-alive'])
+            expect(JSON.stringify(socket.emitted.find((entry) => entry.event === 'message'))).toContain('bg-1')
+        } finally {
+            client.close()
+        }
+    })
+})
+
+describe('ApiSessionClient peer reply waits', () => {
+    it('counts overlapping waits, and one that fails', async () => {
+        const client = new ApiSessionClient('token', createSession())
+        const counts: Array<number | undefined> = []
+        vi.spyOn(client, 'updateMetadata').mockImplementation((handler) => {
+            counts.push(handler({ path: '/', host: 'h' } as never).peerReplyWaits)
+        })
+        try {
+            let reply!: () => void
+            const first = client.trackPeerReplyWait(new Promise<void>((resolve) => { reply = resolve }))
+            await expect(client.trackPeerReplyWait(Promise.reject(new Error('gone')))).rejects.toThrow('gone')
+            reply()
+            await first
+            expect(counts).toEqual([1, 2, 1, 0])
+        } finally {
+            client.close()
+        }
+    })
+})
+
+describe('ApiSessionClient uploads during a build restart', () => {
+    it('leaves the files to the next process, which removes them when it ends', async () => {
+        const session = { ...createSession(), id: `restart-${Date.now()}` }
+        const restarting = (state: string) => ({ ...session, metadata: { ...session.metadata!, buildRestart: { state, startedAt: 1 } } }) as Session
+        await mkdir(getHapiBlobsDir(), { recursive: true })
+        const dir = await mkdtemp(join(getHapiBlobsDir(), `${session.id}-`))
+        const old = new ApiSessionClient('token', restarting('stopping'))
+        old.sendSessionDeath()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(existsSync(dir)).toBe(true)
+
+        const next = new ApiSessionClient('token', restarting('starting'))
+        next.sendSessionDeath()
+        await vi.waitFor(() => expect(existsSync(dir)).toBe(false))
+        old.close()
+        next.close()
     })
 })

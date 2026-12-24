@@ -142,6 +142,53 @@ Active sessions switch immediately; inactive sessions use it on next resume.
 `<session>` may be an id prefix (8 characters is usually enough). An invalid
 mode prints the allowed list.
 
+### `hapi set-model <session> <model> [effort]` / `hapi set-effort <session> <effort>`
+
+Changes the model or reasoning effort of a running session. `default` goes back
+to the agent's own default. Pi models are written `provider/model`. Claude and
+Antigravity can change both in one step, for a model that does not offer the
+current effort.
+
+### `hapi group`
+
+| Command | Effect |
+|---------|--------|
+| `hapi group <session>` | Shows the leader and members. |
+| `hapi group join <session> <target>` | Moves the session into the group of `<target>`. A leader brings its members along. |
+| `hapi group leave <session>` | Takes the session out of its group. |
+| `hapi group promote <session>` | Makes a member the leader. |
+
+Groups have two levels, a leader and its members. Changing a group stops nothing.
+
+### `hapi rename <session> <title>`
+
+Changes the title of a session.
+
+### `hapi archive <session> [--force]`
+
+Stops a session and keeps its history. It refuses a session that is working or
+waiting for an answer, unless you pass `--force`.
+
+### `hapi approve <session> [request-id]` / `hapi deny <session> [request-id]`
+
+Lists the pending permission requests of a session, or answers one of them.
+Questions to the user still need an answer in the web app.
+
+### `hapi delete <full-session-id>`
+
+Permanently deletes an inactive session. It needs the full id.
+
+Agents have the same two actions as MCP tools, `answer_peer_permission` and
+`delete_peer`. Only a session in YOLO mode may use them on its own. In every
+other mode, including Auto, Auto Review and Safe Yolo, HAPI shows a permission
+card in that session and waits up to 10 minutes for the user. No other agent can
+answer that card, not even one in YOLO mode. In a shell inside
+such a session, `approve`, `deny` and `delete` refuse and point to the tools.
+
+That refusal is a guide, not a sandbox. An agent that may run any shell command
+can clear `HAPI_SESSION_ID`, or read the CLI token and call the hub itself. What
+its shell may do is up to the agent's own permission mode.
+
 ### `hapi usage`
 
 Shows when agents were working across every machine on the hub.

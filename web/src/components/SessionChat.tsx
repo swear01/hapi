@@ -29,6 +29,8 @@ import { reconcileChatBlocks } from '@/chat/reconcile'
 import { buildConversationOutline } from '@/chat/outline'
 import { buildVisibleChatBlocks, isToolGroupBlock, type ToolGroupBlock, type VisibleChatBlock, visibleBlockRole } from '@/chat/toolGroups'
 import { filterConciseChatBlocks } from '@/chat/conciseView'
+import { getWorkingLabel } from '@/chat/workingLabel'
+import { useWorkingTurn } from '@/hooks/useWorkingTurn'
 import { getAssistantResponseGroups, hasUnambiguousResponseOwner, responseBlockKey, responseBlockIdentity, responseGroupIdentity } from '@/chat/responseGroups'
 import { useUnseenBlockCount } from '@/hooks/useUnseenBlockCount'
 import { useCodexExplorationCollapse } from '@/hooks/useCodexExplorationCollapse'
@@ -74,7 +76,7 @@ import {
     type ComposerSendIntent,
 } from '@/lib/messageDelivery'
 import type { MessageDeliveryMode } from '@hapi/protocol'
-import { hasActiveSteeringTurn } from '@hapi/protocol'
+import { getArchivedFork, hasActiveSteeringTurn } from '@hapi/protocol'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
 import { getClaudeCatalogOptions } from '@/components/AssistantChat/modelOptions'
 import { createAttachmentAdapter } from '@/lib/attachmentAdapter'
@@ -105,6 +107,7 @@ import type { SendMessageAcceptance } from '@/hooks/mutations/useSendMessage'
 import { handoffComposerDraft, transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
 import { SessionHeader } from '@/components/SessionHeader'
 import { CursorMigrationBanner } from '@/components/CursorMigrationBanner'
+import { SessionBuildUpdateBanner } from '@/components/SessionBuildUpdateBanner'
 import { ModelErrorBanner, hasActiveModelError, isBridgeSettling, shouldKeepPendingBridge, visibleBridgeFailureReason } from '@/components/ModelErrorBanner'
 import { TeamPanel } from '@/components/TeamPanel'
 import { SessionStatusPanel } from '@/components/SessionStatusPanel'
@@ -824,7 +827,8 @@ function SessionChatInner(props: SessionChatProps) {
         props.messages.length,
         props.cursorChatOnDisk
     )
-    const inactiveBanner = inactiveSessionBannerKey(props.session, Boolean(props.checkingSession), inactiveCanResume)
+    // The build banner already says that a restarting session comes back.
+    const inactiveBanner = props.session.buildUpdate?.state === 'restarting' ? null : inactiveSessionBannerKey(props.session, Boolean(props.checkingSession), inactiveCanResume)
     const terminalSupported = isRemoteTerminalSupported(props.session.metadata)
     // Offer the agent terminal only for an ACTIVE PTY session: a 'remote'/SDK
     // session has no agent PTY, and an archived/inactive one has no live PTY (and
@@ -1828,6 +1832,34 @@ function SessionChatInner(props: SessionChatProps) {
         () => reconcileChatBlocks(reduced.blocks, blocksByIdRef.current),
         [reduced.blocks]
     )
+    const hubTurnStartedAt = props.session.activeTurnStartedAt ?? null
+    const workingTurn = useWorkingTurn(props.session.thinking, hubTurnStartedAt)
+    // A history window can end inside an older turn; only the hub's start tells it from this one.
+    const showsWorkingTurn = props.viewMode === 'tail' || hubTurnStartedAt !== null
+    // From the full list: the concise view hides the tool that is running.
+    const workingLabel = useMemo(
+        () => props.session.thinking
+            ? getWorkingLabel({
+                flavor: agentFlavor,
+                model: props.session.model ?? null,
+                blocks: showsWorkingTurn ? reconciled.blocks : [],
+                metadata: props.session.metadata,
+                hubStartedAt: hubTurnStartedAt,
+                startedAt: workingTurn.startedAt,
+                wordSeed: workingTurn.wordSeed
+            })
+            : null,
+        [
+            props.session.thinking,
+            props.session.model,
+            props.session.metadata,
+            hubTurnStartedAt,
+            showsWorkingTurn,
+            workingTurn,
+            agentFlavor,
+            reconciled.blocks
+        ]
+    )
     const sessionStatus = useMemo(
         () => buildSessionStatusData({
             goal: reduced.latestGoal,
@@ -2378,6 +2410,11 @@ function SessionChatInner(props: SessionChatProps) {
 
             <CursorMigrationBanner metadata={props.session.metadata} />
 
+            <SessionBuildUpdateBanner
+                update={props.session.buildUpdate}
+                onRestart={() => props.api.restartSessionOnRunnerBuild(props.session.id)}
+            />
+
             {sessionStatus ? <SessionStatusPanel data={sessionStatus} /> : null}
 
             <ModelErrorBanner
@@ -2510,7 +2547,7 @@ function SessionChatInner(props: SessionChatProps) {
                         sessionId={props.session.id}
                         metadata={props.session.metadata}
                         disabled={sessionInactive}
-                        allowInactiveFork={sessionInactive && props.session.metadata?.flavor === 'codex'
+                        allowInactiveFork={sessionInactive && getArchivedFork(props.session.metadata?.flavor) === 'codex-runner'
                             && Boolean(props.session.metadata?.codexSessionId && props.session.metadata?.machineId)}
                         onRefresh={props.onRefresh}
                         onRetryMessage={props.onRetryMessage}
@@ -2720,6 +2757,8 @@ function SessionChatInner(props: SessionChatProps) {
                         onVoiceSessionResolved={props.onVoiceSessionResolved}
                         onResumeStoredDraft={() => handleSend('', undefined, null)}
                         thinking={props.session.thinking}
+                        workingLabel={workingLabel}
+                        activeTurnStartedAt={workingTurn.startedAt}
                         agentState={props.session.agentState}
                         onPendingRequestClick={locatePendingRequest}
                         backgroundTaskCount={props.session.backgroundTaskCount}

@@ -17,7 +17,6 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi.push.disabled',
     'hapi.push.vapidKey',
     'hapi-sidebar-width',
-    'hapi-share-preview-fullscreen', // Last preview layout on this device
     'hapi-static-',
     'hapi:static-cache-version',
     'hapi:hub-web-build',

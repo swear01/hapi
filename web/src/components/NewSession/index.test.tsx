@@ -482,8 +482,6 @@ describe('NewSession launch preferences', () => {
         fireEvent.click(screen.getByRole('button', { name: 'newSession.moreAgents' }))
         await waitFor(() => expect(screen.getByDisplayValue('agy')).toBeDisabled())
         expect(screen.getByDisplayValue('agy')).toHaveAccessibleName(/newSession\.agentUnavailableReason\.notFound/)
-        // An Agent the machine leaves out (Cursor hidden behind unified Grok Build) is not listed at all.
-        expect(screen.queryByDisplayValue('cursor')).not.toBeInTheDocument()
         expect(screen.getByDisplayValue('claude')).toBeEnabled()
         expect(screen.getByTestId('create')).toBeEnabled()
     })
@@ -2208,6 +2206,25 @@ describe('NewSession launch preferences', () => {
             permissionMode: 'plan',
             yolo: undefined
         }))
+    })
+
+    it.each([
+        { hubAgent: 'codex', expected: 'default' },
+        { hubAgent: 'pi', expected: 'yolo' }
+    ] as const)('starts Pi in $expected when the hub yolo default is for $hubAgent', async ({ hubAgent, expected }) => {
+        savePreferredAgent('pi')
+        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'pi-session' })
+        renderWithQuery(
+            <NewSession api={api} machines={[machine]} initialMachineId="machine-1" initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
+            { agent: hubAgent, permissionMode: 'yolo' }
+        )
+
+        await waitFor(() => expect(screen.getByTestId('permission-mode')).toHaveTextContent(expected))
+        fireEvent.click(screen.getByTestId('create'))
+        await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({
+            agent: 'pi',
+            permissionMode: expected
+        })))
     })
 
     it('keeps Create disabled while getHubSettings is pending', async () => {
