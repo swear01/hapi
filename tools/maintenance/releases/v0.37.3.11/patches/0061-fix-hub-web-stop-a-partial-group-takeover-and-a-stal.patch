@@ -1,0 +1,132 @@
+From 6a02f0ba5541ce96df9c93729de3f56e5df2a37d Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 17:37:22 +0000
+Subject: [PATCH 61/72] fix(hub,web): stop a partial group takeover and a stale
+ dissolve prompt
+
+If clearing the new leader fails during a merge, the other members stay where they are. A missing leader uses the same membership rule in the list and the dialog, and the dissolve confirmation closes when that leader disappears.
+---
+ hub/src/sync/sessionCache.ts         |  3 ++-
+ web/src/components/GroupDialog.tsx   | 27 ++++++++++++++++++++++-----
+ web/src/components/SessionHeader.tsx |  8 ++++++--
+ web/src/lib/sessionGroups.ts         |  2 +-
+ 4 files changed, 31 insertions(+), 9 deletions(-)
+
+diff --git a/hub/src/sync/sessionCache.ts b/hub/src/sync/sessionCache.ts
+index 915c1e7bc..a3ebaecd9 100644
+--- a/hub/src/sync/sessionCache.ts
++++ b/hub/src/sync/sessionCache.ts
+@@ -4185,7 +4185,8 @@ export class SessionCache {
+      */
+     private membersFollowNewLeader(memberId: string, oldLeaderId: string, namespace: string, strict: boolean): string[] {
+         const refreshed: string[] = []
+-        if (this.assignGroupLeader(memberId, null, namespace, strict)) refreshed.push(memberId)
++        if (!this.assignGroupLeader(memberId, null, namespace, strict)) return refreshed
++        refreshed.push(memberId)
+         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
+             if (session.id !== memberId && ownGroupLeaderId(session.id, session.metadata) === oldLeaderId) {
+                 if (this.assignGroupLeader(session.id, memberId, namespace, strict)) refreshed.push(session.id)
+diff --git a/web/src/components/GroupDialog.tsx b/web/src/components/GroupDialog.tsx
+index cb32d8ea2..eb120338c 100644
+--- a/web/src/components/GroupDialog.tsx
++++ b/web/src/components/GroupDialog.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from 'react'
++import { useEffect, useState } from 'react'
+ import { useQueryClient } from '@tanstack/react-query'
+ import type { ApiClient } from '@/api/client'
+ import { ApiError, apiErrorMessage } from '@/api/client'
+@@ -127,6 +127,19 @@ export function GroupDialog(props: {
+     const addTargets = others.filter(row =>
+         row.metadata?.groupLeaderId !== self.id && !leadersWithMembers.has(row.id)
+     )
++    const selectableIds = addTargets.map(row => row.id).join('\0')
++    useEffect(() => {
++        const allowed = new Set(selectableIds ? selectableIds.split('\0') : [])
++        setSelected(current => {
++            let changed = false
++            const next = new Set<string>()
++            for (const id of current) {
++                if (allowed.has(id)) next.add(id)
++                else changed = true
++            }
++            return changed ? next : current
++        })
++    }, [selectableIds])
+ 
+     const refresh = async (ids: string[]) => {
+         await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+@@ -154,15 +167,19 @@ export function GroupDialog(props: {
+     }))
+ 
+     const addSelected = () => run([self.id, ...selected], async () => {
++        const failed = new Set<string>()
++        let firstError: unknown = null
+         for (const id of selected) {
+             try {
+                 await api!.updateSessionGroup(id, { action: 'join', leaderId: self.id })
+             } catch (cause) {
+                 if (cause instanceof ApiError && cause.code === 'group_join_own') continue
+-                throw cause
++                failed.add(id)
++                firstError ??= cause
+             }
+         }
+-        setSelected(new Set())
++        setSelected(failed)
++        if (firstError) throw firstError
+     })
+ 
+     return (
+@@ -182,9 +199,9 @@ export function GroupDialog(props: {
+                         </div>
+                     ) : null}
+ 
+-                    {showRole && role === 'member' ? (
++                    {showRole && leader ? (
+                         <p className="text-sm text-[var(--app-hint)]">
+-                            {t('dialog.group.leader', { name: leader ? getSessionTitle(leader) : leaderId! })}
++                            {t('dialog.group.leader', { name: getSessionTitle(leader) })}
+                         </p>
+                     ) : null}
+ 
+diff --git a/web/src/components/SessionHeader.tsx b/web/src/components/SessionHeader.tsx
+index 12434bbd9..6cd13c1c4 100644
+--- a/web/src/components/SessionHeader.tsx
++++ b/web/src/components/SessionHeader.tsx
+@@ -274,6 +274,10 @@ export function SessionHeader(props: {
+     const [groupOpen, setGroupOpen] = useState(false)
+     const [dissolveOpen, setDissolveOpen] = useState(false)
+     const { sessions: groupSessions, isLoading: groupSessionsLoading, error: groupSessionsError } = useSessions(api, { enabled: groupOpen || dissolveOpen })
++    const dissolveLeader = dissolveOpen ? groupSessions.find(row => row.id === session.id) ?? null : null
++    useEffect(() => {
++        if (dissolveOpen && !groupSessionsLoading && !dissolveLeader) setDissolveOpen(false)
++    }, [dissolveOpen, groupSessionsLoading, dissolveLeader])
+     const [exportOpen, setExportOpen] = useState(false)
+     const [archiveOpen, setArchiveOpen] = useState(false)
+     const [deleteOpen, setDeleteOpen] = useState(false)
+@@ -767,9 +771,9 @@ export function SessionHeader(props: {
+                 />
+             ) : null}
+ 
+-            {dissolveOpen && groupSessions.some(row => row.id === session.id) ? (
++            {dissolveLeader ? (
+                 <DissolveGroupDialog
+-                    leader={groupSessions.find(row => row.id === session.id)!}
++                    leader={dissolveLeader}
+                     members={collectGroupMembers(groupSessions).get(session.id) ?? []}
+                     leaderTitle={title}
+                     api={api}
+diff --git a/web/src/lib/sessionGroups.ts b/web/src/lib/sessionGroups.ts
+index 74619b212..1b6b312b4 100644
+--- a/web/src/lib/sessionGroups.ts
++++ b/web/src/lib/sessionGroups.ts
+@@ -71,7 +71,7 @@ function resolveLeader(
+     const leader = knownById.get(leaderId)
+     // A deleted or hidden leader leaves the member as an ordinary row. A leader
+     // that is itself a member would hide its own members, so it does not count.
+-    if (!leader || leader.metadata?.groupLeaderId) return null
++    if (!leader || groupLeaderIdOf(leader)) return null
+     return leader
+ }
+ 

@@ -1,0 +1,344 @@
+From d4108fa3b3329ee8044861f893bb3811ece3a93f Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 67/72] Carry upstream PR #3045: fix(web,hub): stop streamed
+ replies from saturating the browser main thread
+
+Upstream-PR: tiann/hapi#3045
+Source-head: 790b271a2f736950570c385cdc85d1917c891d73
+---
+ docs/api/client-contract/read-state.md        |  5 ++-
+ hub/src/store/messages.ts                     | 31 ++++++++++++++--
+ hub/src/store/sessionReadState.test.ts        | 35 +++++++++++++++++++
+ web/src/components/MarkdownRenderer.test.tsx  |  8 +++++
+ web/src/components/MarkdownRenderer.tsx       |  1 +
+ .../components/assistant-ui/markdown-text.tsx |  8 +++--
+ .../assistant-ui/reasoning.test.tsx           | 11 ++++--
+ web/src/components/assistant-ui/reasoning.tsx |  3 +-
+ web/src/hooks/useSelectedSessionSeen.test.ts  | 32 ++++++++++++++++-
+ web/src/hooks/useSelectedSessionSeen.ts       | 17 +++++++--
+ 10 files changed, 140 insertions(+), 11 deletions(-)
+
+diff --git a/docs/api/client-contract/read-state.md b/docs/api/client-contract/read-state.md
+index 6d4cb07c3..75889fb16 100644
+--- a/docs/api/client-contract/read-state.md
++++ b/docs/api/client-contract/read-state.md
+@@ -22,7 +22,10 @@ readState: { readRevision: number; manualUnread: boolean; version: number }
+ 
+ The hub increments `contentRevision` atomically with a new readable assistant
+ message: answer text, rendered media or an error. User prompts, reasoning, tool
+-traffic, usage, metadata and heartbeats do not advance it. Imported/copied
++traffic, usage, metadata and heartbeats do not advance it. A reply streamed as
++growing `live` snapshots counts once when it starts and once when it settles; the
++snapshots in between keep its revision, so a reply that never settles does not
++become unread again after it was read partway. Imported/copied
+ history starts at zero; live delayed output counts. A replay with the same
+ `localId` keeps its original revision. Meaningful message rows carry their
+ `contentRevision` in REST and SSE.
+diff --git a/hub/src/store/messages.ts b/hub/src/store/messages.ts
+index 3f91ddedc..dbe4bd16a 100644
+--- a/hub/src/store/messages.ts
++++ b/hub/src/store/messages.ts
+@@ -232,8 +232,13 @@ export function addMessage(
+         })
+ 
+         if (hasUnreadMessageContent(content)) {
+-            prepareCached(db, 'UPDATE sessions SET content_revision = content_revision + 1 WHERE id = ?').run(sessionId)
+-            prepareCached(db, 'UPDATE messages SET content_revision = (SELECT content_revision FROM sessions WHERE id = ?) WHERE id = ?').run(sessionId, id)
++            const snapshotRevision = getReplacedSnapshotRevision(db, sessionId, content, msgSeq)
++            if (snapshotRevision !== null) {
++                prepareCached(db, 'UPDATE messages SET content_revision = ? WHERE id = ?').run(snapshotRevision, id)
++            } else {
++                prepareCached(db, 'UPDATE sessions SET content_revision = content_revision + 1 WHERE id = ?').run(sessionId)
++                prepareCached(db, 'UPDATE messages SET content_revision = (SELECT content_revision FROM sessions WHERE id = ?) WHERE id = ?').run(sessionId, id)
++            }
+         }
+         recordUserMessage(db, sessionId, content, stampedAt)
+         const positionAt = invokedAt ?? stampedAt
+@@ -245,6 +250,28 @@ export function addMessage(
+     })()
+ }
+ 
++/**
++ * Revision of the live snapshot that `content` replaces, or `null` when it does
++ * not continue a live text stream. Matches the rows deleteLiveTextSnapshots
++ * removes once `content` is stored: same stream, same window of stored rows.
++ *
++ * A growing reply is one new message, not one per snapshot. Counting every
++ * snapshot made each of them patch the session on every client and made every
++ * open chat acknowledge it.
++ */
++function getReplacedSnapshotRevision(db: Database, sessionId: string, content: unknown, beforeSeq: number): number | null {
++    const streamId = getTextLiveStreamId(content)
++    if (streamId === null) return null
++    const rows = prepareCached(db, `
++        SELECT content, content_revision FROM messages
++        WHERE session_id = ? AND seq < ?
++        ORDER BY seq DESC
++        LIMIT ?
++    `).all(sessionId, beforeSeq, REASONING_SNAPSHOT_LOOKBACK - 1) as Array<Pick<DbMessageRow, 'content' | 'content_revision'>>
++    return rows.find((row) => row.content_revision > 0
++        && getTextLiveStreamId(decodeMessageContent(row.content)) === streamId)?.content_revision ?? null
++}
++
+ /**
+  * How far back to look for the live row of one ACP tool call.
+  *
+diff --git a/hub/src/store/sessionReadState.test.ts b/hub/src/store/sessionReadState.test.ts
+index 3937b66d5..c2c3d87c1 100644
+--- a/hub/src/store/sessionReadState.test.ts
++++ b/hub/src/store/sessionReadState.test.ts
+@@ -23,6 +23,41 @@ describe('session read state', () => {
+         } finally { store.close() }
+     })
+ 
++    it('counts a growing live reply once when it starts and once when it settles', () => {
++        const store = new Store(':memory:')
++        try {
++            const { id } = store.sessions.getOrCreateSession('s', {}, null, 'default')
++            const add = (stream: string, message: string, live: boolean) => store.messages.addMessageSweepingLiveSnapshots(id, {
++                role: 'agent',
++                content: { type: 'codex', data: { type: 'message', id: stream, message, streamSnapshot: true, ...(live ? { live } : {}) } }
++            }).message.contentRevision
++            expect(add('a', 'one', true)).toBe(1)
++            expect(add('a', 'one two', true)).toBe(1)
++            expect(add('a', 'one two three', true)).toBe(1)
++            expect(add('a', 'one two three.', false)).toBe(2)
++            expect(add('b', 'next', true)).toBe(3)
++            expect(store.sessions.getSession(id)?.contentRevision).toBe(3)
++        } finally { store.close() }
++    })
++
++    it('keeps the revision of a live reply across other messages', () => {
++        const store = new Store(':memory:')
++        try {
++            const { id } = store.sessions.getOrCreateSession('s', {}, null, 'default')
++            const add = (data: object) => store.messages.addMessageSweepingLiveSnapshots(id, {
++                role: 'agent', content: { type: 'codex', data: { live: true, ...data } }
++            }).message.contentRevision
++            expect(add({ type: 'message', id: 'a', message: 'one', streamSnapshot: true })).toBe(1)
++            // Sweeping leaves one row but a gap in the sequence numbers.
++            for (let n = 1; n <= 60; n++) add({ type: 'reasoning', id: 'r', message: 'x'.repeat(n) })
++            expect(add({ type: 'message', id: 'a', message: 'one two', streamSnapshot: true })).toBe(1)
++            // Another readable message in between is new; the reply is not.
++            expect(add({ type: 'message', message: 'other', live: false })).toBe(2)
++            expect(add({ type: 'message', id: 'a', message: 'one two three', streamSnapshot: true })).toBe(1)
++            expect(add({ type: 'message', id: 'a', message: 'one two three.', streamSnapshot: true, live: false })).toBe(3)
++        } finally { store.close() }
++    })
++
+     it('a delayed read never consumes a newer reply or another namespace', () => {
+         const store = new Store(':memory:')
+         try {
+diff --git a/web/src/components/MarkdownRenderer.test.tsx b/web/src/components/MarkdownRenderer.test.tsx
+index af6591945..5621b9d5d 100644
+--- a/web/src/components/MarkdownRenderer.test.tsx
++++ b/web/src/components/MarkdownRenderer.test.tsx
+@@ -66,4 +66,12 @@ E = mc^2
+         expect(container.querySelector('.katex')).toBeTruthy()
+         expect(container.querySelector('.katex-display')).toBeFalsy()
+     })
++
++    it('shows added text at once', () => {
++        const view = (content: string) => <I18nProvider><MarkdownRenderer content={content} /></I18nProvider>
++        const { container, rerender } = render(view('The tide'))
++        rerender(view('The tide rises twice a day'))
++
++        expect(container.textContent).toBe('The tide rises twice a day')
++    })
+ })
+diff --git a/web/src/components/MarkdownRenderer.tsx b/web/src/components/MarkdownRenderer.tsx
+index 22fd01854..edb38ff4f 100644
+--- a/web/src/components/MarkdownRenderer.tsx
++++ b/web/src/components/MarkdownRenderer.tsx
+@@ -123,6 +123,7 @@ function MarkdownContent(props: MarkdownRendererProps) {
+         <UriConfirmProvider>
+             <TextMessagePartProvider text={props.content}>
+                 <MarkdownTextPrimitive
++                    smooth={false}
+                     remarkPlugins={props.preserveSingleLineBreaks ? MARKDOWN_PLUGINS_WITH_BREAKS : MARKDOWN_PLUGINS}
+                     rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
+                     components={mergedComponents}
+diff --git a/web/src/components/assistant-ui/markdown-text.tsx b/web/src/components/assistant-ui/markdown-text.tsx
+index bab106d2b..89c7a9bb5 100644
+--- a/web/src/components/assistant-ui/markdown-text.tsx
++++ b/web/src/components/assistant-ui/markdown-text.tsx
+@@ -1067,11 +1067,15 @@ export const defaultComponents: DefaultComponentsMap = memoizeMarkdownComponents
+     img: Image,
+ } as const) as unknown as DefaultComponentsMap
+ 
+-export function MarkdownText({ smooth }: { smooth?: boolean } = {}) {
++// Every reveal step parses the whole part again, so the typewriter must not
++// commit on every animation frame.
++export const STREAMING_SMOOTH = { minCommitMs: 100 } satisfies MarkdownTextPrimitiveProps['smooth']
++
++export function MarkdownText({ smooth = false }: { smooth?: boolean } = {}) {
+     return (
+         <UriConfirmProvider>
+             <MarkdownTextPrimitive
+-                smooth={smooth}
++                smooth={smooth && STREAMING_SMOOTH}
+                 remarkPlugins={MARKDOWN_PLUGINS}
+                 rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
+                 components={defaultComponents}
+diff --git a/web/src/components/assistant-ui/reasoning.test.tsx b/web/src/components/assistant-ui/reasoning.test.tsx
+index c23f1cef5..991e3a232 100644
+--- a/web/src/components/assistant-ui/reasoning.test.tsx
++++ b/web/src/components/assistant-ui/reasoning.test.tsx
+@@ -20,8 +20,12 @@ vi.mock('@assistant-ui/react', () => ({
+ }))
+ 
+ vi.mock('@assistant-ui/react-markdown', () => ({
+-    MarkdownTextPrimitive: ({ smooth }: { smooth?: boolean }) => (
+-        <div data-testid="reasoning-markdown" data-smooth={String(smooth)}>
++    MarkdownTextPrimitive: ({ smooth }: { smooth?: boolean | { minCommitMs?: number } }) => (
++        <div
++            data-testid="reasoning-markdown"
++            data-smooth={String(Boolean(smooth))}
++            data-min-commit-ms={typeof smooth === 'object' ? smooth.minCommitMs : undefined}
++        >
+             reasoning text
+         </div>
+     )
+@@ -32,6 +36,7 @@ vi.mock('@/components/assistant-ui/markdown-text', () => ({
+     MARKDOWN_COMPONENTS_BY_LANGUAGE: {},
+     MARKDOWN_PLUGINS: [],
+     MARKDOWN_REHYPE_PLUGINS: [],
++    STREAMING_SMOOTH: { minCommitMs: 100 },
+     defaultComponents: {},
+     denyOnlyTransform: vi.fn(),
+     UriConfirmProvider: ({ children }: React.PropsWithChildren) => <>{children}</>
+@@ -328,6 +333,8 @@ describe('Reasoning', () => {
+         const view = renderReasoning('Already thought.', 'running')
+ 
+         expect(screen.getByTestId('reasoning-markdown')).toHaveAttribute('data-smooth', 'true')
++        // Without a commit limit it parses the whole part on every frame.
++        expect(screen.getByTestId('reasoning-markdown')).toHaveAttribute('data-min-commit-ms', '100')
+ 
+         view.rerender(<Reasoning type="reasoning" text="Already thought with more." status={{ type: 'running' }} />)
+ 
+diff --git a/web/src/components/assistant-ui/reasoning.tsx b/web/src/components/assistant-ui/reasoning.tsx
+index 50fe6ff9a..f402627af 100644
+--- a/web/src/components/assistant-ui/reasoning.tsx
++++ b/web/src/components/assistant-ui/reasoning.tsx
+@@ -16,6 +16,7 @@ import {
+     MARKDOWN_REHYPE_PLUGINS,
+     defaultComponents,
+     denyOnlyTransform,
++    STREAMING_SMOOTH,
+     UriConfirmProvider,
+ } from '@/components/assistant-ui/markdown-text'
+ 
+@@ -73,7 +74,7 @@ export const Reasoning: ReasoningMessagePartComponent = ({ text, status }) => {
+     return (
+         <UriConfirmProvider>
+             <MarkdownTextPrimitive
+-                smooth={smooth}
++                smooth={smooth && STREAMING_SMOOTH}
+                 remarkPlugins={MARKDOWN_PLUGINS}
+                 rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
+                 components={defaultComponents}
+diff --git a/web/src/hooks/useSelectedSessionSeen.test.ts b/web/src/hooks/useSelectedSessionSeen.test.ts
+index 36b085612..c6ae1560a 100644
+--- a/web/src/hooks/useSelectedSessionSeen.test.ts
++++ b/web/src/hooks/useSelectedSessionSeen.test.ts
+@@ -63,6 +63,7 @@ describe('rendered read receipt', () => {
+         expect(getUnreadSessionCount([head])).toBe(0)
+         view.current.scrollTop = 0
+         act(() => view.current.dispatchEvent(new Event('scroll')))
++        await settle()
+         expect(getUnreadSessionCount([head])).toBe(1)
+         view.current.scrollTop = 100
+         act(() => view.current.dispatchEvent(new Event('scroll')))
+@@ -76,7 +77,8 @@ describe('rendered read receipt', () => {
+         expect(getUnreadSessionCount([head])).toBe(0)
+         unmount()
+         expect(getUnreadSessionCount([head])).toBe(1)
+-        expect(getSessionLastSeenAt('s')).toBe(0)
++        // Only the rendered revision is acknowledged, never the hidden one.
++        expect(getSessionLastSeenAt('s')).toBe(3)
+     })
+ 
+     it('makes progress during continuous scrolling, DOM mutations and rendered revisions', async () => {
+@@ -165,6 +167,9 @@ describe('rendered read receipt', () => {
+     it('keeps a pending check across streaming growth and automatic scroll correction', async () => {
+         const view = viewport()
+         renderHook(() => useSelectedSessionSeen('s', 3, 0, view, content))
++        await settle()
++        const notified = vi.fn()
++        window.addEventListener('hapi.sessionReadState.changed', notified)
+         for (let n = 1; n <= 10; n++) {
+             Object.defineProperty(view.current, 'scrollHeight', { value: 200 + n * 40 })
+             content.current.textContent = String(n)
+@@ -173,9 +178,34 @@ describe('rendered read receipt', () => {
+             act(() => view.current.dispatchEvent(new Event('scroll')))
+             await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+         }
++        window.removeEventListener('hapi.sessionReadState.changed', notified)
++        // Every notification renders the whole session list again.
++        expect(notified).not.toHaveBeenCalled()
+         expect(getSessionLastSeenAt('s')).toBe(3)
+     })
+ 
++    it('gives each growth its own time to repin the tail', async () => {
++        const view = viewport()
++        renderHook(() => useSelectedSessionSeen('s', 3, 0, view, content))
++        await settle()
++        const notified = vi.fn()
++        window.addEventListener('hapi.sessionReadState.changed', notified)
++        const scrollTo = (top: number) => {
++            view.current.scrollTop = top
++            act(() => view.current.dispatchEvent(new Event('scroll')))
++        }
++        scrollTo(0)
++        await act(async () => { await vi.advanceTimersByTimeAsync(20) })
++        scrollTo(100)
++        scrollTo(0)
++        // The first check would run now, before the second growth had two frames.
++        await act(async () => { await vi.advanceTimersByTimeAsync(16) })
++        scrollTo(100)
++        await settle()
++        window.removeEventListener('hapi.sessionReadState.changed', notified)
++        expect(notified).not.toHaveBeenCalled()
++    })
++
+     it('finishes a mature receipt when the tail is repinned after the animation callbacks', async () => {
+         const view = viewport()
+         const { result } = renderHook(() => useSelectedSessionSeen('s', 3, 0, view, content))
+diff --git a/web/src/hooks/useSelectedSessionSeen.ts b/web/src/hooks/useSelectedSessionSeen.ts
+index 400945acd..660043d84 100644
+--- a/web/src/hooks/useSelectedSessionSeen.ts
++++ b/web/src/hooks/useSelectedSessionSeen.ts
+@@ -35,6 +35,7 @@ export function useSelectedSessionSeen(
+         const messages = messagesRef.current
+         if (!enabled || !sessionId || !viewport || !messages) return
+         let stopFollowing: (() => void) | undefined
++        let leaveCheck: object | undefined
+         type Receipt = { revision: number; version: number | undefined; localUnread: string | undefined }
+         let scheduledRevision: number | undefined
+         let ready: Receipt | undefined
+@@ -45,10 +46,22 @@ export function useSelectedSessionSeen(
+         }
+         const update = () => {
+             if (!tailIsVisible(viewport, messages)) {
+-                stopFollowing?.()
+-                stopFollowing = undefined
++                // Growing output leaves the tail for a moment until the thread
++                // pins it again. Following ends only if layout settles there:
++                // each start and stop renders the whole session list.
++                if (stopFollowing && !leaveCheck) {
++                    const check = leaveCheck = {}
++                    nextFrame(() => nextFrame(() => {
++                        if (leaveCheck !== check) return
++                        leaveCheck = undefined
++                        if (tailIsVisible(viewport, messages)) return
++                        stopFollowing?.()
++                        stopFollowing = undefined
++                    }))
++                }
+                 return
+             }
++            leaveCheck = undefined
+             stopFollowing ??= followSessionTail(sessionId)
+             const revision = latest.current.renderedRevision
+             if (revision === undefined) return

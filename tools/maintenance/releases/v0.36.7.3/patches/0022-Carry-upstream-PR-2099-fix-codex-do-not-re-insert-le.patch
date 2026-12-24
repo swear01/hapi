@@ -1,0 +1,262 @@
+From c664d3deec86dd72a7caa74a9b578b56fc8849f7 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:32 +0800
+Subject: [PATCH 22/72] Carry upstream PR #2099: fix(codex): do not re-insert
+ legacy history on shared resume
+
+Upstream head: 32f05118a636291353bd28674ce572d824f81cb9
+---
+ cli/src/agent/sessionFactory.test.ts | 25 +++++++++++
+ cli/src/agent/sessionFactory.ts      | 10 +++++
+ cli/src/codex/shared/projection.ts   |  3 ++
+ cli/src/codex/shared/root.test.ts    | 63 ++++++++++++++++++++++++++--
+ cli/src/codex/shared/root.ts         | 32 ++++++++++++--
+ shared/src/schemas.ts                |  4 ++
+ 6 files changed, 130 insertions(+), 7 deletions(-)
+
+diff --git a/cli/src/agent/sessionFactory.test.ts b/cli/src/agent/sessionFactory.test.ts
+index 6a566d736..dbce26d0d 100644
+--- a/cli/src/agent/sessionFactory.test.ts
++++ b/cli/src/agent/sessionFactory.test.ts
+@@ -376,6 +376,31 @@ describe('bootstrapExistingSession', () => {
+         )
+     })
+ 
++    it.each([
++        { name: 'marks a pre-shared Codex row for legacy turn capture', stored: {}, expected: {} },
++        { name: 'does not mark a hub-created row no launcher ran (archived-fork child)', stored: { hostPid: undefined, forkedFrom: 'source' }, expected: undefined },
++        { name: 'keeps captured legacy turns', stored: { codexLegacyTurns: { 'codex-thread-1': ['turn-1'] }, capabilities: { concurrentClients: true } },
++            expected: { 'codex-thread-1': ['turn-1'] } },
++        { name: 'does not mark a shared-launcher row', stored: { capabilities: { concurrentClients: true } }, expected: undefined },
++        { name: 'does not mark a row that was never bound', stored: { codexSessionId: undefined }, expected: undefined }
++    ])('$name (#2086)', async ({ stored, expected }) => {
++        const session = createSession()
++        session.metadata = { ...session.metadata!, hostPid: 4242, ...stored }
++        const sessionClient = { updateMetadata: vi.fn(), flushMetadata: vi.fn(async () => true) }
++        getSessionMock.mockResolvedValue(session)
++        getOrCreateMachineMock.mockResolvedValue({ id: 'machine-1' })
++        sessionSyncClientMock.mockReturnValue(sessionClient)
++        readSettingsMock.mockResolvedValue({ machineId: 'machine-1' })
++
++        await bootstrapExistingSession({ sessionId: session.id, flavor: 'codex', workingDirectory: '/tmp/project',
++            metadataOverrides: { capabilities: { concurrentClients: true } } })
++
++        // The marker rides the same write that sets concurrentClients.
++        const written = sessionClient.updateMetadata.mock.calls[0][0](session.metadata)
++        expect(written.capabilities.concurrentClients).toBe(true)
++        expect(written.codexLegacyTurns).toEqual(expected)
++    })
++
+     it('preserves a pending claudeRewind intent when reactivating a session', async () => {
+         const session = createSession()
+         session.metadata = {
+diff --git a/cli/src/agent/sessionFactory.ts b/cli/src/agent/sessionFactory.ts
+index 8a25a4be0..509d5bdd4 100644
+--- a/cli/src/agent/sessionFactory.ts
++++ b/cli/src/agent/sessionFactory.ts
+@@ -200,6 +200,16 @@ function pickExistingSessionMetadata(metadata: Metadata | null | undefined): Par
+     if (metadata.conversationHistoryTurns !== undefined) {
+         preserved.conversationHistoryTurns = metadata.conversationHistoryTurns
+     }
++    // A Codex row the pre-shared launcher ran has rows without stable replay
++    // ids. Mark it in the same write that sets concurrentClients, so an
++    // interrupted first bind still captures its stored turns (#2086). A row
++    // the hub created and no launcher ran yet (archived-fork child) has no
++    // hostPid and still needs its history imported by replay.
++    if (metadata.codexLegacyTurns !== undefined) {
++        preserved.codexLegacyTurns = metadata.codexLegacyTurns
++    } else if (metadata.codexSessionId !== undefined && metadata.hostPid !== undefined && !metadata.capabilities?.concurrentClients) {
++        preserved.codexLegacyTurns = {}
++    }
+     if (metadata.conversationHistoryEntryIds !== undefined) {
+         preserved.conversationHistoryEntryIds = metadata.conversationHistoryEntryIds
+     }
+diff --git a/cli/src/codex/shared/projection.ts b/cli/src/codex/shared/projection.ts
+index ef2b56e91..718bbbfb4 100644
+--- a/cli/src/codex/shared/projection.ts
++++ b/cli/src/codex/shared/projection.ts
+@@ -337,9 +337,12 @@ export class SharedCodexProjection {
+         if (!Array.isArray(turns)) return;
+         const titleRevision = this.titleRevision;
+         let latestTitle: string | undefined;
++        const stored = this.session.getMetadata()?.codexLegacyTurns?.[this.threadId];
+         for (const value of turns) {
+             const turn = record(value);
+             if (!Array.isArray(turn.items)) continue;
++            // The legacy launcher already stored this turn without stable ids (#2086).
++            if (stored === 'all' || stored?.includes(string(turn.id) ?? '')) continue;
+             for (const item of turn.items) {
+                 const params = { threadId: this.threadId, turnId: turn.id, item };
+                 const titleKey = `${string(turn.id) ?? 'thread'}:${record(item).id}`;
+diff --git a/cli/src/codex/shared/root.test.ts b/cli/src/codex/shared/root.test.ts
+index 072973039..774586ac1 100644
+--- a/cli/src/codex/shared/root.test.ts
++++ b/cli/src/codex/shared/root.test.ts
+@@ -79,10 +79,10 @@ afterEach(async () => {
+ 
+ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'];
+     attached?: boolean; beforeSubscribe?: RootHost['beforeSubscribe']; validateHistory?: RootHost['validateHistory']; initialState?: AgentState;
+-    resumeSettings?: Record<string, unknown> }) {
++    resumeSettings?: Record<string, unknown>; metadata?: Partial<Metadata>; turns?: NativeTurn[]; metadataFlushed?: boolean }) {
+     const directory = await mkdtemp(join(tmpdir(), 'hapi-shared-root-'));
+     let state: AgentState = opts?.initialState ?? { steeringActive: true };
+-    let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex' };
++    let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', ...opts?.metadata };
+     if (opts?.attached) metadata.codexRuntime = { kind: 'attached', bindingId: '11111111-1111-4111-8111-111111111111', state: 'attached' };
+     let reconnect: (() => void) | null = null;
+     let userMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
+@@ -111,7 +111,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+         rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
+         sendSessionEvent: events, sendAgentMessage: send, emitSessionReady: sessionReady,
+         sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
+-        sendSessionDeath() {}, async flush() {}, close() {}
++        sendSessionDeath() {}, async flush() {}, async flushMetadata() { return opts?.metadataFlushed ?? true; }, close() {}
+     } as unknown as ApiSessionClient;
+     const end = opts?.end ?? (async () => { throw new Error('Unexpected root archive'); });
+     const root = new SharedCodexRoot({ session, sessionInfo: { agentState: state }, workingDirectory: directory } as SessionBootstrapResult, {
+@@ -122,6 +122,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+     } satisfies RootHost);
+     cleanups.push(async () => { await root.close(false); await rm(directory, { recursive: true, force: true }); });
+     await root.prepare();
++    if (opts?.turns) (root.client as unknown as { thread: { turns: NativeTurn[] } }).thread.turns = opts.turns;
+     await root.bind('thread', { model: 'mock', thread: { turns: [] }, ...opts?.resumeSettings }, opts?.attached ?? false);
+     const native = root.client as unknown as {
+         initialized: boolean;
+@@ -540,6 +541,62 @@ async function startCompaction(f: Awaited<ReturnType<typeof fixture>>, id = 'inp
+     return turn;
+ }
+ 
++describe('history stored by the pre-shared launcher (#2086)', () => {
++    const turn = (id: string, text = id): NativeTurn => ({ id, status: 'completed', items: [{ id: `${id}-answer`, type: 'agentMessage', text }] });
++    const replayed = (f: Awaited<ReturnType<typeof fixture>>) => f.send.mock.calls.map(([body]) => body.message ?? body);
++
++    it('captures the stored turns once and replays only later ones, also after a restart', async () => {
++        const f = await fixture({ metadata: { codexLegacyTurns: {} }, turns: [turn('old-1', 'same text'), turn('old-2')] });
++        expect(f.send).not.toHaveBeenCalled();
++        expect(f.metadata().codexLegacyTurns).toEqual({ thread: ['old-1', 'old-2'] });
++
++        f.native.thread.turns.push(turn('new', 'same text'));
++        await f.root.refresh();
++        expect(replayed(f)).toEqual(['same text']);
++        expect(f.send.mock.calls[0][1]).toBe('codex:thread:new:new-answer:agent_message');
++
++        const restarted = await fixture({ metadata: { codexLegacyTurns: f.metadata().codexLegacyTurns }, turns: f.native.thread.turns });
++        expect(replayed(restarted)).toEqual(['same text']);
++        expect(restarted.metadata().codexLegacyTurns).toEqual({ thread: ['old-1', 'old-2'] });
++    });
++
++    it('keeps the full stable-id replay for sessions the shared launcher created', async () => {
++        const f = await fixture({ turns: [turn('old')] });
++        expect(replayed(f)).toEqual(['old']);
++        expect(f.metadata().codexLegacyTurns).toBeUndefined();
++    });
++
++    it('captures child threads per turn and never replays an unreadable one', async () => {
++        const children: Record<string, NativeTurn[]> = { child: [turn('child-old')], broken: [turn('broken-old')] };
++        let readable = false;
++        const request = vi.spyOn(CodexAppServerClient.prototype, 'request').mockImplementation(async function (this: CodexAppServerClient, method, params) {
++            const id = String((params as Record<string, unknown> | undefined)?.threadId);
++            if (method === 'thread/list') return { data: Object.keys(children).map(id => ({ id, parentThreadId: 'thread' })) };
++            if (method === 'thread/loaded/list') return { data: [] };
++            if (method === 'thread/read' && id in children) {
++                if (id === 'broken' && !readable) throw new Error('unreadable');
++                return { thread: { id, parentThreadId: 'thread', turns: children[id] } };
++            }
++            return { model: 'mock', thread: { id: 'thread', turns: [] }, data: [] };
++        });
++        try {
++            const f = await fixture({ metadata: { codexLegacyTurns: {} } });
++            expect(f.send).not.toHaveBeenCalled();
++            expect(f.metadata().codexLegacyTurns).toEqual({ thread: [], child: ['child-old'], broken: 'all' });
++
++            readable = true;
++            children.child.push(turn('child-new'));
++            children.broken.push(turn('broken-new'));
++            await (f.root as unknown as { refreshChildren(subscribe: boolean): Promise<void> }).refreshChildren(false);
++            expect(replayed(f).filter(body => body.type === 'message').map(body => body.message)).toEqual(['child-new']);
++        } finally { request.mockRestore(); }
++    });
++
++    it('fails the bind when the capture cannot be persisted', async () => {
++        await expect(fixture({ metadata: { codexLegacyTurns: {} }, metadataFlushed: false })).rejects.toThrow('legacy Codex history boundary');
++    });
++});
++
+ describe('optional bounded history replay', () => {
+     it.each([
+         { selected: true, fullHistory: false, bounded: true },
+diff --git a/cli/src/codex/shared/root.ts b/cli/src/codex/shared/root.ts
+index fe9422c9d..2b30b90cb 100644
+--- a/cli/src/codex/shared/root.ts
++++ b/cli/src/codex/shared/root.ts
+@@ -329,9 +329,30 @@ export class SharedCodexRoot {
+             response = record(await this.client.request('thread/resume', { threadId }));
+         }
+         this.acceptSettings(response); this.acceptSettings(this.host.settingsFor(threadId) ?? {});
++        await this.captureLegacyTurns();
+         if (!this.host.attached) await this.projectHistory(this.projection, response.thread);
+         await this.refresh(); await this.refreshChildren(true);
+     }
++    /**
++     * The pre-shared launcher stored its rows without stable replay ids, so
++     * replaying those turns would insert them a second time (#2086). Record
++     * once which turns already exist; the projection never replays them.
++     */
++    private async captureLegacyTurns(): Promise<void> {
++        const legacy = this.session.getMetadata()?.codexLegacyTurns;
++        if (!legacy || legacy[this.threadId]) return;
++        const turnIds = async (id: string) => {
++            const turns = (await this.readThread(id, true)).turns;
++            return (Array.isArray(turns) ? turns : []).map(turn => string(record(turn).id)).filter(id => id !== undefined);
++        };
++        const captured: Record<string, string[] | 'all'> = { [this.threadId]: await turnIds(this.threadId) };
++        await this.discoverChildren();
++        // An unreadable child cannot be told apart later, so it is never replayed.
++        for (const id of this.children.keys()) captured[id] = await turnIds(id).catch(() => 'all' as const);
++        this.session.updateMetadata(metadata => ({ ...metadata, codexLegacyTurns: captured }));
++        // Input opens after bind. A turn started before this is durable would be captured as stored on the next start.
++        if (!await this.session.flushMetadata()) throw new Error('Cannot persist the legacy Codex history boundary');
++    }
+     async activate(options: SharedLaunchOptions = {}): Promise<void> {
+         // Restored input cannot run before the cold-resume settings are applied.
+         if (!this.host.attached) await this.initialSettings(options);
+@@ -553,9 +574,7 @@ export class SharedCodexRoot {
+         for (const id of await this.queue.reconcile()) this.refreshedDequeues.add(id);
+         this.alive();
+     }
+-    private async refreshChildren(subscribe: boolean): Promise<void> {
+-        // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
+-        const replayHistory = !this.lazyHistory();
++    private async discoverChildren(): Promise<void> {
+         let cursor: string | undefined;
+         do {
+             const page = record(await this.client.request('thread/list', { ancestorThreadId: this.threadId, cursor,
+@@ -570,7 +589,12 @@ export class SharedCodexRoot {
+             }
+             cursor = string(page.nextCursor);
+         } while (cursor);
+-        const loaded = new Set<string>(); cursor = undefined;
++    }
++    private async refreshChildren(subscribe: boolean): Promise<void> {
++        // 历史回放可省略，子代理发现与实时订阅仍需在重连后恢复。
++        const replayHistory = !this.lazyHistory();
++        await this.discoverChildren();
++        const loaded = new Set<string>(); let cursor: string | undefined;
+         if (subscribe && this.children.size) do {
+             const page = record(await this.client.request('thread/loaded/list', { cursor }));
+             for (const id of Array.isArray(page.data) ? page.data : []) if (typeof id === 'string') loaded.add(id);
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index 367e51b92..ec0feebe6 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -362,6 +362,10 @@ export const MetadataSchema = z.object({
+     opencodeRewind: OpenCodeRewindSchema.optional(),
+     // Codex localId → turnId mapping (durable across runner relaunches).
+     conversationHistoryTurns: z.record(z.string(), z.string().min(1)).optional(),
++    // Codex thread id → turn ids the pre-shared launcher stored without stable
++    // replay ids ('all' for a thread that was unreadable). History replay skips
++    // them. A map without the root thread still awaits its one-time capture.
++    codexLegacyTurns: z.record(z.string(), z.union([z.literal('all'), z.array(z.string().min(1))])).optional(),
+     // Pi localId → append-only session entry id mapping. Pi entry ids are the
+     // only stable native boundary accepted by its fork API.
+     conversationHistoryEntryIds: z.record(z.string(), z.string().min(1)).optional(),
