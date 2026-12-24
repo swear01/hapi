@@ -76,6 +76,8 @@ import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
+// A session resume waits on this one: stay well inside client resume timeouts.
+const CURSOR_UPGRADE_RPC_TIMEOUT_MS = 15_000
 // Codex can spend 30s awaiting startup after preflight and process creation.
 const CODEX_SPAWN_RPC_TIMEOUT_MS = 60_000
 const UPLOAD_CHUNK_RPC_TIMEOUT_MS = 60_000
@@ -686,14 +688,19 @@ export class RpcGateway {
     async prepareCursorImportForMachine(
         machineId: string,
         uuid: string,
-        workspacePath?: string | null
+        workspacePath?: string | null,
+        upgrade?: { minBlobCount: number }
     ): Promise<PrepareCursorImportRpcResponse> {
         // ACP verify can take tens of seconds; reuse the long list timeout.
         const result = await this.machineRpc(
             machineId,
             RPC_METHODS.PrepareCursorImport,
-            { uuid, workspacePath: workspacePath ?? null },
-            MODEL_LIST_RPC_TIMEOUT_MS
+            { uuid, workspacePath: workspacePath ?? null, ...upgrade },
+            upgrade ? CURSOR_UPGRADE_RPC_TIMEOUT_MS : MODEL_LIST_RPC_TIMEOUT_MS,
+            undefined,
+            // The reply decides which store the session uses, so only the machine's
+            // own socket may answer. That room is joined after a namespace check.
+            `machine:${machineId}`
         )
         return PrepareCursorImportRpcResponseSchema.parse(result)
     }
@@ -897,12 +904,19 @@ export class RpcGateway {
         method: string,
         params: unknown,
         timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        requiredRoom?: string
     ): Promise<unknown> {
-        return await this.rpcCall(`${machineId}:${method}`, params, timeoutMs, signal)
+        return await this.rpcCall(`${machineId}:${method}`, params, timeoutMs, signal, requiredRoom)
     }
 
-    private async rpcCall(method: string, params: unknown, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
+    private async rpcCall(
+        method: string,
+        params: unknown,
+        timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
+        signal?: AbortSignal,
+        requiredRoom?: string
+    ): Promise<unknown> {
         const socketId = this.rpcRegistry.getSocketIdForMethod(method)
         if (!socketId) {
             throw new RpcTargetMissingError(method, 'handler-not-registered')
@@ -911,6 +925,10 @@ export class RpcGateway {
         const socket = this.io.of('/cli').sockets.get(socketId)
         if (!socket) {
             throw new RpcTargetMissingError(method, 'socket-disconnected')
+        }
+
+        if (requiredRoom && !socket.rooms.has(requiredRoom)) {
+            throw new RpcTargetMissingError(method, 'handler-not-registered')
         }
 
         if (signal?.aborted) {
