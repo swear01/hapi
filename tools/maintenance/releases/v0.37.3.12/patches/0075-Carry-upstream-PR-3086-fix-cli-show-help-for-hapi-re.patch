@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 14:11:49 +0800
+Subject: [PATCH 75/85] Carry upstream PR #3086: fix(cli): show help for hapi
+ resume --help
+
+Upstream-PR: tiann/hapi#3086
+Source-head: 18c21280543f01e5fe4dc15fc8bd66d4f419e3b8
+---
+ cli/src/commands/resume.test.ts |  9 +++++++++
+ cli/src/commands/resume.ts      | 19 +++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/cli/src/commands/resume.test.ts b/cli/src/commands/resume.test.ts
+index dbc96dcbdd2ab833e76e67a31ca7723d3e111c9d..4d4abc280f65dc36cb02311f17f5e183faa169b5 100644
+--- a/cli/src/commands/resume.test.ts
++++ b/cli/src/commands/resume.test.ts
+@@ -109,6 +109,15 @@ describe('resumeCommand', () => {
+         existsSyncMock.mockReturnValue(true)
+     })
+ 
++    it.each(['--help', '-h'])('shows help for %s without contacting the hub', async (flag) => {
++        const log = vi.spyOn(console, 'log').mockImplementation(() => {})
++        await resumeCommand.run(createContext([flag]))
++        expect(String(log.mock.calls[0]?.[0])).toContain('hapi resume <session-id>')
++        expect(initializeTokenMock).not.toHaveBeenCalled()
++        expect(getLocalResumeTargetMock).not.toHaveBeenCalled()
++        log.mockRestore()
++    })
++
+     it('resumes a Codex target by HAPI session id', async () => {
+         getLocalResumeTargetMock.mockResolvedValue({
+             sessionId: 'hapi-session-1',
+diff --git a/cli/src/commands/resume.ts b/cli/src/commands/resume.ts
+index 7a69548b0b239c9e11a79aa9d9ee8f1e6d2a6216..907e4df8ee36c4fec994dcb89606d3061e6cfac2 100644
+--- a/cli/src/commands/resume.ts
++++ b/cli/src/commands/resume.ts
+@@ -269,6 +269,16 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
+     await RESUME_FLAVORS[target.flavor].launch(target, target.permissionMode)
+ }
+ 
++function showHelp(): void {
++    console.log(`
++${chalk.bold('hapi resume')} - Choose or resume an existing HAPI session
++
++${chalk.bold('Usage:')}
++  hapi resume                Choose from this machine's sessions
++  hapi resume <session-id>   Resume a specific session
++`)
++}
++
+ async function resolveSessionId(api: ApiClient, machineId: string, args: string[]): Promise<string> {
+     const explicit = args[0]
+     if (explicit) {
+@@ -328,7 +338,16 @@ export const resumeCommand: CommandDefinition = {
+     name: 'resume',
+     requiresRuntimeAssets: true,
+     run: async ({ commandArgs }) => {
++        if (commandArgs.includes('--help') || commandArgs.includes('-h')) {
++            showHelp()
++            return
++        }
+         try {
++            // A flag is never a session id; sending it to the hub only yields a 404.
++            const flag = commandArgs.find((arg) => arg.startsWith('-'))
++            if (flag) {
++                throw new Error(`Unexpected flag: ${flag}. Run: hapi resume --help`)
++            }
+             await initializeToken()
+             await maybeAutoStartServer()
+             const { machineId } = await authAndSetupMachineIfNeeded()

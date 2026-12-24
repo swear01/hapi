@@ -1,0 +1,811 @@
+From 8ebd579e7a1c6accd4bc5469258151b36ea0fe9e Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 18:48:31 +0800
+Subject: [PATCH 57/74] Carry upstream PR #2912: fix(cli): publish Kimi resume
+ ids only after native ownership is confirmed
+
+Source-PR: tiann/hapi#2912 @ 8c325efdf96ce9ddfd0ff35c9843fc73cf7a102c
+---
+ cli/src/kimi/kimiLocal.ts                     |   4 +-
+ cli/src/kimi/kimiLocalLauncher.drain.test.ts  |   4 +-
+ .../kimi/kimiLocalLauncher.ownership.test.ts  |  81 ++++++++++++
+ cli/src/kimi/kimiLocalLauncher.ts             |  45 +++++--
+ cli/src/kimi/loop.test.ts                     |  51 +++++++
+ cli/src/kimi/loop.ts                          |   4 -
+ cli/src/kimi/utils/kimiWireLocator.test.ts    | 124 +++++++++++++++---
+ cli/src/kimi/utils/kimiWireLocator.ts         | 124 ++++++++++++++----
+ cli/src/utils/process.ts                      |   9 ++
+ cli/src/utils/spawnWithAbort.ts               |  13 ++
+ cli/src/utils/windowsProcessTree.pwsh.test.ts |  17 +++
+ 11 files changed, 409 insertions(+), 67 deletions(-)
+ create mode 100644 cli/src/kimi/kimiLocalLauncher.ownership.test.ts
+ create mode 100644 cli/src/kimi/loop.test.ts
+
+diff --git a/cli/src/kimi/kimiLocal.ts b/cli/src/kimi/kimiLocal.ts
+index 44ad2db21..baf8bd5fb 100644
+--- a/cli/src/kimi/kimiLocal.ts
++++ b/cli/src/kimi/kimiLocal.ts
+@@ -9,6 +9,7 @@ export async function kimiLocal(opts: {
+     model?: string;
+     yolo?: boolean;
+     plan?: boolean;
++    onSpawn?: (pid: number | undefined) => void;
+ }): Promise<void> {
+     const args: string[] = [];
+ 
+@@ -42,6 +43,7 @@ export async function kimiLocal(opts: {
+         spawnName: 'kimi',
+         installHint: 'Kimi CLI',
+         includeCause: true,
+-        logExit: true
++        logExit: true,
++        onSpawn: opts.onSpawn
+     });
+ }
+diff --git a/cli/src/kimi/kimiLocalLauncher.drain.test.ts b/cli/src/kimi/kimiLocalLauncher.drain.test.ts
+index 9ced94758..e12411976 100644
+--- a/cli/src/kimi/kimiLocalLauncher.drain.test.ts
++++ b/cli/src/kimi/kimiLocalLauncher.drain.test.ts
+@@ -34,7 +34,9 @@ it.each(['pending trailing scan', 'idle watcher'])('forwards the silent append o
+             return Object.assign(() => {}, { verifyIdentity: vi.fn() });
+         });
+         vi.mocked(createKimiWireLocator).mockImplementation(({ onLocated }) => ({
+-            ready: Promise.resolve(),
++            prepare: async () => {},
++            start: () => {},
++            stop: () => {},
+             cleanup: async () => { onLocated(located); }
+         }));
+         run.mockImplementation(async () => {
+diff --git a/cli/src/kimi/kimiLocalLauncher.ownership.test.ts b/cli/src/kimi/kimiLocalLauncher.ownership.test.ts
+new file mode 100644
+index 000000000..d3e060112
+--- /dev/null
++++ b/cli/src/kimi/kimiLocalLauncher.ownership.test.ts
+@@ -0,0 +1,81 @@
++import { EventEmitter } from 'node:events';
++import { mkdir, rm, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { encodeKimiWorkDirKey, getKimiWirePath } from './utils/kimiWireLocator';
++
++const spawnMock = vi.hoisted(() => vi.fn());
++
++vi.mock('cross-spawn', () => ({ default: spawnMock }));
++vi.mock('@/utils/stdinLifecycle', () => ({ releaseStdinForChild: vi.fn() }));
++vi.mock('@/ui/terminalState', () => ({ restoreTerminalState: vi.fn() }));
++
++import { kimiLocalLauncher } from './kimiLocalLauncher';
++
++describe('kimiLocalLauncher pre-spawn and failed-spawn guards', () => {
++    let homeDir: string;
++    let workDir: string;
++    let previousHome: string | undefined;
++
++    beforeEach(async () => {
++        previousHome = process.env.KIMI_CODE_HOME;
++        homeDir = join(tmpdir(), `kimi-launcher-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
++        workDir = join(tmpdir(), `kimi-launcher-wd-${Date.now()}-${Math.random().toString(36).slice(2)}`);
++        await mkdir(homeDir, { recursive: true });
++        await mkdir(workDir, { recursive: true });
++        process.env.KIMI_CODE_HOME = homeDir;
++        spawnMock.mockReset();
++    });
++
++    afterEach(async () => {
++        if (previousHome === undefined) delete process.env.KIMI_CODE_HOME;
++        else process.env.KIMI_CODE_HOME = previousHome;
++        await rm(homeDir, { recursive: true, force: true });
++        await rm(workDir, { recursive: true, force: true });
++    });
++
++    async function seedWire(sessionId: string): Promise<void> {
++        const dir = join(homeDir, 'sessions', encodeKimiWorkDirKey(workDir), sessionId);
++        await mkdir(join(dir, 'agents', 'main'), { recursive: true });
++        await writeFile(join(dir, 'state.json'), JSON.stringify({ workDir }));
++        await writeFile(getKimiWirePath(dir), JSON.stringify({ type: 'metadata' }) + '\n');
++    }
++
++    function makeSession(opts: { sessionId: string | null; queueSize?: number }) {
++        return {
++            path: workDir,
++            sessionId: opts.sessionId,
++            startedBy: 'terminal' as const,
++            startingMode: 'local' as const,
++            queue: { size: () => opts.queueSize ?? 0, reset: vi.fn(), setOnMessage: vi.fn() },
++            client: { rpcHandlerManager: { registerHandler: vi.fn() }, getMetadata: () => ({}), updateMetadata: vi.fn() },
++            getPermissionMode: () => 'default',
++            getModel: () => undefined,
++            onSessionFound: vi.fn(),
++            sendUserMessage: vi.fn(),
++            sendAgentMessage: vi.fn(),
++            sendSessionEvent: vi.fn(),
++            recordLocalLaunchFailure: vi.fn()
++        };
++    }
++
++    it('never adopts a pre-existing resumed journal on spawn ENOENT or pre-launch switch', async () => {
++        await seedWire('session_resumed');
++
++        spawnMock.mockImplementationOnce(() => {
++            const child = Object.assign(new EventEmitter(), { exitCode: null, killed: false, pid: undefined });
++            setTimeout(() => child.emit('error', Object.assign(new Error('spawn kimi ENOENT'), { code: 'ENOENT' })), 40);
++            return child;
++        });
++        const failing = makeSession({ sessionId: 'session_resumed' });
++        await expect(kimiLocalLauncher(failing as never, {})).resolves.toBe('exit');
++        expect(failing.onSessionFound).not.toHaveBeenCalled();
++
++        spawnMock.mockClear();
++        const queued = makeSession({ sessionId: 'session_resumed', queueSize: 1 });
++        await expect(kimiLocalLauncher(queued as never, {})).resolves.toBe('switch');
++        expect(queued.onSessionFound).not.toHaveBeenCalled();
++        expect(spawnMock).not.toHaveBeenCalled();
++    });
++});
+diff --git a/cli/src/kimi/kimiLocalLauncher.ts b/cli/src/kimi/kimiLocalLauncher.ts
+index 7cf4afaf5..1c1b6699b 100644
+--- a/cli/src/kimi/kimiLocalLauncher.ts
++++ b/cli/src/kimi/kimiLocalLauncher.ts
+@@ -28,6 +28,7 @@ export async function kimiLocalLauncher(
+     // wire.jsonl and Kimi's authoritative native title from state.json.
+     const startupTimestampMs = Date.now();
+     let shuttingDown = false;
++    let launchAborted = false;
+     let scanner: KimiWireScanner | null = null;
+     let titleWatcher: KimiSessionTitleWatcher | null = null;
+     let pendingScannerSetup: Promise<void> | null = null;
+@@ -92,7 +93,7 @@ export async function kimiLocalLauncher(
+         startupTimestampMs,
+         resumeSessionId: session.sessionId,
+         onLocated: ({ sessionId, wirePath, statePath }) => {
+-            if (shuttingDown) {
++            if (shuttingDown || launchAborted) {
+                 return;
+             }
+             session.onSessionFound(sessionId);
+@@ -112,15 +113,35 @@ export async function kimiLocalLauncher(
+         startedBy: session.startedBy,
+         startingMode: session.startingMode,
+         launch: async (abortSignal) => {
+-            const approval = mapApprovalMode(session.getPermissionMode() as PermissionMode | undefined);
+-            await kimiLocal({
+-                path: session.path,
+-                sessionId: session.sessionId,
+-                abort: abortSignal,
+-                model: opts.model,
+-                yolo: approval.yolo,
+-                plan: approval.plan
+-            });
++            launchAborted = abortSignal.aborted;
++            const onAbort = () => {
++                launchAborted = true;
++                locator.stop();
++            };
++            abortSignal.addEventListener('abort', onAbort, { once: true });
++            try {
++                await locator.prepare();
++                if (abortSignal.aborted) {
++                    return;
++                }
++                const approval = mapApprovalMode(session.getPermissionMode() as PermissionMode | undefined);
++                await kimiLocal({
++                    path: session.path,
++                    sessionId: session.sessionId,
++                    abort: abortSignal,
++                    model: opts.model,
++                    yolo: approval.yolo,
++                    plan: approval.plan,
++                    onSpawn: (pid) => {
++                        if (!shuttingDown && !launchAborted) {
++                            locator.start(pid);
++                        }
++                    }
++                });
++            } finally {
++                abortSignal.removeEventListener('abort', onAbort);
++                locator.stop();
++            }
+         },
+         sendFailureMessage: (message) => {
+             session.sendSessionEvent({ type: 'message', message });
+@@ -131,10 +152,6 @@ export async function kimiLocalLauncher(
+     });
+ 
+     try {
+-        // Ensure the pre-existing-session snapshot completed before kimi
+-        // spawns; otherwise the session dir created by this launch could be
+-        // captured in the snapshot and permanently excluded from sync.
+-        await locator.ready;
+         return await launcher.run();
+     } finally {
+         shuttingDown = true;
+diff --git a/cli/src/kimi/loop.test.ts b/cli/src/kimi/loop.test.ts
+new file mode 100644
+index 000000000..5466ea511
+--- /dev/null
++++ b/cli/src/kimi/loop.test.ts
+@@ -0,0 +1,51 @@
++import { describe, expect, it, vi } from 'vitest';
++import type { Metadata } from '@/api/types';
++import { MessageQueue2 } from '@/utils/MessageQueue2';
++import type { KimiMode } from './types';
++
++const harness = vi.hoisted(() => ({
++    localLaunch: vi.fn(async (_session: { sessionId: string | null }) => 'exit' as const),
++    remoteLaunch: vi.fn(async (_session: { sessionId: string | null }) => 'exit' as const)
++}));
++
++vi.mock('./kimiLocalLauncher', () => ({
++    kimiLocalLauncher: (session: { sessionId: string | null }) => harness.localLaunch(session)
++}));
++
++vi.mock('./kimiRemoteLauncher', () => ({
++    kimiRemoteLauncher: (session: { sessionId: string | null }) => harness.remoteLaunch(session)
++}));
++
++import { kimiLoop } from './loop';
++
++describe('kimiLoop resume publication', () => {
++    it('does not publish a requested resume id to metadata before a launcher confirms it', async () => {
++        const updateMetadata = vi.fn((updater: (m: Metadata) => Metadata) => updater({ path: '/work', host: 'h' }));
++        const client = {
++            keepAlive: vi.fn(),
++            updateMetadata
++        };
++        let seenSessionId: string | null = null;
++        let metadataCallsAtEntry = -1;
++        harness.localLaunch.mockImplementationOnce(async (session: { sessionId: string | null }) => {
++            seenSessionId = session.sessionId;
++            metadataCallsAtEntry = updateMetadata.mock.calls.length;
++            return 'exit';
++        });
++
++        await kimiLoop({
++            path: '/work',
++            startingMode: 'local',
++            startedBy: 'terminal',
++            onModeChange: vi.fn(),
++            messageQueue: new MessageQueue2<KimiMode>(() => 'k'),
++            session: client as never,
++            api: {} as never,
++            resumeSessionId: 'session_requested'
++        });
++
++        expect(seenSessionId).toBe('session_requested');
++        expect(metadataCallsAtEntry).toBe(0);
++        expect(updateMetadata).not.toHaveBeenCalled();
++    });
++});
+diff --git a/cli/src/kimi/loop.ts b/cli/src/kimi/loop.ts
+index fb8755244..123f67316 100644
+--- a/cli/src/kimi/loop.ts
++++ b/cli/src/kimi/loop.ts
+@@ -42,10 +42,6 @@ export async function kimiLoop(opts: KimiLoopOptions): Promise<void> {
+         permissionMode: opts.permissionMode ?? 'default'
+     });
+ 
+-    if (opts.resumeSessionId) {
+-        session.onSessionFound(opts.resumeSessionId);
+-    }
+-
+     const getCurrentModel = (): string | undefined => {
+         const sessionModel = session.getModel();
+         return sessionModel != null ? sessionModel : opts.model;
+diff --git a/cli/src/kimi/utils/kimiWireLocator.test.ts b/cli/src/kimi/utils/kimiWireLocator.test.ts
+index fc87a68e1..3714b14eb 100644
+--- a/cli/src/kimi/utils/kimiWireLocator.test.ts
++++ b/cli/src/kimi/utils/kimiWireLocator.test.ts
+@@ -1,8 +1,8 @@
+ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+ import { mkdir, rm, writeFile } from 'node:fs/promises';
+ import { existsSync } from 'node:fs';
++import { hostname, tmpdir } from 'node:os';
+ import { join } from 'node:path';
+-import { tmpdir } from 'node:os';
+ import {
+     createKimiWireLocator,
+     encodeKimiWorkDirKey,
+@@ -57,6 +57,22 @@ describe('kimiWireLocator', () => {
+         return sessionDir;
+     }
+ 
++    async function writePresence(sessionDir: string, pid: number, startedAt = Date.now(), host = hostname()): Promise<void> {
++        await mkdir(join(sessionDir, 'presence'), { recursive: true });
++        await writeFile(
++            join(sessionDir, 'presence', `${pid}-marker.json`),
++            JSON.stringify({ version: 1, pid, hostname: host, startedAt })
++        );
++    }
++
++    async function writeLock(sessionId: string, pid: number, startedAt = Date.now(), host = hostname()): Promise<void> {
++        await mkdir(join(homeDir, 'locks', 'sessions'), { recursive: true });
++        await writeFile(
++            join(homeDir, 'locks', 'sessions', `${sessionId}.lock`),
++            JSON.stringify({ version: 1, token: `${pid}:t`, pid, hostname: host, startedAt })
++        );
++    }
++
+     it('locates a freshly created session and resolves its wire path', async () => {
+         const located: LocatedKimiWire[] = [];
+         const locator = createKimiWireLocator({
+@@ -67,11 +83,13 @@ describe('kimiWireLocator', () => {
+         });
+ 
+         try {
+-            // Session dir appears slightly after hapi's launch timestamp.
++            await locator.prepare();
++            locator.start(process.pid);
+             await wait(100);
+-            await seedSession('session_aaa-bbb');
++            const sessionDir = await seedSession('session_aaa-bbb');
++            await writePresence(sessionDir, process.pid);
+ 
+-            await wait(400);
++            await wait(250);
+             expect(located).toHaveLength(1);
+             expect(located[0]?.sessionId).toBe('session_aaa-bbb');
+             expect(located[0]?.wirePath).toBe(getKimiWirePath(join(homeDir, 'sessions', encodeKimiWorkDirKey(workDir), 'session_aaa-bbb')));
+@@ -82,19 +100,23 @@ describe('kimiWireLocator', () => {
+     });
+ 
+     it('targets the resumed session id directly, ignoring creation time', async () => {
+-        await seedSession('session_old-resume');
++        const sessionDir = await seedSession('session_old-resume');
++        const launchTime = Date.now() + 60_000;
++        await writePresence(sessionDir, process.pid, launchTime);
+ 
+         const located: LocatedKimiWire[] = [];
+         const locator = createKimiWireLocator({
+             cwd: workDir,
+-            startupTimestampMs: Date.now() + 60_000, // dir is "older" than launch
++            startupTimestampMs: launchTime,
+             resumeSessionId: 'session_old-resume',
+             intervalMs: 50,
+             onLocated: (result) => located.push(result)
+         });
+ 
+         try {
+-            await wait(300);
++            await locator.prepare();
++            locator.start(process.pid);
++            await wait(200);
+             expect(located).toHaveLength(1);
+             expect(located[0]?.sessionId).toBe('session_old-resume');
+         } finally {
+@@ -103,27 +125,26 @@ describe('kimiWireLocator', () => {
+     });
+ 
+     it('excludes sessions that already existed when the locator started (retry race)', async () => {
+-        // Simulate an immediate `hapi kimi` retry: the previous launch's
+-        // session dir already exists and is within the birth-time grace
+-        // window, but it must not be adopted — the new process has not
+-        // created its session yet.
+-        await seedSession('session_previous-launch');
++        const prevDir = await seedSession('session_previous-launch');
++        await writePresence(prevDir, process.pid);
+ 
+         const located: LocatedKimiWire[] = [];
+         const locator = createKimiWireLocator({
+             cwd: workDir,
+-            startupTimestampMs: Date.now() - 1000, // dir birth time is inside the grace window
++            startupTimestampMs: Date.now() - 1000,
+             intervalMs: 50,
+             onLocated: (result) => located.push(result)
+         });
+ 
+         try {
+-            await wait(300);
++            await locator.prepare();
++            locator.start(process.pid);
++            await wait(200);
+             expect(located).toHaveLength(0);
+ 
+-            // The session created by the new process is still picked up.
+-            await seedSession('session_new-launch');
+-            await wait(300);
++            const newDir = await seedSession('session_new-launch');
++            await writePresence(newDir, process.pid);
++            await wait(200);
+             expect(located).toHaveLength(1);
+             expect(located[0]?.sessionId).toBe('session_new-launch');
+         } finally {
+@@ -143,9 +164,13 @@ describe('kimiWireLocator', () => {
+         });
+ 
+         try {
+-            await seedSession('session_one');
+-            await seedSession('session_two');
+-            await wait(300);
++            await locator.prepare();
++            locator.start(process.pid);
++            const oneDir = await seedSession('session_one');
++            const twoDir = await seedSession('session_two');
++            await writePresence(oneDir, process.pid);
++            await writePresence(twoDir, process.pid);
++            await wait(200);
+ 
+             expect(located).toHaveLength(0);
+             expect(ambiguous).toHaveLength(1);
+@@ -154,4 +179,63 @@ describe('kimiWireLocator', () => {
+             await locator.cleanup();
+         }
+     });
++
++    it('rejects unowned or foreign-host journals and binds once child presence or lock appears', async () => {
++        const startedAt = Date.now();
++        const childPid = process.pid;
++        const foreignPid = childPid + 99_999;
++
++        const locatedFresh: LocatedKimiWire[] = [];
++        const freshLocator = createKimiWireLocator({
++            cwd: workDir,
++            startupTimestampMs: startedAt,
++            intervalMs: 30,
++            onLocated: (result) => locatedFresh.push(result)
++        });
++        try {
++            await freshLocator.prepare();
++            freshLocator.start(childPid);
++
++            const foreignDir = await seedSession('session_foreign');
++            await writePresence(foreignDir, foreignPid, startedAt);
++            await writeLock('session_foreign', foreignPid, startedAt);
++            await wait(100);
++            expect(locatedFresh).toHaveLength(0);
++
++            const remoteHostDir = await seedSession('session_other_host');
++            await writePresence(remoteHostDir, childPid, startedAt, 'other-host.invalid');
++            await wait(100);
++            expect(locatedFresh).toHaveLength(0);
++
++            const ownDir = await seedSession('session_owned_presence');
++            await writePresence(ownDir, childPid, startedAt);
++            await wait(120);
++            expect(locatedFresh.map((r) => r.sessionId)).toEqual(['session_owned_presence']);
++        } finally {
++            await freshLocator.cleanup();
++        }
++
++        const resumedDir = await seedSession('session_owned_lock');
++        const locatedResumed: LocatedKimiWire[] = [];
++        const resumeLocator = createKimiWireLocator({
++            cwd: workDir,
++            startupTimestampMs: startedAt,
++            resumeSessionId: 'session_owned_lock',
++            intervalMs: 30,
++            onLocated: (result) => locatedResumed.push(result)
++        });
++        try {
++            await resumeLocator.prepare();
++            resumeLocator.start(childPid);
++            await writePresence(resumedDir, foreignPid, startedAt);
++            await wait(120);
++            expect(locatedResumed).toHaveLength(0);
++
++            await writeLock('session_owned_lock', childPid, startedAt);
++            await wait(120);
++            expect(locatedResumed.map((r) => r.sessionId)).toEqual(['session_owned_lock']);
++        } finally {
++            await resumeLocator.cleanup();
++        }
++    });
+ });
+diff --git a/cli/src/kimi/utils/kimiWireLocator.ts b/cli/src/kimi/utils/kimiWireLocator.ts
+index 0097be14c..031e92ebe 100644
+--- a/cli/src/kimi/utils/kimiWireLocator.ts
++++ b/cli/src/kimi/utils/kimiWireLocator.ts
+@@ -1,7 +1,9 @@
+ import { createHash } from 'node:crypto';
+ import { readdir, readFile, stat } from 'node:fs/promises';
++import { hostname } from 'node:os';
+ import { join, resolve } from 'node:path';
+ import { logger } from '@/ui/logger';
++import { collectProcessTreePids } from '@/utils/process';
+ import { getKimiCodeHome } from './config';
+ 
+ export type LocatedKimiWire = {
+@@ -11,7 +13,9 @@ export type LocatedKimiWire = {
+ };
+ 
+ export type KimiWireLocator = {
+-    ready: Promise<void>;
++    prepare: () => Promise<void>;
++    start: (childPid?: number) => void;
++    stop: () => void;
+     cleanup: () => Promise<void>;
+ };
+ 
+@@ -77,15 +81,11 @@ export function getKimiStatePath(sessionDir: string): string {
+  */
+ export function createKimiWireLocator(options: KimiWireLocatorOptions): KimiWireLocator {
+     const locator = new KimiWireLocatorImpl(options);
+-    const ready = locator.start().catch((error) => {
+-        logger.debug('[kimi-wire-locator] Failed to initialize', error);
+-    });
+     return {
+-        ready,
+-        cleanup: async () => {
+-            await locator.cleanup();
+-            await ready;
+-        }
++        prepare: () => locator.prepare(),
++        start: (childPid?: number) => locator.start(childPid),
++        stop: () => locator.stop(),
++        cleanup: () => locator.cleanup()
+     };
+ }
+ 
+@@ -98,6 +98,8 @@ class KimiWireLocatorImpl {
+     private readonly onLocated: KimiWireLocatorOptions['onLocated'];
+     private readonly onAmbiguous?: KimiWireLocatorOptions['onAmbiguous'];
+     private readonly initialSessionIds = new Set<string>();
++    private childPid: number | null = null;
++    private prepared = false;
+     private interval: ReturnType<typeof setInterval> | null = null;
+     private scanPromise: Promise<void> | null = null;
+     private stopped = false;
+@@ -112,13 +114,10 @@ class KimiWireLocatorImpl {
+         this.onAmbiguous = options.onAmbiguous;
+     }
+ 
+-    async start(): Promise<void> {
++    async prepare(): Promise<void> {
++        if (this.stopped || this.prepared) return;
++        this.prepared = true;
+         if (!this.resumeSessionId) {
+-            // Snapshot pre-existing sessions: only directories that appear
+-            // AFTER this locator starts may belong to the process hapi just
+-            // spawned. Without this, an immediate retry could bind to the
+-            // previous launch's session (created inside the birth-time grace
+-            // window) before the new process has written anything.
+             try {
+                 const entries = await readdir(this.workspaceDir, { withFileTypes: true });
+                 for (const entry of entries) {
+@@ -130,28 +129,29 @@ class KimiWireLocatorImpl {
+                 // Workspace dir does not exist yet — nothing to exclude.
+             }
+         }
+-        if (this.stopped) return;
++    }
+ 
+-        void this.scan();
++    start(childPid?: number): void {
++        if (this.stopped || this.interval) return;
++        if (typeof childPid !== 'number' || !Number.isSafeInteger(childPid) || childPid <= 0) {
++            return;
++        }
++        this.childPid = childPid;
+         this.interval = setInterval(() => void this.scan(), this.intervalMs);
+         this.interval.unref?.();
+     }
+ 
+-    async cleanup(): Promise<void> {
++    stop(): void {
+         this.stopped = true;
+         if (this.interval) {
+             clearInterval(this.interval);
+             this.interval = null;
+         }
+-        await this.scanPromise?.catch(() => {});
+     }
+ 
+-    private stopPolling(): void {
+-        this.stopped = true;
+-        if (this.interval) {
+-            clearInterval(this.interval);
+-            this.interval = null;
+-        }
++    async cleanup(): Promise<void> {
++        this.stop();
++        await this.scanPromise?.catch(() => {});
+     }
+ 
+     private async scan(): Promise<void> {
+@@ -177,18 +177,22 @@ class KimiWireLocatorImpl {
+                 `[kimi-wire-locator] Ambiguous kimi sessions (${candidates.length} fresh candidates); refusing attachment`,
+                 candidates.map((candidate) => candidate.sessionId)
+             );
+-            this.stopPolling();
++            this.stop();
+             this.onAmbiguous?.(candidates.map((candidate) => candidate.sessionId));
+             return;
+         }
+ 
+         const [located] = candidates;
+         logger.debug(`[kimi-wire-locator] Located ${located.sessionId} at ${located.wirePath}`);
+-        this.stopPolling();
++        this.stop();
+         this.onLocated(located);
+     }
+ 
+     private async listCandidates(): Promise<LocatedKimiWire[]> {
++        const childPid = this.childPid;
++        if (!childPid) {
++            return [];
++        }
+         let entries;
+         try {
+             entries = await readdir(this.workspaceDir, { withFileTypes: true });
+@@ -196,6 +200,16 @@ class KimiWireLocatorImpl {
+             return [];
+         }
+ 
++        let subtreePids: Set<number> | null | undefined;
++        const isChildPid = (pid: number): boolean => {
++            if (pid === childPid) return true;
++            if (subtreePids === undefined) {
++                const tree = collectProcessTreePids(childPid);
++                subtreePids = tree === 'scan_failed' ? null : new Set(tree);
++            }
++            return subtreePids?.has(pid) ?? false;
++        };
++
+         const candidates: LocatedKimiWire[] = [];
+         for (const entry of entries) {
+             if (!entry.isDirectory() || !entry.name.startsWith('session_')) {
+@@ -229,11 +243,67 @@ class KimiWireLocatorImpl {
+                 }
+             }
+ 
++            if (!(await this.isOwnedByChild(entry.name, sessionDir, isChildPid))) {
++                continue;
++            }
++
+             candidates.push({ sessionId: entry.name, wirePath, statePath });
+         }
+         return candidates;
+     }
+ 
++    /** Requires a local presence marker (kimi-code 2.8+) or session lock (2.3.0+) owned by our child tree. */
++    private async isOwnedByChild(
++        sessionId: string,
++        sessionDir: string,
++        isChildPid: (pid: number) => boolean
++    ): Promise<boolean> {
++        const presenceDir = join(sessionDir, 'presence');
++        const presenceFiles = await readdir(presenceDir).catch(() => null);
++        if (presenceFiles) {
++            for (const name of presenceFiles) {
++                if (name.endsWith('.json') && await this.matchesOwnerMarker(join(presenceDir, name), isChildPid)) {
++                    return true;
++                }
++            }
++        }
++        const lockPath = join(getKimiCodeHome(), 'locks', 'sessions', `${sessionId}.lock`);
++        return this.matchesOwnerMarker(lockPath, isChildPid);
++    }
++
++    private async matchesOwnerMarker(
++        filePath: string,
++        isChildPid: (pid: number) => boolean
++    ): Promise<boolean> {
++        let raw: string;
++        try {
++            raw = await readFile(filePath, 'utf8');
++        } catch {
++            return false;
++        }
++        try {
++            const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown; hostname?: unknown };
++            if (typeof parsed.pid !== 'number' || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) {
++                return false;
++            }
++            if (typeof parsed.startedAt !== 'number' || !Number.isFinite(parsed.startedAt)) {
++                return false;
++            }
++            if (parsed.startedAt < this.startupTimestampMs - STARTUP_GRACE_MS) {
++                return false;
++            }
++            if (
++                parsed.hostname !== undefined
++                && (typeof parsed.hostname !== 'string' || (parsed.hostname.length > 0 && parsed.hostname !== hostname()))
++            ) {
++                return false;
++            }
++            return isChildPid(parsed.pid);
++        } catch {
++            return false;
++        }
++    }
++
+     private async matchesWorkDir(sessionDir: string): Promise<boolean> {
+         try {
+             const raw = await readFile(getKimiStatePath(sessionDir), 'utf8');
+diff --git a/cli/src/utils/process.ts b/cli/src/utils/process.ts
+index 1476bba75..43b49e03a 100644
+--- a/cli/src/utils/process.ts
++++ b/cli/src/utils/process.ts
+@@ -302,9 +302,12 @@ export function windowsProcessTreeCimCommand(pid: number): string {
+     // parent links from the same observation, rather than querying each parent.
+     '$processes=@(Get-CimInstance Win32_Process)',
+     'if($processes.Count -eq 0 -or -not ($processes | Where-Object ProcessId -eq $PID)){ throw "Incomplete process snapshot" }',
++    '$created=@{}',
++    'foreach($process in $processes){ if($null -ne $process.CreationDate){ $created[[long]$process.ProcessId]=$process.CreationDate } }',
+     '$children=@{}',
+     'foreach($process in $processes){',
+     '  $parent=[long]$process.ParentProcessId',
++    '  if($null -ne $created[$parent] -and $null -ne $process.CreationDate -and $created[$parent] -gt $process.CreationDate){ continue }',
+     '  if(-not $children.ContainsKey($parent)){ $children[$parent]=[System.Collections.Generic.List[long]]::new() }',
+     '  $children[$parent].Add([long]$process.ProcessId)',
+     '}',
+@@ -440,6 +443,12 @@ function collectProcessTree(pid: number): number[] | 'scan_failed' {
+   return pids;
+ }
+ 
++export function collectProcessTreePids(pid: number): number[] | 'scan_failed' {
++  const n = typeof pid === 'number' ? pid : Number(pid);
++  if (!Number.isFinite(n) || n <= 0) return 'scan_failed';
++  return isWindows() ? collectWindowsProcessTree(n) : collectProcessTree(n);
++}
++
+ /**
+  * Kills a process and all its descendants.
+  * Signals are sent synchronously (children first) to work in exit handlers,
+diff --git a/cli/src/utils/spawnWithAbort.ts b/cli/src/utils/spawnWithAbort.ts
+index 344036846..449924029 100644
+--- a/cli/src/utils/spawnWithAbort.ts
++++ b/cli/src/utils/spawnWithAbort.ts
+@@ -32,6 +32,7 @@ export type SpawnWithAbortOptions = {
+     spawnProcess?: typeof import('node:child_process').spawn;
+     stdio?: StdioOptions;
+     windowsHide?: SpawnOptions['windowsHide'];
++    onSpawn?: (pid: number | undefined) => void;
+ };
+ 
+ export async function spawnWithAbort(options: SpawnWithAbortOptions): Promise<void> {
+@@ -45,6 +46,10 @@ export async function spawnWithAbort(options: SpawnWithAbortOptions): Promise<vo
+         logger.debug(`${logPrefix}${message}`, ...args);
+     };
+ 
++    if (options.signal.aborted) {
++        return;
++    }
++
+     await new Promise<void>((resolve, reject) => {
+         // Note: We intentionally do NOT pass signal to spawn() because Node.js's
+         // built-in abort handling only kills the direct child, not grandchildren.
+@@ -59,6 +64,14 @@ export async function spawnWithAbort(options: SpawnWithAbortOptions): Promise<vo
+             windowsHide: options.windowsHide ?? process.platform === 'win32'
+         });
+ 
++        if (options.onSpawn) {
++            child.once('spawn', () => {
++                if (!options.signal.aborted) {
++                    options.onSpawn?.(child.pid);
++                }
++            });
++        }
++
+         let abortKillTimeout: NodeJS.Timeout | null = null;
+ 
+         const abortHandler = () => {
+diff --git a/cli/src/utils/windowsProcessTree.pwsh.test.ts b/cli/src/utils/windowsProcessTree.pwsh.test.ts
+index 1295baab0..84241939f 100644
+--- a/cli/src/utils/windowsProcessTree.pwsh.test.ts
++++ b/cli/src/utils/windowsProcessTree.pwsh.test.ts
+@@ -81,6 +81,23 @@ ${windowsProcessTreeCimCommand(1234)}
+         expect(result.stdout.trim()).toBe('OK:4000,3000,2000,1234')
+     })
+ 
++    it('drops a parent-child link when the apparent parent started after the child (reused parent PID)', () => {
++        const mock = `
++function Get-CimInstance {
++  param($ClassName, $Filter)
++  [pscustomobject]@{ ProcessId = 1234; ParentProcessId = 0; CreationDate = [datetime]'2026-12-13T10:00:05Z' }
++  [pscustomobject]@{ ProcessId = 2000; ParentProcessId = 1234; CreationDate = [datetime]'2026-12-13T10:00:01Z' }
++  [pscustomobject]@{ ProcessId = 3000; ParentProcessId = 1234; CreationDate = [datetime]'2026-12-13T10:00:06Z' }
++  [pscustomobject]@{ ProcessId = 4000; ParentProcessId = 2000; CreationDate = [datetime]'2026-12-13T10:00:07Z' }
++  [pscustomobject]@{ ProcessId = $PID; ParentProcessId = 0; CreationDate = [datetime]'2026-12-13T10:00:08Z' }
++}
++${windowsProcessTreeCimCommand(1234)}
++`
++        const result = runPwsh(mock)
++        expect(result.status).toBe(0)
++        expect(result.stdout.trim()).toBe('OK:3000,1234')
++    })
++
+     it('emits OK:root alone when the mocked tree has no children', () => {
+         const mock = `
+ function Get-CimInstance {

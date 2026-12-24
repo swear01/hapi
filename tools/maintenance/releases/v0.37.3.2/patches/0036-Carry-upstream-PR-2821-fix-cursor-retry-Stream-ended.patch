@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 00:47:55 +0800
+Subject: [PATCH] Carry upstream PR #2821: fix(cursor): retry "Stream ended
+ without turnEnded" stream drops
+
+Source-PR: tiann/hapi#2821 @ bb04554bd7f5bfe39ea73c20e86dedda71e39f6d
+---
+ cli/src/cursor/cursorAgentMessageClassifier.test.ts | 3 +++
+ cli/src/cursor/cursorAgentMessageClassifier.ts      | 5 +++--
+ cli/src/cursor/cursorAutoRetry.test.ts              | 6 ++++++
+ cli/src/cursor/cursorAutoRetry.ts                   | 5 +++--
+ 4 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/cli/src/cursor/cursorAgentMessageClassifier.test.ts b/cli/src/cursor/cursorAgentMessageClassifier.test.ts
+index b08654431..0d2cc5730 100644
+--- a/cli/src/cursor/cursorAgentMessageClassifier.test.ts
++++ b/cli/src/cursor/cursorAgentMessageClassifier.test.ts
+@@ -41,6 +41,9 @@ describe('classifyCursorAgentMessage', () => {
+         expect(result).not.toBeNull()
+         expect(result?.kind).toBe('connection_stalled')
+         expect(result?.transient).toBe(true)
++        expect(classifyCursorAgentMessage(
++            'Error: RetriableError: Stream ended without turnEnded — connection likely dropped mid-stream'
++        )).toMatchObject({ kind: 'connection_stalled', transient: true })
+     })
+ 
+     it('classifies context_window', () => {
+diff --git a/cli/src/cursor/cursorAgentMessageClassifier.ts b/cli/src/cursor/cursorAgentMessageClassifier.ts
+index aa99b7460..239b61fc7 100644
+--- a/cli/src/cursor/cursorAgentMessageClassifier.ts
++++ b/cli/src/cursor/cursorAgentMessageClassifier.ts
+@@ -126,8 +126,9 @@ const PATTERNS: Pattern[] = [
+         transient: true
+     },
+     {
+-        test: (t) => /^[ \t]*Error: T: Connection stalled/im.test(t)
+-            || /^[ \t]*Error: RetriableError: Connection stalled/im.test(t),
++        // "Stream ended without turnEnded — connection likely dropped mid-stream"
++        // is cursor-agent's own wording for a dropped upstream stream (#2820).
++        test: (t) => /^[ \t]*Error: (?:T|RetriableError): (?:Connection stalled|Stream ended without turnEnded)/im.test(t),
+         kind: 'connection_stalled',
+         transient: true
+     },
+diff --git a/cli/src/cursor/cursorAutoRetry.test.ts b/cli/src/cursor/cursorAutoRetry.test.ts
+index 2fdf27f35..efb4c153f 100644
+--- a/cli/src/cursor/cursorAutoRetry.test.ts
++++ b/cli/src/cursor/cursorAutoRetry.test.ts
+@@ -13,5 +13,11 @@ describe('Cursor automatic retry classification', () => {
+         expect(stripRetryableCursorError(
+             'Example:\n```text\nError: RetriableError: [canceled] http/2 stream closed\n```'
+         )).toBeNull();
++        expect(stripRetryableCursorError(
++            'Partial answer\n\nError: RetriableError: Stream ended without turnEnded — connection likely dropped mid-stream'
++        )).toBe('Partial answer');
++        expect(stripRetryableCursorError(
++            'The log said:\n\n    Error: RetriableError: Stream ended without turnEnded — connection likely dropped mid-stream\n\nSo the stream dropped.'
++        )).toBeNull();
+     });
+ });
+diff --git a/cli/src/cursor/cursorAutoRetry.ts b/cli/src/cursor/cursorAutoRetry.ts
+index 5c2800e6e..56c2443ba 100644
+--- a/cli/src/cursor/cursorAutoRetry.ts
++++ b/cli/src/cursor/cursorAutoRetry.ts
+@@ -1,7 +1,8 @@
+ export const CURSOR_AUTO_RETRY_LIMIT = 3;
+ 
+-const RETRYABLE_CURSOR_ERROR = /(?:Error: (?:T|RetriableError): \[(?:canceled|deadline_exceeded|unavailable)\]|http\/(?:1\.1|2).*stream closed|connection (?:reset|stalled|closed)|ACP request 'session\/prompt' timed out after \d+ms)/i;
+-const INLINE_CURSOR_ERROR = /^[ \t]*Error: (?:T|RetriableError):/im;
++const RETRYABLE_CURSOR_ERROR = /(?:Error: (?:T|RetriableError): (?:\[(?:canceled|deadline_exceeded|unavailable)\]|Stream ended without turnEnded)|http\/(?:1\.1|2).*stream closed|connection (?:reset|stalled|closed)|ACP request 'session\/prompt' timed out after \d+ms)/i;
++// 4+ spaces or a tab is CommonMark indented code (a quoted example), same as the classifier.
++const INLINE_CURSOR_ERROR = /^ {0,3}Error: (?:T|RetriableError):/im;
+ 
+ export function isRetryableCursorError(error: unknown): boolean {
+     const message = error instanceof Error ? error.message : String(error);

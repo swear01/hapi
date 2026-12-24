@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 16:18:42 +0000
+Subject: [PATCH 59/84] fix(web): keep group edits from stealing a group or a
+ stale dissolve
+
+Adding another leader pulled that leader's members along with no signal, a refresh failure could surface as the mutation failing, and Dissolve stayed armed when nothing was live. The client contract now describes the group route.
+---
+ docs/api/client-contract/rest.md        | 18 ++++++++++++------
+ docs/guide/session-list.md              |  2 +-
+ shared/src/apiTypes.ts                  |  3 ++-
+ web/src/components/GroupDialog.test.tsx | 13 +++++++++++++
+ web/src/components/GroupDialog.tsx      | 15 +++++++++++----
+ web/src/components/SessionHeader.tsx    |  8 ++++++--
+ 6 files changed, 45 insertions(+), 14 deletions(-)
+
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 0282a7616..646704a2b 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -84,6 +84,7 @@ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiType
+ | `PATCH /api/sessions/:id` | `{name?, titleLocked?}` (at least one; name: 1–255 chars; lock: boolean) | `{ok: true}` (rename) |
+ | `PATCH /api/sessions/:id/summary` | `{text, titleLocked?}` (text: 1–255 chars; lock: boolean) | `{ok: true}` |
+ | `PUT /api/sessions/:id/pin` | `{mode: 'none'\|'project'\|'global'}` | `{ok: true}` |
++| `PATCH /api/sessions/:id/group` | `{action:'join', leaderId}` \| `{action:'leave'}` \| `{action:'promoteLeader'}` (`UpdateSessionGroupRequestSchema`). `leaderId` may be the leader or any member of the target group | `{ok: true}`; 400 invalid body; 404 `not_found` / `group_target_not_found`; 409 `group_join_own` / `group_not_member` / `group_update_failed` |
+ | `POST /api/sessions/:id/switch` | `{}` | `{ok: true}` — hands terminal-controlled session over to remote control |
+ | `POST /api/sessions/:id/clear` | `{}` | `{sessionId}` — shared sessions only; resume inactive sessions through the Runner first, then create a new root; navigate only the initiating view |
+ | `POST /api/sessions/:id/title-suggestion` | — | `{title}`; errors pass through 422/429/500/503 |
+@@ -433,9 +434,14 @@ order `name`, `summary`, `promptTitle`, then the path fallback. Because
+ `promptTitle` is separate from `summary`, it never blocks generated or native titles.
+ 
+ `metadata.groupLeaderId` is an optional, Hub-owned session id carried on both
+-the session and its list summary. It is set once, when the session is created
+-through `POST /api/machines/:id/spawn` with a `parentSessionId`, and agent
+-metadata writes cannot set or clear it. The session it names is the leader of
+-a two-level group and never has a `groupLeaderId` of its own. Clients may nest
+-members under the leader; a client that ignores the field lists them as
+-ordinary sessions. The leader can be deleted, so the id may not resolve.
++the session and its list summary. Spawn with `parentSessionId` sets it to that
++session's own leader, or to that session when it has none. `PATCH
++/api/sessions/:id/group` changes it later: `join` moves this session under the
++target group's leader and, when this session itself leads a group, moves its
++members too; `leave` clears it; `promoteLeader` makes this member the leader
++and points the previous leader and the other members at it. Joining your own
++group is rejected. Agent metadata writes cannot set or clear it. The session
++it names is the leader of a two-level group and never has a `groupLeaderId` of
++its own. Clients may nest members under the leader; a client that ignores the
++field lists them as ordinary sessions. The leader can be deleted, so the id
++may not resolve.
+diff --git a/docs/guide/session-list.md b/docs/guide/session-list.md
+index e786a69a3..b614e5a64 100644
+--- a/docs/guide/session-list.md
++++ b/docs/guide/session-list.md
+@@ -65,7 +65,7 @@ rather than as waiting for input.
+ 
+ ## Session groups
+ 
+-A session that spawns other sessions with [`spawn_peer`](./peer-sessions.md#session-groups) leads a group, and the Web list keeps the group together:
++A session that spawns other sessions with [`spawn_peer`](./peer-sessions.md#session-groups) leads a group, and the Web list keeps the group together. **Group…** in the open session's header can also join a group, leave one, add sessions, or hand leadership to a member:
+ 
+ - Members are not listed as rows of their own. The leader's row has a second line with the member count; select it to open or fold the member list. Lists start folded, and the ones you open are remembered in this browser for the current hub and namespace.
+ - That line also counts the members that are waiting on you (an approval or a question), working, and unread, so a folded group still shows what needs attention.
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index ca33d36e2..f98558a8c 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -572,7 +572,8 @@ export const SetSessionPinnedRequestSchema = z.object({
+ 
+ export type SetSessionPinnedRequest = z.infer<typeof SetSessionPinnedRequestSchema>
+ 
+-/** Manual session-group edit (`PATCH /api/sessions/:id/group`). Groups stay two levels. */
++/** Manual session-group edit (`PATCH /api/sessions/:id/group`). Groups stay two levels.
++ *  `join.leaderId` may name any session in the target group; a member resolves to that group's leader. */
+ export const UpdateSessionGroupRequestSchema = z.discriminatedUnion('action', [
+     z.object({
+         action: z.literal('join'),
+diff --git a/web/src/components/GroupDialog.test.tsx b/web/src/components/GroupDialog.test.tsx
+index 01971ce39..258323463 100644
+--- a/web/src/components/GroupDialog.test.tsx
++++ b/web/src/components/GroupDialog.test.tsx
+@@ -49,6 +49,19 @@ describe('GroupDialog', () => {
+         expect(screen.queryByRole('button', { name: 'Dissolve group' })).toBeNull()
+     })
+ 
++    it('offers another group through its leader, not by adding that leader', () => {
++        const self = session('self', 'Me')
++        const leader = session('leader', 'Alpha')
++        const member = session('member', 'Member', 'leader')
++        const outside = session('outside', 'Outside')
++        renderDialog(self, [self, leader, member, outside])
++
++        expect(screen.getByRole('button', { name: /Alpha/ })).toBeInTheDocument()
++        expect(screen.getByRole('checkbox', { name: 'Member' })).toBeInTheDocument()
++        expect(screen.getByRole('checkbox', { name: 'Outside' })).toBeInTheDocument()
++        expect(screen.queryByRole('checkbox', { name: 'Alpha' })).toBeNull()
++    })
++
+     it('joins the picked session', async () => {
+         const self = session('self', 'Me')
+         const other = session('other', 'Other')
+diff --git a/web/src/components/GroupDialog.tsx b/web/src/components/GroupDialog.tsx
+index a5cb2a34c..605c78043 100644
+--- a/web/src/components/GroupDialog.tsx
++++ b/web/src/components/GroupDialog.tsx
+@@ -121,7 +121,14 @@ export function GroupDialog(props: {
+         const targetLeader = storedLeaderId(row) ?? row.id
+         return !leaderId || targetLeader !== leaderId
+     })
+-    const addTargets = others.filter(row => row.metadata?.groupLeaderId !== self.id)
++    // Adding a leader joins that whole group. Offer its members instead.
++    const leadersWithMembers = new Set(sessions.flatMap(row => {
++        const leader = storedLeaderId(row)
++        return leader ? [leader] : []
++    }))
++    const addTargets = others.filter(row =>
++        row.metadata?.groupLeaderId !== self.id && !leadersWithMembers.has(row.id)
++    )
+ 
+     const refresh = async (ids: string[]) => {
+         await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+@@ -134,11 +141,11 @@ export function GroupDialog(props: {
+         setError(null)
+         try {
+             await action()
+-            await refresh(ids)
+         } catch (cause) {
+             setError(apiErrorMessage(cause, t('dialog.group.error')))
+-            await refresh(ids)
+         } finally {
++            // A failed refresh must not mask the mutation or escape `void run(...)`.
++            await refresh(ids).catch(() => {})
+             setPending(false)
+         }
+     }
+@@ -162,7 +169,7 @@ export function GroupDialog(props: {
+ 
+     return (
+         <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
+-            <DialogContent>
++            <DialogContent className="max-h-[90dvh] overflow-y-auto">
+                 <DialogHeader>
+                     <DialogTitle>{t('dialog.group.title')}</DialogTitle>
+                 </DialogHeader>
+diff --git a/web/src/components/SessionHeader.tsx b/web/src/components/SessionHeader.tsx
+index f8677b8d8..a33234161 100644
+--- a/web/src/components/SessionHeader.tsx
++++ b/web/src/components/SessionHeader.tsx
+@@ -11,7 +11,7 @@ import { SessionExportDialog } from '@/components/SessionExportDialog'
+ import { RenameSessionDialog } from '@/components/RenameSessionDialog'
+ import { LinkPrDialog } from '@/components/LinkPrDialog'
+ import { GroupDialog } from '@/components/GroupDialog'
+-import { DissolveGroupDialog } from '@/components/DissolveGroupDialog'
++import { DissolveGroupDialog, getGroupDissolveTargets } from '@/components/DissolveGroupDialog'
+ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+ import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
+ import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
+@@ -763,7 +763,11 @@ export function SessionHeader(props: {
+                     api={api}
+                     onClose={() => setGroupOpen(false)}
+                     onDissolve={() => {
+-                        if (!groupSessions.some(row => row.id === session.id)) return
++                        const leader = groupSessions.find(row => row.id === session.id)
++                        if (!leader) return
++                        const members = collectGroupMembers(groupSessions).get(leader.id) ?? []
++                        const targets = getGroupDissolveTargets(leader, members, api?.getReadStateScope?.() ?? null)
++                        if (targets.live.length === 0) return
+                         setGroupOpen(false)
+                         setDissolveOpen(true)
+                     }}

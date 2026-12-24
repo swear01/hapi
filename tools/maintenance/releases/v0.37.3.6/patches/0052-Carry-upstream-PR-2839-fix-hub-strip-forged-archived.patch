@@ -1,0 +1,435 @@
+From 7d5905f2423dd3fa58a300cbd891441c5d3c69fb Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:02 +0800
+Subject: [PATCH 52/62] Carry upstream PR #2839: fix(hub): strip forged
+ archived lifecycle on REST create/adopt
+
+Source-PR: tiann/hapi#2839 @ babd9cf605a96394db30b0d92b954bece33580ed
+---
+ hub/src/store/sessions.test.ts            |  85 +++++++++++++++
+ hub/src/store/sessions.ts                 |  15 ++-
+ hub/src/web/routes/cli.test.ts            | 123 ++++++++++++++++++++++
+ hub/src/web/routes/cli.ts                 |  18 +++-
+ shared/src/archivedLifecycleStrip.test.ts |  33 ++++++
+ shared/src/archivedLifecycleStrip.ts      |  52 +++++++++
+ shared/src/index.ts                       |   1 +
+ 7 files changed, 322 insertions(+), 5 deletions(-)
+ create mode 100644 shared/src/archivedLifecycleStrip.test.ts
+ create mode 100644 shared/src/archivedLifecycleStrip.ts
+
+diff --git a/hub/src/store/sessions.test.ts b/hub/src/store/sessions.test.ts
+index 473f8822c..2ad5d9372 100644
+--- a/hub/src/store/sessions.test.ts
++++ b/hub/src/store/sessions.test.ts
+@@ -360,6 +360,91 @@ describe('getOrCreateSession: requested identity', () => {
+         store.close()
+     })
+ 
++    it('preserves explicit null metadata on adopt (#2839)', () => {
++        const store = makeStore()
++        const allocatedId = randomUUID()
++        store.sessions.getOrCreateSession(
++            `machine-spawn:${allocatedId}`,
++            {
++                path: '/tmp/project',
++                host: 'localhost',
++                flavor: 'claude',
++                machineId: 'm1',
++                startedBy: 'runner',
++                startedFromRunner: true,
++            },
++            null,
++            'default',
++            undefined,
++            undefined,
++            undefined,
++            allocatedId,
++        )
++
++        const adopted = store.sessions.adoptPreallocatedSession(
++            allocatedId,
++            randomUUID(),
++            null,
++            null,
++            'default',
++        )
++        expect(adopted.metadata).toBeNull()
++        store.close()
++    })
++
++    it('strips forged lifecycleState=archived on adopt of a live stub (#2839)', () => {
++        const store = makeStore()
++        const allocatedId = randomUUID()
++        store.sessions.getOrCreateSession(
++            `machine-spawn:${allocatedId}`,
++            {
++                path: '/tmp/project',
++                host: 'localhost',
++                flavor: 'claude',
++                machineId: 'm1',
++                startedBy: 'runner',
++                startedFromRunner: true,
++                lifecycleState: 'running',
++                lifecycleStateSince: 1_700_000_000_000,
++            },
++            null,
++            'default',
++            undefined,
++            undefined,
++            undefined,
++            allocatedId,
++        )
++
++        const adopted = store.sessions.adoptPreallocatedSession(
++            allocatedId,
++            randomUUID(),
++            {
++                path: '/tmp/project',
++                host: 'localhost',
++                flavor: 'claude',
++                machineId: 'm1',
++                startedBy: 'runner',
++                startedFromRunner: true,
++                hostPid: 4242,
++                lifecycleState: 'archived',
++                archivedBy: 'cli',
++                archiveReason: 'smuggled',
++                lifecycleStateSince: 1,
++            },
++            null,
++            'default',
++        )
++        const meta = adopted.metadata as {
++            lifecycleState?: string
++            lifecycleStateSince?: number
++            hostPid?: number
++        } | null
++        expect(meta?.lifecycleState).toBe('running')
++        expect(meta?.lifecycleStateSince).toBe(1_700_000_000_000)
++        expect(meta?.hostPid).toBe(4242)
++        store.close()
++    })
++
+     it('rejects adopt of an archived preallocated stub', () => {
+         const store = makeStore()
+         const allocatedId = randomUUID()
+diff --git a/hub/src/store/sessions.ts b/hub/src/store/sessions.ts
+index 0bbefca86..2c1c6eb11 100644
+--- a/hub/src/store/sessions.ts
++++ b/hub/src/store/sessions.ts
+@@ -3,6 +3,7 @@ import { prepareCached } from './statementCache'
+ import { bumpSessionDeletionEpoch } from './sessionInvalidation'
+ import { randomUUID } from 'node:crypto'
+ import { preserveSessionTitle } from './sessionTitleLock'
++import { stripIncomingArchivedLifecycle } from '@hapi/protocol'
+ 
+ import type { StoredSession, VersionedUpdateResult } from './types'
+ import { safeJsonParse } from './json'
+@@ -520,7 +521,19 @@ export function adoptPreallocatedSession(
+         }
+ 
+         const now = Date.now()
+-        const metadataJson = JSON.stringify(preserveSessionTitle(existing.metadata, mergeSessionMetadata(existing.metadata, metadata)))
++        // #2839: adopt must not let CLI introduce archived over a live stub.
++        // Only object metadata is sanitised — null/undefined pass through so
++        // mergeSessionMetadata keeps returning null (no {} carry-forward).
++        const adoptSanitized = isPlainObject(metadata)
++            ? stripIncomingArchivedLifecycle(
++                { ...metadata },
++                isPlainObject(existing.metadata) ? existing.metadata : {},
++            )
++            : metadata
++        const metadataJson = JSON.stringify(preserveSessionTitle(
++            existing.metadata,
++            mergeSessionMetadata(existing.metadata, adoptSanitized),
++        ))
+         const agentStateJson = agentState === null || agentState === undefined ? null : JSON.stringify(agentState)
+         const stubTag = machineSpawnPreallocTag(id)
+ 
+diff --git a/hub/src/web/routes/cli.test.ts b/hub/src/web/routes/cli.test.ts
+index 37cb35cc6..6258ed436 100644
+--- a/hub/src/web/routes/cli.test.ts
++++ b/hub/src/web/routes/cli.test.ts
+@@ -359,6 +359,129 @@ describe('cli lazy session creation', () => {
+         )
+     })
+ 
++    it('strips lifecycleState=archived from POST /cli/sessions create (#2839)', async () => {
++        const getOrCreateSession = mock(() => ({ id: sessionId }))
++        const app = createApp({
++            getOrCreateSession,
++        } as never)
++
++        const response = await app.request('/cli/sessions', {
++            method: 'POST',
++            headers: {
++                ...authHeaders(),
++                'content-type': 'application/json',
++            },
++            body: JSON.stringify({
++                id: sessionId,
++                tag: 'archive-smuggle',
++                metadata: {
++                    path: '/tmp/project',
++                    lifecycleState: 'archived',
++                    archivedBy: 'cli',
++                    archiveReason: 'smuggled',
++                    lifecycleStateSince: 1,
++                },
++            }),
++        })
++
++        expect(response.status).toBe(200)
++        expect(getOrCreateSession).toHaveBeenCalledWith(
++            'archive-smuggle',
++            { path: '/tmp/project' },
++            null,
++            'default',
++            undefined,
++            undefined,
++            undefined,
++            sessionId,
++        )
++    })
++
++    it('retains running lifecycle metadata on POST /cli/sessions create (#2839)', async () => {
++        const getOrCreateSession = mock(() => ({ id: sessionId }))
++        const app = createApp({
++            getOrCreateSession,
++        } as never)
++
++        const response = await app.request('/cli/sessions', {
++            method: 'POST',
++            headers: {
++                ...authHeaders(),
++                'content-type': 'application/json',
++            },
++            body: JSON.stringify({
++                id: sessionId,
++                tag: 'running-keep',
++                metadata: {
++                    path: '/tmp/project',
++                    lifecycleState: 'running',
++                    lifecycleStateSince: 1_700_000_000_000,
++                },
++            }),
++        })
++
++        expect(response.status).toBe(200)
++        expect(getOrCreateSession).toHaveBeenCalledWith(
++            'running-keep',
++            {
++                path: '/tmp/project',
++                lifecycleState: 'running',
++                lifecycleStateSince: 1_700_000_000_000,
++            },
++            null,
++            'default',
++            undefined,
++            undefined,
++            undefined,
++            sessionId,
++        )
++    })
++
++    it('passes adopt lifecycle metadata through for store sanitiser (#2839)', async () => {
++        const adoptPreallocatedSession = mock(() => ({ id: sessionId }))
++        const app = createApp({
++            adoptPreallocatedSession,
++        } as never)
++
++        const response = await app.request('/cli/sessions', {
++            method: 'POST',
++            headers: {
++                ...authHeaders(),
++                'content-type': 'application/json',
++            },
++            body: JSON.stringify({
++                id: sessionId,
++                tag: 'adopt-smuggle',
++                adopt: true,
++                metadata: {
++                    path: '/tmp/project',
++                    lifecycleState: 'archived',
++                    archivedBy: 'cli',
++                    archiveReason: 'smuggled',
++                    lifecycleStateSince: 1,
++                },
++            }),
++        })
++
++        expect(response.status).toBe(200)
++        expect(adoptPreallocatedSession).toHaveBeenCalledWith(
++            sessionId,
++            'adopt-smuggle',
++            {
++                path: '/tmp/project',
++                lifecycleState: 'archived',
++                archivedBy: 'cli',
++                archiveReason: 'smuggled',
++                lifecycleStateSince: 1,
++            },
++            null,
++            'default',
++            undefined,
++            undefined,
++            undefined,
++        )
++    })
++
+     it('rejects session create with invalid metadata.externalRefs when awareness is enabled', async () => {
+         const getOrCreateSession = mock(() => ({ id: sessionId }))
+         const app = createApp({
+diff --git a/hub/src/web/routes/cli.ts b/hub/src/web/routes/cli.ts
+index 0868c2628..da3605554 100644
+--- a/hub/src/web/routes/cli.ts
++++ b/hub/src/web/routes/cli.ts
+@@ -9,7 +9,8 @@ import {
+     PROTOCOL_VERSION,
+     SetExternalRefsRequestSchema,
+     UpsertExternalRefRequestSchema,
+-    upsertGithubPrIntoExternalRefs
++    upsertGithubPrIntoExternalRefs,
++    withoutArchivedLifecycleFields,
+ } from '@hapi/protocol'
+ import { getConfiguration, type ConfigSource } from '../../configuration'
+ import { readAgentTitlePolicy } from '../../config/agentTitlePolicy'
+@@ -155,14 +156,23 @@ export function createCliRoutes(
+         }
+ 
+         try {
+-            const metadata = stripExternalRefsWhenAwarenessDisabled(
++            let metadata = stripExternalRefsWhenAwarenessDisabled(
+                 parsed.data.metadata,
+                 readConfiguration().githubPrAwareness
+             )
+             // The hub alone decides group membership (machine spawn). Dropping
+             // the key lets the store carry the stub's own value forward.
+-            if (metadata && typeof metadata === 'object') {
+-                delete (metadata as Record<string, unknown>).groupLeaderId
++            // #2839: strip forged archived on *create* only when the incoming
++            // state is archived. Ordinary `running` (+ since) must pass through
++            // so idle transitions still work. Adopt keeps lifecycle metadata
++            // intact for the store's transactional stripIncoming against the stub.
++            if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
++                const record = { ...(metadata as Record<string, unknown>) }
++                delete record.groupLeaderId
++                const isAdopt = parsed.data.adopt === true && Boolean(parsed.data.id)
++                metadata = !isAdopt && record.lifecycleState === 'archived'
++                    ? withoutArchivedLifecycleFields(record)
++                    : record
+             }
+             if (!externalRefsInMetadataValid(metadata)) {
+                 return c.json({ error: 'Invalid metadata.externalRefs' }, 400)
+diff --git a/shared/src/archivedLifecycleStrip.test.ts b/shared/src/archivedLifecycleStrip.test.ts
+new file mode 100644
+index 000000000..ae9e78aa2
+--- /dev/null
++++ b/shared/src/archivedLifecycleStrip.test.ts
+@@ -0,0 +1,33 @@
++import { describe, expect, it } from 'bun:test'
++import {
++    stripIncomingArchivedLifecycle,
++    withoutArchivedLifecycleFields,
++} from './archivedLifecycleStrip'
++
++describe('archived lifecycle strip (#2839)', () => {
++    it('stripIncomingArchivedLifecycle restores or drops archived fields', () => {
++        expect(stripIncomingArchivedLifecycle(
++            { path: '/p', lifecycleState: 'archived', archivedBy: 'cli' },
++            { path: '/p', host: 'h', lifecycleState: 'running' },
++        )).toEqual({ path: '/p', lifecycleState: 'running' })
++        expect(stripIncomingArchivedLifecycle(
++            { path: '/p', lifecycleState: 'archived' },
++            { path: '/p', host: 'h' },
++        ).lifecycleState).toBeUndefined()
++        expect(stripIncomingArchivedLifecycle(
++            { path: '/p', lifecycleState: 'running' },
++            {},
++        )).toEqual({ path: '/p', lifecycleState: 'running' })
++    })
++
++    it('withoutArchivedLifecycleFields drops archive keys', () => {
++        expect(withoutArchivedLifecycleFields({
++            path: '/p',
++            hostPid: 1,
++            lifecycleState: 'archived',
++            archivedBy: 'cli',
++            archiveReason: 'x',
++            lifecycleStateSince: 1,
++        })).toEqual({ path: '/p', hostPid: 1 })
++    })
++})
+diff --git a/shared/src/archivedLifecycleStrip.ts b/shared/src/archivedLifecycleStrip.ts
+new file mode 100644
+index 000000000..ad26df174
+--- /dev/null
++++ b/shared/src/archivedLifecycleStrip.ts
+@@ -0,0 +1,52 @@
++/**
++ * Shared Hub sanitiser for forged `lifecycleState=archived` on REST create /
++ * stub adopt. Does not touch update-metadata (CLI death still publishes
++ * archived there — see tiann/hapi#2845 for converging writers / exit proof).
++ *
++ * @see https://github.com/tiann/hapi/pull/2839
++ */
++
++const ARCHIVED_LIFECYCLE_KEYS = [
++    'lifecycleState',
++    'archivedBy',
++    'archiveReason',
++    'lifecycleStateSince',
++] as const
++
++/**
++ * When incoming metadata tries to introduce `lifecycleState=archived`, restore
++ * prior values from `current` if present; otherwise drop the archive keys.
++ */
++export function stripIncomingArchivedLifecycle(
++    incoming: Record<string, unknown>,
++    current: Record<string, unknown>,
++): Record<string, unknown> {
++    if (incoming.lifecycleState !== 'archived') {
++        return incoming
++    }
++    const next = { ...incoming }
++    for (const key of ARCHIVED_LIFECYCLE_KEYS) {
++        if (Object.prototype.hasOwnProperty.call(current, key)) {
++            next[key] = current[key]
++        } else {
++            delete next[key]
++        }
++    }
++    return next
++}
++
++/**
++ * Drop archived lifecycle fields from a metadata blob (e.g. REST create).
++ */
++export function withoutArchivedLifecycleFields<T extends Record<string, unknown>>(
++    metadata: T,
++): Omit<T, 'lifecycleState' | 'archivedBy' | 'archiveReason' | 'lifecycleStateSince'> {
++    const {
++        lifecycleState: _lifecycleState,
++        archivedBy: _archivedBy,
++        archiveReason: _archiveReason,
++        lifecycleStateSince: _lifecycleStateSince,
++        ...rest
++    } = metadata
++    return rest
++}
+diff --git a/shared/src/index.ts b/shared/src/index.ts
+index bb4554392..6c233c489 100644
+--- a/shared/src/index.ts
++++ b/shared/src/index.ts
+@@ -31,6 +31,7 @@ export * from './sessionCitation'
+ export * from './peerParentStamp'
+ export * from './sessionReceipts'
+ export * from './sessionLifecycle'
++export * from './archivedLifecycleStrip'
+ export * from './sessionJobs'
+ export * from './sessionExport'
+ export * from './piThinkingLevel'
+-- 
+2.54.0 (Apple Git-157)
+

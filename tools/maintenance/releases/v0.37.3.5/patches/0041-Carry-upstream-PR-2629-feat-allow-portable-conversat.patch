@@ -1,0 +1,1183 @@
+From 716dccc2da177cef6952c3106f49c112922a4250 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 05:14:08 +0800
+Subject: [PATCH 41/52] Carry upstream PR #2629: feat: allow portable
+ conversation branches to and from Cursor
+
+Source-PR: tiann/hapi#2629 @ f62f5822b3d5b7cca16aae87caabad609634abfb
+
+Resolved against carried #2649 (Cursor rows in docs/guide/agents.md and conversation-history.md) and #2781 (same childStarted forwarding in cli/src/api/apiMachine.ts; kept #2781's test).
+---
+ cli/src/commands/cursor.test.ts               | 16 +++++
+ cli/src/commands/cursor.ts                    | 12 +++-
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     | 22 ++-----
+ cli/src/cursor/cursorLocal.ts                 |  8 +--
+ cli/src/cursor/runCursor.ts                   |  8 +++
+ cli/src/cursor/utils/cursorAcpBackend.test.ts | 16 +++++
+ cli/src/cursor/utils/cursorAcpBackend.ts      | 37 +++++++----
+ cli/src/runner/buildCliArgs.test.ts           | 38 ++++++++++-
+ cli/src/runner/run.ts                         | 63 +++++++++++++------
+ cli/src/runner/worktree.test.ts               | 46 ++++++++++++++
+ cli/src/runner/worktree.ts                    | 15 ++++-
+ docs/api/client-contract/rest.md              |  6 +-
+ docs/guide/agents.md                          | 10 +--
+ docs/guide/conversation-history.md            | 12 ++--
+ hub/src/sync/branchConversation.test.ts       | 55 ++++++++++++++++
+ hub/src/sync/rpcGateway.ts                    | 10 ++-
+ hub/src/sync/syncEngine.ts                    | 38 +++++++----
+ shared/src/apiTypes.test.ts                   |  8 +++
+ shared/src/apiTypes.ts                        |  7 ++-
+ .../BranchConversationDialog.test.tsx         | 41 +++++++++++-
+ .../components/BranchConversationDialog.tsx   | 31 +++++++--
+ web/src/components/SessionChat.tsx            |  3 +-
+ web/src/lib/locales/en.ts                     |  4 +-
+ web/src/lib/locales/ja.ts                     |  4 +-
+ web/src/lib/locales/zh-CN.ts                  |  4 +-
+ 25 files changed, 410 insertions(+), 104 deletions(-)
+ create mode 100644 cli/src/runner/worktree.test.ts
+
+diff --git a/cli/src/commands/cursor.test.ts b/cli/src/commands/cursor.test.ts
+index a392b0122..29178d743 100644
+--- a/cli/src/commands/cursor.test.ts
++++ b/cli/src/commands/cursor.test.ts
+@@ -37,4 +37,20 @@ describe('parseCursorCommandArgs', () => {
+         expect(opts.cursorWorktree).toBe('feature-x')
+         expect(opts.cursorAddDirs).toEqual(['../shared'])
+     })
++
++    it('rejects an unsafe --cursor-worktree name that HAPI could not record', () => {
++        expect(() => parseCursorCommandArgs(['--cursor-worktree', 'bad/name'])).toThrow('Invalid --cursor-worktree name')
++    })
++
++    it("treats Cursor's native --worktree as --cursor-worktree", () => {
++        const named = parseCursorCommandArgs(['--worktree', 'feature-x'])
++        expect(named.cursorWorktree).toBe('feature-x')
++        expect(named.cursorArgs).toBeUndefined()
++        expect(parseCursorCommandArgs(['--worktree']).cursorWorktree).toMatch(/^hapi-[0-9a-f]{6}$/)
++        expect(() => parseCursorCommandArgs(['--worktree', 'bad/name'])).toThrow('Invalid --worktree name')
++    })
++
++    it('names an unnamed --cursor-worktree so its path can be recorded', () => {
++        expect(parseCursorCommandArgs(['--cursor-worktree', '--plan']).cursorWorktree).toMatch(/^hapi-[0-9a-f]{6}$/)
++    })
+ })
+diff --git a/cli/src/commands/cursor.ts b/cli/src/commands/cursor.ts
+index 84eed55f0..693a08b2c 100644
+--- a/cli/src/commands/cursor.ts
++++ b/cli/src/commands/cursor.ts
+@@ -1,10 +1,12 @@
+ import chalk from 'chalk'
++import { randomBytes } from 'node:crypto'
+ import { authAndSetupMachineIfNeeded } from '@/ui/auth'
+ import { initializeToken } from '@/ui/tokenInit'
+ import { maybeAutoStartServer } from '@/utils/autoStartServer'
+ import type { CommandDefinition } from './types'
+ import { Flavors } from '@hapi/protocol/modes'
+ import type { PermissionModeOf } from '@hapi/protocol/types'
++import { isSafeCursorWorktreeName } from '@/cursor/utils/cursorAcpBackend'
+ import { parseFlavorPermissionMode, permissionModeForFlag } from './agentCommandOptions'
+ 
+ const CURSOR_PERMISSION_MODE_FLAGS = [
+@@ -69,13 +71,19 @@ export function parseCursorCommandArgs(commandArgs: string[]): ParsedCursorComma
+                 throw new Error('Missing --model value')
+             }
+             options.model = model
+-        } else if (arg === '--cursor-worktree') {
++        } else if (arg === '--cursor-worktree' || arg === '--worktree') {
++            // Cursor's own `--worktree` is the same request: passed through untouched it would leave no worktree record.
+             const next = commandArgs[i + 1]
+             if (next && !next.startsWith('-')) {
++                if (!isSafeCursorWorktreeName(next.trim())) {
++                    throw new Error(`Invalid ${arg} name: use letters, digits, ".", "_" and "-" (start with a letter or digit, no trailing ".", up to 100 characters)`)
++                }
+                 options.cursorWorktree = next
+                 i += 1
+             } else {
+-                options.cursorWorktree = true
++                // Name it ourselves so the launcher can record the worktree path;
++                // Cursor's own auto-name is never reported back.
++                options.cursorWorktree = `hapi-${randomBytes(3).toString('hex')}`
+             }
+         } else if (arg === '--cursor-add-dir') {
+             const dir = commandArgs[++i]
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index 679b9716a..95fa49b00 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -24,7 +24,7 @@ import type { EnhancedMode, PermissionMode } from './loop';
+ import {
+     createCursorAcpBackend,
+     CURSOR_ACP_REQUIRED_MESSAGE,
+-    resolveCursorNativeWorktreePath
++    cursorNativeWorktreeMetadata
+ } from './utils/cursorAcpBackend';
+ import { setCursorAcpModelsSnapshot } from './utils/cursorAcpModelsBridge';
+ import { buildCursorModelsSnapshotFromAcp } from './utils/cursorAcpModelsSnapshot';
+@@ -2815,23 +2815,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         if (worktree === undefined || worktree === false) {
+             return;
+         }
+-        const name = typeof worktree === 'string' ? worktree.trim() : '';
+-        if (!name) {
+-            this.messageBuffer.addMessage('Cursor native worktree enabled', 'status');
+-            return;
+-        }
+-        const worktreePath = resolveCursorNativeWorktreePath(this.session.path, name);
+-        this.session.client.updateMetadata((metadata) => ({
+-            ...metadata,
+-            worktree: {
+-                basePath: this.session.path,
+-                branch: name,
+-                name,
+-                worktreePath,
+-                createdAt: Date.now()
+-            }
+-        }));
+-        this.messageBuffer.addMessage(`Cursor worktree: ${worktreePath}`, 'status');
++        // runCursor records the metadata for both local and remote modes.
++        const recorded = cursorNativeWorktreeMetadata(this.session.path, worktree);
++        this.messageBuffer.addMessage(recorded ? `Cursor worktree: ${recorded.worktreePath}` : 'Cursor native worktree enabled', 'status');
+     }
+ 
+     /**
+diff --git a/cli/src/cursor/cursorLocal.ts b/cli/src/cursor/cursorLocal.ts
+index 8ef116de7..361b8cc7e 100644
+--- a/cli/src/cursor/cursorLocal.ts
++++ b/cli/src/cursor/cursorLocal.ts
+@@ -1,6 +1,7 @@
+ import { logger } from '@/ui/logger';
+ import { spawnWithTerminalGuard } from '@/utils/spawnWithTerminalGuard';
+ import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
++import { cursorWorktreeArgs } from './utils/cursorAcpBackend';
+ 
+ /**
+  * Filter out 'resume' subcommand which is managed internally by hapi.
+@@ -56,12 +57,7 @@ export async function cursorLocal(opts: {
+         args.push('--auto-review');
+     }
+ 
+-    if (opts.worktree !== undefined && opts.worktree !== false) {
+-        args.push('--worktree');
+-        if (typeof opts.worktree === 'string' && opts.worktree.trim()) {
+-            args.push(opts.worktree.trim());
+-        }
+-    }
++    args.push(...cursorWorktreeArgs(opts.worktree));
+ 
+     for (const dir of opts.addDirs ?? []) {
+         const trimmed = dir.trim();
+diff --git a/cli/src/cursor/runCursor.ts b/cli/src/cursor/runCursor.ts
+index d58c9ad6d..40128ad27 100644
+--- a/cli/src/cursor/runCursor.ts
++++ b/cli/src/cursor/runCursor.ts
+@@ -14,6 +14,7 @@ import {
+ } from '@/agent/sessionConfigRpc';
+ import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
+ import { getInvokedCwd } from '@/utils/invokedCwd';
++import { cursorNativeWorktreeMetadata } from './utils/cursorAcpBackend';
+ import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ import { setAutoBridgeTransientModelErrors } from './cursorModelErrorBridgePrefs';
+@@ -68,6 +69,13 @@ export async function runCursor(opts: {
+ 
+     setControlledByUser(session, startingMode);
+ 
++    // Record the Cursor-native worktree in both local and remote modes so a
++    // branch from this session resolves its real workspace.
++    const worktree = cursorNativeWorktreeMetadata(workingDirectory, opts.cursorWorktree);
++    if (worktree) {
++        session.updateMetadata((metadata) => ({ ...metadata, worktree }));
++    }
++
+     const messageQueue = new MessageQueue2<EnhancedMode>((mode) =>
+         hashObject({
+             permissionMode: mode.permissionMode,
+diff --git a/cli/src/cursor/utils/cursorAcpBackend.test.ts b/cli/src/cursor/utils/cursorAcpBackend.test.ts
+index 03c8b0648..35d435863 100644
+--- a/cli/src/cursor/utils/cursorAcpBackend.test.ts
++++ b/cli/src/cursor/utils/cursorAcpBackend.test.ts
+@@ -3,6 +3,7 @@ import {
+     buildCursorAcpArgs,
+     createCursorAcpBackend,
+     CURSOR_ACP_REQUIRED_MESSAGE,
++    cursorNativeWorktreeMetadata,
+     resolveCursorNativeWorktreePath
+ } from './cursorAcpBackend';
+ import { homedir } from 'node:os';
+@@ -65,6 +66,10 @@ describe('createCursorAcpBackend', () => {
+     it('emits bare --worktree when name is omitted', () => {
+         expect(buildCursorAcpArgs({ worktree: true })).toEqual(['--worktree', 'acp']);
+         expect(buildCursorAcpArgs({ worktree: '' })).toEqual(['--worktree', 'acp']);
++        // An unsafe name never reaches Cursor (or a Windows shell).
++        expect(buildCursorAcpArgs({ worktree: '../x' })).toEqual(['--worktree', 'acp']);
++        expect(buildCursorAcpArgs({ worktree: 'a&calc' })).toEqual(['--worktree', 'acp']);
++        expect(buildCursorAcpArgs({ worktree: ' feature-x ' })).toEqual(['--worktree', 'feature-x', 'acp']);
+     });
+ });
+ 
+@@ -75,3 +80,14 @@ describe('resolveCursorNativeWorktreePath', () => {
+         );
+     });
+ });
++
++describe('cursorNativeWorktreeMetadata', () => {
++    it('describes a named worktree and ignores unnamed or disabled ones', () => {
++        expect(cursorNativeWorktreeMetadata('/srv/repo', 'hapi-abc123')).toMatchObject({
++            basePath: '/srv/repo', name: 'hapi-abc123', worktreePath: resolveCursorNativeWorktreePath('/srv/repo', 'hapi-abc123')
++        })
++        expect(cursorNativeWorktreeMetadata('/srv/repo', true)).toBeNull()
++        expect(cursorNativeWorktreeMetadata('/srv/repo', undefined)).toBeNull()
++        expect(cursorNativeWorktreeMetadata('/srv/repo', '../x')).toBeNull()
++    })
++})
+diff --git a/cli/src/cursor/utils/cursorAcpBackend.ts b/cli/src/cursor/utils/cursorAcpBackend.ts
+index e3955bba5..6be3efdae 100644
+--- a/cli/src/cursor/utils/cursorAcpBackend.ts
++++ b/cli/src/cursor/utils/cursorAcpBackend.ts
+@@ -1,6 +1,9 @@
+ import { basename, join } from 'node:path';
+ import { homedir } from 'node:os';
++import { realpathSync } from 'node:fs';
+ import { cursorSpawnModelId } from '@hapi/protocol';
++import { SAFE_WORKTREE_NAME } from '@hapi/protocol/apiTypes';
++import type { WorktreeMetadata } from '@hapi/protocol/types';
+ import { AcpSdkBackend } from '@/agent/backends/acp';
+ import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
+ 
+@@ -21,13 +24,22 @@ export type CursorAcpBackendOptions = {
+     autoReview?: boolean;
+     /**
+      * Cursor-native worktree. `true` / `''` → `--worktree` (agent picks a name).
+-     * Non-empty string → `--worktree <name>`.
++     * A safe name → `--worktree <name>`; an unsafe one is dropped, as if no name was given.
+      */
+     worktree?: boolean | string;
+     /** Extra workspace roots (`--add-dir`, repeatable). */
+     addDirs?: readonly string[];
+ };
+ 
++export const isSafeCursorWorktreeName = (name: string): boolean => SAFE_WORKTREE_NAME.test(name);
++
++/** `--worktree [name]` argv, shared by the ACP and local launchers. An unsafe name is never handed to Cursor; it picks its own. */
++export function cursorWorktreeArgs(worktree: boolean | string | undefined): string[] {
++    if (worktree === undefined || worktree === false) return [];
++    const name = typeof worktree === 'string' ? worktree.trim() : '';
++    return SAFE_WORKTREE_NAME.test(name) ? ['--worktree', name] : ['--worktree'];
++}
++
+ /** Build `agent … acp` argv (global flags before the `acp` subcommand). */
+ export function buildCursorAcpArgs(opts: Omit<CursorAcpBackendOptions, 'cwd'>): string[] {
+     const args: string[] = [];
+@@ -36,15 +48,7 @@ export function buildCursorAcpArgs(opts: Omit<CursorAcpBackendOptions, 'cwd'>):
+         args.push('--auto-review');
+     }
+ 
+-    if (opts.worktree !== undefined && opts.worktree !== false) {
+-        args.push('--worktree');
+-        if (typeof opts.worktree === 'string') {
+-            const name = opts.worktree.trim();
+-            if (name) {
+-                args.push(name);
+-            }
+-        }
+-    }
++    args.push(...cursorWorktreeArgs(opts.worktree));
+ 
+     for (const dir of opts.addDirs ?? []) {
+         const trimmed = dir.trim();
+@@ -71,7 +75,18 @@ export function resolveCursorNativeWorktreePath(repoPath: string, worktreeName:
+     if (!name) {
+         throw new Error('Cursor worktree name is required to resolve path');
+     }
+-    return join(homedir(), '.cursor', 'worktrees', basename(repoPath), name);
++    // Cursor uses its real cwd, so a symlinked checkout maps to the target's name.
++    let repo = repoPath;
++    try { repo = realpathSync(repoPath); } catch {}
++    return join(homedir(), '.cursor', 'worktrees', basename(repo), name);
++}
++
++/** Worktree metadata for a named Cursor-native worktree (null when none). */
++export function cursorNativeWorktreeMetadata(repoPath: string, worktree: boolean | string | undefined): WorktreeMetadata | null {
++    const name = typeof worktree === 'string' ? worktree.trim() : '';
++    // Only a name buildCursorAcpArgs passes to Cursor creates this path.
++    if (!SAFE_WORKTREE_NAME.test(name)) return null;
++    return { basePath: repoPath, branch: name, name, worktreePath: resolveCursorNativeWorktreePath(repoPath, name), createdAt: Date.now() };
+ }
+ 
+ export function createCursorAcpBackend(opts: CursorAcpBackendOptions): AcpSdkBackend {
+diff --git a/cli/src/runner/buildCliArgs.test.ts b/cli/src/runner/buildCliArgs.test.ts
+index 026f15250..857b7831e 100644
+--- a/cli/src/runner/buildCliArgs.test.ts
++++ b/cli/src/runner/buildCliArgs.test.ts
+@@ -1,9 +1,9 @@
+ import { describe, it, expect } from 'vitest'
+ import { execFileSync } from 'node:child_process'
+-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
++import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+-import { buildCliArgs, classifyRecoveredProcessGeneration, createSpawnDeduplicator, probeRecoveredProcessGeneration, releaseRecoveredSpawnDedupe } from './run'
++import { buildCliArgs, cursorNativeWorktreeAllowed, usesCursorNativeWorktree, classifyRecoveredProcessGeneration, createSpawnDeduplicator, probeRecoveredProcessGeneration, releaseRecoveredSpawnDedupe } from './run'
+ 
+ describe('buildCliArgs', () => {
+     it('adds --permission-mode for valid permission mode', () => {
+@@ -216,6 +216,37 @@ describe('buildCliArgs', () => {
+         expect(args).toContain('feature-x')
+     })
+ 
++    it('falls back to the HAPI worktree for an unsafe explicit Cursor worktree name', async () => {
++        expect(await cursorNativeWorktreeAllowed('/srv/repo', 'my feature')).toBe(false)
++        expect(await cursorNativeWorktreeAllowed('/srv/repo', '_release', async () => true)).toBe(false)
++        expect(await cursorNativeWorktreeAllowed('/srv/repo', 'release-1')).toBe(true)
++    })
++    it.each(['--yolo', 'a&calc', 'x|y', '../up'])('never passes an unsafe Cursor worktree name (%s)', (worktreeName) => {
++        const args = buildCliArgs('cursor', { directory: '/tmp/repo', sessionType: 'worktree', worktreeName })
++        expect(args).not.toContain(worktreeName)
++        expect(args[args.length - 1]).toBe('--cursor-worktree')
++    })
++
++    it('checks the Cursor-native worktree directory against the workspace roots', async () => {
++        const checked: string[] = []
++        expect(await cursorNativeWorktreeAllowed('/srv/repo', 'feat', async (path) => { checked.push(path); return false })).toBe(false)
++        expect(checked[0]).toMatch(/[\\/]\.cursor[\\/]worktrees[\\/]repo[\\/]feat$/)
++        expect(await cursorNativeWorktreeAllowed('/srv/repo', undefined)).toBe(true)
++    })
++
++    it('checks the Cursor worktree destination of a symlinked checkout under its real name', async () => {
++        const parent = mkdtempSync(join(tmpdir(), 'hapi-cursor-alias-'))
++        try {
++            mkdirSync(join(parent, 'real-repo'))
++            symlinkSync(join(parent, 'real-repo'), join(parent, 'alias'), 'junction')
++            const checked: string[] = []
++            await cursorNativeWorktreeAllowed(join(parent, 'alias'), undefined, async (path) => { checked.push(path); return true })
++            expect(checked[0]).toMatch(/[\\/]worktrees[\\/]real-repo$/)
++        } finally {
++            rmSync(parent, { recursive: true, force: true })
++        }
++    })
++
+     it('passes bare --cursor-worktree when name is omitted', () => {
+         const args = buildCliArgs('cursor', {
+             directory: '/tmp/repo',
+@@ -253,6 +284,9 @@ describe('buildCliArgs', () => {
+             })
+             expect(args).not.toContain('--cursor-worktree')
+             expect(args).not.toContain('should-not-appear')
++            // The spawn then creates a HAPI worktree instead of reusing the source checkout.
++            expect(usesCursorNativeWorktree('cursor', linked)).toBe(false)
++            expect(usesCursorNativeWorktree('cursor', main)).toBe(true)
+         } finally {
+             rmSync(linkedParent, { recursive: true, force: true })
+             rmSync(main, { recursive: true, force: true })
+diff --git a/cli/src/runner/run.ts b/cli/src/runner/run.ts
+index 7a9f90fea..7a34de5af 100644
+--- a/cli/src/runner/run.ts
++++ b/cli/src/runner/run.ts
+@@ -35,6 +35,7 @@ import {
+ } from '@/runner/sharedSessionStop';
+ import { PERMISSION_MODES } from '@hapi/protocol/modes';
+ import { RUNNER_CAPABILITIES } from '@hapi/protocol';
++import { SAFE_WORKTREE_NAME } from '@hapi/protocol/apiTypes';
+ import { monotonicTimeMs, withRetry } from '@/utils/time';
+ import { isRetryableConnectionError } from '@/utils/errorUtils';
+ 
+@@ -42,7 +43,7 @@ import { cleanupRunnerState, getInstalledCliMtimeMs, isRunnerRunningCurrentlyIns
+ import { startRunnerControlServer } from './controlServer';
+ import { createWorktree, removeWorktree, type WorktreeInfo } from './worktree';
+ import { validateWorkspaceDirectory } from './validateWorkspaceDirectory';
+-import { join } from 'path';
++import { basename, join } from 'path';
+ import { buildMachineMetadata } from '@/agent/sessionFactory';
+ import { resolveWorkspaceRoots } from '@/utils/workspaceRoot';
+ import { hashRunnerCliApiToken, hashRunnerExtraHeaders } from './runnerIdentity';
+@@ -687,6 +688,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}):
+       const sessionType = options.sessionType ?? 'simple';
+       const worktreeName = options.worktreeName;
+       let directoryCreated = false;
++      let cursorNativeWorktree = false;
+       let spawnDirectory = directory;
+       let worktreeInfo: WorktreeInfo | null = null;
+       let happyProcess: ReturnType<typeof spawnHappyCLI> | null = null;
+@@ -763,19 +765,19 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}):
+         // over HAPI's sibling-directory worktree so Cursor sandbox/skills see the same layout.
+         // Exception: if `directory` is already a linked git worktree (e.g. HAPI feature
+         // worktree or driver/), nesting `--cursor-worktree` hangs ACP initialize (#1085).
+-        if (agent === 'cursor') {
++        // From a linked worktree Cursor falls through to HAPI's worktree so the
++        // child is still isolated from the source checkout.
++        // Cursor creates its worktree under ~/.cursor/worktrees; outside the
++        // workspace roots it also falls through to HAPI's checked worktree.
++        if (usesCursorNativeWorktree(agent, directory) && await cursorNativeWorktreeAllowed(directory, worktreeName, options.validateDirectory)) {
++          cursorNativeWorktree = true;
+           spawnDirectory = directory;
+-          if (isLinkedGitWorktree(directory)) {
+-            logger.debug(
+-              `[RUNNER RUN] Directory is already a linked git worktree; skipping Cursor --worktree (cwd=${directory})`
+-            );
+-          } else {
+-            logger.debug(`[RUNNER RUN] Cursor-native worktree requested (nameHint=${worktreeName ?? '(auto)'})`);
+-          }
++          logger.debug(`[RUNNER RUN] Cursor-native worktree requested (nameHint=${worktreeName ?? '(auto)'})`);
+         } else {
+           const worktreeResult = await createWorktree({
+             basePath: directory,
+-            nameHint: worktreeName
++            nameHint: worktreeName,
++            allowsPath: options.validateDirectory
+           });
+           if (!worktreeResult.ok) {
+             logger.debug(`[RUNNER RUN] Worktree creation failed: ${worktreeResult.error}`);
+@@ -856,7 +858,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}):
+           };
+         }
+ 
+-        const args = buildCliArgs(agent, options, yolo);
++        // --cursor-worktree only when Cursor itself creates the worktree.
++        const args = buildCliArgs(agent, cursorNativeWorktree ? options : { ...options, sessionType: 'simple' }, yolo);
+ 
+         // sessionId reserved for future use
+         const MAX_TAIL_CHARS = 4000;
+@@ -2236,6 +2239,29 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}):
+   }
+ }
+ 
++/**
++ * Nested Cursor --worktree inside an existing linked git worktree hangs ACP
++ * initialize (#1085), so those spawns use HAPI's sibling worktree instead.
++ */
++export function usesCursorNativeWorktree(agent: string, directory: string): boolean {
++  return agent === 'cursor' && !isLinkedGitWorktree(directory);
++}
++
++export async function cursorNativeWorktreeAllowed(
++  directory: string,
++  worktreeName: string | undefined,
++  allowsPath?: (path: string) => Promise<boolean>
++): Promise<boolean> {
++  const name = worktreeName?.trim();
++  // An unsafe explicit name is not passed to Cursor; HAPI's worktree normalizes it instead.
++  if (name && !SAFE_WORKTREE_NAME.test(name)) return false;
++  if (!allowsPath) return true;
++  // Cursor names the folder after its real cwd, so resolve symlinked checkouts.
++  const repo = await fs.realpath(directory).catch(() => directory);
++  const root = join(os.homedir(), '.cursor', 'worktrees', basename(repo));
++  return await allowsPath(name ? join(root, name) : root);
++}
++
+ export function buildCliArgs(
+   agent: string,
+   options: SpawnSessionOptions,
+@@ -2332,15 +2358,12 @@ export function buildCliArgs(
+       args.push('--yolo');
+     }
+   }
+-  if (agent === 'cursor' && options.sessionType === 'worktree') {
+-    // Nested Cursor --worktree inside an existing linked git worktree hangs ACP
+-    // initialize (banner ignored, but never reaches protocolVersion / cursorSessionId).
+-    if (!isLinkedGitWorktree(options.directory)) {
+-      args.push('--cursor-worktree');
+-      const name = options.worktreeName?.trim();
+-      if (name) {
+-        args.push(name);
+-      }
++  if (options.sessionType === 'worktree' && usesCursorNativeWorktree(agent, options.directory)) {
++    args.push('--cursor-worktree');
++    const name = options.worktreeName?.trim();
++    // The name reaches CLI flag parsing and, on Windows, a shell; otherwise the CLI names it.
++    if (name && SAFE_WORKTREE_NAME.test(name)) {
++      args.push(name);
+     }
+   }
+   return args;
+diff --git a/cli/src/runner/worktree.test.ts b/cli/src/runner/worktree.test.ts
+new file mode 100644
+index 000000000..d307b6850
+--- /dev/null
++++ b/cli/src/runner/worktree.test.ts
+@@ -0,0 +1,46 @@
++import { describe, expect, it } from 'vitest'
++import { execFileSync } from 'node:child_process'
++import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { createWorktree } from './worktree'
++
++describe('createWorktree', () => {
++    it('refuses a worktree directory outside the workspace roots before creating it', async () => {
++        const parent = realpathSync(mkdtempSync(join(tmpdir(), 'hapi-worktree-roots-')))
++        const repo = join(parent, 'repo')
++        const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@e' }
++        try {
++            execFileSync('git', ['init', repo], { stdio: 'ignore', env })
++            writeFileSync(join(repo, 'README'), 'x\n')
++            execFileSync('git', ['add', 'README'], { cwd: repo, stdio: 'ignore', env })
++            execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore', env })
++            const checked: string[] = []
++            const result = await createWorktree({
++                basePath: repo,
++                allowsPath: async (path) => { checked.push(path); return path.startsWith(repo + '/') || path === repo }
++            })
++            expect(result.ok).toBe(false)
++            expect(checked).toEqual([join(parent, 'repo-worktrees')])
++            expect(existsSync(join(parent, 'repo-worktrees'))).toBe(false)
++        } finally {
++            rmSync(parent, { recursive: true, force: true })
++        }
++    })
++    it('returns a structured failure when the worktree directory cannot be created', async () => {
++        const parent = realpathSync(mkdtempSync(join(tmpdir(), 'hapi-worktree-mkdir-')))
++        const repo = join(parent, 'repo')
++        const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@e' }
++        try {
++            execFileSync('git', ['init', repo], { stdio: 'ignore', env })
++            writeFileSync(join(repo, 'README'), 'x\n')
++            execFileSync('git', ['add', 'README'], { cwd: repo, stdio: 'ignore', env })
++            execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore', env })
++            writeFileSync(join(parent, 'repo-worktrees'), 'a file squats here')
++            const result = await createWorktree({ basePath: repo })
++            expect(result.ok).toBe(false)
++        } finally {
++            rmSync(parent, { recursive: true, force: true })
++        }
++    })
++})
+diff --git a/cli/src/runner/worktree.ts b/cli/src/runner/worktree.ts
+index 374d4daa5..58932f680 100644
+--- a/cli/src/runner/worktree.ts
++++ b/cli/src/runner/worktree.ts
+@@ -101,6 +101,8 @@ async function branchExists(repoRoot: string, branch: string): Promise<boolean>
+ export async function createWorktree(options: {
+   basePath: string;
+   nameHint?: string;
++  /** Workspace-roots check; the sibling `<repo>-worktrees` dir can sit outside the requested directory. */
++  allowsPath?: (path: string) => Promise<boolean>;
+ }): Promise<WorktreeResult> {
+   const { basePath, nameHint } = options;
+   let repoRoot: string;
+@@ -118,7 +120,18 @@ export async function createWorktree(options: {
+   const repoParent = dirname(repoRoot);
+   const repoName = basename(repoRoot);
+   const repoWorktreesRoot = join(repoParent, `${repoName}-worktrees`);
+-  await mkdir(repoWorktreesRoot, { recursive: true });
++  if (options.allowsPath && !(await options.allowsPath(repoWorktreesRoot))) {
++    return {
++      ok: false,
++      error: `Worktree directory is outside this machine's workspace roots: ${repoWorktreesRoot}`
++    };
++  }
++  try {
++    await mkdir(repoWorktreesRoot, { recursive: true });
++  } catch (error) {
++    const message = error instanceof Error ? error.message : String(error);
++    return { ok: false, error: `Failed to create worktree directory ${repoWorktreesRoot}: ${message}` };
++  }
+ 
+   const baseName = normalizeNameHint(nameHint) ?? makeDefaultBaseName();
+ 
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index d5ca6270e..0282a7616 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -110,13 +110,13 @@ Idempotent per (session, parent, message): a second registration returns the fir
+ 
+ Source: `hub/src/web/routes/sessions.ts`; schema `BranchConversationRequestSchema` (`shared/src/apiTypes.ts`).
+ 
+-`POST /api/sessions/:id/branch` accepts `{requestId, messageLocalId? | messageId?, boundary?: 'before'|'after', agent: 'claude'|'codex', model?, workspace?: 'current'|'worktree', worktreeName?, instruction}`. Invalid options return `400`; a rejected launch returns `409 {error}`.
++`POST /api/sessions/:id/branch` accepts `{requestId, messageLocalId? | messageId?, boundary?: 'before'|'after', agent: 'claude'|'codex'|'cursor', model?, workspace?: 'current'|'worktree', worktreeName?, instruction}`. Invalid options return `400`; a rejected launch returns `409 {error}`.
+ 
+ - `requestId` is a UUID. Reusing it with identical options returns the same child, including after a hub restart; different options are rejected. Keep it when retrying a lost response.
+-- The source may be active or inactive, but must be idle, have no queued input, and belong to the authenticated namespace. Its machine must be online for a new launch. Initial sources and targets are Claude Code and Codex.
++- The source may be active or inactive, but must be idle, have no queued input, and belong to the authenticated namespace. Its machine must be online for a new launch. Sources and targets are Claude Code, Codex and Cursor.
+ - `messageLocalId` (client local id) or `messageId` (hub message id; specify at most one) identifies an invoked user message. `before` excludes it; `after` includes it and subsequent output up to the next invoked user message. Omitting the id selects the idle tail.
+ - A fresh target receives one queued user prompt containing allowlisted visible prose/tool observations and the required new `instruction`. Native session ids, reasoning, private system events and pending input are not copied. Attachments and references larger than 256 KiB are rejected rather than silently omitted/truncated.
+-- Files are not rewound. `current` shares the source directory; `worktree` uses the existing runner worktree behavior at current Git HEAD and does not copy uncommitted changes.
++- Files are not rewound. `current` shares the source directory (for a Cursor source that ran in a native worktree HAPI has no record of, that is the session's recorded checkout, not the worktree); `worktree` uses the existing runner worktree behavior at current Git HEAD and does not copy uncommitted changes.
+ - Response: `{sessionId, warning?}`. Navigate to that child even when `warning` reports an uncertain launch; inspect it before creating another branch. Ambiguous launches retain the child and its instruction. A confirmed pre-exec rejection returns 409 and removes the unused stub.
+ - `metadata.forkedFrom` and `metadata.conversationBranch` record provenance, cutoff, import mode and launch state. Existing native `/fork` semantics are unchanged; this endpoint deliberately uses portable reference context even when targeting the same harness.
+ 
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index 5a1b2a3ef..75482c338 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -38,7 +38,7 @@ Steer, effort and history controls apply to sessions under remote control. The w
+ |-------|:-----:|:-------------:|:-------------:|:------:|:--------------------:|
+ | Claude Code | ✓ | ✓ | Fork current point | ✓ | ✓ |
+ | Codex | ✓ | ✓ (reasoning effort) | Fork (no rewind) | ✓ | ✓ |
+-| Cursor Agent | ✓ (ACP sessions) | — | [ACP sessions](./conversation-history.md) | — | — |
++| Cursor Agent | ✓ (ACP sessions) | — | [ACP sessions](./conversation-history.md) | ✓ | — |
+ | Grok Build | — | ✓ | Probed | — | — |
+ | GitHub Copilot | — | ✓ | — | — | — |
+ | Kimi | — | ✓ | — | — | — |
+@@ -48,7 +48,7 @@ Steer, effort and history controls apply to sessions under remote control. The w
+ | Pi | ✓ | ✓ | Probed | — | ✓ |
+ 
+ - **Steer** delivers a queued message into the running turn instead of waiting for it to end. See [Composer](./composer.md).
+-- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code or Codex session from a Claude Code or Codex conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
++- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code, Codex or Cursor session from a Claude Code, Codex or Cursor conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
+ - **Import local history** brings sessions started outside HAPI into the session list. See [Import local sessions](./import-local-sessions.md).
+ 
+ Source: `STEERING_SUPPORTED_FLAVORS` in `shared/src/modes.ts`, `shared/src/flavors.ts`, and the per-agent history capabilities in `shared/src/conversationHistory.ts`.
+@@ -196,7 +196,7 @@ hapi cursor --mode ask         # Start in Ask mode
+ hapi cursor --auto-review      # Start with Auto (Smart Auto)
+ hapi cursor --yolo             # Bypass approval prompts (--force)
+ hapi cursor --model <model>    # Specify model
+-hapi cursor --cursor-worktree              # Cursor-native worktree (auto-named)
++hapi cursor --cursor-worktree              # Cursor-native worktree (named hapi-<random>)
+ hapi cursor --cursor-worktree feature-x    # Cursor-native worktree (named)
+ hapi cursor --cursor-add-dir ../shared     # Extra workspace root (repeatable)
+ ```
+@@ -221,9 +221,9 @@ Cursor ACP questions accept the options offered by the agent. Skip leaves the qu
+ ### Cursor-native worktree & multi-root
+ 
+ - New Session **Worktree** for Cursor uses Cursor's `--worktree` (`~/.cursor/worktrees/<repo>/<name>`), not HAPI's sibling-directory worktree.
+-- Exception: if the spawn `directory` is **already** a linked git worktree (HAPI feature worktree, `driver/`, etc.), the runner does **not** pass `--cursor-worktree` — nesting hangs ACP initialize ([#1085](https://github.com/tiann/hapi/issues/1085)). Use the directory as cwd instead.
++- Exception: if the spawn `directory` is **already** a linked git worktree (HAPI feature worktree, `driver/`, etc.), the runner does **not** pass `--cursor-worktree` — nesting hangs ACP initialize ([#1085](https://github.com/tiann/hapi/issues/1085)). It creates a HAPI sibling worktree instead, the same as other agents. The runner does the same when `~/.cursor/worktrees` is outside its workspace roots, or when the worktree name is not a safe one (letters, digits, `.`, `_`, `-`). From a terminal, `--cursor-worktree` with such a name is rejected. Branching a conversation from a Cursor worktree session HAPI has no record of (started before branching existed) starts in the main checkout shown in the dialog.
+ - Mid-session: send `/worktree`, `/apply-worktree`, `/delete-worktree`, or `/add-dir <path>` (isolated pass-through).
+-- CLI: `hapi cursor --cursor-worktree feature-x --cursor-add-dir ../shared`
++- CLI: `hapi cursor --cursor-worktree feature-x --cursor-add-dir ../shared` (Cursor's own `--worktree` is treated as `--cursor-worktree`)
+ - ACP ignores Cursor's plain-text `Using worktree: …` stdout banner so remote `sessionType: worktree` can initialize (fixed in [#1085](https://github.com/tiann/hapi/issues/1085)). Other non-JSON ACP stdout remains a fatal protocol error.
+ 
+ ### Slash pass-through (remote)
+diff --git a/docs/guide/conversation-history.md b/docs/guide/conversation-history.md
+index abedcaee2..a2c5a3754 100644
+--- a/docs/guide/conversation-history.md
++++ b/docs/guide/conversation-history.md
+@@ -10,7 +10,7 @@ HAPI gives you four ways to work with a conversation's history:
+ |--------|--------------|----------------|
+ | **Fork** | Creates a new session that continues from a point in the agent's own (native) history | Unchanged |
+ | **Rewind** | Removes history from a user message onward, in place | Shortened permanently |
+-| **Branch with options** | Starts a fresh Claude Code or Codex session that gets the visible conversation text as reference, with a harness, model and workspace you choose | Unchanged |
++| **Branch with options** | Starts a fresh Claude Code, Codex or Cursor session that gets the visible conversation text as reference, with a harness, model and workspace you choose | Unchanged |
+ | **Export** | Downloads the conversation as JSON or Markdown | Unchanged |
+ 
+ None of these touch your files. A fork or rewind changes only the conversation; your working tree stays as it is. To get a clean copy of the code, branch into a Git worktree (see [Branch with options](#branch-with-options)).
+@@ -26,7 +26,7 @@ Fork and rewind use each agent's own history API, so support depends on the agen
+ | Grok Build | Yes¹ | Yes¹ | Yes¹ | — | — |
+ | OpenCode | v2 only¹ | v2 only¹ | v2 only¹ | — | — |
+ | Pi | Yes¹ | Yes¹ | Yes¹ | — | — |
+-| Cursor Agent (ACP) | Yes¹ | Checkpoints¹ | Checkpoints¹ | — | — |
++| Cursor Agent (ACP) | Yes¹ | Checkpoints¹ | Checkpoints¹ | — | Yes |
+ | Gemini, Kimi, Copilot, Antigravity, DeepSeek Harness | — | — | — | — | — |
+ 
+ ¹ Detected when the session starts. HAPI shows the control only if the installed agent version provides the API:
+@@ -84,7 +84,7 @@ You can't rewind while the agent is working, while messages are queued, in local
+ 
+ ## Branch with options
+ 
+-**Branch with options** starts a brand-new session in a harness you choose, seeded with the conversation's visible text. A fork copies the agent's internal state. A branch doesn't, so it works across harnesses: you can branch a Claude conversation into Codex, or the other way round.
++**Branch with options** starts a brand-new session in a harness you choose, seeded with the conversation's visible text. A fork copies the agent's internal state. A branch doesn't, so it works across harnesses: you can branch a Claude conversation into Codex or Cursor, or the other way round.
+ 
+ **Where:** web app only. Use the **Options** button (fork icon) in a message's action row:
+ 
+@@ -97,7 +97,7 @@ You can't rewind while the agent is working, while messages are queued, in local
+ 
+ | Option | Choices |
+ |--------|---------|
+-| Harness | Claude Code or Codex |
++| Harness | Claude Code, Codex or Cursor |
+ | Model | **Harness default**, or a model from the source machine's catalog for that harness |
+ | Workspace | **Use the current directory**, or **Create a Git worktree from current HEAD**. A new worktree doesn't copy uncommitted changes. |
+ | First instruction | Required, up to 16,000 characters |
+@@ -106,9 +106,11 @@ You can't rewind while the agent is working, while messages are queued, in local
+ 
+ **Requirements and limits:**
+ 
+-- The source must be a Claude or Codex session, and its machine must be online.
++- The source must be a Claude Code, Codex or Cursor session, and its machine must be online.
+ - The source can't have a turn running or queued messages. Inactive sources can be branched.
+ - The reference text must fit in 256 KiB. If it doesn't, pick an earlier boundary.
++- **Use the current directory** needs the source's directory to still exist. If it was removed, the branch fails instead of recreating it empty.
++- **Use the current directory** follows a Cursor worktree only when HAPI recorded it. A Cursor session started with `--cursor-worktree` by an older HAPI has no record, so its branch starts in the base checkout. For those sessions, choose **Create a Git worktree from current HEAD**.
+ 
+ If the request fails or its response is lost, submit the dialog again without changing any options. HAPI then recovers the same branch session instead of creating a second one.
+ 
+diff --git a/hub/src/sync/branchConversation.test.ts b/hub/src/sync/branchConversation.test.ts
+index 3d4c44270..2b20d30c3 100644
+--- a/hub/src/sync/branchConversation.test.ts
++++ b/hub/src/sync/branchConversation.test.ts
+@@ -29,9 +29,64 @@ function fixture() {
+     return { store, engine, source, rpc }
+ }
+ describe('portable branch lifecycle', () => {
++    it('branches a Cursor native worktree into Cursor with the Cursor catalog', async () => {
++        const { engine, rpc } = fixture()
++        const source = engine.getOrCreateSession('cursor-source', {
++            path: '/tmp/work', host: 'test', machineId: 'machine', flavor: 'cursor',
++            worktree: { basePath: '/tmp/work', branch: 'wt', name: 'wt', worktreePath: '/tmp/cursor-wt', createdAt: 1 }
++        }, { controlledByUser: false }, 'default')
++        engine.handleSessionAlive({ sid: source.id, time: Date.now(), thinking: false, mode: 'remote' })
++        rpc.listCursorModelsForMachine = async () => ({ success: true, availableModels: [{ modelId: 'composer-2', name: 'Composer 2' }] })
++        let spawned: unknown[] = []
++        rpc.spawnSession = async (...args) => { spawned = args; return { type: 'success', sessionId: args[17]! } }
++        try {
++            const result = await engine.branchConversation(source.id, 'default', {
++                ...request, messageLocalId: undefined, agent: 'cursor', model: 'composer-2', workspace: 'current'
++            })
++            expect(result.type).toBe('success')
++            expect(spawned.slice(1, 4)).toEqual(['/tmp/cursor-wt', 'cursor', 'composer-2'])
++        } finally { engine.stop() }
++    })
++    it('never lets the runner recreate a missing source workspace for a current-directory branch', async () => {
++        const { engine, rpc, source } = fixture()
++        let spawned: unknown[] = []
++        rpc.spawnSession = async (...args) => { spawned = args; return { type: 'success', sessionId: args[17]! } }
++        try {
++            const result = await engine.branchConversation(source.id, 'default', { ...request, messageLocalId: undefined, workspace: 'current' })
++            expect(result.type).toBe('success')
++            expect(spawned[19]).toBe(false)
++        } finally { engine.stop() }
++    })
++    it('reports a deleted source workspace instead of a directory approval prompt', async () => {
++        const { engine, source, rpc } = fixture()
++        rpc.spawnSession = async () => ({ type: 'error', message: 'Directory creation requires approval: /tmp/work', code: 'directory_creation_required', childStarted: false })
++        try {
++            expect(await engine.branchConversation(source.id, 'default', request)).toEqual({ type: 'error', message: expect.stringMatching(/^Source workspace no longer exists: \//) })
++        } finally { engine.stop() }
++    })
++    it('keeps the working subdirectory of a session in a linked worktree', async () => {
++        const { engine, rpc } = fixture()
++        const source = engine.getOrCreateSession('subdir-source', {
++            path: '/tmp/wt/packages/app', host: 'test', machineId: 'machine', flavor: 'codex',
++            worktree: { basePath: '/tmp/work', branch: 'wt', name: 'wt', worktreePath: '/tmp/wt', createdAt: 1 }
++        }, { controlledByUser: false }, 'default')
++        engine.handleSessionAlive({ sid: source.id, time: Date.now(), thinking: false, mode: 'remote' })
++        let spawned: unknown[] = []
++        rpc.spawnSession = async (...args) => { spawned = args; return { type: 'success', sessionId: args[17]! } }
++        try {
++            const result = await engine.branchConversation(source.id, 'default', {
++                ...request, messageLocalId: undefined, workspace: 'current'
++            })
++            expect(result.type).toBe('success')
++            expect(spawned[1]).toBe('/tmp/wt/packages/app')
++        } finally { engine.stop() }
++    })
+     it('accepts one stored or local boundary identifier, but not both', () => {
+         expect(BranchConversationRequestSchema.safeParse({ ...request, messageLocalId: undefined, messageId: 'stored' }).success).toBe(true)
+         expect(BranchConversationRequestSchema.safeParse({ ...request, messageId: 'stored' }).success).toBe(false)
++        expect(BranchConversationRequestSchema.safeParse({ ...request, worktreeName: '--yolo' }).success).toBe(false)
++        expect(BranchConversationRequestSchema.safeParse({ ...request, worktreeName: 'a&calc' }).success).toBe(false)
++        expect(BranchConversationRequestSchema.safeParse({ ...request, worktreeName: 'feature-1.x' }).success).toBe(true)
+     })
+     it('branches from a stored terminal message and retains its boundary provenance', async () => {
+         const { store, engine, source, rpc } = fixture()
+diff --git a/hub/src/sync/rpcGateway.ts b/hub/src/sync/rpcGateway.ts
+index 73f15c7ed..7a73d1d5e 100644
+--- a/hub/src/sync/rpcGateway.ts
++++ b/hub/src/sync/rpcGateway.ts
+@@ -330,13 +330,15 @@ export class RpcGateway {
+         /** Fresh machine-spawn stub — distinct from reopen existingSessionId. */
+         reservedSessionId?: string,
+         /** Claude: resume the spawned child truncated to this entry uuid. */
+-        resumeSessionAt?: string
++        resumeSessionAt?: string,
++        /** Defaults to approved; false makes a missing directory a confirmed pre-launch error. */
++        approvedNewDirectoryCreation?: boolean
+     ): Promise<
+         | { type: 'success'; sessionId: string }
+         | {
+             type: 'error'
+             message: string
+-            code?: 'agent_unavailable' | 'outside_workspace_roots'
++            code?: 'agent_unavailable' | 'outside_workspace_roots' | 'directory_creation_required'
+             agent?: AgentFlavor
+             /** Explicit false = no OS child; stub safe to delete (#1911 B3). */
+             childStarted?: boolean
+@@ -368,7 +370,8 @@ export class RpcGateway {
+                     copilotAgentMode,
+                     startingMode,
+                     forkSession: forkSession === true,
+-                    resumeSessionAt
++                    resumeSessionAt,
++                    approvedNewDirectoryCreation
+                 },
+                 agent === 'codex' ? CODEX_SPAWN_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS
+             )
+@@ -395,6 +398,7 @@ export class RpcGateway {
+                     return {
+                         type: 'error',
+                         message: `Directory creation requires approval: ${obj.directory}`,
++                        code: 'directory_creation_required',
+                         childStarted: false,
+                     }
+                 }
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index f712444c7..dee8938a9 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -2838,27 +2838,37 @@ export class SyncEngine {
+                         ? { warning: 'Launch outcome is uncertain. Inspect this child before starting another branch.' } : {}) }
+             }
+             this.assertConversationHistoryIdle(source, false, false)
+-            if (!['claude', 'codex'].includes(source.metadata?.flavor ?? 'claude')) {
+-                throw new Error('Portable branches currently support Claude Code and Codex source sessions')
++            if (!['claude', 'codex', 'cursor'].includes(source.metadata?.flavor ?? 'claude')) {
++                throw new Error('Portable branches currently support Claude Code, Codex, and Cursor source sessions')
+             }
+             const machineId = source.metadata?.machineId
+-            const directory = source.metadata?.path
++            // Cursor-native worktrees keep metadata.path at the base checkout.
++            // Only that redirect (basePath === path) moves the cwd; other sessions may sit in a worktree subdirectory.
++            const sourceDirectory = (metadata: typeof source.metadata) =>
++                metadata?.flavor === 'cursor' && metadata.worktree?.worktreePath && metadata.worktree.basePath === metadata.path
++                    ? metadata.worktree.worktreePath : metadata?.path
++            const directory = sourceDirectory(source.metadata)
+             const machine = machineId ? this.getMachineByNamespace(machineId, namespace) : undefined
+             if (!machineId || !directory || !machine?.active) throw new Error('Source machine must be online')
+             if (request.model) {
+-                const catalog = request.agent === 'claude'
+-                    ? await this.listClaudeModelsForMachine(machineId)
+-                    : await this.listCodexModelsForMachine(machineId)
+-                const models = 'availableModels' in catalog
+-                    ? catalog.availableModels?.map(model => model.value)
+-                    : 'models' in catalog ? catalog.models?.map(model => model.id) : []
+-                if (!catalog.success || !models?.includes(request.model)) throw new Error('Selected model is not available on the source machine')
++                let models: string[] | undefined
++                if (request.agent === 'claude') {
++                    const catalog = await this.listClaudeModelsForMachine(machineId)
++                    if (catalog.success) models = catalog.availableModels?.map(model => model.value)
++                } else if (request.agent === 'cursor') {
++                    const catalog = await this.listCursorModelsForMachine(machineId)
++                    if (catalog.success) models = catalog.availableModels?.map(model => model.modelId)
++                } else {
++                    const catalog = await this.listCodexModelsForMachine(machineId)
++                    if (catalog.success) models = catalog.models?.map(model => model.id)
++                }
++                if (!models?.includes(request.model)) throw new Error('Selected model is not available on the source machine')
+             }
+             // Catalog discovery is asynchronous; reject if a new turn began meanwhile.
+             const latestSource = this.getSessionByNamespace(sessionId, namespace)
+             if (!latestSource) throw new Error('Source session no longer exists')
+             this.assertConversationHistoryIdle(latestSource, false, false)
+-            if (latestSource.metadata?.machineId !== machineId || latestSource.metadata?.path !== directory) {
++            if (latestSource.metadata?.machineId !== machineId || sourceDirectory(latestSource.metadata) !== directory) {
+                 throw new Error('Source location changed; reopen the branch dialog')
+             }
+             // Freeze the invoked prefix before any asynchronous spawn work. Pending
+@@ -2892,12 +2902,14 @@ export class SyncEngine {
+                     machineId, directory, request.agent, request.model,
+                     undefined, undefined, request.workspace === 'worktree' ? 'worktree' : 'simple',
+                     request.worktreeName, undefined, undefined, undefined, undefined,
+-                    undefined, undefined, undefined, 'remote', undefined, childId
++                    undefined, undefined, undefined, 'remote', undefined, childId, undefined,
++                    // The source workspace must still exist; never recreate a removed one empty.
++                    false
+                 )
+                 if (spawn.type !== 'success') {
+                     if (spawn.childStarted === false) {
+                         await this.deleteSession(childId)
+-                        return { type: 'error', message: spawn.message }
++                        return { type: 'error', message: spawn.code === 'directory_creation_required' ? `Source workspace no longer exists: ${directory}` : spawn.message }
+                     }
+                     throw new Error(spawn.message)
+                 }
+diff --git a/shared/src/apiTypes.test.ts b/shared/src/apiTypes.test.ts
+index effef886a..2c7bddce2 100644
+--- a/shared/src/apiTypes.test.ts
++++ b/shared/src/apiTypes.test.ts
+@@ -6,6 +6,7 @@ import {
+     ListCodexSessionsRpcResponseSchema,
+     ListPiSessionsRpcResponseSchema,
+     MessagesQuerySchema,
++    SAFE_WORKTREE_NAME,
+     SendMessageRequestSchema,
+     UpdateHubSettingsRequestSchema
+ } from './apiTypes'
+@@ -148,6 +149,13 @@ describe('SendMessageRequestSchema deliveryMode', () => {
+     })
+ })
+ 
++describe('SAFE_WORKTREE_NAME', () => {
++    it('accepts plain names and rejects a leading separator, trailing dot and path parts', () => {
++        for (const ok of ['a', 'release-1', 'v1.2_x', 'a'.repeat(100)]) expect(SAFE_WORKTREE_NAME.test(ok)).toBe(true)
++        for (const bad of ['', '_x', '-x', 'feature.', '../x', 'a b', 'a/b', 'a'.repeat(101)]) expect(SAFE_WORKTREE_NAME.test(bad)).toBe(false)
++    })
++})
++
+ /**
+  * Silent-merge guard for HubSettings update refine (tiann/hapi#271).
+  * Fork absorb can auto-merge `apiTypes.ts` while dropping one adjacent
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index 83b952105..d338757ac 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -836,16 +836,19 @@ export const SendMessageRequestSchema = z.object({
+ 
+ export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>
+ 
++/** One path component: letters, digits, `.`, `_`, `-`; starts with a letter or digit, no trailing `.`. */
++export const SAFE_WORKTREE_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])?$/
++
+ /** Portable visible-history branch; native fork remains a separate operation. */
+ export const BranchConversationRequestSchema = z.object({
+     requestId: z.uuid(),
+     messageLocalId: z.string().min(1).optional(),
+     messageId: z.string().min(1).optional(),
+     boundary: z.enum(['before', 'after']).default('before'),
+-    agent: z.enum(['claude', 'codex']),
++    agent: z.enum(['claude', 'codex', 'cursor']),
+     model: z.string().trim().min(1).max(256).optional(),
+     workspace: z.enum(['current', 'worktree']).default('current'),
+-    worktreeName: z.string().trim().min(1).max(100).optional(),
++    worktreeName: z.string().trim().regex(SAFE_WORKTREE_NAME, 'Worktree name may use letters, digits, ., _ and - and must start with a letter or digit').optional(),
+     instruction: z.string().trim().min(1).max(16_000)
+ }).strict().refine(data => !(data.messageLocalId && data.messageId), {
+     message: 'Specify only one branch boundary identifier', path: ['messageId']
+diff --git a/web/src/components/BranchConversationDialog.test.tsx b/web/src/components/BranchConversationDialog.test.tsx
+index 69dd6b3ac..73d7f7bfb 100644
+--- a/web/src/components/BranchConversationDialog.test.tsx
++++ b/web/src/components/BranchConversationDialog.test.tsx
+@@ -5,13 +5,15 @@ import type { ApiClient } from '@/api/client'
+ import { I18nProvider } from '@/lib/i18n-context'
+ import { BranchConversationDialog } from './BranchConversationDialog'
+ 
+-function mount(onSubmit = vi.fn().mockResolvedValue(undefined), boundary: { messageLocalId?: string; messageId?: string } = { messageLocalId: 'turn-two' }) {
++function mount(onSubmit = vi.fn().mockResolvedValue(undefined), boundary: { messageLocalId?: string; messageId?: string } = { messageLocalId: 'turn-two' },
++    sourceMetadata?: React.ComponentProps<typeof BranchConversationDialog>['sourceMetadata']) {
+     const api = {
+         getMachineClaudeModels: vi.fn().mockResolvedValue({ success: true, availableModels: [{ value: 'claude-opus-test', displayName: 'Opus test' }] }),
+-        getMachineCodexModels: vi.fn().mockResolvedValue({ success: true, models: [{ id: 'codex-test', displayName: 'Codex test' }] })
++        getMachineCodexModels: vi.fn().mockResolvedValue({ success: true, models: [{ id: 'codex-test', displayName: 'Codex test' }] }),
++        getMachineCursorModels: vi.fn().mockResolvedValue({ success: true, availableModels: [{ modelId: 'composer-2', name: 'Composer 2' }] })
+     } as unknown as ApiClient
+     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+-        <I18nProvider><BranchConversationDialog api={api} machineId="machine" sourceAgent="claude"
++        <I18nProvider><BranchConversationDialog api={api} machineId="machine" sourceAgent="claude" sourceMetadata={sourceMetadata}
+             {...boundary} onClose={vi.fn()} onSubmit={onSubmit} /></I18nProvider>
+     </QueryClientProvider>)
+     return { api, onSubmit }
+@@ -21,6 +23,29 @@ afterEach(() => {
+     vi.unstubAllGlobals()
+ })
+ describe('BranchConversationDialog', () => {
++    it('shows the directory a plain session branches into', () => {
++        mount(undefined, undefined, { path: '/repo', flavor: 'claude' })
++        expect(screen.getByText('/repo')).toBeInTheDocument()
++    })
++    it('shows the recorded worktree for a Cursor session, else the base checkout', () => {
++        const worktree = { basePath: '/repo', branch: 'w', name: 'w', worktreePath: '/home/u/.cursor/worktrees/repo/w', createdAt: 1 }
++        mount(undefined, undefined, { path: '/repo', flavor: 'cursor', worktree })
++        expect(screen.getByText('/home/u/.cursor/worktrees/repo/w')).toBeInTheDocument()
++        cleanup()
++        mount(undefined, undefined, { path: '/repo', flavor: 'cursor' })
++        expect(screen.getByText('/repo')).toBeInTheDocument()
++    })
++    it('makes the user choose a workspace for a Cursor session with no worktree record', async () => {
++        const onSubmit = vi.fn().mockResolvedValue(undefined)
++        mount(onSubmit, undefined, { path: '/repo', flavor: 'cursor' })
++        fireEvent.change(screen.getByLabelText('First instruction in the new branch'), { target: { value: 'Continue' } })
++        expect(screen.getByRole('button', { name: 'Create branch' })).toBeDisabled()
++        expect(screen.getByRole('option', { name: 'Use the recorded checkout' })).toBeInTheDocument()
++        fireEvent.change(screen.getByLabelText('Workspace'), { target: { value: 'current' } })
++        fireEvent.click(screen.getByRole('button', { name: 'Create branch' }))
++        await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
++        expect(onSubmit.mock.calls[0][0]).toMatchObject({ workspace: 'current' })
++    })
+     it('submits a terminal message id as the historical boundary', async () => {
+         const onSubmit = vi.fn().mockResolvedValue(undefined)
+         mount(onSubmit, { messageId: 'stored-turn' })
+@@ -47,6 +72,16 @@ describe('BranchConversationDialog', () => {
+             workspace: 'worktree', messageLocalId: 'turn-two', instruction: 'Try another approach' })
+         expect(screen.getByText(/Files are not rolled back/)).toBeInTheDocument()
+     })
++    it('branches into Cursor with a model from the Cursor catalog', async () => {
++        const { onSubmit } = mount()
++        fireEvent.change(screen.getByLabelText('Harness'), { target: { value: 'cursor' } })
++        await waitFor(() => expect(screen.getByLabelText('Model').querySelectorAll('option').length).toBeGreaterThan(1))
++        fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'composer-2' } })
++        fireEvent.change(screen.getByLabelText('First instruction in the new branch'), { target: { value: 'Continue' } })
++        fireEvent.click(screen.getByRole('button', { name: 'Create branch' }))
++        await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
++        expect(onSubmit.mock.calls[0][0]).toMatchObject({ agent: 'cursor', model: 'composer-2' })
++    })
+     it('retains request identity after a lost response and requires a new instruction', async () => {
+         const onSubmit = vi.fn().mockRejectedValue(new Error('Response lost'))
+         mount(onSubmit)
+diff --git a/web/src/components/BranchConversationDialog.tsx b/web/src/components/BranchConversationDialog.tsx
+index f79375064..a989f8492 100644
+--- a/web/src/components/BranchConversationDialog.tsx
++++ b/web/src/components/BranchConversationDialog.tsx
+@@ -1,27 +1,38 @@
+ import { useState } from 'react'
+ import { useQuery } from '@tanstack/react-query'
+ import type { BranchConversationRequest } from '@hapi/protocol/apiTypes'
++import type { Metadata } from '@hapi/protocol/types'
+ import type { ApiClient } from '@/api/client'
+ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
+ import { Button } from '@/components/ui/button'
+ import { SelectControl } from '@/components/ui/select-control'
+ import { randomId } from '@/lib/randomId'
++import { formatCursorModelPickerLabel } from '@/lib/cursorModelOptions'
+ import { useTranslation } from '@/lib/use-translation'
+ 
+ export function BranchConversationDialog(props: {
+     api: ApiClient
+     machineId: string
+     sourceAgent: string
++    sourceMetadata?: Pick<Metadata, 'path' | 'flavor' | 'worktree'> | null
+     messageLocalId?: string
+     messageId?: string
+     onClose: () => void
+     onSubmit: (options: BranchConversationRequest) => Promise<void>
+ }) {
+     const { t } = useTranslation()
+-    const [agent, setAgent] = useState<'claude' | 'codex'>(props.sourceAgent === 'codex' ? 'codex' : 'claude')
++    // Same rule as the hub's branchConversation: only a Cursor worktree HAPI recorded moves the start directory.
++    const meta = props.sourceMetadata
++    const recordedWorktree = meta?.flavor === 'cursor' && meta.worktree?.worktreePath && meta.worktree.basePath === meta.path
++        ? meta.worktree.worktreePath : undefined
++    const directory = recordedWorktree ?? meta?.path
++    // A Cursor session may have run in a native worktree HAPI never recorded: no default, the user picks.
++    const unrecorded = meta?.flavor === 'cursor' && !recordedWorktree
++    const [agent, setAgent] = useState<BranchConversationRequest['agent']>(
++        props.sourceAgent === 'codex' || props.sourceAgent === 'cursor' ? props.sourceAgent : 'claude')
+     const [model, setModel] = useState('')
+     const [boundary, setBoundary] = useState<'before' | 'after'>('before')
+-    const [workspace, setWorkspace] = useState<'current' | 'worktree'>('current')
++    const [workspace, setWorkspace] = useState<'current' | 'worktree' | ''>(unrecorded ? '' : 'current')
+     const [instruction, setInstruction] = useState('')
+     const [pending, setPending] = useState(false)
+     const [error, setError] = useState<string | null>(null)
+@@ -36,6 +47,11 @@ export function BranchConversationDialog(props: {
+                 if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
+                 return (result.availableModels ?? []).map(item => ({ value: item.value, label: item.displayName ?? item.value }))
+             }
++            if (agent === 'cursor') {
++                const result = await props.api.getMachineCursorModels(props.machineId)
++                if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
++                return (result.availableModels ?? []).map(item => ({ value: item.modelId, label: formatCursorModelPickerLabel(item.modelId) }))
++            }
+             const result = await props.api.getMachineCodexModels(props.machineId)
+             if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
+             return (result.models ?? []).map(item => ({ value: item.id, label: item.displayName }))
+@@ -44,6 +60,7 @@ export function BranchConversationDialog(props: {
+         staleTime: 30_000
+     })
+     const submit = async () => {
++        if (!workspace) return
+         const options = { agent, model: model || undefined, boundary, workspace,
+             messageLocalId: props.messageLocalId, messageId: props.messageId, instruction: instruction.trim() }
+         const fingerprint = JSON.stringify(options)
+@@ -72,8 +89,8 @@ export function BranchConversationDialog(props: {
+                 </label> : <p className="text-sm">{t('branch.current')}</p>}
+                 <label className="text-sm">Harness
+                     <SelectControl aria-label="Harness" className={control} value={agent} disabled={pending}
+-                        onChange={event => { setAgent(event.target.value as 'claude' | 'codex'); setModel('') }}>
+-                        <option value="claude">Claude Code</option><option value="codex">Codex</option>
++                        onChange={event => { setAgent(event.target.value as BranchConversationRequest['agent']); setModel('') }}>
++                        <option value="claude">Claude Code</option><option value="codex">Codex</option><option value="cursor">Cursor</option>
+                     </SelectControl>
+                 </label>
+                 <label className="text-sm">{t('newSession.model')}
+@@ -87,10 +104,12 @@ export function BranchConversationDialog(props: {
+                 <label className="text-sm">{t('branch.workspace')}
+                     <SelectControl aria-label={t('branch.workspace')} className={control} value={workspace} disabled={pending}
+                         onChange={event => setWorkspace(event.target.value as 'current' | 'worktree')}>
+-                        <option value="current">{t('branch.currentWorkspace')}</option>
++                        {unrecorded ? <option value="" disabled>{t('branch.chooseWorkspace')}</option> : null}
++                        <option value="current">{t(unrecorded ? 'branch.recordedCheckout' : 'branch.currentWorkspace')}</option>
+                         <option value="worktree">{t('branch.worktree')}</option>
+                     </SelectControl>
+                 </label>
++                {directory ? <p className="break-all font-mono text-xs text-[var(--app-hint)]">{directory}</p> : null}
+                 <p className="text-xs text-[var(--app-hint)]">{t('branch.filesNotice')}</p>
+                 <label className="text-sm">{t('branch.instruction')}
+                     <textarea aria-label={t('branch.instruction')} className={control} rows={4} value={instruction} maxLength={16000}
+@@ -101,7 +120,7 @@ export function BranchConversationDialog(props: {
+                 </div> : null}
+                 <div className="flex justify-end gap-2">
+                     <Button variant="secondary" disabled={pending} onClick={props.onClose}>{t('button.cancel')}</Button>
+-                    <Button disabled={pending || !instruction.trim()} onClick={() => void submit()}>
++                    <Button disabled={pending || !instruction.trim() || !workspace} onClick={() => void submit()}>
+                         {t(pending ? 'message.fork.confirming' : 'branch.create')}
+                     </Button>
+                 </div>
+diff --git a/web/src/components/SessionChat.tsx b/web/src/components/SessionChat.tsx
+index aaa5c2905..407ceed76 100644
+--- a/web/src/components/SessionChat.tsx
++++ b/web/src/components/SessionChat.tsx
+@@ -2468,6 +2468,7 @@ function SessionChatInner(props: SessionChatProps) {
+                         api={props.api}
+                         machineId={props.session.metadata.machineId}
+                         sourceAgent={props.session.metadata.flavor ?? 'claude'}
++                        sourceMetadata={props.session.metadata}
+                         messageLocalId={branchPoint.messageLocalId}
+                         messageId={branchPoint.messageId}
+                         onClose={() => setBranchPoint(null)}
+@@ -2498,7 +2499,7 @@ function SessionChatInner(props: SessionChatProps) {
+                         onRetryMessage={props.onRetryMessage}
+                         onContinuePlan={() => focusComposerRef.current?.()}
+                         historyActionPending={forkFlow.loading || historyActionPending}
+-                        onBranchConversation={Boolean(props.session.metadata?.machineId) && (!props.session.active || !controlledByUser) && ['claude', 'codex'].includes(props.session.metadata?.flavor ?? 'claude')
++                        onBranchConversation={Boolean(props.session.metadata?.machineId) && (!props.session.active || !controlledByUser) && ['claude', 'codex', 'cursor'].includes(props.session.metadata?.flavor ?? 'claude')
+                             ? (messageLocalId, messageId) => setBranchPoint({ messageLocalId, messageId }) : undefined}
+                         onForkConversation={controlledByUser && !sessionInactive ? undefined : onForkConversation}
+                         onRewindConversation={controlledByUser ? undefined : onRewindConversation}
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index cee297640..3a1ed7c16 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -15,7 +15,7 @@ export default {
+   "branch.retryNotice": "If the response was lost, retry unchanged options to recover the same child.",
+   "branch.title": "Branch with options",
+   "branch.options": "Options",
+-  "branch.description": "Start a fresh Claude Code or Codex session with the selected visible text as reference. Native internal state and attachments are not transferred.",
++  "branch.description": "Start a fresh Claude Code, Codex or Cursor session with the selected visible text as reference. Native internal state and attachments are not transferred.",
+   "branch.boundary": "Keep history",
+   "branch.before": "Before this user message",
+   "branch.after": "Through this message, until the next user input",
+@@ -24,6 +24,8 @@ export default {
+   "branch.modelsError": "Model discovery unavailable. Retry later or use the harness default.",
+   "branch.workspace": "Workspace",
+   "branch.currentWorkspace": "Use the current directory",
++  "branch.recordedCheckout": "Use the recorded checkout",
++  "branch.chooseWorkspace": "Choose a workspace",
+   "branch.worktree": "Create a Git worktree from current HEAD",
+   "branch.filesNotice": "Files are not rolled back. A worktree starts at current HEAD and does not copy uncommitted changes.",
+   "branch.instruction": "First instruction in the new branch",
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index 7aea95e36..6ea2e0746 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -15,7 +15,7 @@ export default {
+   'branch.retryNotice': 'レスポンスが失われた場合は、オプションを変更せずに再試行すると同じ子セッションを復元できます。',
+   'branch.title': 'オプションを指定して分岐',
+   'branch.options': 'オプション',
+-  'branch.description': '選択した表示テキストを参照として、新しい Claude Code または Codex セッションを開始します。ネイティブの内部状態と添付ファイルは引き継がれません。',
++  'branch.description': '選択した表示テキストを参照として、新しい Claude Code、Codex、または Cursor セッションを開始します。ネイティブの内部状態と添付ファイルは引き継がれません。',
+   'branch.boundary': '履歴を保持する範囲',
+   'branch.before': 'このユーザーメッセージの直前まで',
+   'branch.after': 'このメッセージから次のユーザー入力の直前まで',
+@@ -24,6 +24,8 @@ export default {
+   'branch.modelsError': 'モデルを取得できません。後で再試行するか、ハーネスのデフォルトを使用してください。',
+   'branch.workspace': 'ワークスペース',
+   'branch.currentWorkspace': '現在のディレクトリを使用',
++  'branch.recordedCheckout': '記録されたチェックアウトを使用',
++  'branch.chooseWorkspace': 'ワークスペースを選択',
+   'branch.worktree': '現在の HEAD から Git worktree を作成',
+   'branch.filesNotice': 'ファイルはロールバックされません。worktree は現在の HEAD から開始され、未コミットの変更はコピーされません。',
+   'branch.instruction': '新しいブランチでの最初の指示',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index f54c5589b..08e313fcd 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -15,7 +15,7 @@ export default {
+   "branch.retryNotice": "如果是响应丢失，请保留选项直接重试，以找回同一个子会话。",
+   "branch.title": "选择分叉选项",
+   "branch.options": "选项",
+-  "branch.description": "以所选可见文本为参考，启动新的 Claude Code 或 Codex 会话。不迁移原生内部状态和附件。",
++  "branch.description": "以所选可见文本为参考，启动新的 Claude Code、Codex 或 Cursor 会话。不迁移原生内部状态和附件。",
+   "branch.boundary": "保留历史范围",
+   "branch.before": "此条用户消息之前",
+   "branch.after": "包含此条消息及下一条用户消息之前的输出",
+@@ -24,6 +24,8 @@ export default {
+   "branch.modelsError": "无法获取模型列表。请稍后重试或使用默认模型。",
+   "branch.workspace": "工作目录",
+   "branch.currentWorkspace": "使用当前目录",
++  "branch.recordedCheckout": "使用记录的 checkout 目录",
++  "branch.chooseWorkspace": "请选择工作区",
+   "branch.worktree": "从当前 HEAD 创建 Git worktree",
+   "branch.filesNotice": "文件不会回滚。Worktree 基于当前 HEAD 创建，不复制未提交改动。",
+   "branch.instruction": "新分支的第一条指令",
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 17:41:46 +0800
+Subject: [PATCH 42/42] docs: describe changes in the 0.37.3.4 maintenance
+ release
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .github/release-notes/v0.37.3.4.md | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.4.md
+
+diff --git a/.github/release-notes/v0.37.3.4.md b/.github/release-notes/v0.37.3.4.md
+new file mode 100644
+index 000000000..182d2d37f
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.4.md
+@@ -0,0 +1,23 @@
++# HAPI v0.37.3.4
++
++## Compared with the previous maintained release
++
++- Web: content areas are capped at a fixed 1200px instead of `min(90%, 1200px)`. The percentage resolved against each element's own container, so it inset the chat pane and the sidebar as well (upstream `#2837`, now merged).
++- Web: the default sidebar width is 400px instead of 420px (upstream `#2840`, now merged).
++- Web: the member count on a session group counts only the members the list actually shows under the current filter (new carry `#2841`).
++- Web: when a reverse proxy answers a failed request with its own HTML page (for example a Cloudflare 524), error messages say `(HTML error page omitted)` instead of showing the whole page; other error bodies are cut at 300 characters (upstream `#2812`).
++- New hub setting "Agent session titles" under Settings, General: "Allow naming and renaming" (the default, unchanged behaviour) or "Name once", which lets an agent title a session once and then blocks further agent renames until the title padlock is unlocked (upstream `#2831`).
++- Rebuilds on upstream `main` at `f19bab0f8`, seven commits past the `v0.37.3.3` base: `#2837`, `#2840`, `#2812`, `#2831`, an Android percent-decoder refactor (`#2823`), a hub test fix (`#2829`), and the iOS shell terminal reconnect fix (`#2813`).
++- Drops the test-only carry `#2791`: upstream fixed the same hub test with `#2829`.
++- The iOS shell terminal reconnect fix is no longer a fork-only patch; it now comes from upstream `#2813`.
++- The hub database schema stays at `39`.
++
++## Compared with the official release
++
++- Builds on upstream `main` at `f19bab0f85221ee270cb8e6f58a9c44f99ac3665`, eleven commits past official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`), with 18 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#2342`, `#2444`, `#2459`, `#2631`, `#2647`, `#2649`, `#2735`, `#2737`, `#2780`, `#2781`, `#2784`, `#2790`, `#2841`) and reviewed maintenance overlays.
++- Uses four-part version `0.37.3.4` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Upgrading a hub from `v0.37.2.1` or older moves the database schema from `38` to `39` on first start (upstream session receipts table). An older hub cannot open a schema 39 database; take a verified database backup first.
++
++## Fork-only fixes
++
++- Unchanged from `v0.37.3.3`: the per-directory "+" in the session list stays visible on every device, and the iOS shell resize, diff review draft and chat window cache fixes.
