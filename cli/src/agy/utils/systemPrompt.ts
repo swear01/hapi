@@ -1,6 +1,6 @@
 import { buildSessionCitationSteerInstruction, SESSION_CITATION_DISABLED_STEER } from '@hapi/protocol/sessionCitation';
 import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
-import { isPeerToolsDisabled } from '@/modules/common/peerTools';
+import { ANSWER_PEER_PERMISSION_TOOL_NAME, DELETE_PEER_TOOL_NAME, isPeerToolsDisabled } from '@/modules/common/peerTools';
 import { SKILL_LOOKUP_INSTRUCTION } from '@/modules/common/skillLookupInstruction';
 import { withSessionJobInstruction } from '@/modules/common/sessionJobInstruction';
 import { withSessionSummaryInstruction } from '@/modules/common/sessionSummaryInstruction';
@@ -18,15 +18,18 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
 
 /**
  * HAPI MCP tools exposed on an agy ACP runtime that asks before ACP-supplied
- * MCP calls. Peer tools are not auto-approved, so they follow the session's
- * permission mode like any other agy tool.
+ * MCP calls. Peer tools follow the session's permission mode like any other
+ * agy tool, except `answer_peer_permission` and `delete_peer`: those are
+ * approved here because their handler asks the user itself.
  */
 export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
     ...AGY_SAFE_HAPI_MCP_TOOLS,
     'list_peers',
     'ping_peer',
     'inspect_peer',
-    'spawn_peer'
+    'spawn_peer',
+    ANSWER_PEER_PERMISSION_TOOL_NAME,
+    DELETE_PEER_TOOL_NAME
 ] as const;
 
 /**

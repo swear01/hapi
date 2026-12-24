@@ -476,7 +476,8 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   MCP bridge exposing `change_title`, `session_job`, and `skill_lookup`. When
   `agy acp` reports 1.5.27 or newer (verified with agy 1.5.26), the bridge also
   exposes the [peer tools](./peer-sessions.md), and their calls follow the
-  permission mode like any other agy tool. Older servers get no peer tools:
+  permission mode like any other agy tool, except that HAPI itself asks before
+  `answer_peer_permission` and `delete_peer` outside YOLO. Older servers get no peer tools:
   agy 1.5.2 ran MCP calls without asking
   ([antigravity-cli#1450](https://github.com/google-antigravity/antigravity-cli/issues/1450)). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
   inline image prompts (`promptCapabilities.image` with `@path` fallback), and

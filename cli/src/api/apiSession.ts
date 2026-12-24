@@ -586,6 +586,14 @@ if (isReconnect) {
         return this.agentState
     }
 
+    /** Set by the owner of the mode: a mode change reaches the keep-alive only at the next heartbeat. */
+    permissionModeSource: (() => SessionPermissionMode | undefined) | null = null
+
+    /** The current permission mode of the agent; undefined until it is known. */
+    getPermissionMode(): SessionPermissionMode | undefined {
+        return this.permissionModeSource ? this.permissionModeSource() : this.latestKeepAlive?.permissionMode
+    }
+
     isPending(): boolean {
         return this.state === 'pending' || this.state === 'materializing'
     }

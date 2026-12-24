@@ -28,6 +28,7 @@ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { ListSkillsResponse, SkillSummary } from '@/modules/common/skills';
 import type { AttachmentMetadata } from '@/api/types';
 import { readBoundedAttachmentFile } from '@/modules/common/attachmentFile';
+import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import { MAX_UPLOAD_BYTES } from '@/modules/common/attachmentLimits';
 import { isAuthorizedUploadFile, isPathWithinUploadDir, type UploadFileIdentity } from '@/modules/common/handlers/uploads';
 
@@ -267,11 +268,7 @@ export async function runPi(opts: {
             'session_job',
             'session_waiting',
             'link_pr',
-            'list_peers',
-            'search_peers',
-            'ping_peer',
-            'inspect_peer',
-            'spawn_peer',
+            ...PEER_TOOL_NAMES,
         ],
     });
     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];

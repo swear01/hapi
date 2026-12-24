@@ -33,6 +33,8 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
             'ping_peer',
             'inspect_peer',
             'spawn_peer',
+            'answer_peer_permission',
+            'delete_peer',
             'session_job',
             'session_waiting',
             ...(options.skillLookup ? ['skill_lookup'] as const : []),
@@ -103,7 +105,7 @@ describe('buildHapiMcpBridge skill lookup config', () => {
             '--url',
             'http://127.0.0.1:43006/',
             '--tools',
-            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,session_job,session_waiting,skill_lookup',
+            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting,skill_lookup',
             '--hapi-session-id',
             'hub-session-1',
         ])
@@ -115,6 +117,9 @@ describe('buildHapiMcpBridge skill lookup config', () => {
             change_title: { approval_mode: 'approve' },
             list_peers: { approval_mode: 'approve' },
             search_peers: { approval_mode: 'approve' },
+            // Their handler asks the user, so Codex's Auto Review must not decide.
+            answer_peer_permission: { approval_mode: 'approve' },
+            delete_peer: { approval_mode: 'approve' },
             session_job: { approval_mode: 'approve' },
             session_waiting: { approval_mode: 'approve' },
             skill_lookup: { approval_mode: 'approve' }
@@ -140,7 +145,7 @@ describe('buildHapiMcpBridge skill lookup config', () => {
             '--url',
             'http://127.0.0.1:43006/',
             '--tools',
-            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,session_job,session_waiting',
+            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting',
             '--hapi-session-id',
             'hub-session-1',
         ])
@@ -152,6 +157,9 @@ describe('buildHapiMcpBridge skill lookup config', () => {
             change_title: { approval_mode: 'approve' },
             list_peers: { approval_mode: 'approve' },
             search_peers: { approval_mode: 'approve' },
+            // Their handler asks the user, so Codex's Auto Review must not decide.
+            answer_peer_permission: { approval_mode: 'approve' },
+            delete_peer: { approval_mode: 'approve' },
             session_job: { approval_mode: 'approve' },
             session_waiting: { approval_mode: 'approve' }
         })

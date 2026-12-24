@@ -61,6 +61,9 @@ const commandMap = new Map<string, () => Promise<CommandDefinition>>([
     ['rename', sessionControl('rename')],
     ['set-model', sessionControl('set-model')],
     ['set-effort', sessionControl('set-effort')],
+    ['approve', sessionControl('approve')],
+    ['deny', sessionControl('deny')],
+    ['delete', sessionControl('delete')],
     ['job', async () => (await import('./job')).jobCommand],
     ['usage', async () => (await import('./usage')).usageCommand]
 ])

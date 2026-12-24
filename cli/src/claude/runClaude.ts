@@ -1,3 +1,4 @@
+import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
 import { logger } from '@/ui/logger';
 import { loop } from '@/claude/loop';
 import { AgentState, SessionEffort, SessionModel } from '@/api/types';
@@ -1259,6 +1260,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
                 'hapi': {
                     type: 'http' as const,
                     url: happyServer.url,
+                    // Claude aborts a silent tool call after 5 minutes; an approval may take longer.
+                    timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS,
                 }
             },
             session,

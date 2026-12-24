@@ -20,6 +20,7 @@ import {
     hasActiveSteeringTurn,
     type MessageDeliveryMode,
 } from '@hapi/protocol'
+import type { PermissionMode } from '@hapi/protocol/types'
 import { extractSessionCitationIds, normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
 import { configuration } from '@/configuration'
 import { isPeerToolsDisabled } from '@/modules/common/peerTools'
@@ -56,7 +57,7 @@ export class PingPeerError extends Error {
  * surface refuse earlier, but any other caller (stale --tools bridge, shell
  * `hapi ping-peer` from a wrapped agent) lands here and fails loudly.
  */
-function assertPeerToolsEnabled(): void {
+export function assertPeerToolsEnabled(): void {
     if (isPeerToolsDisabled()) {
         throw new PingPeerError(
             'disabled',
@@ -71,7 +72,9 @@ export type PingPeerSessionSummary = {
     thinking?: boolean
     backgroundTaskCount?: number
     derivedToolWork?: boolean
-    agentState?: { steeringActive?: boolean; controlledByUser?: boolean; requests?: Record<string, unknown> | null } | null
+    agentState?: { steeringActive?: boolean; controlledByUser?: boolean; requests?: Record<string, { tool: string; arguments?: unknown }> | null } | null
+    permissionMode?: PermissionMode
+    attachedJob?: unknown
     updatedAt?: number
     metadata?: {
         name?: string
@@ -1114,6 +1117,7 @@ export type InspectPeerResult = {
     groupLeader: { id: string; name: string } | null
     /** Members this session leads; 0 for a session that is a member itself. */
     groupMemberCount: number
+    pendingRequests: Array<{ id: string; tool: string; arguments: string }>
     updatedAt: number | null
     messages: InspectPeerMessage[]
 }
@@ -1263,6 +1267,10 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
         lifecycleState: typeof meta?.lifecycleState === 'string' ? meta.lifecycleState : null,
         groupLeader: groupLeader ? { id: groupLeader.id, name: resolvePeerSessionLabel(groupLeader) } : null,
         groupMemberCount: groupMembersOf(sessions, matched.id).length,
+        pendingRequests: pendingPeerRequests(live).map((request) => ({
+            ...request,
+            arguments: formatRequestArguments(request.arguments)
+        })),
         updatedAt: typeof live.updatedAt === 'number'
             ? live.updatedAt
             : typeof matched.updatedAt === 'number'
@@ -1270,6 +1278,23 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
                 : null,
         messages
     }
+}
+
+export type PeerRequest = { id: string; tool: string; arguments: unknown }
+
+export function pendingPeerRequests(session: PingPeerSessionSummary): PeerRequest[] {
+    return Object.entries(session.agentState?.requests ?? {})
+        .map(([id, request]) => ({ id, tool: request.tool, arguments: request.arguments }))
+}
+
+const MAX_REQUEST_ARGUMENTS_CHARS = 4_000
+
+export function formatRequestArguments(value: unknown): string {
+    const text = JSON.stringify(value) ?? ''
+    // Whoever answers must know that part of the request is missing here.
+    return text.length > MAX_REQUEST_ARGUMENTS_CHARS
+        ? `${text.slice(0, MAX_REQUEST_ARGUMENTS_CHARS)} [cut: ${text.length} characters in total]`
+        : text
 }
 
 function formatGroupLines(result: InspectPeerResult): string[] {
@@ -1292,6 +1317,8 @@ export function formatInspectPeerReport(result: InspectPeerResult): string {
         `cwd: ${result.path ?? '(unknown)'}`,
         ...formatGroupLines(result),
         `updatedAt: ${result.updatedAt ?? '(unknown)'}`,
+        ...result.pendingRequests.map((request) =>
+            `pending request ${JSON.stringify(request.id)}: ${JSON.stringify(request.tool)} ${request.arguments}`),
         `messages (text snippets, newest page): ${result.messages.length}`
     ]
     if (result.messages.length === 0) {

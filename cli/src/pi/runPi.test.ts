@@ -276,6 +276,8 @@ describe('runPi startup', () => {
                 'ping_peer',
                 'inspect_peer',
                 'spawn_peer',
+                'answer_peer_permission',
+                'delete_peer',
             ],
         });
         expect(harness.transportOptions?.env).toMatchObject({
