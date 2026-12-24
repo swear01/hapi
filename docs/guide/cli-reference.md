@@ -151,6 +151,10 @@ The same actions as in the web session menu. `<session>` may be an id prefix.
 | `hapi set-model <session> <model> [effort]` | Changes the model of a running session. Pi models are written `provider/model`. Claude and Antigravity can change the effort in the same step, for a model that does not offer the current one. |
 | `hapi set-effort <session> <effort>` | Changes the reasoning effort of a running session. Cursor has no separate effort: use `set-model` with the model variant. |
 | `hapi rename <session> <title>` | Changes the title. |
+| `hapi group <session>` | Shows the leader and members of its group. |
+| `hapi group join <session> <target>` | Moves it into the group of `<target>`. A leader brings its members along. |
+| `hapi group leave <session>` | Takes it out of its group. |
+| `hapi group promote <session>` | Makes a member the leader. |
 | `hapi archive <session>` | Stops the session and keeps its history. |
 | `hapi delete <session>` | Permanently deletes an inactive session and its history. |
 | `hapi approve <session> <request-id>` | Approves a pending permission request. A question needs an answer in the web app instead. |
