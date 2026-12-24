@@ -311,6 +311,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
         let planModeToolCalls = new Set<string>();
         let ongoingToolCalls = new Map<string, { parentToolCallId: string | null }>();
         const backgroundWork = new ClaudeBackgroundWorkTracker();
+        /** The Claude process exited and its background tasks with it; the next one reports only its own. */
+        const reportTasksGone = async () => {
+            await messageQueue.flush();
+            const closed = backgroundWork.closeSnapshot();
+            if (closed) session.client.sendClaudeSessionMessage(closed);
+        };
         const handledNoticeUuids = new Set<string>();
 
         const liveText = session.client.liveText;
@@ -1071,6 +1077,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         } else {
                             restoreInFlightMessage();
                             session.client.sendSessionEvent({ type: 'message', message: `Process exited unexpectedly: ${detail}` });
+                            await reportTasksGone();
                             await this.respawnBackoff(getRespawnBackoffMs(), controller.signal);
                             continue;
                         }
@@ -1097,7 +1104,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                     storeInterruptedText();
 
                     logger.debug('[remote]: flushing message queue');
-                    await messageQueue.flush();
+                    await reportTasksGone();
                     messageQueue.destroy();
                     logger.debug('[remote]: message queue flushed');
 

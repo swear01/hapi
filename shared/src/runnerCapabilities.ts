@@ -43,6 +43,8 @@ export const MACHINE_CAPABILITIES = {
     CodexModelFamilies: 'codex-model-families',
     /** PrepareCursorImport honors minBlobCount (hub auto-upgrade of remote legacy Cursor). */
     CursorLegacyUpgrade: 'cursor-legacy-upgrade',
+    /** Sessions this runner starts report the build they run (`metadata.startedCliMtimeMs`). */
+    SessionBuildReport: 'session-build-report',
 } as const
 
 export type MachineCapability =
@@ -60,6 +62,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.LocalSessionImport,
     MACHINE_CAPABILITIES.CodexModelFamilies,
     MACHINE_CAPABILITIES.CursorLegacyUpgrade,
+    MACHINE_CAPABILITIES.SessionBuildReport,
 ]
 
 /**
