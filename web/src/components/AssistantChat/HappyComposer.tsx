@@ -353,6 +353,8 @@ export function HappyComposer(props: {
     active?: boolean
     allowSendWhenInactive?: boolean
     thinking?: boolean
+    workingLabel?: string | null
+    activeTurnStartedAt?: number | null
     agentState?: AgentState | null
     onPendingRequestClick?: (requestId: string) => void
     /** Quick toggle for hub input translation; omitted when the hub has no provider. */
@@ -482,6 +484,8 @@ export function HappyComposer(props: {
         active = true,
         allowSendWhenInactive = false,
         thinking = false,
+        workingLabel,
+        activeTurnStartedAt,
         agentState,
         onPendingRequestClick,
         inputTranslation,
@@ -2574,6 +2578,8 @@ export function HappyComposer(props: {
                         active={active}
                         machineId={machineId}
                         thinking={thinking}
+                        workingLabel={workingLabel}
+                        activeTurnStartedAt={activeTurnStartedAt}
                         agentState={agentState}
                         onPendingRequestClick={onPendingRequestClick}
                         inputTranslation={inputTranslation}
