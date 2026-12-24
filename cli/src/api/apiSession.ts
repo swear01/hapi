@@ -14,6 +14,7 @@ import { configuration } from '@/configuration'
 import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject } from "@hapi/protocol"
 import { getCompletedLiveStreamIds } from '@hapi/protocol/liveText'
 import { getLiveReasoningStreamId, getTextLiveStreamId } from '@hapi/protocol/messages'
+import { holdsPromptsForBuildRestart } from '@hapi/protocol/sessionBuild'
 import type { SessionEndReason } from '@hapi/protocol'
 import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
 import {
@@ -39,7 +40,7 @@ import type {
 import { AgentStateSchema, CliMessagesResponseSchema, MetadataSchema, UserMessageSchema } from './types'
 import { RpcHandlerManager } from './rpc/RpcHandlerManager'
 import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
-import { cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
+import { adoptUploadDir, cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
 import { TerminalManager } from '@/terminal/TerminalManager'
 import { applyVersionedAck } from './versionedUpdate'
 import { buildHubRequestHeaders, buildSocketIoExtraHeaderOptions } from './hubExtraHeaders'
@@ -313,6 +314,7 @@ export class ApiSessionClient extends EventEmitter {
         if (this.metadata?.path) {
             registerCommonHandlers(this.rpcHandlerManager, this.metadata.path)
         }
+        adoptUploadDir(this.sessionId)
 
         this.socket = io(`${configuration.apiUrl}/cli`, {
             auth: {
@@ -1592,7 +1594,9 @@ if (isReconnect) {
 
     sendSessionDeath(reason?: SessionEndReason, options?: { preserveUploads?: boolean }): void {
         if (this.state === 'active') {
-            if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
+            // The hub is replacing this process, and the next one takes the files over.
+            // That one never sees the stop itself, so an ordinary end still removes them.
+            if (options?.preserveUploads || holdsPromptsForBuildRestart(this.metadata)) preserveUploadDirOnExit(this.sessionId)
             else void cleanupUploadDir(this.sessionId)
         }
         this.storeOpenSnapshots()
