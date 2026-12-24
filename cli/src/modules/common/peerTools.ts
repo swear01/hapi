@@ -8,7 +8,7 @@
  * `--allowedTools` / `--tools`, and the peer steer block is dropped from
  * flavor system prompts. The core module refuses as defense in depth, so
  * `hapi ping-peer` / `inspect-peer` / `search-peers` / `spawn-peer` / `approve` / `deny` / `delete`
- * from inside a wrapped agent shell fails
+ * / `group` / `archive` / `rename` / `set-model` / `set-effort` from inside a wrapped agent shell fails
  * loudly instead of silently bypassing the switch. Operators who keep the
  * variable unset in their interactive shell keep full CLI access.
  */

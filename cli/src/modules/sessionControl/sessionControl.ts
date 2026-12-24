@@ -52,6 +52,8 @@ type Hub = {
 }
 
 export async function connectHub(options: SessionControlOptions): Promise<Hub> {
+    // Every action here is on another session, so the operator's switch covers all of them.
+    assertPeerToolsEnabled()
     const apiUrl = resolveApiUrl(options.apiUrl)
     const accessToken = resolveAccessToken(options.accessToken)
     const http = options.http ?? axios
@@ -208,7 +210,6 @@ export async function listPeerRequests(
     prefix: string,
     options: SessionControlOptions = {}
 ): Promise<{ session: SessionRef; requests: PeerRequest[] }> {
-    assertPeerToolsEnabled()
     const hub = await connectHub(options)
     const session = hub.find(prefix)
     return { session: sessionRef(session), requests: pendingPeerRequests(await hub.load(session.id)) }
@@ -227,7 +228,6 @@ export async function preparePermissionAnswer(
     approve: boolean,
     options: SessionControlOptions = {}
 ): Promise<PreparedPeerAction> {
-    assertPeerToolsEnabled()
     const hub = await connectHub(options)
     const session = hub.find(prefix)
     if (session.id === options.callerSessionId) {
@@ -266,7 +266,6 @@ export async function prepareSessionDelete(
     sessionId: string,
     options: SessionControlOptions = {}
 ): Promise<PreparedPeerAction> {
-    assertPeerToolsEnabled()
     const hub = await connectHub(options)
     // Deleting is final, so a prefix that happens to be unique is not enough.
     const session = hub.sessions.find(({ id }) => id === normalizeSessionIdPrefix(sessionId))

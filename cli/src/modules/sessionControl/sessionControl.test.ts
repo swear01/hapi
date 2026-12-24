@@ -6,6 +6,7 @@ import {
     getSessionGroup,
     preparePermissionAnswer,
     prepareSessionDelete,
+    renameSession,
     setSessionEffort,
     setSessionModel
 } from './sessionControl'
@@ -119,6 +120,9 @@ describe('session control', () => {
         try {
             await expect(preparePermissionAnswer('asks', 'r1', true, options)).rejects.toMatchObject({ code: 'disabled' })
             await expect(prepareSessionDelete('lead-1', options)).rejects.toMatchObject({ code: 'disabled' })
+            await expect(archiveSession('lead', { force: true }, options)).rejects.toMatchObject({ code: 'disabled' })
+            await expect(renameSession('lead', 'x', options)).rejects.toMatchObject({ code: 'disabled' })
+            await expect(setSessionModel('lead', 'haiku', undefined, options)).rejects.toMatchObject({ code: 'disabled' })
         } finally {
             vi.unstubAllEnvs()
         }
