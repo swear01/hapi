@@ -2,6 +2,7 @@ import { CodexRoundDuration } from '../utils/roundDuration';
 import { CodexGenerationLedger } from '../utils/codexGenerationLedger';
 import { createHash } from 'node:crypto';
 import type { ApiSessionClient } from '@/api/apiSession';
+import type { Metadata } from '@/api/types';
 import { normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename';
 import { registerGeneratedImageFromPath } from '@/modules/common/generatedImages';
 import { AppServerEventConverter } from '../utils/appServerEventConverter';
@@ -50,12 +51,38 @@ function turnTimestamp(value: unknown): number | undefined {
 }
 
 /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
+/** The hub does not confirm messages, so a few unfinished texts are kept for sending again. */
+const MAX_PARTIALS = 8;
+
+/**
+ * The converter only knows the deltas of native reasoning, and those can have a
+ * hole after a reconnect. The completed item has the whole text.
+ */
+function withReasoningText(item: Record<string, unknown>): Record<string, unknown> {
+    const text = [item.summary, item.content]
+        .map(parts => Array.isArray(parts) ? parts.filter(part => typeof part === 'string' && part).join('\n\n') : '')
+        .filter(Boolean).join('\n\n');
+    return text ? { ...item, text } : item;
+}
+
 export class SharedCodexProjection {
     private converter = new AppServerEventConverter();
     private readonly roundDuration = new CodexRoundDuration();
     private readonly generation = new CodexGenerationLedger();
     private readonly emitted = new Set<string>();
+    /** Items whose start was seen live, so their deltas have no gap in front. */
+    private readonly liveItems = new Set<string>();
+    /** Reasoning that was streamed, so history may bring it (again) if its message was lost. */
+    private readonly streamedReasoning = new Set<string>();
+    /**
+     * Recent unfinished text by stream id, until its full item arrives. Native
+     * history cannot replay it.
+     */
+    private readonly partials = new Map<string, Record<string, unknown>>();
     private readonly turns = new Map<string, string>();
+    private readonly firstUserByTurn = new Map<string, string>();
+    private readonly historyPoints = new Set<string>();
+    private historyUpdateQueued = false;
     private readonly turnModels = new Map<string, string>();
     // Unlike transcript emission, title side effects survive reset/replay.
     private readonly pendingTitles = new Map<string, string>();
@@ -65,20 +92,32 @@ export class SharedCodexProjection {
     private readonly supersededChildTurns = new Set<string>();
     private readonly terminalChildTurns = new Map<string, string>();
     private readonly compactionSummaries: CodexCompactionSummaryLookup;
-    private summaryThread: unknown;
+    private summaryThread?: { id: string | undefined; path: string | undefined };
     constructor(private readonly session: ApiSessionClient, readonly threadId: string,
         private readonly committed: (id: string, content?: unknown) => Promise<void | Array<{ id: string; input: unknown }>>,
         private readonly parentThreadId?: string, private readonly readSummaryThread?: () => Promise<unknown>,
         private readonly observeItem?: (threadId: string, item: unknown) => void) {
         this.compactionSummaries = new CodexCompactionSummaryLookup(threadId);
-        if (!parentThreadId) for (const [id, turn] of Object.entries(session.getMetadata()?.conversationHistoryTurns ?? {})) this.turns.set(id, turn);
+        if (!parentThreadId) {
+            const metadata = session.getMetadata();
+            for (const [id, turn] of Object.entries(metadata?.conversationHistoryTurns ?? {})) {
+                this.turns.set(id, turn);
+                if (!this.firstUserByTurn.has(turn)) this.firstUserByTurn.set(turn, id);
+            }
+            for (const [id, enabled] of Object.entries(metadata?.conversationHistoryPoints ?? {})) {
+                if (enabled) this.historyPoints.add(id);
+            }
+        }
     }
 
     turnFor(id: string): string | undefined { return this.turns.get(id); }
     // Transport replay clears emission state, not child ordering: queued native
     // events can drain before the replacement snapshot arrives. Reverted native
     // history uses a new projection/view instead of this reconnect path.
-    reset(): void { this.converter = new AppServerEventConverter(); this.emitted.clear(); this.generation.reset(); }
+    reset(): void {
+        this.converter = new AppServerEventConverter(); this.emitted.clear(); this.generation.reset();
+        this.freezeLiveText();
+    }
 
     /**
      * Hub-only reconnect variant: replay final history with stable IDs, but
@@ -87,15 +126,120 @@ export class SharedCodexProjection {
      * Only an app-server reconnect may drop the ledger (reset), because the
      * resumed turn re-announces itself and re-measures from its own start.
      */
-    resetAfterHubReconnect(): void { this.converter = new AppServerEventConverter(); this.emitted.clear(); }
+    resetAfterHubReconnect(): void {
+        this.converter = new AppServerEventConverter(); this.emitted.clear();
+        for (const streamId of this.partials.keys()) this.sendPartial(streamId);
+    }
+    /** Deltas may be lost from here on, so open streams keep their text but stop growing. */
+    freezeLiveText(): void { this.liveItems.clear(); }
+    private sendPartial(streamId: string): void {
+        this.session.sendAgentMessage(this.partials.get(streamId), `${streamId}:partial`);
+    }
+
+    private hasUnpublishedHistory(metadata: Metadata | null): boolean {
+        for (const [id, turn] of this.turns) {
+            if (metadata?.conversationHistoryTurns?.[id] !== turn) return true;
+        }
+        for (const id of this.historyPoints) {
+            if (metadata?.conversationHistoryPoints?.[id] !== true) return true;
+        }
+        return false;
+    }
+
+    private publishHistoryMetadata(knownUnpublished = false): void {
+        if (this.historyUpdateQueued || (!knownUnpublished && !this.hasUnpublishedHistory(this.session.getMetadata()))) return;
+
+        // Fold new mappings into one updater while it is waiting for the metadata lock.
+        this.historyUpdateQueued = true;
+        let started = false;
+        this.session.updateMetadata(current => {
+            if (!started) {
+                this.historyUpdateQueued = false;
+                started = true;
+            }
+            if (!this.hasUnpublishedHistory(current)) return current;
+            return {
+                ...current,
+                conversationHistoryTurns: { ...current.conversationHistoryTurns, ...Object.fromEntries(this.turns) },
+                conversationHistoryPoints: {
+                    ...current.conversationHistoryPoints,
+                    ...Object.fromEntries([...this.historyPoints].map(id => [id, true as const]))
+                }
+            };
+        }, { skipUnchanged: true });
+    }
+
+    private setSummaryThread(thread: unknown): void {
+        const { id, path } = record(thread);
+        this.summaryThread = { id: string(id), path: string(path) };
+    }
+
     private send(body: Record<string, unknown>, key: string): void {
         if (this.emitted.has(key)) return;
         this.emitted.add(key);
-        const id = `codex:${this.threadId}:${key}`;
+        const id = this.messageId(key);
+        this.partials.delete(id);
+        if (!this.parentThreadId) this.session.liveText.complete([id]);
         this.session.sendAgentMessage(this.parentThreadId && !String(body.type).startsWith('agent-run-') ? {
             type: 'agent-run-trace', agentId: this.threadId, cardId: `codex-agent:${this.threadId}`, message: { ...body, id }, id,
             scope: { role: 'child', threadId: this.threadId, parentThreadId: this.parentThreadId }, scope_role: 'child'
         } : { ...body, id }, id);
+    }
+
+    /** A live stream uses the id of the message that will complete it. */
+    private messageId(key: string): string { return `codex:${this.threadId}:${key}`; }
+
+    private streamLiveText(method: string, params: Record<string, unknown>, turnId: string | undefined): void {
+        const live = this.session.liveText;
+        const item = record(params.item);
+        const itemId = string(item.id) ?? string(params.itemId);
+        if (!itemId) return;
+        const streamId = (type: 'agent_message' | 'agent_reasoning') => this.messageId(`${turnId ?? 'thread'}:${itemId}:${type}`);
+        if (method === 'item/started') {
+            if (item.type === 'agentMessage' || item.type === 'reasoning') this.liveItems.add(itemId);
+        } else if (!this.liveItems.has(itemId)) {
+            return;
+        } else if (method === 'item/agentMessage/delta') {
+            live.append(streamId('agent_message'), 'text', string(params.delta) ?? '');
+        } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+            this.streamedReasoning.add(streamId('agent_reasoning'));
+            live.append(streamId('agent_reasoning'), 'reasoning', string(params.delta) ?? '');
+        } else if (method === 'item/reasoning/summaryPartAdded' && live.has(streamId('agent_reasoning'))) {
+            live.append(streamId('agent_reasoning'), 'reasoning', '\n\n');
+        }
+    }
+
+    /** Runs after the item or turn produced its messages, which complete their own streams. */
+    private closeLiveText(method: string, params: Record<string, unknown>, turnId: string | undefined): void {
+        const item = record(params.item);
+        const itemId = string(item.id);
+        if (method === 'item/completed' && itemId && (item.type === 'agentMessage' || item.type === 'reasoning')) {
+            this.liveItems.delete(itemId);
+            for (const type of ['agent_message', 'agent_reasoning']) {
+                this.session.liveText.discard(this.messageId(`${turnId ?? 'thread'}:${itemId}:${type}`));
+            }
+        } else if (method === 'turn/completed') {
+            this.freezeLiveText();
+            this.storeUnfinishedText();
+        }
+    }
+
+    /**
+     * Store text that was shown but whose item has not completed: the turn was
+     * interrupted, or HAPI stops watching it. Native history may still bring
+     * the full item, so this is a live snapshot under its own local id, which
+     * the completed message replaces.
+     */
+    storeUnfinishedText(turnPrefix = ''): void {
+        if (this.parentThreadId) return;
+        const prefix = this.messageId('');
+        for (const { streamId, text } of this.session.liveText.interrupt(prefix + turnPrefix)) {
+            const turnId = streamId.slice(prefix.length, streamId.indexOf(':', prefix.length));
+            this.partials.set(streamId, { type: 'message', message: text, id: streamId, streamSnapshot: true, live: true,
+                ...(turnId !== 'thread' ? { turn_id: turnId } : {}) });
+            if (this.partials.size > MAX_PARTIALS) this.partials.delete(this.partials.keys().next().value!);
+            this.sendPartial(streamId);
+        }
     }
 
     private projectChildLifecycle(method: 'turn/started' | 'turn/completed', turn: Record<string, unknown>, turnId: string | undefined, fromHistory: boolean): void {
@@ -202,30 +346,41 @@ export class SharedCodexProjection {
             const id = string(item.clientId ?? item.clientUserMessageId) ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
             if (id) {
                 const aliases = await this.committed(id, item.content);
+                const currentMetadata = this.session.getMetadata();
+                let needsPublish = false;
                 for (const member of aliases ?? [{ id, input: item.content }]) {
-                    const firstInTurn = turnId ? [...this.turns].find(([, value]) => value === turnId)?.[0] : undefined;
-                    if (turnId) this.turns.set(member.id, turnId);
+                    if (turnId) {
+                        if (!this.firstUserByTurn.has(turnId)) this.firstUserByTurn.set(turnId, member.id);
+                        const isHistoryPoint = this.firstUserByTurn.get(turnId) === member.id;
+                        if (isHistoryPoint) this.historyPoints.add(member.id);
+                        this.turns.set(member.id, turnId);
+                        if (currentMetadata?.conversationHistoryTurns?.[member.id] !== turnId
+                            || (isHistoryPoint && currentMetadata?.conversationHistoryPoints?.[member.id] !== true)) {
+                            needsPublish = true;
+                        }
+                    }
                     const text = inputText(member.input);
                     const replies = asyncQuestionReplies(text);
                     const displayText = replies.length ? replies.map(reply => [reply.question, reply.answer].filter(Boolean).join('\n')).join('\n\n') : text;
                     if (displayText) this.session.sendUserMessage(displayText, undefined, member.id);
-                    this.session.updateMetadata(metadata => ({ ...metadata, conversationHistoryTurns: Object.fromEntries(this.turns),
-                        ...(turnId && (!firstInTurn || firstInTurn === member.id) ? {
-                            conversationHistoryPoints: { ...metadata.conversationHistoryPoints, [member.id]: true }
-                        } : {})
-                    }));
                 }
+                if (!fromHistory || needsPublish) this.publishHistoryMetadata(needsPublish);
             }
         }
         if (this.parentThreadId && (method === 'turn/started' || method === 'turn/completed')) {
             this.projectChildLifecycle(method, record(p.turn), turnId, fromHistory);
         }
-        const events = this.converter.handleNotification(method, params);
+        const liveRoot = !fromHistory && !this.parentThreadId;
+        if (liveRoot) this.streamLiveText(method, p, turnId);
+        // Other reasoning from history stays out: it would land at the end of an existing chat.
+        const reasoningSeen = !this.parentThreadId && item.type === 'reasoning'
+            && (liveRoot || this.streamedReasoning.has(this.messageId(`${turnId ?? 'thread'}:${itemId}:agent_reasoning`)));
+        const events = this.converter.handleNotification(method, reasoningSeen && method === 'item/completed'
+            ? { ...p, item: withReasoningText(item) } : params);
         // Only a live root-turn feed reaches the generation ledger: history
         // replays re-project old items, and child threads summarize nowhere.
-        const liveRound = !fromHistory && !this.parentThreadId;
         for (const event of events) {
-            if (liveRound) this.observeGenerationEvent(event, receivedAt);
+            if (liveRoot) this.observeGenerationEvent(event, receivedAt);
             const callId = string(event.call_id);
             const key = `${turnId ?? 'thread'}:${itemId ?? callId ?? createHash('sha256').update(JSON.stringify(event)).digest('hex')}:${event.type}`;
             if (event.type === 'agent_message') send({ type: 'message', message: event.message }, key);
@@ -267,7 +422,7 @@ export class SharedCodexProjection {
                 }
             } else if (event.type === 'context_compacted') {
                 if (!fromHistory && this.readSummaryThread) {
-                    try { this.summaryThread = await this.readSummaryThread(); } catch { this.summaryThread = undefined; }
+                    try { this.setSummaryThread(await this.readSummaryThread()); } catch { this.summaryThread = undefined; }
                 }
                 const compact = turnId && itemId ? await this.compactionSummaries.find(this.summaryThread, turnId, itemId, fromHistory ? { attempts: 1 } : undefined) : null;
                 if (compact) {
@@ -310,6 +465,7 @@ export class SharedCodexProjection {
                 send({ type: 'message', message }, errorKey);
             }
         }
+        if (liveRoot) this.closeLiveText(method, p, turnId);
         if (item.type === 'collabAgentToolCall') {
             const states = record(item.agentsStates);
             for (const [agentId, state] of Object.entries(states)) {
@@ -376,15 +532,19 @@ export class SharedCodexProjection {
     }
 
     async history(thread: unknown, replayChildLifecycle = true): Promise<void> {
-        if (record(thread).id === this.threadId) this.summaryThread = thread;
+        if (record(thread).id === this.threadId) this.setSummaryThread(thread);
         const turns = record(thread).turns;
         if (!Array.isArray(turns)) return;
-        const titleRevision = this.titleRevision;
-        let latestTitle: string | undefined;
         const legacy = this.session.getMetadata()?.codexLegacyTurns;
         // Until bind captures the legacy turns, any replay (e.g. a hub reconnect) would re-insert them (#2086).
         if (legacy && !legacy[this.parentThreadId ?? this.threadId]) return;
-        const stored = legacy?.[this.threadId];
+        try { await this.projectHistory(turns, legacy?.[this.threadId], replayChildLifecycle); }
+        finally { this.publishHistoryMetadata(); }
+    }
+
+    private async projectHistory(turns: unknown[], stored: string[] | undefined, replayChildLifecycle: boolean): Promise<void> {
+        const titleRevision = this.titleRevision;
+        let latestTitle: string | undefined;
         for (const value of turns) {
             const turn = record(value);
             if (!Array.isArray(turn.items)) continue;
@@ -412,6 +572,11 @@ export class SharedCodexProjection {
                     }
                     await this.project('item/completed', params, undefined, true);
                 }
+            }
+            // The turn ended while HAPI was disconnected, and its history lacks
+            // an item whose text was already shown.
+            if (string(turn.id) && ['completed', 'interrupted', 'failed'].includes(String(turn.status))) {
+                this.storeUnfinishedText(`${turn.id}:`);
             }
         }
         // Trace replay creates an agent card even when its engine is unloaded.
