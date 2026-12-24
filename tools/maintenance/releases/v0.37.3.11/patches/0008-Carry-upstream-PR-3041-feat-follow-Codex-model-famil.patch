@@ -1,0 +1,1860 @@
+From 5bf923f9683c9f6852003ff8beeeb923d8588259 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 08/72] Carry upstream PR #3041: feat: follow Codex model
+ families in default models
+
+Upstream-PR: tiann/hapi#3041
+Source-head: d971b4f0b11f5e3067a77b432a05af54fe65161f
+---
+ cli/src/codex/codexAppServerClient.ts         |   6 +-
+ cli/src/commands/spawnPeer.ts                 |   1 +
+ cli/src/modules/common/codexModels.test.ts    |  70 ++++++-
+ cli/src/modules/common/codexModels.ts         |  74 +++++--
+ .../runner/resolveCodexLaunchModel.test.ts    |  67 +++++++
+ cli/src/runner/resolveCodexLaunchModel.ts     |  48 +++++
+ cli/src/runner/run.intentionalStop.test.ts    |  34 ++++
+ cli/src/runner/run.ts                         |  17 +-
+ docs/guide/configuration.md                   |   4 +-
+ docs/guide/peer-sessions.md                   |  16 +-
+ docs/public/schemas/settings.schema.json      |   2 +-
+ hub/src/web/routes/machines.test.ts           |  40 +++-
+ hub/src/web/routes/machines.ts                |  15 +-
+ shared/src/codexModelFamilies.test.ts         |  44 +++++
+ shared/src/codexModelFamilies.ts              |  70 +++++++
+ shared/src/index.ts                           |   1 +
+ shared/src/runnerCapabilities.ts              |   3 +
+ .../AssistantChat/modelOptions.test.ts        |  29 +--
+ .../components/AssistantChat/modelOptions.ts  |  36 ++--
+ .../NewSession/EffortField.test.tsx           |   5 +
+ web/src/components/NewSession/EffortField.tsx |  14 +-
+ web/src/components/NewSession/index.test.tsx  | 186 +++++++++++++++++-
+ web/src/components/NewSession/index.tsx       |  88 +++++----
+ .../settings/PeerDefaultModels.test.tsx       |  43 ++++
+ .../components/settings/PeerDefaultModels.tsx |  50 +++--
+ web/src/lib/codexModelOptions.ts              |  46 +++++
+ web/src/lib/locales/en.ts                     |   7 +
+ web/src/lib/locales/ja.ts                     |   7 +
+ web/src/lib/locales/ru.ts                     |   7 +
+ web/src/lib/locales/zh-CN.ts                  |   7 +
+ 30 files changed, 911 insertions(+), 126 deletions(-)
+ create mode 100644 cli/src/runner/resolveCodexLaunchModel.test.ts
+ create mode 100644 cli/src/runner/resolveCodexLaunchModel.ts
+ create mode 100644 shared/src/codexModelFamilies.test.ts
+ create mode 100644 shared/src/codexModelFamilies.ts
+ create mode 100644 web/src/lib/codexModelOptions.ts
+
+diff --git a/cli/src/codex/codexAppServerClient.ts b/cli/src/codex/codexAppServerClient.ts
+index 6232bc654..77da85b61 100644
+--- a/cli/src/codex/codexAppServerClient.ts
++++ b/cli/src/codex/codexAppServerClient.ts
+@@ -6,7 +6,7 @@ import { JsonLineParser } from '@/utils/jsonLineParser';
+ import { killProcessByChildProcess } from '@/utils/process';
+ import { CODEX_WEBSOCKET_MAX_PAYLOAD } from './websocketLimits';
+ import { resolveModelCatalogArgs } from './utils/modelCatalog';
+-import { resolveSelectedCodexCommand } from './utils/codexExecutable';
++import { resolveSelectedCodexCommand, type CodexCommand } from './utils/codexExecutable';
+ import type {
+     AccountRateLimitsReadResponse,
+     AccountReadResponse,
+@@ -87,6 +87,8 @@ export function isIndeterminateError(error: unknown): boolean {
+ 
+ type CodexAppServerClientOptions = {
+     cwd?: string;
++    /** Run this executable's app-server instead of the default selection. */
++    command?: CodexCommand;
+     /** An independently owned shared server. Disconnect only detaches this client. */
+     endpoint?: string;
+     token?: string;
+@@ -259,7 +261,7 @@ export class CodexAppServerClient extends JsonLineParser {
+             return;
+         }
+ 
+-        const codexCommand = resolveSelectedCodexCommand(resolveCodexAppServerCommand());
++        const codexCommand = this.options.command ?? resolveSelectedCodexCommand(resolveCodexAppServerCommand());
+         logger.debug(`[CodexAppServer] Starting ${codexCommand.command} app-server`);
+         const catalogArgs = resolveModelCatalogArgs();
+         const child = spawn(codexCommand.command, [...codexCommand.args, 'app-server', ...catalogArgs], {
+diff --git a/cli/src/commands/spawnPeer.ts b/cli/src/commands/spawnPeer.ts
+index 7e5b03255..e199f2efb 100644
+--- a/cli/src/commands/spawnPeer.ts
++++ b/cli/src/commands/spawnPeer.ts
+@@ -55,6 +55,7 @@ ${chalk.bold('Options:')}
+   --machine ID|hostname   Target runner (UUID or hostname from GET /api/machines; default: this host)
+   --agent NAME            Agent flavor (default: hub peerSpawnDefaults, else claude)
+   --model ID              Model override for the resolved agent flavor
++                          (codex also accepts a family: latest:astra)
+   --effort LEVEL          Effort override (flavor-dependent; e.g. claude high)
+   --session-type TYPE     simple | worktree (default: simple; worktree creates a new tree from PATH,
+                           which must be a git repository)
+diff --git a/cli/src/modules/common/codexModels.test.ts b/cli/src/modules/common/codexModels.test.ts
+index 4b618dd3d..5369ae7e3 100644
+--- a/cli/src/modules/common/codexModels.test.ts
++++ b/cli/src/modules/common/codexModels.test.ts
+@@ -1,10 +1,11 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
++import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ 
+-const { constructorOptions, listModelsMock } = vi.hoisted(() => ({
++const { constructorOptions, disconnectMock, listModelsMock } = vi.hoisted(() => ({
+     constructorOptions: [] as unknown[],
++    disconnectMock: vi.fn(async () => {}),
+     listModelsMock: vi.fn()
+ }));
+ 
+@@ -21,13 +22,18 @@ vi.mock('@/codex/codexAppServerClient', () => ({
+ 
+         async connect(): Promise<void> {}
+         async initialize(): Promise<void> {}
+-        async listModels(): Promise<{ data: unknown[] }> {
++        async listModels(): Promise<{ data: unknown[]; nextCursor?: string }> {
+             return listModelsMock();
+         }
+-        async disconnect(): Promise<void> {}
++        disconnect = disconnectMock;
+     }
+ }));
+ 
++// These tests are about the cache; resolveCodexLaunchModel.test.ts runs real (fake) executables.
++vi.mock('@/codex/utils/codexExecutable', () => ({
++    resolveCodexCommand: () => ({ command: '/no-such-codex', args: [] })
++}));
++
+ import { listCodexModels, _resetCodexModelsCacheForTests } from './codexModels';
+ 
+ describe('listCodexModels cwd', () => {
+@@ -47,7 +53,7 @@ describe('listCodexModels cwd', () => {
+ 
+         await listCodexModels();
+ 
+-        expect(constructorOptions).toEqual([{ cwd: '/neutral-home' }]);
++        expect(constructorOptions).toEqual([expect.objectContaining({ cwd: '/neutral-home' })]);
+     });
+ 
+     it('caches the model list within the TTL so repeat calls skip the app-server spawn', async () => {
+@@ -119,6 +125,43 @@ describe('listCodexModels cwd', () => {
+         }
+     });
+ 
++    it('rediscovers models once Codex itself has cached a different model list', async () => {
++        const home = await mkdtemp(join(tmpdir(), 'hapi-codex-models-'));
++        temporaryHomes.push(home);
++        vi.stubEnv('CODEX_HOME', home);
++        const writeCache = (fetchedAt: string, ...names: string[]) => writeFile(
++            join(home, 'models_cache.json'),
++            JSON.stringify({ fetched_at: fetchedAt, models: names.map(name => ({ slug: name.split(' ')[0], display_name: name, visibility: 'list' })) })
++        );
++        listModelsMock.mockResolvedValue({ data: [{ id: 'gpt-6.2-astra' }] });
++        await writeCache('1', 'gpt-6.2-astra');
++        await listCodexModels();
++        // Codex rewrites this file every few minutes; a refresh alone must not start another app-server.
++        await writeCache('2', 'gpt-6.2-astra');
++        await listCodexModels();
++        expect(constructorOptions).toHaveLength(1);
++
++        await writeCache('3', 'gpt-6.3-astra (Preview)', 'gpt-6.2-astra');
++        await listCodexModels();
++        expect(constructorOptions).toHaveLength(2);
++
++        // The same id leaving preview makes it eligible for its family.
++        await writeCache('4', 'gpt-6.3-astra', 'gpt-6.2-astra');
++        await listCodexModels();
++        expect(constructorOptions).toHaveLength(3);
++    });
++
++    it('still lists models when Codex\'s own cache file cannot be read', async () => {
++        const home = await mkdtemp(join(tmpdir(), 'hapi-codex-models-'));
++        temporaryHomes.push(home);
++        vi.stubEnv('CODEX_HOME', home);
++        // Unreadable for any user, unlike a chmod that root ignores.
++        await mkdir(join(home, 'models_cache.json'));
++        listModelsMock.mockResolvedValue({ data: [{ id: 'gpt-6.2-astra' }] });
++
++        await expect(listCodexModels()).resolves.toHaveLength(1);
++    });
++
+     it('invalidates successful discovery when the local catalog or auth changes', async () => {
+         const home = await mkdtemp(join(tmpdir(), 'hapi-codex-models-'));
+         temporaryHomes.push(home);
+@@ -170,11 +213,11 @@ describe('listCodexModels cwd', () => {
+         expect(constructorOptions).toHaveLength(3);
+     });
+ 
+-    it('resolves a relative catalog path from the Codex config directory', async () => {
++    it('resolves a relative catalog path under a quoted key from the Codex config directory', async () => {
+         const home = await mkdtemp(join(tmpdir(), 'hapi-codex-models-'));
+         temporaryHomes.push(home);
+         vi.stubEnv('CODEX_HOME', home);
+-        await writeFile(join(home, 'config.toml'), 'model_catalog_json = "models.json"\n');
++        await writeFile(join(home, 'config.toml'), '"model_catalog_json" = "models.json"\n');
+         const catalog = join(home, 'models.json');
+         await writeFile(catalog, 'first');
+         listModelsMock.mockResolvedValue({ data: [{ id: 'first' }] });
+@@ -208,6 +251,19 @@ describe('listCodexModels cwd', () => {
+         expect(constructorOptions).toHaveLength(2);
+     });
+ 
++    it('returns the catalog without waiting for the app-server to stop, which can take long on Windows', async () => {
++        disconnectMock.mockReturnValueOnce(new Promise(() => {}));
++        listModelsMock.mockResolvedValue({ data: [{ id: 'gpt-6-astra' }] });
++        await expect(listCodexModels()).resolves.toHaveLength(1);
++    }, 2_000);
++
++    it('refuses a catalog with an unreadable page instead of using the part it could read', async () => {
++        listModelsMock
++            .mockResolvedValueOnce({ data: [{ id: 'gpt-6-astra' }], nextCursor: '2' })
++            .mockResolvedValueOnce({ data: null });
++        await expect(listCodexModels()).rejects.toThrow('unreadable model list');
++    });
++
+     it('does not cache empty or failed results', async () => {
+         listModelsMock.mockResolvedValue({ data: [] });
+         await listCodexModels();
+diff --git a/cli/src/modules/common/codexModels.ts b/cli/src/modules/common/codexModels.ts
+index 4750b3cd3..028fa240a 100644
+--- a/cli/src/modules/common/codexModels.ts
++++ b/cli/src/modules/common/codexModels.ts
+@@ -1,10 +1,13 @@
++import { execFile } from 'node:child_process';
+ import { homedir } from 'node:os';
+ import { createHash } from 'node:crypto';
+ import { readFile } from 'node:fs/promises';
+ import { join, resolve } from 'node:path';
++import { promisify } from 'node:util';
+ import type { CodexModelsResponse, CodexModelSummary } from '@hapi/protocol/apiTypes';
+ import { CodexAppServerClient } from '@/codex/codexAppServerClient';
+ import { resolveModelCatalogArgs } from '@/codex/utils/modelCatalog';
++import { resolveCodexCommand, type CodexCommand } from '@/codex/utils/codexExecutable';
+ import { resolveCodexHome } from '@/codex/utils/codexHome';
+ import { getErrorMessage } from './rpcResponses';
+ 
+@@ -93,8 +96,9 @@ interface CacheEntry {
+ }
+ 
+ // A model lookup starts a fresh app-server. Keep successful discovery for a
+-// day, but discard it as soon as local auth, config, or the configured model
+-// catalog changes. File checks happen only when discovery is requested.
++// day, but discard it as soon as the Codex version, local auth, config, the
++// configured model catalog, or the set of models Codex itself has cached
++// changes. These checks happen only when discovery is requested.
+ const CACHE_TTL_MS = 24 * 60 * 60_000;
+ const cache = new Map<boolean, CacheEntry>();
+ const inflight = new Map<boolean, { fingerprint: string; promise: Promise<CodexModelSummary[]> }>();
+@@ -108,12 +112,39 @@ async function readOptionalFile(path: string): Promise<Buffer | null> {
+     }
+ }
+ 
+-async function catalogFingerprint(): Promise<string> {
++/**
++ * Which models Codex last cached for itself. Only what identifies a model
++ * counts: Codex rewrites the file every few minutes without changing that.
++ */
++async function readCodexCachedModels(home: string): Promise<string | null> {
++    try {
++        const raw = await readFile(join(home, 'models_cache.json'), 'utf8');
++        const { models } = JSON.parse(raw) as { models: Array<{ slug: unknown; display_name?: unknown; visibility?: unknown }> };
++        return JSON.stringify(models.map(({ slug, display_name, visibility }) => [slug, display_name, visibility]));
++    } catch {
++        // Another program's file, possibly missing, unreadable, or read mid-write.
++        // It only decides when to look again, so it must not stop a lookup.
++        return null;
++    }
++}
++
++/** The installed version, asked rather than read from disk: `codex` may be a shim that an upgrade leaves unchanged. Runs where discovery does, since a shim can pick by directory. */
++async function readCodexVersion({ command, args }: CodexCommand): Promise<string | null> {
++    try {
++        const { stdout } = await promisify(execFile)(command, [...args, '--version'], { cwd: homedir(), timeout: 10_000, windowsHide: true });
++        return stdout.trim();
++    } catch {
++        // The lookup itself reports an executable that does not run.
++        return null;
++    }
++}
++
++async function catalogFingerprint(command: CodexCommand): Promise<string> {
+     const home = resolveCodexHome();
+     const config = await readOptionalFile(join(home, 'config.toml'));
+     const auth = await readOptionalFile(join(home, 'auth.json'));
+     const rootConfig = config?.toString('utf8').split(/^\s*\[/m, 1)[0] ?? '';
+-    const rawPath = rootConfig.match(/^\s*model_catalog_json\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')/m)?.[1];
++    const rawPath = rootConfig.match(/^\s*["']?model_catalog_json["']?\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')/m)?.[1];
+     let catalogPath: string | undefined;
+     const override = resolveModelCatalogArgs();
+     if (override.length) {
+@@ -122,8 +153,10 @@ async function catalogFingerprint(): Promise<string> {
+         catalogPath = rawPath.startsWith('"') ? JSON.parse(rawPath) as string : rawPath.slice(1, -1);
+     }
+     const catalog = catalogPath ? await readOptionalFile(resolve(home, catalogPath)) : null;
++    const cachedModels = await readCodexCachedModels(home);
++    const version = await readCodexVersion(command);
+     const hash = createHash('sha256');
+-    for (const value of [home, config, auth, catalogPath, catalog]) {
++    for (const value of [home, config, auth, catalogPath, catalog, cachedModels, command.command, ...command.args, version]) {
+         hash.update(value === null || value === undefined ? 'missing' : value);
+         hash.update('\0');
+     }
+@@ -131,7 +164,10 @@ async function catalogFingerprint(): Promise<string> {
+ }
+ 
+ export async function listCodexModels(includeHidden: boolean = false): Promise<CodexModelSummary[]> {
+-    const fingerprint = await catalogFingerprint();
++    // Ask the executable sessions launch (`resolveSharedCodex`): another install
++    // on this machine can offer different models.
++    const command = resolveCodexCommand();
++    const fingerprint = await catalogFingerprint(command);
+     const cached = cache.get(includeHidden);
+     if (cached && cached.fingerprint === fingerprint && cached.expiresAt > Date.now()) {
+         return cached.models;
+@@ -142,7 +178,7 @@ export async function listCodexModels(includeHidden: boolean = false): Promise<C
+         return existing.promise;
+     }
+ 
+-    const promise = fetchCodexModelsFromAppServer(includeHidden)
++    const promise = fetchCodexModelsFromAppServer(command, includeHidden)
+         .then((models) => {
+             if (models.length > 0 && inflight.get(includeHidden)?.promise === promise) {
+                 cache.set(includeHidden, {
+@@ -161,10 +197,10 @@ export async function listCodexModels(includeHidden: boolean = false): Promise<C
+     return promise;
+ }
+ 
+-async function fetchCodexModelsFromAppServer(includeHidden: boolean): Promise<CodexModelSummary[]> {
++async function fetchCodexModelsFromAppServer(command: CodexCommand, includeHidden: boolean): Promise<CodexModelSummary[]> {
+     // Model discovery is account-scoped. Never inherit a session/runner cwd:
+     // project config or a deleted worktree must not alter or break the catalog.
+-    const client = new CodexAppServerClient({ cwd: homedir() });
++    const client = new CodexAppServerClient({ cwd: homedir(), command });
+ 
+     try {
+         await client.connect();
+@@ -178,14 +214,24 @@ async function fetchCodexModelsFromAppServer(includeHidden: boolean): Promise<Co
+             }
+         });
+ 
+-        const response = await client.listModels({ includeHidden });
+-        return Array.isArray(response.data)
+-            ? response.data.map(normalizeCodexModel).filter((model): model is CodexModelSummary => model !== null)
+-            : [];
++        const models: CodexModelSummary[] = [];
++        let cursor: string | undefined;
++        do {
++            const page = await client.listModels({ cursor, includeHidden });
++            // Part of a catalog could resolve a family to an older version.
++            if (!Array.isArray(page.data)) throw new Error('Codex returned an unreadable model list');
++            for (const entry of page.data) {
++                const model = normalizeCodexModel(entry);
++                if (model) models.push(model);
++            }
++            cursor = page.nextCursor ?? undefined;
++        } while (cursor);
++        return models;
+     } catch (error) {
+         throw new Error(getErrorMessage(error, 'Failed to list Codex models'));
+     } finally {
+-        await client.disconnect().catch(() => undefined);
++        // Not awaited: stopping a process tree can take longer than the lookup on Windows.
++        void client.disconnect({ gracefulTimeoutMs: 2_000 }).catch(() => undefined);
+     }
+ }
+ 
+diff --git a/cli/src/runner/resolveCodexLaunchModel.test.ts b/cli/src/runner/resolveCodexLaunchModel.test.ts
+new file mode 100644
+index 000000000..31237a8dd
+--- /dev/null
++++ b/cli/src/runner/resolveCodexLaunchModel.test.ts
+@@ -0,0 +1,67 @@
++import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { _resetCodexModelsCacheForTests } from '@/modules/common/codexModels'
++import { resolveCodexLaunchModel } from './resolveCodexLaunchModel'
++
++/** A stand-in `codex` whose app-server lists one model per page. */
++function writeFakeCodex(path: string, version: string, ...models: string[]): void {
++    writeFileSync(path, `#!${process.execPath}
++if (process.argv.includes('--version')) {
++    console.log('codex-cli ${version}')
++    process.exit(0)
++}
++const models = ${JSON.stringify(models)}
++require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
++    const { id, method, params } = JSON.parse(line)
++    if (id === undefined) return
++    const page = Number(params?.cursor ?? 0)
++    const result = method === 'model/list' ? {
++        data: [{ id: models[page], displayName: models[page] }],
++        nextCursor: page + 1 < models.length ? String(page + 1) : null
++    } : {}
++    console.log(JSON.stringify({ id, result }))
++})
++`)
++    chmodSync(path, 0o755)
++}
++
++describe.skipIf(process.platform === 'win32')('resolveCodexLaunchModel', () => {
++    let root: string
++    let bin: string
++
++    beforeEach(() => {
++        _resetCodexModelsCacheForTests()
++        root = mkdtempSync(join(tmpdir(), 'hapi-codex-launch-model-'))
++        bin = join(root, 'bin')
++        mkdirSync(bin)
++        vi.stubEnv('PATH', bin)
++        vi.stubEnv('CODEX_HOME', root)
++    })
++
++    afterEach(() => {
++        vi.unstubAllEnvs()
++        rmSync(root, { recursive: true, force: true })
++    })
++
++    it('reads the catalog of the codex on PATH, which is the one sessions launch', async () => {
++        writeFakeCodex(join(bin, 'codex'), '1.0.0', 'gpt-6.2-astra')
++        writeFakeCodex(join(root, 'other-codex'), '1.1.0', 'gpt-6.3-astra')
++        vi.stubEnv('HAPI_CODEX_APP_SERVER_BIN', join(root, 'other-codex'))
++
++        await expect(resolveCodexLaunchModel('latest:astra')).resolves.toBe('gpt-6.2-astra')
++    })
++    it('looks again after codex is upgraded in place', async () => {
++        writeFakeCodex(join(bin, 'codex'), '1.0.0', 'gpt-6.2-astra')
++        await expect(resolveCodexLaunchModel('latest:astra')).resolves.toBe('gpt-6.2-astra')
++
++        writeFakeCodex(join(bin, 'codex'), '1.1.0', 'gpt-6.3-astra')
++        await expect(resolveCodexLaunchModel('latest:astra')).resolves.toBe('gpt-6.3-astra')
++    })
++
++    it('considers every page of the catalog', async () => {
++        writeFakeCodex(join(bin, 'codex'), '1.0.0', 'gpt-6.2-astra', 'gpt-7-sol', 'gpt-6.3-astra')
++        await expect(resolveCodexLaunchModel('latest:astra')).resolves.toBe('gpt-6.3-astra')
++    })
++})
+diff --git a/cli/src/runner/resolveCodexLaunchModel.ts b/cli/src/runner/resolveCodexLaunchModel.ts
+new file mode 100644
+index 000000000..0808db9c9
+--- /dev/null
++++ b/cli/src/runner/resolveCodexLaunchModel.ts
+@@ -0,0 +1,48 @@
++import {
++    getCodexModelFamilyLabel,
++    isCodexModelFamilySelector,
++    resolveCodexModelFamily
++} from '@hapi/protocol'
++import { listCodexModels } from '@/modules/common/codexModels'
++
++// The hub's HTTP server drops a spawn request idle for 50 s, and startup itself
++// may take 30 s. A slower lookup must fail here, not start a session the caller
++// was told did not start. It still finishes and is cached for the next attempt.
++const CATALOG_TIMEOUT_MS = 10_000
++
++async function listCodexModelsWithinSpawnDeadline(): ReturnType<typeof listCodexModels> {
++    let timer: NodeJS.Timeout | undefined
++    try {
++        return await Promise.race([
++            listCodexModels(),
++            new Promise<never>((_, reject) => {
++                timer = setTimeout(() => reject(new Error('Codex did not list its models in time')), CATALOG_TIMEOUT_MS)
++            })
++        ])
++    } finally {
++        clearTimeout(timer)
++    }
++}
++
++/**
++ * Turn `latest:<family>` into this runner's newest model of that family. Any
++ * other model is returned unchanged. Throws rather than picking a model the
++ * user did not choose.
++ */
++export async function resolveCodexLaunchModel(model: string | undefined): Promise<string | undefined> {
++    if (!isCodexModelFamilySelector(model)) return model
++
++    const label = getCodexModelFamilyLabel(model)
++    let catalog: Awaited<ReturnType<typeof listCodexModels>>
++    try {
++        catalog = await listCodexModelsWithinSpawnDeadline()
++    } catch (error) {
++        const detail = error instanceof Error ? error.message : String(error)
++        throw new Error(`Cannot look up the latest Codex ${label} model on this machine: ${detail}`)
++    }
++    const resolved = resolveCodexModelFamily(model, catalog)
++    if (!resolved) {
++        throw new Error(`No stable Codex ${label} model is available on this machine. Choose another model.`)
++    }
++    return resolved.id
++}
+diff --git a/cli/src/runner/run.intentionalStop.test.ts b/cli/src/runner/run.intentionalStop.test.ts
+index d3c0a3fb3..12a5c8f04 100644
+--- a/cli/src/runner/run.intentionalStop.test.ts
++++ b/cli/src/runner/run.intentionalStop.test.ts
+@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
+     isProcessAlive: vi.fn<(pid: number) => boolean>(() => true),
+     spawnHappyCLI: vi.fn(),
+     reportChildExit: vi.fn(),
++    listCodexModels: vi.fn(),
+ }))
+ 
+ vi.mock('./controlServer', () => ({ startRunnerControlServer: mocks.controlServer }))
+@@ -69,6 +70,7 @@ vi.mock('@/utils/process', async importOriginal => ({
+     killProcessTreeByPid: mocks.kill,
+     killProcessByChildProcess: mocks.kill,
+ }))
++vi.mock('@/modules/common/codexModels', () => ({ listCodexModels: mocks.listCodexModels }))
+ vi.mock('@/utils/spawnHappyCLI', () => ({ spawnHappyCLI: mocks.spawnHappyCLI }))
+ vi.mock('@/api/api', () => ({
+     ApiClient: {
+@@ -166,6 +168,38 @@ describe('runner intentional-stop marker cleanup', () => {
+         if (!settled) throw new Error(`Spawn ${sessionId} was not confirmed by webhook`)
+     }
+ 
++    // Shares this file's runner harness: the launch argv is only visible here.
++    it('launches a Codex family as its newest model in this runner\'s catalog', async () => {
++        mocks.listCodexModels.mockResolvedValue([
++            { id: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra', isDefault: false },
++            { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', isDefault: false },
++            { id: 'gpt-7-sol', displayName: 'GPT-7-Sol', isDefault: true },
++        ])
++        mocks.spawnHappyCLI.mockImplementation(() => makeFakeChild(6300))
++        const spawnPromise = handlers.spawnSession({
++            directory: home, agent: 'codex', model: 'latest:astra', reservedSessionId: 'sess-family',
++        })
++        await confirmSpawn(spawnPromise, 'sess-family', 6300)
++
++        const args = mocks.spawnHappyCLI.mock.calls[0]![0] as string[]
++        expect(args[args.indexOf('--model') + 1]).toBe('gpt-6.3-astra')
++    })
++
++    it('starts nothing when a Codex family has no match or the catalog fails', async () => {
++        const spawn = () => handlers.spawnSession({
++            directory: home, agent: 'codex', model: 'latest:luna', reservedSessionId: 'sess-no-match',
++        })
++        mocks.listCodexModels.mockResolvedValue([{ id: 'gpt-7-sol', displayName: 'GPT-7-Sol', isDefault: true }])
++        await expect(spawn()).resolves.toMatchObject({
++            type: 'error', childStarted: false, errorMessage: expect.stringContaining('Luna'),
++        })
++        mocks.listCodexModels.mockRejectedValue(new Error('catalog offline'))
++        await expect(spawn()).resolves.toMatchObject({
++            type: 'error', childStarted: false, errorMessage: expect.stringContaining('catalog offline'),
++        })
++        expect(mocks.spawnHappyCLI).not.toHaveBeenCalled()
++    })
++
+     it('reports a reused pid unexpected exit after a stop that returned already_gone', async () => {
+         // The process is already dead when the stop runs: the runner reports
+         // already_gone without any exit event for it.
+diff --git a/cli/src/runner/run.ts b/cli/src/runner/run.ts
+index 94429385f..f2ffe40db 100644
+--- a/cli/src/runner/run.ts
++++ b/cli/src/runner/run.ts
+@@ -21,6 +21,7 @@ import { getProcessStartMarker, getSystemBootId, getProcessThreadGroupId, normal
+ import { findStopSessionOrphanTargets, listWindowsProcessesWithCommandLine, reapRunnerSpawnedOrphans } from '@/runner/orphanReap';
+ import { decideUntrackedRunnerWebhook } from '@/runner/lateRunnerWebhook';
+ import { cleanupFailedStartupAfterExit, sessionStartupTimeout, waitForRecoverableStartup } from './sessionStartup';
++import { resolveCodexLaunchModel } from './resolveCodexLaunchModel';
+ import { buildChildExitNotices, type ChildExitNotice } from './childExitNotice';
+ import {
+     decideKeepWrapperArchive,
+@@ -654,7 +655,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}):
+ 
+     // Spawn a new session (sessionId reserved for future --resume functionality)
+     let spawnSession!: SpawnDeduplicator;
+-    const spawnSessionOnce = async (options: SpawnSessionOptions): Promise<SpawnSessionResult> => {
++    const spawnSessionOnce = async (requested: SpawnSessionOptions): Promise<SpawnSessionResult> => {
++      let options = requested;
+       logger.debugLargeJson('[RUNNER RUN] Spawning session', options);
+ 
+       const { directory, sessionId, machineId, approvedNewDirectoryCreation = true } = options;
+@@ -683,6 +685,19 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}):
+           childStarted: false,
+         };
+       }
++      if (agent === 'codex') {
++        try {
++          options = { ...options, model: await resolveCodexLaunchModel(options.model) };
++        } catch (error) {
++          const errorMessage = error instanceof Error ? error.message : String(error);
++          logger.debug(`[RUNNER RUN] Codex model resolution failed: ${errorMessage}`);
++          reportSpawnOutcomeToHub?.({
++            type: 'error',
++            details: { message: errorMessage }
++          });
++          return { type: 'error', errorMessage, childStarted: false };
++        }
++      }
+       const yolo = options.yolo === true;
+       const sessionType = options.sessionType ?? 'simple';
+       const worktreeName = options.worktreeName;
+diff --git a/docs/guide/configuration.md b/docs/guide/configuration.md
+index 0bde3582d..38afb4c3d 100644
+--- a/docs/guide/configuration.md
++++ b/docs/guide/configuration.md
+@@ -227,7 +227,7 @@ Settings page; the hub writes them to `settings.json`.
+ 
+ | Key | Default | Description |
+ |-----|---------|-------------|
+-| `peerSpawnDefaults` | `{ "agent": "claude", "permissionMode": "yolo", "models": { "claude": "sonnet" } }` | Defaults for `spawn_peer` and `hapi spawn-peer`. Each field is optional. |
++| `peerSpawnDefaults` | `{ "agent": "claude", "permissionMode": "yolo", "models": { "claude": "sonnet" } }` | Defaults for `spawn_peer` and `hapi spawn-peer`. Each field is optional. A Codex model can be a family, such as `latest:astra`; see [Default models](./peer-sessions.md#default-models). |
+ | `sessionSummaryContract` | `false` | Ask supported agents to end turns with an `AGENT_NOTIFY_SUMMARY` line used by notifications. |
+ | `sessionSummaryInChat` | `false` | Show that summary line as a compact row in chat instead of hiding it. |
+ | `autoBridgeTransientModelErrors` | `false` | After a transient model error, Cursor sessions automatically queue one retry. |
+@@ -293,7 +293,7 @@ sessions, the runner for remote spawns.
+ |----------|-------|---------|-------------|
+ | `HAPI_CLAUDE_PATH` | Claude Code | `claude` on `PATH` | Path to the `claude` executable. |
+ | `CLAUDE_REMOTE_RESPAWN_BACKOFF_MS` | Claude Code | `1000` | Delay before respawning a failed remote-mode Claude process. |
+-| `HAPI_CODEX_APP_SERVER_BIN` | Codex | `codex` | Command used to start `codex app-server` for remote sessions. |
++| `HAPI_CODEX_APP_SERVER_BIN` | Codex | `codex` | Command used to start a standalone `codex app-server`, for example to fork an archived session or read quotas. Sessions and the model list use `codex` on `PATH`, or on macOS the one bundled with Codex Desktop when `PATH` has none. |
+ | `HAPI_CODEX_MODEL_CATALOG_JSON` | Codex | – | Absolute path (or `~/…`) to a static Codex model catalog, passed as `-c model_catalog_json=…`. |
+ | `HAPI_CODEX_LAZY_HISTORY_IDS` | Codex | – | Use `*` for all HAPI-managed Codex sessions or a comma-separated list of native thread IDs. On recovery, selected paginated roots replay only their newest turn; selected legacy roots replay all of their own turns. Selected roots in either mode skip historical child transcripts, but still discover descendants and subscribe to loaded children. Set on the Runner. |
+ | `COPILOT_CLI_PATH` | GitHub Copilot | `copilot` | Path to the Copilot CLI. |
+diff --git a/docs/guide/peer-sessions.md b/docs/guide/peer-sessions.md
+index fca8ab4a8..fe338490c 100644
+--- a/docs/guide/peer-sessions.md
++++ b/docs/guide/peer-sessions.md
+@@ -94,7 +94,7 @@ What the caller is told is the same as with `waitForReply`: a quote of the peer'
+ | `name` | `--name` | Session title. Optional for MCP, required for the shell command. |
+ | `machine` | `--machine` | Runner UUID or hostname. Defaults to this machine. |
+ | `agent` | `--agent` | Agent to run. Defaults to the hub's peer spawn default, otherwise Claude. |
+-| `model`, `effort` | `--model`, `--effort` | Overrides for the resolved agent. |
++| `model`, `effort` | `--model`, `--effort` | Overrides for the resolved agent. `model` also accepts a [Codex family](#default-models), such as `latest:astra`. |
+ | `sessionType` | `--session-type` | `simple` (default) uses the directory as is; `worktree` creates a new git worktree from it, so the directory must be a git repository. |
+ | `permissionMode` | `--permission-mode` | Defaults to the hub's peer spawn default (stock: yolo, mapped to each agent's auto-approve equivalent). Agents are told not to copy their own mode, only to tighten it or use one you name. |
+ | `waitForReply` | — | See [Waiting for a reply](#waiting-for-a-reply). |
+@@ -143,6 +143,20 @@ The leader needs the peer tools, so the skill does not work on a runner with `HA
+ 
+ **Settings → General → Agents** in the web app sets hub-wide defaults used by both New Session and peer spawns when the caller omits them: default agent, default permission mode, and a default model per agent. Without settings, peers start as Claude with the `sonnet` model in yolo mode. These settings are web-only.
+ 
++#### Default models
++
++Each agent has one dropdown. For Claude and Codex it separates three choices:
++
++| Choice | Claude | Codex |
++|--------|--------|-------|
++| **Follow CLI** | Starts without a model, so the CLI's own default applies. | Same. |
++| **Latest** in a family | The CLI's own alias (`opus`, `sonnet`, …), which Claude Code resolves. | `latest:astra`, `latest:sol`, `latest:terra`, or `latest:luna`. The runner that starts the session picks the highest stable version in its own Codex model list. |
++| **Pinned** version | A full id such as `claude-opus-4-7`. | A full id such as `gpt-6.2-astra`. |
++
++For Claude, the entry marked **HAPI default** clears the setting and goes back to HAPI's stock `sonnet` alias. The dropdown shows the version a family resolves to on one machine and names that machine; another machine can resolve it differently. When no machine can list an agent's models, the dropdown becomes a text field. Leave it empty for the default shown, which for Codex is Follow CLI; for Claude, type `auto` to follow the CLI.
++
++A Codex family never resolves to a preview, a specialized variant, or another family. If the runner has no match or cannot read its model list, the session does not start and the error says why. A runner that predates Codex families must be upgraded first. Existing version ids stay pinned, and running or resumed sessions keep their model. When you import a Codex conversation in New Session, a family default gives way to **Conversation's model**, the one Codex recorded; pick an exact version to change it.
++
+ ## Which agents get the tools
+ 
+ | Agent | Peer tools |
+diff --git a/docs/public/schemas/settings.schema.json b/docs/public/schemas/settings.schema.json
+index 1c2e12e6e..95b985a2a 100644
+--- a/docs/public/schemas/settings.schema.json
++++ b/docs/public/schemas/settings.schema.json
+@@ -226,7 +226,7 @@
+           "additionalProperties": {
+             "type": "string"
+           },
+-          "description": "Per-agent model overrides keyed by agent flavor, e.g. {\"claude\": \"sonnet\"}."
++          "description": "Per-agent model overrides keyed by agent flavor, e.g. {\"claude\": \"sonnet\"}. A Codex value of latest:astra, latest:sol, latest:terra, or latest:luna follows that family on the runner that starts the session."
+         }
+       },
+       "additionalProperties": false
+diff --git a/hub/src/web/routes/machines.test.ts b/hub/src/web/routes/machines.test.ts
+index 518d2def3..c28fe16f3 100644
+--- a/hub/src/web/routes/machines.test.ts
++++ b/hub/src/web/routes/machines.test.ts
+@@ -4,7 +4,7 @@ import type { Machine, SyncEngine } from '../../sync/syncEngine'
+ import type { WebAppEnv } from '../middleware/auth'
+ import { createMachinesRoutes } from './machines'
+ import { RpcTargetMissingError } from '../../sync/rpcGateway'
+-import { DEFAULT_USAGE_QUERY_TEMPLATE, MACHINE_CAPABILITIES, RPC_TARGET_MISSING_ERROR_CODE } from '@hapi/protocol'
++import { CURRENT_MACHINE_CAPABILITIES, DEFAULT_USAGE_QUERY_TEMPLATE, MACHINE_CAPABILITIES, RPC_TARGET_MISSING_ERROR_CODE } from '@hapi/protocol'
+ 
+ function createMachine(overrides?: Partial<Machine>): Machine {
+     return {
+@@ -536,6 +536,44 @@ describe('machines routes', () => {
+     })
+ 
+ 
++    it('leaves a Codex family for the target runner to resolve, and refuses a runner that cannot', async () => {
++        const spawned: Array<string | undefined> = []
++        const spawnWith = async (capabilities: string[]) => {
++            const machine = createMachine({ metadata: { ...createMachine().metadata!, capabilities } })
++            const engine = {
++                getMachine: () => machine,
++                getMachineByNamespace: () => machine,
++                spawnSession: async (_machineId: string, _directory: string, _agent?: string, model?: string) => {
++                    spawned.push(model)
++                    return { type: 'success' as const, sessionId: 'session-1' }
++                }
++            } as Partial<SyncEngine>
++            const app = new Hono<WebAppEnv>()
++            app.use('*', async (c, next) => {
++                c.set('namespace', 'default')
++                await next()
++            })
++            app.route('/api', createMachinesRoutes(() => engine as SyncEngine, {
++                getPeerSpawnDefaults: () => ({ agent: 'codex', models: { codex: 'latest:astra' } })
++            }))
++            const response = await app.request('/api/machines/machine-1/spawn', {
++                method: 'POST',
++                headers: { 'content-type': 'application/json' },
++                body: JSON.stringify({ directory: '/tmp/project' })
++            })
++            return await response.json() as { type: string; code?: string }
++        }
++
++        expect(await spawnWith([MACHINE_CAPABILITIES.AgentAvailability])).toMatchObject({
++            type: 'error',
++            code: 'runner_upgrade_required'
++        })
++        expect(spawned).toEqual([])
++
++        expect(await spawnWith([...CURRENT_MACHINE_CAPABILITIES])).toMatchObject({ type: 'success' })
++        expect(spawned).toEqual(['latest:astra'])
++    })
++
+     it('does not inject hub model when agent is explicit and model omitted', async () => {
+         const machine = createMachine()
+         let capturedModel: string | undefined
+diff --git a/hub/src/web/routes/machines.ts b/hub/src/web/routes/machines.ts
+index b4508449f..f4472a857 100644
+--- a/hub/src/web/routes/machines.ts
++++ b/hub/src/web/routes/machines.ts
+@@ -4,7 +4,8 @@ import {
+     MachineListDirectoryRequestSchema,
+     MachinePathsExistsRequestSchema,
+     RenameMachineRequestSchema,
+-    SpawnSessionRequestSchema
++    SpawnSessionRequestSchema,
++    isCodexModelFamilySelector
+ } from '@hapi/protocol'
+ import { Hono, type Context } from 'hono'
+ import {
+@@ -312,6 +313,18 @@ export function createMachinesRoutes(
+             : parsed.data.agent === undefined
+                 ? resolved.model
+                 : undefined
++        // An older runner would hand the selector to Codex as a model id.
++        if (
++            resolved.agent === 'codex'
++            && isCodexModelFamilySelector(modelForSpawn)
++            && !machine.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.CodexModelFamilies)
++        ) {
++            return c.json({
++                type: 'error' as const,
++                message: 'This runner must be upgraded before it can start the latest model of a Codex family',
++                code: 'runner_upgrade_required' as const,
++            })
++        }
+         const effortForSpawn = parsed.data.effort !== undefined
+             ? parsed.data.effort
+             : parsed.data.agent === undefined
+diff --git a/shared/src/codexModelFamilies.test.ts b/shared/src/codexModelFamilies.test.ts
+new file mode 100644
+index 000000000..2f90e2738
+--- /dev/null
++++ b/shared/src/codexModelFamilies.test.ts
+@@ -0,0 +1,44 @@
++import { describe, expect, it } from 'bun:test'
++import {
++    getCodexModelFamilyLabel,
++    isCodexModelFamilySelector,
++    listCodexModelFamilies,
++    resolveCodexModelFamily
++} from './codexModelFamilies'
++
++const catalog = (...ids: string[]) => ids.map((id) => ({ id, displayName: id }))
++
++describe('Codex model families', () => {
++    it('picks the numerically newest stable version of the requested family only', () => {
++        const models = catalog('gpt-6.9-astra', 'gpt-6.10-astra', 'gpt-6-astra', 'gpt-7-sol')
++        expect(resolveCodexModelFamily('latest:astra', models)?.id).toBe('gpt-6.10-astra')
++        expect(resolveCodexModelFamily('latest:sol', models)?.id).toBe('gpt-7-sol')
++    })
++
++    it('ignores previews, specialized variants, and other providers', () => {
++        expect(resolveCodexModelFamily('latest:astra', [
++            ...catalog('gpt-6-astra', 'gpt-7-astra-preview', 'gpt-7-astra-mini', 'openai/gpt-7-astra', 'claude-7-astra', 'gpt-20261201-astra'),
++            { id: 'gpt-8-astra', displayName: 'GPT-8-Astra (Preview)' },
++            { id: 'gpt-9-astra', displayName: 'GPT-9-Astra Mini' },
++            { id: 'gpt-10-astra', displayName: 'Preview GPT-10-Astra' },
++            { id: 'gpt-11-astra', displayName: 'GPT-11 Mini Astra' }
++        ])?.id).toBe('gpt-6-astra')
++        expect(resolveCodexModelFamily('latest:astra', [{ id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra' }])?.id).toBe('gpt-6.3-astra')
++    })
++
++    it('resolves to nothing instead of another family when there is no match', () => {
++        expect(resolveCodexModelFamily('latest:luna', catalog('gpt-7-sol'))).toBeNull()
++        expect(resolveCodexModelFamily('latest:unknown', catalog('gpt-7-unknown'))).toBeNull()
++        expect(getCodexModelFamilyLabel('latest:constructor')).toBe('constructor')
++    })
++
++    it('offers only families the catalog contains and never reads a pin as a family', () => {
++        expect(listCodexModelFamilies(catalog('gpt-6-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-5.3-codex', 'gpt-reserve'))
++            .map(({ selector, model }) => [selector, model.id])).toEqual([
++            ['latest:astra', 'gpt-6-astra'],
++            ['latest:sol', 'gpt-6.1-sol']
++        ])
++        expect(isCodexModelFamilySelector('gpt-6-astra')).toBe(false)
++        expect(isCodexModelFamilySelector('auto')).toBe(false)
++    })
++})
+diff --git a/shared/src/codexModelFamilies.ts b/shared/src/codexModelFamilies.ts
+new file mode 100644
+index 000000000..6797e4320
+--- /dev/null
++++ b/shared/src/codexModelFamilies.ts
+@@ -0,0 +1,70 @@
++import type { CodexModelSummary } from './apiTypes'
++
++/**
++ * Codex has no family aliases, only versioned ids, so HAPI stores a family as
++ * `latest:<family>` and the runner that launches the session picks the version.
++ * Only families known to be product lines are listed: other `gpt-<version>-<word>`
++ * ids use the same position for variants (`mini`, `codex`, `preview`).
++ */
++export const CODEX_MODEL_FAMILY_LABELS = {
++    astra: 'Astra',
++    sol: 'Sol',
++    terra: 'Terra',
++    luna: 'Luna'
++} as const
++
++type CodexModelFamily = keyof typeof CODEX_MODEL_FAMILY_LABELS
++type CatalogModel = Pick<CodexModelSummary, 'id' | 'displayName'>
++
++const SELECTOR_PREFIX = 'latest:'
++// Two digits per component, so a dated snapshot id is not read as a huge version.
++const VERSIONED_ID = /^gpt-(\d{1,2}(?:\.\d{1,2})*)-([a-z]+)$/
++
++export function isCodexModelFamilySelector(model: string | null | undefined): model is string {
++    return model?.trim().startsWith(SELECTOR_PREFIX) ?? false
++}
++
++export function getCodexModelFamilyLabel(selector: string): string {
++    const family = selector.trim().slice(SELECTOR_PREFIX.length)
++    return Object.hasOwn(CODEX_MODEL_FAMILY_LABELS, family) ? CODEX_MODEL_FAMILY_LABELS[family as CodexModelFamily] : family
++}
++
++function parseStableVersion(model: CatalogModel, family: string): number[] | null {
++    const match = VERSIONED_ID.exec(model.id)
++    if (!match || match[2] !== family) return null
++    // A name that says more than the id ("GPT-7-Astra Preview") marks a variant the id does not show.
++    if (model.displayName.trim().toLowerCase().replace(/\s+/g, '-') !== model.id) return null
++    return match[1]!.split('.').map(Number)
++}
++
++function compareVersions(a: readonly number[], b: readonly number[]): number {
++    for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
++        const difference = (a[i] ?? 0) - (b[i] ?? 0)
++        if (difference !== 0) return difference
++    }
++    return 0
++}
++
++/** The newest stable catalog model of the selected family, or null when the catalog has none. */
++export function resolveCodexModelFamily<T extends CatalogModel>(selector: string, catalog: readonly T[]): T | null {
++    const family = selector.trim().slice(SELECTOR_PREFIX.length)
++    if (!isCodexModelFamilySelector(selector) || !Object.hasOwn(CODEX_MODEL_FAMILY_LABELS, family)) return null
++
++    let newest: { model: T; version: number[] } | null = null
++    for (const model of catalog) {
++        const version = parseStableVersion(model, family)
++        if (version && (!newest || compareVersions(version, newest.version) > 0)) {
++            newest = { model, version }
++        }
++    }
++    return newest?.model ?? null
++}
++
++/** Families the catalog can currently resolve, with the model each one resolves to. */
++export function listCodexModelFamilies<T extends CatalogModel>(catalog: readonly T[]): Array<{ selector: string; model: T }> {
++    return Object.keys(CODEX_MODEL_FAMILY_LABELS).flatMap((family) => {
++        const selector = `${SELECTOR_PREFIX}${family}`
++        const model = resolveCodexModelFamily(selector, catalog)
++        return model ? [{ selector, model }] : []
++    })
++}
+diff --git a/shared/src/index.ts b/shared/src/index.ts
+index 4c1779dfd..7619ab6dd 100644
+--- a/shared/src/index.ts
++++ b/shared/src/index.ts
+@@ -17,6 +17,7 @@ export * from './effort'
+ export * from './flavors'
+ export * from './models'
+ export * from './agyModels'
++export * from './codexModelFamilies'
+ export * from './modes'
+ export * from './resume'
+ export * from './claudeSessionIdHistory'
+diff --git a/shared/src/runnerCapabilities.ts b/shared/src/runnerCapabilities.ts
+index 6ea0a3792..e864477e2 100644
+--- a/shared/src/runnerCapabilities.ts
++++ b/shared/src/runnerCapabilities.ts
+@@ -39,6 +39,8 @@ export const MACHINE_CAPABILITIES = {
+     WorkspaceFileAccess: 'workspace-file-access',
+     /** Normalized local-session import transcripts via ListLocalSessions. */
+     LocalSessionImport: 'local-session-import',
++    /** Resolves a `latest:<family>` Codex launch model against its own catalog. */
++    CodexModelFamilies: 'codex-model-families',
+ } as const
+ 
+ export type MachineCapability =
+@@ -54,6 +56,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
+     MACHINE_CAPABILITIES.UsageQuery,
+     MACHINE_CAPABILITIES.WorkspaceFileAccess,
+     MACHINE_CAPABILITIES.LocalSessionImport,
++    MACHINE_CAPABILITIES.CodexModelFamilies,
+ ]
+ 
+ /**
+diff --git a/web/src/components/AssistantChat/modelOptions.test.ts b/web/src/components/AssistantChat/modelOptions.test.ts
+index 5161e06f6..5abef6151 100644
+--- a/web/src/components/AssistantChat/modelOptions.test.ts
++++ b/web/src/components/AssistantChat/modelOptions.test.ts
+@@ -1,4 +1,5 @@
+ import { describe, expect, it } from 'vitest'
++import { en } from '@/lib/locales'
+ import { getClaudeLaunchModelOptions, getModelOptionsForFlavor, getNextModelForFlavor } from './modelOptions'
+ 
+ describe('getModelOptionsForFlavor', () => {
+@@ -285,30 +286,32 @@ describe('getClaudeLaunchModelOptions', () => {
+         { value: 'claude-opus-4-7', displayName: 'Opus 4.7' },
+     ]
+ 
+-    it('offers the catalog choices with Default as auto and earlier versions under Other models', () => {
+-        expect(getClaudeLaunchModelOptions(catalog, 'auto', 'no longer listed', 'Other models')).toEqual([
+-            { value: 'auto', label: 'Default' },
+-            { value: 'opus', label: 'Opus 5.5' },
+-            { value: 'claude-opus-4-7', label: 'Opus 4.7', group: 'Other models' },
++    const t = (key: string) => en[key as keyof typeof en] ?? key
++
++    it('tells aliases that follow a family apart from pinned versions', () => {
++        expect(getClaudeLaunchModelOptions(catalog, 'auto', t)).toEqual([
++            { value: 'auto', label: 'Follow CLI' },
++            { value: 'opus', label: 'Opus · Latest → Opus 5.5' },
++            { value: 'claude-opus-4-7', label: 'Opus 4.7 · Pinned', group: 'Other models' },
+         ])
+     })
+ 
+     it('marks a saved model the catalog no longer lists instead of dropping it', () => {
+-        const options = getClaudeLaunchModelOptions(catalog, 'claude-opus-4-1', 'no longer listed', 'Other models')
+-        expect(options[1]).toEqual({ value: 'claude-opus-4-1', label: 'claude-opus-4-1 (no longer listed)' })
++        const options = getClaudeLaunchModelOptions(catalog, 'claude-opus-4-1', t)
++        expect(options[1]).toEqual({ value: 'claude-opus-4-1', label: 'claude-opus-4-1 · Pinned (no longer listed)' })
+     })
+ 
+     it('marks a saved 1M alias the catalog no longer lists, like any other model', () => {
+-        const options = getClaudeLaunchModelOptions(catalog, 'opus[1m]', 'no longer listed', 'Other models')
+-        expect(options[1]).toEqual({ value: 'opus[1m]', label: 'opus[1m] (no longer listed)' })
++        const options = getClaudeLaunchModelOptions(catalog, 'opus[1m]', t)
++        expect(options[1]).toEqual({ value: 'opus[1m]', label: 'Opus 1M · Latest (no longer listed)' })
+     })
+ 
+     it('keeps a saved model selectable before the catalog arrives, without claiming it is gone', () => {
+-        const options = getClaudeLaunchModelOptions([], 'claude-opus-4-1', 'no longer listed', 'Other models')
++        const options = getClaudeLaunchModelOptions([], 'claude-opus-4-1', t)
+         expect(options.slice(0, 3)).toEqual([
+-            { value: 'auto', label: 'Default' },
+-            { value: 'claude-opus-4-1', label: 'claude-opus-4-1' },
+-            { value: 'opus', label: 'Opus' },
++            { value: 'auto', label: 'Follow CLI' },
++            { value: 'claude-opus-4-1', label: 'claude-opus-4-1 · Pinned' },
++            { value: 'opus', label: 'Opus · Latest' },
+         ])
+     })
+ })
+diff --git a/web/src/components/AssistantChat/modelOptions.ts b/web/src/components/AssistantChat/modelOptions.ts
+index aaa8d6f86..6cfcabdb7 100644
+--- a/web/src/components/AssistantChat/modelOptions.ts
++++ b/web/src/components/AssistantChat/modelOptions.ts
+@@ -74,28 +74,42 @@ function getClaudeModelOptions(currentModel?: string | null, customOptions?: Mod
+     )
+ }
+ 
++/** Say whether a Claude choice follows its family (`opus`) or stays on one version (`claude-opus-4-7`). */
++function describeClaudeLaunchModel(value: string, label: string, t: (key: string) => string): string {
++    const [, alias = '', context] = /^([a-z]+)(\[1m\])?$/.exec(value) ?? []
++    const family = getClaudeModelLabel(alias)
++    if (family) {
++        const followed = `${family}${context ? ' 1M' : ''} · ${t('modelPolicy.latest')}`
++        return label === family || label === value ? followed : `${followed} → ${label}`
++    }
++    return value.startsWith('claude-') ? `${label} · ${t('modelPolicy.pinned')}` : label
++}
++
+ /**
+- * Create-session model options for Claude (`auto` = Default). A saved model the
+- * loaded catalog no longer offers stays selectable, labelled as such, so the
+- * form never silently switches it to another model.
++ * Create-session model options for Claude (`auto` = Follow CLI). A saved model
++ * the loaded catalog no longer offers stays selectable, labelled as such, so
++ * the form never silently switches it to another model.
+  */
+ export function getClaudeLaunchModelOptions(
+     catalog: readonly ClaudeModelSummary[],
+     selectedModel: string,
+-    notListedSuffix: string,
+-    otherModelsLabel: string
++    t: (key: string) => string
+ ): Array<{ value: string; label: string; group?: string }> {
+-    const catalogOptions = getClaudeCatalogOptions(catalog, otherModelsLabel)
++    const catalogOptions = getClaudeCatalogOptions(catalog, t('misc.otherModels'))
+     const selected = normalizeCurrentModel(selectedModel)
+     const isGone = catalog.length > 0
+         && selected !== null
+         && !catalogOptions.some((option) => option.value === selected)
+ 
+-    return getClaudeModelOptions(selectedModel, catalogOptions).map((option) => ({
+-        ...option,
+-        value: option.value ?? 'auto',
+-        label: isGone && option.value === selected ? `${option.label} (${notListedSuffix})` : option.label
+-    }))
++    return getClaudeModelOptions(selectedModel, catalogOptions).map((option) => {
++        if (option.value === null) return { value: 'auto', label: t('modelPolicy.followCli') }
++        const label = describeClaudeLaunchModel(option.value, option.label, t)
++        return {
++            ...option,
++            value: option.value,
++            label: isGone && option.value === selected ? `${label} (${t('newSession.claudeModel.notListed')})` : label
++        }
++    })
+ }
+ 
+ /** Catalog options with earlier versions under `otherModelsLabel`, as Claude Code's model sheet lists them. */
+diff --git a/web/src/components/NewSession/EffortField.test.tsx b/web/src/components/NewSession/EffortField.test.tsx
+index d464c6c15..223f01ea9 100644
+--- a/web/src/components/NewSession/EffortField.test.tsx
++++ b/web/src/components/NewSession/EffortField.test.tsx
+@@ -118,6 +118,11 @@ describe('EffortField', () => {
+         expect(values).not.toContain('max')
+     })
+ 
++    it('shows a remembered Codex effort that the fallback list lacks, since it is what launches', () => {
++        const { container } = render(<EffortField {...baseProps} agent="codex" reasoningEffort="ultra" />)
++        expect(container.querySelector('select')).toHaveValue('ultra')
++    })
++
+     it('shows only the selected AGY family efforts and forwards a change', () => {
+         const onChange = vi.fn()
+         const { container } = render(<EffortField {...baseProps} agent="agy" effort="medium"
+diff --git a/web/src/components/NewSession/EffortField.tsx b/web/src/components/NewSession/EffortField.tsx
+index 4d00221c2..430fa4591 100644
+--- a/web/src/components/NewSession/EffortField.tsx
++++ b/web/src/components/NewSession/EffortField.tsx
+@@ -64,14 +64,6 @@ export function EffortField(props: EffortFieldProps) {
+             ...getPiThinkingLevelOptions(props.effort, props.piSelectedModel?.thinkingLevelMap)
+         ]
+     } else if (isReasoningEffort) {
+-        const modelOptions = props.agent === 'codex'
+-            ? (props.codexReasoningOptions?.length
+-                ? getCodexComposerReasoningEffortOptions(null, props.agent, props.codexReasoningOptions).map((option) => ({
+-                    value: option.value ?? 'default',
+-                    label: option.label
+-                }))
+-                : undefined)
+-            : undefined
+         if (props.agent === 'opencode') {
+             if (props.opencodeVariantOptions !== undefined && props.opencodeVariantOptions !== null) {
+                 if (props.opencodeVariantOptions.length === 0) {
+@@ -85,9 +77,9 @@ export function EffortField(props: EffortFieldProps) {
+                 options = CODEX_REASONING_EFFORT_OPTIONS.filter((option) => option.value !== 'xhigh')
+             }
+         } else {
+-            options = modelOptions ?? CODEX_REASONING_EFFORT_OPTIONS.filter(
+-                (option) => option.value !== 'max'
+-            )
++            // Lists the current level even when no option matches it: it still launches.
++            options = getCodexComposerReasoningEffortOptions(props.reasoningEffort, props.agent, props.codexReasoningOptions)
++                .map((option) => ({ value: option.value ?? 'default', label: option.label }))
+         }
+     } else {
+         options = props.claudeOptions ?? CLAUDE_EFFORT_OPTIONS
+diff --git a/web/src/components/NewSession/index.test.tsx b/web/src/components/NewSession/index.test.tsx
+index 433d883ab..57ecd74f4 100644
+--- a/web/src/components/NewSession/index.test.tsx
++++ b/web/src/components/NewSession/index.test.tsx
+@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
+         'agy', 'claude', 'codex', 'dsh', 'copilot', 'cursor', 'grok', 'kimi', 'opencode', 'pi'
+     ].map((agent) => ({ agent, available: true })) as AgentAvailabilityEntry[],
+     codexModelsLoading: false,
++    codexModelsError: null as string | null,
+     agyModelsLoading: false,
+     agyModels: [{ modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' }],
+     dshModels: [] as Array<{ modelId: string; name?: string }>,
+@@ -101,7 +102,7 @@ vi.mock('@/hooks/useActiveSuggestions', () => ({
+ }))
+ vi.mock('@/hooks/queries/useCodexModels', () => ({
+     useCodexModels: () => ({
+-        models: mocks.codexModelsLoading ? [] : [
++        models: mocks.codexModelsLoading || mocks.codexModelsError ? [] : [
+             {
+                 id: 'gpt-5.6-sol',
+                 displayName: 'GPT-5.6 Sol',
+@@ -117,7 +118,7 @@ vi.mock('@/hooks/queries/useCodexModels', () => ({
+             }
+         ],
+         isLoading: mocks.codexModelsLoading,
+-        error: null
++        error: mocks.codexModelsError
+     })
+ }))
+ vi.mock('@/hooks/queries/useAgyModels', () => ({
+@@ -212,7 +213,11 @@ vi.mock('../../utils/formatRunnerSpawnError', () => ({
+     formatRunnerSpawnError: () => null
+ }))
+ vi.mock('@/components/CodexSessionSyncDialog', () => ({
+-    CodexSessionSyncDialog: () => null
++    CodexSessionSyncDialog: (props: { isOpen: boolean; sessions: Array<{ id: string }>; onConfirm: (ids: string[]) => Promise<void> }) => props.isOpen ? (
++        <button type="button" data-testid="select-codex-history" disabled={props.sessions.length === 0} onClick={() => void props.onConfirm(props.sessions.map((session) => session.id))}>
++            select codex history
++        </button>
++    ) : null
+ }))
+ vi.mock('@/components/PiSessionImportDialog', () => ({
+     PiSessionImportDialog: (props: { isOpen: boolean; sessions: Array<{ id: string }>; onClose: () => void; onConfirm: (ids: string[]) => Promise<void> }) => props.isOpen ? (
+@@ -317,10 +322,11 @@ vi.mock('./ModelSelector', () => ({
+     ModelSelector: (props: {
+         model: string
+         options?: Array<{ value: string; label: string }>
++        isDisabled: boolean
+         onModelChange: (model: string) => void
+     }) => (
+         <>
+-            <button type="button" data-testid="model" onClick={() => props.onModelChange(mocks.nextModelValue)}>
++            <button type="button" data-testid="model" disabled={props.isDisabled} onClick={() => props.onModelChange(mocks.nextModelValue)}>
+                 {props.model}
+             </button>
+             <div data-testid="model-options">{props.options?.map((option) => option.label).join(',')}</div>
+@@ -399,6 +405,7 @@ describe('NewSession launch preferences', () => {
+                 .map((agent) => ({ agent, available: true })) as AgentAvailabilityEntry[]
+         )
+         mocks.codexModelsLoading = false
++        mocks.codexModelsError = null
+         mocks.agyModelsLoading = false
+         mocks.agyModels = [{ modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' }]
+         mocks.directoryExists = true
+@@ -556,6 +563,70 @@ describe('NewSession launch preferences', () => {
+         })
+     })
+ 
++    it.each([
++        // The mocked catalog has Sol and Terra only: an unmatched family is the runner's to refuse.
++        ['a family', 'latest:terra', 'Terra · modelPolicy.latest → GPT-5.6 Terra'],
++        ['an unmatched family', 'latest:luna', 'Luna · modelPolicy.latest (modelPolicy.noMatch)'],
++        ['an unlisted pin', 'gpt-5-old', 'gpt-5-old · modelPolicy.pinned (newSession.claudeModel.notListed)'],
++    ])('launches the Codex hub default unchanged when it is %s', async (_kind, model, label) => {
++        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'session-1' })
++        renderWithQuery(
++            <NewSession api={api} machines={[machine]} initialMachineId="machine-1"
++                initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
++            { models: { codex: model } }
++        )
++
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent(model))
++        expect(screen.getByTestId('model-options').textContent?.split(',')).toContain(label)
++        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
++        fireEvent.click(screen.getByTestId('create'))
++        await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({ agent: 'codex', model })))
++    })
++
++    it('keeps a Codex family default when the machine or agent changes', async () => {
++        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'session-1' })
++        renderWithQuery(
++            <NewSession api={api} machines={[machine, { ...machine, id: 'machine-2' }]} initialMachineId="machine-1"
++                initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
++            { models: { codex: 'latest:terra' } }
++        )
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('latest:terra'))
++        fireEvent.change(screen.getByLabelText('machine-selector'), { target: { value: 'machine-2' } })
++        await waitFor(() => expect(screen.getByLabelText('machine-selector')).toHaveValue('machine-2'))
++        expect(screen.getByTestId('model')).toHaveTextContent('latest:terra')
++        fireEvent.click(screen.getByDisplayValue('claude'))
++        await waitFor(() => expect(screen.getByTestId('model')).not.toHaveTextContent('latest:terra'))
++        fireEvent.click(screen.getByDisplayValue('codex'))
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('latest:terra'))
++    })
++
++    it('lets a family default give way to Follow CLI when the machine cannot list Codex models', async () => {
++        mocks.codexModelsError = 'offline'
++        mocks.nextModelValue = 'auto'
++        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'session-1' })
++        renderWithQuery(
++            <NewSession api={api} machines={[machine]} initialMachineId="machine-1"
++                initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
++            { models: { codex: 'latest:astra' } }
++        )
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('latest:astra'))
++        fireEvent.click(screen.getByTestId('model'))
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('auto'))
++        fireEvent.click(screen.getByTestId('create'))
++        await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({ agent: 'codex', model: undefined })))
++    })
++
++    it('checks a Codex family\'s effort against the model it currently resolves to', async () => {
++        savePreferredLaunchSettings('machine-1', 'codex', { effort: 'auto', modelReasoningEffort: 'xhigh' })
++        renderWithQuery(
++            <NewSession api={api} machines={[machine]} initialMachineId="machine-1"
++                initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
++            { models: { codex: 'latest:terra' } }
++        )
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('latest:terra'))
++        await waitFor(() => expect(screen.getByTestId('reasoning')).toHaveTextContent('default'))
++    })
++
+     it('remembers fast mode after a successful Codex launch and restores it on the same machine', async () => {
+         mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'fast-session' })
+         const form = <NewSession api={api} machines={[machine]} initialMachineId="machine-1"
+@@ -765,10 +836,10 @@ describe('NewSession launch preferences', () => {
+             expect(screen.getByTestId('model')).toHaveTextContent('claude-opus-4-1')
+         })
+         expect(screen.getByTestId('model-options').textContent?.split(',').slice(0, 4)).toEqual([
+-            'Default',
+-            'claude-opus-4-1 (newSession.claudeModel.notListed)',
+-            'Opus 5.5',
+-            'Opus 4.7',
++            'modelPolicy.followCli',
++            'claude-opus-4-1 · modelPolicy.pinned (newSession.claudeModel.notListed)',
++            'Opus · modelPolicy.latest → Opus 5.5',
++            'Opus 4.7 · modelPolicy.pinned',
+         ])
+     })
+ 
+@@ -1379,6 +1450,105 @@ describe('NewSession launch preferences', () => {
+         expect(mocks.spawnSession).not.toHaveBeenCalled()
+     })
+ 
++    async function selectCodexHistory() {
++        fireEvent.click(screen.getByRole('button', { name: 'codexSync.newSessionInline.choose' }))
++        await waitFor(() => expect(screen.getByTestId('select-codex-history')).toBeEnabled())
++        fireEvent.click(screen.getByTestId('select-codex-history'))
++        await waitFor(() => expect(screen.getByTestId('model-options')).toHaveTextContent('newSession.model.keepImported'))
++    }
++
++    /** Renders the form with a Codex history selected for import. */
++    async function chooseCodexHistory(hubModel: string) {
++        savePreferredAgent('codex')
++        const codexApi = {
++            getCodexSessions: vi.fn().mockResolvedValue({
++                success: true,
++                machineId: 'machine-1',
++                sessions: [{ id: 'codex-native-1', title: 'Existing', cwd: 'C:\\repo', file: 'C:\\codex-native-1.jsonl', modifiedAt: 1 }]
++            }),
++            syncCodexSession: vi.fn().mockResolvedValue({ success: true, hapiSessionIds: ['hapi-codex-1'] }),
++            resumeSession: vi.fn().mockResolvedValue('hapi-codex-1')
++        } as unknown as ApiClient
++        renderWithQuery(
++            <NewSession api={codexApi} machines={[machine]} initialMachineId="machine-1"
++                initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
++            { models: { codex: hubModel } }
++        )
++
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent(hubModel))
++        await selectCodexHistory()
++        return codexApi
++    }
++
++    function pickModel(model: string) {
++        mocks.nextModelValue = model
++        fireEvent.click(screen.getByTestId('model'))
++        expect(screen.getByTestId('model')).toHaveTextContent(model)
++    }
++
++    it.each([
++        // Without a model Codex resumes a conversation on the model it recorded.
++        ['keeps its own model under a family default', 'latest:terra', [], null],
++        ['takes an exact version', 'gpt-5.6-terra', [], 'gpt-5.6-terra'],
++        ['can go back to its own model after another pick', 'latest:terra', ['gpt-5.6-sol', 'auto'], null],
++    ])('imported Codex history %s', async (_case, hubModel, picks, requestModel) => {
++        const codexApi = await chooseCodexHistory(hubModel)
++        expect(screen.getByTestId('model-options')).not.toHaveTextContent('modelPolicy.latest')
++        expect(screen.getByTestId('model-options')).not.toHaveTextContent('modelPolicy.followCli')
++        for (const pick of picks) {
++            pickModel(pick)
++            expect(screen.getByTestId('model-options')).toHaveTextContent('newSession.model.keepImported')
++        }
++        fireEvent.click(screen.getByTestId('create'))
++
++        await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('hapi-codex-1'))
++        expect(vi.mocked(codexApi.syncCodexSession).mock.calls[0]![0]!.model).toBe(requestModel)
++    })
++
++    it('restores the new-session model once an import with another model is cleared', async () => {
++        await chooseCodexHistory('latest:terra')
++        pickModel('gpt-5.6-sol')
++        fireEvent.click(screen.getByRole('button', { name: 'codexSync.newSessionInline.clear' }))
++        await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent('latest:terra'))
++
++        await selectCodexHistory()
++        expect(screen.getByTestId('model')).toHaveTextContent('auto')
++    })
++
++    it('restores effort and Fast once an import with a less capable model is cleared', async () => {
++        savePreferredLaunchSettings('machine-1', 'codex', { effort: 'auto', modelReasoningEffort: 'xhigh', serviceTier: 'fast' })
++        const spawned = mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'session-1' })
++        await chooseCodexHistory('latest:sol')
++        pickModel('gpt-5.6-terra')
++        expect(screen.getByTestId('reasoning')).toHaveTextContent('default')
++        fireEvent.click(screen.getByRole('button', { name: 'codexSync.newSessionInline.clear' }))
++        await waitFor(() => expect(screen.getByTestId('reasoning')).toHaveTextContent('xhigh'))
++        fireEvent.click(screen.getByTestId('create'))
++        await waitFor(() => expect(spawned).toHaveBeenCalledWith(
++            expect.objectContaining({ model: 'latest:sol', modelReasoningEffort: 'xhigh', serviceTier: 'fast' })
++        ))
++    })
++
++    it('remembers Fast for new sessions across an import that could not offer it', async () => {
++        savePreferredLaunchSettings('machine-1', 'codex', { effort: 'auto', modelReasoningEffort: 'default', serviceTier: 'fast' })
++        await chooseCodexHistory('auto')
++        fireEvent.click(screen.getByTestId('create'))
++        await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('hapi-codex-1'))
++        expect(loadPreferredLaunchSettings('machine-1', 'codex')?.serviceTier).toBe('fast')
++    })
++
++    it('does not apply the CLI default model\'s effort and Fast mode to an imported conversation\'s own model', async () => {
++        // Sol, the catalog default, has Fast but no max effort; the conversation may be on any model.
++        savePreferredLaunchSettings('machine-1', 'codex', { effort: 'auto', modelReasoningEffort: 'max', serviceTier: 'fast' })
++        const codexApi = await chooseCodexHistory('latest:terra')
++        expect(screen.getByTestId('reasoning')).toHaveTextContent('max')
++        fireEvent.click(screen.getByTestId('create'))
++
++        await waitFor(() => expect(codexApi.syncCodexSession).toHaveBeenCalledWith(
++            expect.objectContaining({ model: null, modelReasoningEffort: 'max', serviceTier: undefined })
++        ))
++    })
++
+     it('imports the selected Claude history with the chosen launch settings before reopening it', async () => {
+         savePreferredAgent('claude')
+         savePreferredLaunchSettings('machine-1', 'claude', { effort: 'high', modelReasoningEffort: 'default' })
+diff --git a/web/src/components/NewSession/index.tsx b/web/src/components/NewSession/index.tsx
+index 3fc860b19..bd72c9ec4 100644
+--- a/web/src/components/NewSession/index.tsx
++++ b/web/src/components/NewSession/index.tsx
+@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
+ import type { ApiClient } from '@/api/client'
+ import { apiErrorMessage } from '@/api/client'
+ import type { CodexDuplicateSessionGroup, CodexLocalSessionSummary, Machine, OpencodeLocalSessionSummary, PiLocalSessionSummary } from '@/types/api'
+-import { CREATABLE_AGENT_FLAVORS, usesNativePermissionSelect, usesSharedPermissionModeState, getEffortRequestWireField, isEffortLaunchGatedBySelectedModel, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
++import { CREATABLE_AGENT_FLAVORS, isCodexModelFamilySelector, usesNativePermissionSelect, usesSharedPermissionModeState, getEffortRequestWireField, isEffortLaunchGatedBySelectedModel, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
+ import type { AgentAvailabilityEntry, CodexCollaborationMode, PermissionModeOf, Flavors, PermissionMode, CopilotAgentMode } from '@hapi/protocol'
+ import { codexModelAdvertisesFastTier } from '@/components/AssistantChat/codexFastMode'
+ import { usePlatform } from '@/hooks/usePlatform'
+@@ -30,6 +30,7 @@ import { useRecentPaths } from '@/hooks/useRecentPaths'
+ import { useTranslation } from '@/lib/use-translation'
+ import { queryKeys } from '@/lib/query-keys'
+ import { getCodexModelReasoningEfforts } from '@/lib/codexModelCapabilities'
++import { getCodexLaunchModelOptions, resolveCodexLaunchChoice } from '@/lib/codexModelOptions'
+ import {
+     buildNewSessionCursorModelCatalog,
+     buildNewSessionCursorPickerState,
+@@ -175,6 +176,9 @@ export function NewSession(props: {
+     const [error, setError] = useState<string | null>(null)
+     const [codexImportSessions, setCodexImportSessions] = useState<CodexLocalSessionSummary[]>([])
+     const [selectedCodexImportSessionId, setSelectedCodexImportSessionId] = useState<string | null>(null)
++    // Belongs to one import, so it never replaces `model`, the new-session choice.
++    const [codexImportModel, setCodexImportModel] = useState<string | null>(null)
++    useEffect(() => setCodexImportModel(null), [selectedCodexImportSessionId])
+     const [codexImportMachineId, setCodexImportMachineId] = useState<string | null>(null)
+     const [isLoadingCodexImportSessions, setIsLoadingCodexImportSessions] = useState(false)
+     const [codexImportError, setCodexImportError] = useState<string | null>(null)
+@@ -499,31 +503,41 @@ export function NewSession(props: {
+         () => formatRunnerSpawnError(selectedMachine),
+         [selectedMachine]
+     )
+-    const codexModelOptions = useMemo(() => {
+-        const options = [{ value: 'auto', label: 'Default' }]
+-        for (const codexModel of codexModelsState.models) {
+-            options.push({
+-                value: codexModel.id,
+-                label: codexModel.displayName
+-            })
+-        }
+-        if (model !== 'auto' && !options.some((option) => option.value === model)) {
+-            options.splice(1, 0, { value: model, label: model })
+-        }
+-        return options
+-    }, [codexModelsState.models, model])
++    const isCodexImport = selectedCodexImportSessionId !== null
++    const codexModelChoice = !isCodexImport
++        ? model
++        : codexImportModel ?? (isCodexModelFamilySelector(model) ? 'auto' : model)
++    // Which model that is stays unknown here, so no catalog entry describes its effort or Fast mode.
++    const keepsImportedCodexModel = isCodexImport && codexModelChoice === 'auto'
++    const codexModelOptions = useMemo(
++        () => getCodexLaunchModelOptions(codexModelsState.models, codexModelChoice, t, isCodexImport),
++        [codexModelChoice, codexModelsState.models, isCodexImport, t]
++    )
++    const codexCatalogModel = useMemo(
++        () => resolveCodexLaunchChoice(codexModelChoice, codexModelsState.models),
++        [codexModelChoice, codexModelsState.models]
++    )
+     const codexSupportedReasoningEfforts = useMemo(
+-        () => getCodexModelReasoningEfforts(codexModelsState.models, model),
+-        [codexModelsState.models, model]
++        () => keepsImportedCodexModel ? undefined : getCodexModelReasoningEfforts(codexModelsState.models, codexCatalogModel),
++        [codexModelsState.models, codexCatalogModel, keepsImportedCodexModel]
+     )
+     const codexReasoningEffortOptions = useMemo(
+         () => codexSupportedReasoningEfforts?.map((value) => ({ value })),
+         [codexSupportedReasoningEfforts]
+     )
+ 
++    // An import's model only narrows what this launch sends: effort and Fast mode
++    // stay stored, so clearing the import brings the new-session choices back.
++    const launchReasoningEffort = isCodexImport
++        && codexSupportedReasoningEfforts
++        && !codexSupportedReasoningEfforts.includes(modelReasoningEffort)
++        ? 'default'
++        : modelReasoningEffort
++
+     useEffect(() => {
+         if (
+             agent !== 'codex'
++            || isCodexImport
+             || modelReasoningEffort === 'default'
+             || !codexSupportedReasoningEfforts
+             || codexSupportedReasoningEfforts.includes(modelReasoningEffort)
+@@ -531,37 +545,24 @@ export function NewSession(props: {
+             return
+         }
+         setModelReasoningEffort('default')
+-    }, [agent, codexSupportedReasoningEfforts, modelReasoningEffort])
+-
++    }, [agent, codexSupportedReasoningEfforts, isCodexImport, modelReasoningEffort])
+ 
+-    useEffect(() => {
+-        if (
+-            agent !== 'codex'
+-            || model === 'auto'
+-            || codexModelsState.isLoading
+-            || codexModelsState.error
+-        ) {
+-            return
+-        }
+-        if (!codexModelsState.models.some((candidate) => candidate.id === model)) {
+-            setModel('auto')
+-        }
+-    }, [agent, codexModelsState.error, codexModelsState.isLoading, codexModelsState.models, model])
+     const showCodexFastMode = agent === 'codex'
+         && !codexModelsState.error
+-        && codexModelAdvertisesFastTier(model === 'auto' ? null : model, codexModelsState.models)
++        && !keepsImportedCodexModel
++        && codexModelAdvertisesFastTier(codexModelChoice === 'auto' ? null : codexCatalogModel, codexModelsState.models)
+ 
+     useEffect(() => {
+         // Wait for the Codex model catalog to settle before clearing Fast;
+         // otherwise Browse → remount restores serviceTier: 'fast' and this
+         // effect would wipe it while models are still loading.
+-        if (agent === 'codex' && codexModelsState.isLoading) {
++        if (agent === 'codex' && (codexModelsState.isLoading || isCodexImport)) {
+             return
+         }
+         if (!showCodexFastMode && serviceTier !== 'standard') {
+             setServiceTier('standard')
+         }
+-    }, [agent, codexModelsState.isLoading, showCodexFastMode, serviceTier])
++    }, [agent, codexModelsState.isLoading, isCodexImport, showCodexFastMode, serviceTier])
+     const cursorModelsState = useCursorModelsForMachine({
+         api: props.api,
+         machineId,
+@@ -896,7 +897,7 @@ export function NewSession(props: {
+     })
+     const claudeModelOptions = useMemo(() => (
+         agent === 'claude'
+-            ? getClaudeLaunchModelOptions(claudeModelsState.availableModels, model, t('newSession.claudeModel.notListed'), t('misc.otherModels'))
++            ? getClaudeLaunchModelOptions(claudeModelsState.availableModels, model, t)
+             : undefined
+     ), [agent, claudeModelsState.availableModels, model, t])
+     const claudeEffortOptions = useMemo(() => {
+@@ -2073,13 +2074,13 @@ export function NewSession(props: {
+                     && (!selectedModelSupportedEfforts || selectedModelSupportedEfforts.some((level) => level === effort))))
+                 ? effort
+                 : undefined
+-            const resolvedModelReasoningEffort = effortWireField === 'modelReasoningEffort' && modelReasoningEffort !== 'default'
+-                ? modelReasoningEffort
++            const resolvedModelReasoningEffort = effortWireField === 'modelReasoningEffort' && launchReasoningEffort !== 'default'
++                ? launchReasoningEffort
+                 : undefined
+             const preferredLaunchSettings = {
+                 effort,
+                 modelReasoningEffort,
+-                ...(agent === 'codex' && showCodexFastMode ? { serviceTier } : {})
++                ...(agent === 'codex' && (showCodexFastMode || isCodexImport) ? { serviceTier } : {})
+             }
+             const resolvedServiceTier = agent === 'codex' && showCodexFastMode
+                 ? serviceTier
+@@ -2094,7 +2095,7 @@ export function NewSession(props: {
+                     sessionIds: [selectedCodexImportSession.id],
+                     cwd: selectedCodexImportSession.cwd ?? trimmedDirectory,
+                     machineId: codexImportMachineId ?? machineId,
+-                    model: resolvedModel ?? null,
++                    model: codexModelChoice === 'auto' ? null : codexModelChoice,
+                     modelReasoningEffort: resolvedModelReasoningEffort ?? null,
+                     serviceTier: resolvedServiceTier,
+                     collaborationMode: resolvedCollaborationMode ?? 'default',
+@@ -2571,7 +2572,7 @@ export function NewSession(props: {
+                 ) : (
+                     <ModelSelector
+                         agent={agent}
+-                        model={model}
++                        model={agent === 'codex' ? codexModelChoice : model}
+                         options={
+                             agent === 'codex'
+                                 ? codexModelOptions
+@@ -2587,7 +2588,6 @@ export function NewSession(props: {
+                         }
+                         isDisabled={
+                             isFormDisabled
+-                            || (agent === 'codex' && Boolean(codexModelsState.error))
+                             || (agent === 'grok' && Boolean(grokModelsState.error))
+                             || (agent === 'copilot' && Boolean(copilotModelsState.error))
+                             || (agent === 'kimi' && Boolean(kimiModelsState.error))
+@@ -2610,6 +2610,10 @@ export function NewSession(props: {
+                                             ? `${t('newSession.model.loadFailed')}: ${piModelsState.error}`
+                                     : null}
+                         onModelChange={(value) => {
++                            if (agent === 'codex' && isCodexImport) {
++                                setCodexImportModel(value)
++                                return
++                            }
+                             editedModelRef.current = true
+                             setModel(value)
+                         }}
+@@ -2621,7 +2625,7 @@ export function NewSession(props: {
+                     agent={agent}
+                     effort={effort}
+                     onEffortChange={setEffort}
+-                    reasoningEffort={modelReasoningEffort}
++                    reasoningEffort={launchReasoningEffort}
+                     onReasoningEffortChange={setModelReasoningEffort}
+                     isDisabled={isFormDisabled || (agent === 'codex' && codexModelsState.isLoading)}
+                     grokOptions={agent === 'grok' ? grokEffortOptions : undefined}
+diff --git a/web/src/components/settings/PeerDefaultModels.test.tsx b/web/src/components/settings/PeerDefaultModels.test.tsx
+index 5a6e36c42..84ef0fbf8 100644
+--- a/web/src/components/settings/PeerDefaultModels.test.tsx
++++ b/web/src/components/settings/PeerDefaultModels.test.tsx
+@@ -59,6 +59,49 @@ describe('PeerDefaultModels', () => {
+         expect(onChange).toHaveBeenLastCalledWith('codex', 'gpt-y')
+     })
+ 
++    it('saves a Codex family rather than the version it currently resolves to', async () => {
++        const onChange = renderRows({
++            ...api,
++            getMachines: vi.fn().mockResolvedValue({ machines: [{ id: 'm1', metadata: { host: 'builder', homeDir: '/home/u' } }] }),
++            getMachineCodexModels: vi.fn().mockResolvedValue({ success: true, models: [
++                { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', isDefault: true },
++                { id: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra', isDefault: false }
++            ] })
++        } as unknown as ApiClient, { claude: 'opus', codex: 'gpt-6.2-astra' })
++
++        const codex = await screen.findByRole('combobox', { name: 'Default models: codex' })
++        // An existing version stays a pin.
++        expect(codex).toHaveDisplayValue('GPT-6.2-Astra · Pinned')
++        expect([...codex.querySelectorAll('option')].map((option) => option.textContent)).toEqual([
++            'Follow CLI',
++            'Astra · Latest → GPT-6.3-Astra',
++            'GPT-6.3-Astra · Pinned',
++            'GPT-6.2-Astra · Pinned'
++        ])
++        fireEvent.change(codex, { target: { value: 'latest:astra' } })
++        expect(onChange).toHaveBeenLastCalledWith('codex', 'latest:astra')
++
++        // Claude keeps its stock default and the CLI's own default apart.
++        const claude = screen.getByRole('combobox', { name: 'Default models: claude' })
++        expect([...claude.querySelectorAll('option')].map((option) => [option.value, option.textContent])).toEqual([
++            ['', 'Sonnet · Latest (HAPI default)'],
++            ['auto', 'Follow CLI'],
++            ['opus', 'Opus · Latest']
++        ])
++        expect(screen.getByText(/Versions shown are from builder/)).toBeInTheDocument()
++    })
++
++    it('shows the stock Claude model as one choice, before and after clearing the row', async () => {
++        renderRows({
++            ...api,
++            getMachineClaudeModels: vi.fn().mockResolvedValue({ success: true, availableModels: [{ value: 'sonnet', displayName: 'Sonnet 5.6' }] })
++        } as unknown as ApiClient, { claude: 'sonnet' })
++        // The hub answers a cleared row with the stock model, so both read the same.
++        const claude = await screen.findByRole('combobox', { name: 'Default models: claude' })
++        expect(claude).toHaveDisplayValue('Sonnet · Latest → Sonnet 5.6 (HAPI default)')
++        expect(claude.querySelectorAll('option')).toHaveLength(2)
++    })
++
+     it('keeps a draft when an earlier save lands while typing', async () => {
+         const rows = (model: string) => (
+             <QueryClientProvider client={queryClient}>
+diff --git a/web/src/components/settings/PeerDefaultModels.tsx b/web/src/components/settings/PeerDefaultModels.tsx
+index f689a2453..5ee495e2a 100644
+--- a/web/src/components/settings/PeerDefaultModels.tsx
++++ b/web/src/components/settings/PeerDefaultModels.tsx
+@@ -1,6 +1,6 @@
+ import { useState } from 'react'
+-import { CREATABLE_AGENT_FLAVORS, type AgentFlavor } from '@hapi/protocol'
+-import type { PeerSpawnModels } from '@hapi/protocol/peerSpawnDefaults'
++import { CREATABLE_AGENT_FLAVORS, getClaudeModelLabel, type AgentFlavor } from '@hapi/protocol'
++import { STOCK_PEER_SPAWN_DEFAULTS, type PeerSpawnModels } from '@hapi/protocol/peerSpawnDefaults'
+ import type { ApiClient } from '@/api/client'
+ import { getClaudeLaunchModelOptions } from '@/components/AssistantChat/modelOptions'
+ import { groupModelsByProvider } from '@/components/AssistantChat/piModelGroups'
+@@ -18,7 +18,9 @@ import { useKimiModelsForCwd } from '@/hooks/queries/useKimiModelsForCwd'
+ import { useMachines } from '@/hooks/queries/useMachines'
+ import { useOpencodeModelsForCwd } from '@/hooks/queries/useOpencodeModelsForCwd'
+ import { usePiModelsForMachine } from '@/hooks/queries/usePiModelsForMachine'
++import { getMachineTitle } from '@/hooks/useMachineLabels'
+ import { useRecentPaths } from '@/hooks/useRecentPaths'
++import { getCodexLaunchModelOptions } from '@/lib/codexModelOptions'
+ import {
+     formatCursorModelPickerLabel,
+     isCursorAcpWireModelId,
+@@ -71,10 +73,13 @@ export function PeerDefaultModels(props: {
+         claude: claude.availableModels.length > 0 ? getClaudeLaunchModelOptions(
+             claude.availableModels,
+             props.models.claude ?? 'auto',
+-            t('newSession.claudeModel.notListed'),
+-            t('misc.otherModels')
+-        ).filter((option) => option.value !== 'auto') : [],
+-        codex: codex.models.map((model) => ({ value: model.id, label: model.displayName })),
++            t
++        ) : [],
++        // Codex has no stored "Follow CLI": the unset default already is that choice.
++        codex: codex.models.length > 0
++            ? getCodexLaunchModelOptions(codex.models, props.models.codex ?? 'auto', t)
++                .filter((option) => option.value !== 'auto')
++            : [],
+         cursor: cursorCatalog.baseOptions.flatMap((base) =>
+             resolveCursorVariantOptions(base.value, cursorCatalog).map((variant) => ({
+                 value: variant.wireId,
+@@ -98,10 +103,23 @@ export function PeerDefaultModels(props: {
+         kimi: fromSummaries(kimi.availableModels)
+     }
+ 
+-    return CREATABLE_AGENT_FLAVORS.map((flavor) => {
++    // Clearing a row means different things: codex starts without a model, while the
++    // hub answers for claude with its stock model. That makes a cleared claude row and
++    // a stored stock model the same choice, so it is offered once, as the cleared one.
++    const stockClaude = STOCK_PEER_SPAWN_DEFAULTS.models.claude ?? ''
++    const stockClaudeLabel = catalogs.claude?.find((option) => option.value === stockClaude)?.label
++        ?? `${getClaudeModelLabel(stockClaude) ?? stockClaude} · ${t('modelPolicy.latest')}`
++    catalogs.claude = catalogs.claude?.filter((option) => option.value !== stockClaude)
++    const defaultLabels: Partial<Record<AgentFlavor, string>> = {
++        claude: `${stockClaudeLabel} (${t('settings.general.peerSpawn.model.stock')})`,
++        codex: t('modelPolicy.followCli')
++    }
++
++    const rows = CREATABLE_AGENT_FLAVORS.map((flavor) => {
+         const value = props.models[flavor] ?? ''
+         const catalog = catalogs[flavor] ?? []
+         const label = `${t('settings.general.peerSpawn.model')}: ${flavor}`
++        const defaultLabel = defaultLabels[flavor] ?? t('newSession.model.default')
+         const draft = editing?.flavor === flavor ? editing.text : undefined
+         return (
+             <SettingsRow
+@@ -110,10 +128,9 @@ export function PeerDefaultModels(props: {
+                 trailing={catalog.length > 0 && editing?.flavor !== flavor ? (
+                     <ModelSelect
+                         label={label}
+-                        value={value}
++                        value={flavor === 'claude' && value === stockClaude ? '' : value}
+                         options={catalog}
+-                        // Clearing claude makes the hub fill its stock model back in.
+-                        defaultLabel={t('newSession.model.default')}
++                        defaultLabel={defaultLabel}
+                         notListed={t('newSession.claudeModel.notListed')}
+                         onChange={(model) => props.onChange(flavor, model)}
+                     />
+@@ -121,7 +138,7 @@ export function PeerDefaultModels(props: {
+                     <input
+                         type="text"
+                         aria-label={label}
+-                        placeholder={t('newSession.model.default')}
++                        placeholder={defaultLabel}
+                         value={draft ?? value}
+                         onFocus={() => setEditing({ flavor })}
+                         onChange={(event) => setEditing({ flavor, text: event.target.value })}
+@@ -137,6 +154,17 @@ export function PeerDefaultModels(props: {
+             />
+         )
+     })
++
++    return (
++        <>
++            {machine ? (
++                <p className="px-3 py-3 text-xs leading-snug text-[var(--app-hint)]">
++                    {t('settings.general.peerSpawn.model.preview', { machine: getMachineTitle(machine) })}
++                </p>
++            ) : null}
++            {rows}
++        </>
++    )
+ }
+ 
+ function ModelSelect(props: {
+diff --git a/web/src/lib/codexModelOptions.ts b/web/src/lib/codexModelOptions.ts
+new file mode 100644
+index 000000000..168a568d5
+--- /dev/null
++++ b/web/src/lib/codexModelOptions.ts
+@@ -0,0 +1,46 @@
++import {
++    getCodexModelFamilyLabel,
++    isCodexModelFamilySelector,
++    listCodexModelFamilies,
++    resolveCodexModelFamily
++} from '@hapi/protocol'
++import type { CodexModelSummary } from '@/types/api'
++
++type Translate = (key: string) => string
++
++/** The catalog model a launch choice stands for: a family's current version, otherwise the choice itself. */
++export function resolveCodexLaunchChoice(choice: string, catalog: readonly CodexModelSummary[]): string {
++    return resolveCodexModelFamily(choice, catalog)?.id ?? choice
++}
++
++/**
++ * Create-session model options for Codex (`auto` = Follow CLI): families that
++ * follow new versions, then exact versions. A selection the catalog cannot
++ * match stays selectable and says so, so the form never silently replaces it.
++ *
++ * Families are for new sessions, so an import does not offer them. There,
++ * `auto` keeps the conversation's own model: Codex resumes on the one it recorded.
++ */
++export function getCodexLaunchModelOptions(
++    catalog: readonly CodexModelSummary[],
++    selected: string,
++    t: Translate,
++    isImport = false
++): Array<{ value: string; label: string }> {
++    const latest = (selector: string) => `${getCodexModelFamilyLabel(selector)} · ${t('modelPolicy.latest')}`
++    const pinned = (label: string) => `${label} · ${t('modelPolicy.pinned')}`
++    const options = [
++        ...(isImport ? [] : listCodexModelFamilies(catalog)).map(({ selector, model }) => ({
++            value: selector,
++            label: `${latest(selector)} → ${model.displayName}`
++        })),
++        ...catalog.map((model) => ({ value: model.id, label: pinned(model.displayName) }))
++    ]
++    if (selected !== 'auto' && !options.some((option) => option.value === selected)) {
++        const isFamily = isCodexModelFamilySelector(selected)
++        const label = isFamily ? latest(selected) : pinned(selected)
++        const reason = t(isFamily ? 'modelPolicy.noMatch' : 'newSession.claudeModel.notListed')
++        options.unshift({ value: selected, label: catalog.length > 0 ? `${label} (${reason})` : label })
++    }
++    return [{ value: 'auto', label: t(isImport ? 'newSession.model.keepImported' : 'modelPolicy.followCli') }, ...options]
++}
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index 89eb7eb52..e604d5387 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -703,6 +703,7 @@ export default {
+   'newSession.effort': 'Effort',
+   'newSession.model.optional': 'optional',
+   'newSession.model.default': 'Default',
++  'newSession.model.keepImported': 'Conversation\'s model',
+   'newSession.model.loadFailed': 'Failed to load models',
+   'newSession.model.selectVariant': 'Select variant',
+   'newSession.model.cursorUnavailable': 'No Cursor models yet. Start a Cursor session once, or use Auto.',
+@@ -713,6 +714,10 @@ export default {
+   'newSession.agyModel.notListed': 'no longer listed',
+   'newSession.agyModel.noModels': 'No Antigravity models available',
+   'newSession.claudeModel.notListed': 'no longer listed',
++  'modelPolicy.followCli': 'Follow CLI',
++  'modelPolicy.latest': 'Latest',
++  'modelPolicy.pinned': 'Pinned',
++  'modelPolicy.noMatch': 'no match on this machine',
+   'newSession.opencodeModel.loading': 'Discovering OpenCode models…',
+   'newSession.opencodeModel.loadFailed': 'Failed to load OpenCode models',
+   'newSession.opencodeModel.retry': 'Retry',
+@@ -1264,6 +1269,8 @@ export default {
+   'settings.general.peerSpawn.permissionMode': 'Default permission mode',
+   'settings.general.peerSpawn.permissionMode.desc': 'Default permission mode for New Session and peer spawns (yolo maps to each flavor\'s auto-approve equivalent).',
+   'settings.general.peerSpawn.model': 'Default models',
++  'settings.general.peerSpawn.model.stock': 'HAPI default',
++  'settings.general.peerSpawn.model.preview': '“Latest” follows a model family: each new session uses the newest version on the machine it starts on. Versions shown are from {machine}.',
+   'settings.general.sessionSummary.title': 'Session status summaries',
+   'settings.general.sessionSummary.description': 'Choose whether supported agents emit status summaries and whether they appear in chat.',
+   'settings.general.sessionSummaryContract': 'Emit status summaries',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index a3da71237..10435edfc 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -594,6 +594,7 @@ export default {
+   'newSession.effort': '推論強度',
+   'newSession.model.optional': '任意',
+   'newSession.model.default': 'デフォルト',
++  'newSession.model.keepImported': '会話のモデルを維持',
+   'newSession.model.loadFailed': 'モデルを読み込めませんでした',
+   'newSession.model.selectVariant': 'バリアントを選択',
+   'newSession.model.cursorUnavailable': 'Cursor のモデルはまだありません。Cursor セッションを一度開始するか、Auto を使用してください。',
+@@ -604,6 +605,10 @@ export default {
+   'newSession.agyModel.notListed': '一覧にありません',
+   'newSession.agyModel.noModels': '利用可能な Antigravity モデルはありません',
+   'newSession.claudeModel.notListed': '一覧にありません',
++  'modelPolicy.followCli': 'CLI に従う',
++  'modelPolicy.latest': '最新',
++  'modelPolicy.pinned': 'バージョン固定',
++  'modelPolicy.noMatch': 'このマシンに一致するモデルがありません',
+   'newSession.opencodeModel.loading': 'OpenCode モデルを検出中…',
+   'newSession.opencodeModel.loadFailed': 'OpenCode モデルを読み込めませんでした',
+   'newSession.opencodeModel.retry': '再試行',
+@@ -1131,6 +1136,8 @@ export default {
+   'settings.general.peerSpawn.permissionMode': 'デフォルトの権限モード',
+   'settings.general.peerSpawn.permissionMode.desc': '新規セッションとピア起動のデフォルトの権限モード（yolo は各フレーバーの自動承認相当にマップされます）。',
+   'settings.general.peerSpawn.model': 'デフォルトのモデル',
++  'settings.general.peerSpawn.model.stock': 'HAPI のデフォルト',
++  'settings.general.peerSpawn.model.preview': '「最新」はモデルファミリーを追従し、新規セッションは起動先のマシンにある最新バージョンを使用します。表示中のバージョンは {machine} のものです。',
+   'settings.general.sessionSummary.title': 'セッションのステータスサマリー',
+   'settings.general.sessionSummary.description': '対応するエージェントがステータスサマリーを出力するか、チャットに表示するかを選択します。',
+   'settings.general.sessionSummaryContract': 'ステータスサマリーを出力',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index 33868e983..5d8c8627b 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -519,7 +519,12 @@ export default {
+   'newSession.effort': 'Уровень рассуждений',
+   'newSession.model.optional': 'необязательно',
+   'newSession.model.default': 'По умолчанию',
++  'newSession.model.keepImported': 'Модель из диалога',
+   'newSession.claudeModel.notListed': 'больше нет в списке',
++  'modelPolicy.followCli': 'Как в CLI',
++  'modelPolicy.latest': 'Последняя',
++  'modelPolicy.pinned': 'Закреплена',
++  'modelPolicy.noMatch': 'нет подходящей модели на этой машине',
+   'newSession.model.loadFailed': 'Не удалось загрузить модели',
+   'newSession.model.selectVariant': 'Выбрать вариант',
+   'newSession.model.cursorUnavailable': 'Моделей Cursor пока нет. Запустите сессию Cursor один раз или используйте Auto.',
+@@ -1044,6 +1049,8 @@ export default {
+   'settings.general.peerSpawn.permissionMode': 'Режим разрешений по умолчанию',
+   'settings.general.peerSpawn.permissionMode.desc': 'Режим разрешений по умолчанию для новых сессий и запуска пиров (yolo соответствует режиму автоодобрения каждого агента).',
+   'settings.general.peerSpawn.model': 'Модели по умолчанию',
++  'settings.general.peerSpawn.model.stock': 'По умолчанию в HAPI',
++  'settings.general.peerSpawn.model.preview': '«Последняя» следует за семейством моделей: каждая новая сессия использует новейшую версию на машине, где она запускается. Показаны версии с {machine}.',
+   'settings.general.sessionSummary.title': 'Сводки статуса сессий',
+   'settings.general.sessionSummary.description': 'Выберите, будут ли поддерживаемые агенты формировать сводки статуса и отображаться ли они в чате.',
+   'settings.general.sessionSummaryContract': 'Формировать сводки статуса',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index cbb1ef53c..08090cee8 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -667,8 +667,13 @@ export default {
+   'newSession.effort': '推理强度',
+   'newSession.model.optional': '可选',
+   'newSession.model.default': '默认',
++  'newSession.model.keepImported': '沿用对话原本的模型',
+   'newSession.model.loadFailed': '加载模型失败',
+   'newSession.claudeModel.notListed': '已不在列表中',
++  'modelPolicy.followCli': '跟随 CLI',
++  'modelPolicy.latest': '最新',
++  'modelPolicy.pinned': '固定版本',
++  'modelPolicy.noMatch': '此机器上没有匹配的模型',
+   'newSession.model.selectVariant': '选择变体',
+   'newSession.model.cursorUnavailable': '暂无 Cursor 模型列表。请先运行一次 Cursor 会话，或使用 Auto。',
+   'newSession.opencodeModel.loading': '正在发现 OpenCode 模型…',
+@@ -1222,6 +1227,8 @@ export default {
+   'settings.general.peerSpawn.permissionMode': '默认权限模式',
+   'settings.general.peerSpawn.permissionMode.desc': '新建会话与对等 spawn 的默认权限模式（yolo 会映射到各风味的自动批准等价项）。',
+   'settings.general.peerSpawn.model': '默认模型',
++  'settings.general.peerSpawn.model.stock': 'HAPI 默认',
++  'settings.general.peerSpawn.model.preview': '“最新”会跟随模型系列：每个新会话使用其启动机器上的最新版本。此处显示的版本来自 {machine}。',
+   'settings.general.sessionSummary.title': '会话状态摘要',
+   'settings.general.sessionSummary.description': '选择是否让受支持的智能体输出状态摘要，以及是否在聊天中显示。',
+   'settings.general.sessionSummaryContract': '输出状态摘要',

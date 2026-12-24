@@ -1,0 +1,230 @@
+From b89459e0cabafe66264306fd0c433308260d0de2 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 05:14:10 +0800
+Subject: [PATCH 41/62] Carry upstream PR #2628: fix(cursor): confirm native
+ permission changes before applying them
+
+Source-PR: tiann/hapi#2628 @ 66ca512b1a7da408d076c8a44941e5cd358860e3
+---
+ .../cursor/cursorAcpRemoteLauncher.test.ts    | 51 +++++++++++++++++++
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     | 17 +++++++
+ cli/src/cursor/runCursor.ts                   | 10 ++--
+ cli/src/cursor/session.ts                     |  5 ++
+ cli/src/cursor/utils/cursorModeConfig.test.ts |  4 +-
+ cli/src/cursor/utils/cursorModeConfig.ts      |  6 ++-
+ web/src/components/SessionChat.tsx            |  8 ++-
+ 7 files changed, 92 insertions(+), 9 deletions(-)
+
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index 784b6073b..6f9c3136e 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -3947,6 +3947,57 @@ describe('cursorAcpRemoteLauncher', () => {
+         await runPromise;
+     });
+ 
++    it('applies a picker mode only after Cursor accepts it', async () => {
++        const queue = new MessageQueue2<EnhancedMode>((mode) => mode.permissionMode);
++        const client = {
++            rpcHandlerManager: { registerHandler: vi.fn() },
++            updateMetadata: vi.fn(),
++            getMetadata: vi.fn(() => null),
++            flushMetadata: vi.fn(async () => true),
++            sendSessionEvent: vi.fn(),
++            sendAgentMessage: vi.fn(),
++            keepAlive: vi.fn(),
++        emitSessionReady: vi.fn()
++        } as unknown as ApiSessionClient;
++
++        const session = new CursorSession({
++            api: {} as never,
++            client,
++            path: '/tmp/project',
++            logPath: '/tmp/log',
++            sessionId: null,
++            messageQueue: queue,
++            onModeChange: vi.fn(),
++            mode: 'remote',
++            startedBy: 'runner',
++            startingMode: 'remote',
++            permissionMode: 'default'
++        });
++        session.onSessionFoundWithProtocol = vi.fn();
++        queue.push('hold-open', { permissionMode: 'default' });
++
++        const runPromise = cursorAcpRemoteLauncher(session);
++        await vi.waitFor(() => expect(harness.newSessionCalled).toBe(true));
++
++        const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value as {
++            setConfigOption: ReturnType<typeof vi.fn>;
++            setMode: ReturnType<typeof vi.fn>;
++        };
++        await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
++        await vi.waitFor(() => expect(session.thinking).toBe(false));
++        backend.setConfigOption.mockRejectedValueOnce(new Error('rejected'));
++        backend.setMode.mockRejectedValueOnce(new Error('rejected'));
++
++        await expect(session.applyPermissionMode('plan')).rejects.toThrow('Cursor did not accept plan mode');
++        expect(session.getPermissionMode()).toBe('default');
++
++        await session.applyPermissionMode('ask');
++        expect(session.getPermissionMode()).toBe('ask');
++
++        queue.close();
++        await runPromise;
++    });
++
+     it('syncs spawn model to hub via keepAlive after initial ACP apply', async () => {
+         const queue = new MessageQueue2<EnhancedMode>((mode) => mode.permissionMode);
+         const keepAlive = vi.fn();
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index 95fa49b00..a7a227b77 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -123,6 +123,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+     private defaultBackendModel: string | null = null;
+     private unregisterModelApplyHandler: (() => void) | null = null;
+     private readonly modelApplyLock = new AsyncLock();
++    private readonly pickerModeLock = new AsyncLock();
+     private activePromptModeHash: string | null = null;
+     /** A slash-command turn runs alone: nothing may be steered into it. */
+     private activePromptIsSlash = false;
+@@ -2324,6 +2325,22 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             });
+             this.maybeQueueAutoReviewSlash(mode);
+         };
++        // One at a time, so a slow older selection cannot land after a newer one.
++        session.applyPermissionMode = (mode: PermissionMode) => this.pickerModeLock.inLock(async () => {
++            const backend = this.backend;
++            const acpSessionId = this.acpSessionId;
++            // ACP holds mode writes until the turn ends, past the hub's RPC timeout.
++            if (!backend || !acpSessionId || this.promptInFlight) {
++                session.setPermissionMode(mode);
++                return;
++            }
++            if (!await applyCursorAcpMode(backend, acpSessionId, mode)) {
++                throw new Error(`Cursor did not accept ${mode} mode`);
++            }
++            previousSetPermissionMode(mode);
++            this.applyDisplayMode(mode);
++            this.maybeQueueAutoReviewSlash(mode);
++        });
+ 
+         this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) => (
+             await this.applyLiveModel(model, previousSetModel, {
+diff --git a/cli/src/cursor/runCursor.ts b/cli/src/cursor/runCursor.ts
+index 40128ad27..4f11692db 100644
+--- a/cli/src/cursor/runCursor.ts
++++ b/cli/src/cursor/runCursor.ts
+@@ -175,14 +175,16 @@ export async function runCursor(opts: {
+         }
+ 
+         if (nextPermissionMode !== undefined) {
+-            currentPermissionMode = nextPermissionMode;
+-            applied.permissionMode = currentPermissionMode;
+-
+             const sessionInstance = sessionWrapperRef.current;
+             if (sessionInstance) {
+-                sessionInstance.setPermissionMode(currentPermissionMode);
++                // Throws when Cursor refuses, so the hub keeps the previous mode.
++                // currentPermissionMode follows via onPermissionModeChanged.
++                await sessionInstance.applyPermissionMode(nextPermissionMode);
+                 sessionInstance.pushKeepAlive();
++            } else {
++                currentPermissionMode = nextPermissionMode;
+             }
++            applied.permissionMode = nextPermissionMode;
+         }
+ 
+         return {
+diff --git a/cli/src/cursor/session.ts b/cli/src/cursor/session.ts
+index 69e1a8e3a..65f0c8db1 100644
+--- a/cli/src/cursor/session.ts
++++ b/cli/src/cursor/session.ts
+@@ -79,6 +79,11 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
+         this.permissionModeChangedHandler?.(mode);
+     };
+ 
++    /** Operator mode change. The ACP launcher replaces this to reject when Cursor refuses the mode. */
++    applyPermissionMode = async (mode: PermissionMode): Promise<void> => {
++        this.setPermissionMode(mode);
++    };
++
+     setModel = (model: string | null | undefined): void => {
+         this.model = model ?? undefined;
+     };
+diff --git a/cli/src/cursor/utils/cursorModeConfig.test.ts b/cli/src/cursor/utils/cursorModeConfig.test.ts
+index 0fd592357..f61a32751 100644
+--- a/cli/src/cursor/utils/cursorModeConfig.test.ts
++++ b/cli/src/cursor/utils/cursorModeConfig.test.ts
+@@ -109,13 +109,13 @@ describe('applyCursorAcpMode', () => {
+         expect(setMode).toHaveBeenCalledWith('session-1', 'ask');
+     });
+ 
+-    it('swallows setMode errors', async () => {
++    it('reports a refusal when both requests fail', async () => {
+         const setMode = vi.fn(async () => {
+             throw new Error('method not found');
+         });
+         const backend = { setMode } as unknown as AcpSdkBackend;
+ 
+-        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).resolves.toBeUndefined();
++        await expect(applyCursorAcpMode(backend, 'session-1', 'ask')).resolves.toBe(false);
+     });
+ });
+ 
+diff --git a/cli/src/cursor/utils/cursorModeConfig.ts b/cli/src/cursor/utils/cursorModeConfig.ts
+index 09ab78db2..015dd0094 100644
+--- a/cli/src/cursor/utils/cursorModeConfig.ts
++++ b/cli/src/cursor/utils/cursorModeConfig.ts
+@@ -58,14 +58,14 @@ export async function applyCursorAcpMode(
+     backend: AcpSdkBackend,
+     sessionId: string,
+     mode: PermissionModeOf<typeof Flavors.cursor> | undefined
+-): Promise<void> {
++): Promise<boolean> {
+     const configValue = resolveAcpModeConfigValue(mode, backend, sessionId);
+ 
+     const modeOption = backend.getConfigOptionByCategory?.(sessionId, 'mode');
+     if (modeOption && backend.setConfigOption) {
+         try {
+             await backend.setConfigOption(sessionId, modeOption.id, configValue);
+-            return;
++            return true;
+         } catch (error) {
+             logger.debug('[cursor-acp] session/set_config_option for mode failed, trying set_mode', error);
+         }
+@@ -73,8 +73,10 @@ export async function applyCursorAcpMode(
+ 
+     try {
+         await backend.setMode(sessionId, configValue);
++        return true;
+     } catch (error) {
+         logger.warn(`[cursor-acp] Failed to set mode ${configValue}`, error);
++        return false;
+     }
+ }
+ 
+diff --git a/web/src/components/SessionChat.tsx b/web/src/components/SessionChat.tsx
+index 407ceed76..f33099b6d 100644
+--- a/web/src/components/SessionChat.tsx
++++ b/web/src/components/SessionChat.tsx
+@@ -1951,8 +1951,14 @@ function SessionChatInner(props: SessionChatProps) {
+         } catch (e) {
+             haptic.notification('error')
+             console.error('Failed to set permission mode:', e)
++            addToast?.({
++                title: t('dialog.error.default'),
++                body: apiErrorMessage(e, t('dialog.error.default')),
++                sessionId: props.session.id,
++                url: `/sessions/${props.session.id}`
++            })
+         }
+-    }, [setPermissionMode, props.onRefresh, haptic])
++    }, [setPermissionMode, props.onRefresh, haptic, addToast, t, props.session.id])
+ 
+     const handleCollaborationModeChange = useCallback(async (mode: CodexCollaborationMode) => {
+         try {
+-- 
+2.54.0 (Apple Git-157)
+
