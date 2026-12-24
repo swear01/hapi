@@ -1,0 +1,884 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:29:03 +0800
+Subject: [PATCH 63/78] Carry upstream PR #3051: feat(ios): show answers while
+ the agent writes them
+
+Upstream-PR: tiann/hapi#3051
+Source-head: 9bcf442b827ecf852fc88bdc3b9c8d0353c56eea
+---
+ ios/Hapi/Features/Chat/ChatModel.swift        | 183 +++++++++++++-----
+ .../Features/Chat/ChatPresentationState.swift |   5 +
+ .../Features/Chat/ChatTranscriptView.swift    |  11 +-
+ ios/Hapi/Models/ChatSession.swift             |  41 +++-
+ ios/HapiTests/LiveTextPresentationTests.swift |  87 +++++++++
+ .../HapiClient/Stores/SyncEventRouting.swift  |   8 +-
+ .../HapiProtocol/Models/SyncEvent.swift       |  22 +++
+ .../HapiProtocol/Window/LiveText.swift        | 128 ++++++++++++
+ .../HapiProtocolTests/LiveTextTests.swift     |  85 ++++++++
+ ios/README.md                                 |   4 +
+ 10 files changed, 517 insertions(+), 57 deletions(-)
+ create mode 100644 ios/HapiTests/LiveTextPresentationTests.swift
+ create mode 100644 ios/Packages/HapiKit/Sources/HapiProtocol/Window/LiveText.swift
+ create mode 100644 ios/Packages/HapiKit/Tests/HapiProtocolTests/LiveTextTests.swift
+
+diff --git a/ios/Hapi/Features/Chat/ChatModel.swift b/ios/Hapi/Features/Chat/ChatModel.swift
+index d6770cc039bbaf6abf25b3d8fa10d2beb9696c7f..a0302f4741c432a4580bb859cd18604cb9db74cf 100644
+--- a/ios/Hapi/Features/Chat/ChatModel.swift
++++ b/ios/Hapi/Features/Chat/ChatModel.swift
+@@ -232,7 +232,7 @@ final class ChatModel {
+     /// single-use (its SSE client cannot restart), and the saved resume
+     /// cursor makes the rebuild cheap. This absorbs SwiftUI's
+     /// appear/disappear cycles around full-screen presentations.
+-    private var chat: ChatSession
++    private(set) var chat: ChatSession
+     /// Interaction engine (A-M3ab): composer, queued bar, permissions,
+     /// config. Long-lived alongside this model; `start()`/`stop()` map to its
+     /// `activate()`/`deactivate()`.
+@@ -248,6 +248,13 @@ final class ChatModel {
+     @ObservationIgnored private var previousMarkdownSources: Set<String> = []
+     @ObservationIgnored private var lastFooterBlocks: [VisibleChatBlock] = []
+     @ObservationIgnored private var cachedFooters: [String: MessageFooter] = [:]
++    /// Last reduction; live text updates reuse it.
++    @ObservationIgnored private var reduction: Reduction?
++    @ObservationIgnored private var needsReduction = true
++    /// Live text shown after the stored rows.
++    @ObservationIgnored private var liveStreams: [LiveTextStream] = []
++    /// Stored block id → id of the live text whose row it took over.
++    @ObservationIgnored private var liveRowIDs: [String: String] = [:]
+     /// Authed thumbnail/viewer loader for scratchlist attachments (A-M4b).
+     @ObservationIgnored let scratchlistAttachments: ScratchlistAttachmentLoader
+ 
+@@ -418,6 +425,9 @@ final class ChatModel {
+         chat.onStoreActivity = { [weak self] in
+             self?.scheduleRecompute()
+         }
++        chat.onLiveTextActivity = { [weak self] in
++            self?.scheduleRecompute(liveTextOnly: true)
++        }
+         Task { [weak self] in
+             await chat.start(preservingHistory: preservingHistory)
+             guard let self, self.isActive, self.chat === chat else { return }
+@@ -739,8 +749,15 @@ final class ChatModel {
+ 
+     // MARK: - Pipeline scheduling
+ 
+-    private func scheduleRecompute() {
++    private struct Reduction {
++        let output: ChatPipelineOutput
++        let streamingIds: Set<String>
++        let streamingEntries: [MarkdownRenderCache.StreamingEntry]
++    }
++
++    private func scheduleRecompute(liveTextOnly: Bool = false) {
+         inputRevision += 1
++        if !liveTextOnly { needsReduction = true }
+         guard pipelineTask == nil else { return }
+         pipelineTask = Task { [weak self] in
+             await self?.pipelineLoop()
+@@ -753,53 +770,44 @@ final class ChatModel {
+     private func pipelineLoop() async {
+         while !Task.isCancelled {
+             let revision = inputRevision
++            var pauses = 0
+             if let window = windowState {
+                 let detail = hub.sessionStore.detail(for: sessionId)
+                 let summary = hub.sessionStore.sessions.first { $0.id == sessionId }
+                 let machines = hub.machineStore.machines
+-                let output = await pipeline.runWithUsage(
+-                    messages: window.messages,
+-                    agentState: detail?.agentState,
+-                    hasMoreMessages: window.hasMore,
+-                    directSendLocalIds: interactor.directSendLocalIds
+-                )
+-                let visible = output.blocks
+-                let isThinking = detail?.thinking ?? summary?.thinking ?? false
+-                var streamingIds = Set<String>()
+-                var streamingEntries: [MarkdownRenderCache.StreamingEntry] = []
+-                if isThinking {
+-                    for block in visible.reversed() {
+-                        guard case .block(let value) = block else { break }
+-                        switch value {
+-                        case .agentText(let text):
+-                            streamingIds.insert(block.stableId)
+-                            streamingEntries.append(.init(id: block.stableId, text: text.text))
+-                        case .agentReasoning(let text):
+-                            streamingIds.insert(block.stableId)
+-                            streamingEntries.append(.init(id: block.stableId, text: text.text))
+-                        default:
+-                            break
+-                        }
+-                        if case .agentText = value { continue }
+-                        if case .agentReasoning = value { continue }
+-                        break
+-                    }
++                let live = chat.liveText
++                let current: Reduction
++                var settledSources: Set<String>?
++                if let reduction, !needsReduction {
++                    current = reduction
++                } else {
++                    needsReduction = false
++                    let output = await pipeline.runWithUsage(
++                        messages: window.messages,
++                        agentState: detail?.agentState,
++                        hasMoreMessages: window.hasMore,
++                        directSendLocalIds: interactor.directSendLocalIds
++                    )
++                    guard !Task.isCancelled else { return }
++                    let isThinking = detail?.thinking ?? summary?.thinking ?? false
++                    current = Self.makeReduction(output, isThinking: isThinking)
++                    reduction = current
++                    settledSources = Self.settledMarkdown(output.blocks, except: current.streamingIds)
++                }
++                let visible = current.output.blocks
++                let replaced = live.replacements(in: window.messages)
++                // A trimmed window ends before the newest messages, so live
++                // text would follow the wrong row.
++                let streams = window.requiresLatestReset ? [] : live.streams.filter {
++                    replaced[$0.id] == nil && !$0.text.isEmpty
+                 }
+-                let settledSources = Set(visible.flatMap { block -> [String] in
+-                    guard !streamingIds.contains(block.stableId),
+-                          case .block(let value) = block else { return [] }
+-                    switch value {
+-                    case .agentText(let text): return [text.text]
+-                    case .agentReasoning(let text): return [text.text]
+-                    case .toolCall(let block): return planProposalMarkdown(block.tool).map { [$0] } ?? []
+-                    default: return []
+-                    }
+-                })
+                 await markdownCache.prepare(
+-                    settled: Array(settledSources.subtracting(previousMarkdownSources)),
+-                    streaming: streamingEntries
++                    settled: Array(settledSources?.subtracting(previousMarkdownSources) ?? []),
++                    streaming: current.streamingEntries + streams.map {
++                        MarkdownRenderCache.StreamingEntry(id: $0.id, text: $0.text)
++                    }
+                 )
+-                previousMarkdownSources = settledSources
++                if let settledSources { previousMarkdownSources = settledSources }
+                 let footers: [String: MessageFooter]
+                 if visible != lastFooterBlocks {
+                     footers = await Task.detached(priority: .userInitiated) {
+@@ -811,28 +819,80 @@ final class ChatModel {
+                 guard !Task.isCancelled else { return }
+                 apply(
+                     visible,
++                    live: streams,
++                    replacedLiveText: replaced,
+                     footers: footers,
+-                    latestUsage: output.latestUsage,
++                    latestUsage: current.output.latestUsage,
+                     window: window,
+                     detail: detail,
+                     summary: summary,
+                     machines: machines,
+-                    streamingIds: streamingIds
++                    streamingIds: current.streamingIds
+                 )
++                pauses = Self.pauses(for: live)
+             }
+             // No suspension between this check and parking, so a concurrent
+             // scheduleRecompute either lands before it (loop again) or finds
+             // pipelineTask nil and starts a fresh loop — never lost.
++            if pauses == 0, inputRevision == revision {
++                pipelineTask = nil
++                return
++            }
++            // Only live text waits longer; a stored message ends the wait.
++            repeat {
++                try? await Task.sleep(for: .milliseconds(100))
++                guard !Task.isCancelled else { return }
++                pauses -= 1
++            } while pauses > 0 && !needsReduction
+             if inputRevision == revision {
+                 pipelineTask = nil
+                 return
+             }
+-            try? await Task.sleep(for: .milliseconds(100))
+         }
+     }
+ 
++    /// Agent text and reasoning at the tail count as streaming while a turn runs.
++    private static func makeReduction(_ output: ChatPipelineOutput, isThinking: Bool) -> Reduction {
++        var ids = Set<String>()
++        var entries: [MarkdownRenderCache.StreamingEntry] = []
++        if isThinking {
++            for block in output.blocks.reversed() {
++                let text: String
++                switch block {
++                case .block(.agentText(let value)): text = value.text
++                case .block(.agentReasoning(let value)): text = value.text
++                default: return Reduction(output: output, streamingIds: ids, streamingEntries: entries)
++                }
++                ids.insert(block.stableId)
++                entries.append(.init(id: block.stableId, text: text))
++            }
++        }
++        return Reduction(output: output, streamingIds: ids, streamingEntries: entries)
++    }
++
++    private static func settledMarkdown(_ blocks: [VisibleChatBlock], except streamingIds: Set<String>) -> Set<String> {
++        Set(blocks.flatMap { block -> [String] in
++            guard !streamingIds.contains(block.stableId),
++                  case .block(let value) = block else { return [] }
++            switch value {
++            case .agentText(let text): return [text.text]
++            case .agentReasoning(let text): return [text.text]
++            case .toolCall(let block): return planProposalMarkdown(block.tool).map { [$0] } ?? []
++            default: return []
++            }
++        })
++    }
++
++    /// Pauses of 100 ms after an update. Long live text is laid out again as a
++    /// whole, so it updates less often.
++    private static func pauses(for live: LiveText) -> Int {
++        live.isEmpty ? 0 : min(4, 1 + live.streams.reduce(0) { $0 + $1.length } / 10_000)
++    }
++
+     private func apply(
+         _ visible: [VisibleChatBlock],
++        live: [LiveTextStream],
++        replacedLiveText: [String: String],
+         footers: [String: MessageFooter],
+         latestUsage: LatestUsage?,
+         window: MessageWindowState,
+@@ -859,10 +919,11 @@ final class ChatModel {
+         let blocksChanged = blocks != visible
+         if blocksChanged {
+             blocks = visible
++            adoptLiveRows(replacedLiveText, in: visible)
+             lastFooterBlocks = visible
+             cachedFooters = footers
+             toolInspection.update(visible)
+-            var liveIDs = Set<String>()
++            var liveIDs = Set(live.map(\.id))
+             func collect(_ block: ChatBlock) {
+                 liveIDs.insert(block.id)
+                 if case .toolCall(let tool) = block {
+@@ -879,18 +940,25 @@ final class ChatModel {
+                 }
+             }
+             presentationState.prune(to: liveIDs)
++            liveRowIDs = liveRowIDs.filter { liveIDs.contains($0.key) }
+         }
+-        if blocksChanged || streamingChanged {
++        let liveChanged = liveStreams != live
++        liveStreams = live
++        if blocksChanged || streamingChanged || liveChanged {
+             var nextRows: [TranscriptRow] = []
+-            nextRows.reserveCapacity(visible.count)
++            nextRows.reserveCapacity(visible.count + live.count)
+             for block in visible {
+                 let row: TranscriptRow = if case .toolGroup(let group) = block {
+                     .group(ToolGroupPresentation(group))
+                 } else {
+                     .message(block, isStreaming: streamingIds.contains(block.stableId))
+                 }
+-                nextRows.append(footers[block.stableId].map { TranscriptRow.withActions(row, $0) } ?? row)
++                let withFooter = footers[block.stableId].map { TranscriptRow.withActions(row, $0) } ?? row
++                nextRows.append(liveRowIDs[block.stableId].map {
++                    TranscriptRow.replacingLiveText(withFooter, liveID: $0)
++                } ?? withFooter)
+             }
++            nextRows += live.map { TranscriptRow.message(.block($0.block), isStreaming: true) }
+             if transcriptMessageRows != nextRows {
+                 transcriptMessageRows = nextRows
+             }
+@@ -954,7 +1022,7 @@ final class ChatModel {
+         if hasTrimmedTail != window.requiresLatestReset { hasTrimmedTail = window.requiresLatestReset }
+         scheduleHistoryPump()
+ 
+-        let isEmpty = visible.isEmpty
++        let isEmpty = visible.isEmpty && live.isEmpty
+         if isEmptyBlocks != isEmpty { isEmptyBlocks = isEmpty }
+         // syncGeneration 0 = no tail sync has even begun (the moment between
+         // open and syncTail) — still "loading", never a flash of empty state.
+@@ -969,6 +1037,21 @@ final class ChatModel {
+         if renderedReadState != nextReadState { renderedReadState = nextReadState }
+     }
+ 
++    /// Claude's message ids differ from its stream ids. The message takes over
++    /// the live row, with its reading position and its open reasoning panel.
++    private func adoptLiveRows(_ replaced: [String: String], in visible: [VisibleChatBlock]) {
++        for stream in liveStreams {
++            guard let messageId = replaced[stream.id] else { continue }
++            let kind = stream.block.kind
++            let block = visible.first {
++                $0.contentKind == kind && $0.stableId.hasPrefix("\(messageId):") && liveRowIDs[$0.stableId] == nil
++            }
++            guard let block else { continue }
++            liveRowIDs[block.stableId] = stream.id
++            presentationState.copy(from: stream.id, to: block.stableId)
++        }
++    }
++
+     // MARK: - Header derivation (Android `buildHeader` port)
+ 
+     private static func buildHeader(
+diff --git a/ios/Hapi/Features/Chat/ChatPresentationState.swift b/ios/Hapi/Features/Chat/ChatPresentationState.swift
+index c9a4aa4087bad39da4560e0ac473c45851e6afd1..46c76fe406607e3d4b9e42fa2e09a7cc09be3da5 100644
+--- a/ios/Hapi/Features/Chat/ChatPresentationState.swift
++++ b/ios/Hapi/Features/Chat/ChatPresentationState.swift
+@@ -7,6 +7,11 @@ final class ChatPresentationState {
+     struct Key: Hashable { let id: String; let field: String }
+     var values: [Key: Any] = [:]
+ 
++    /// Live text and the message that replaces it have different ids.
++    func copy(from source: String, to id: String) {
++        for (key, value) in values where key.id == source { values[Key(id: id, field: key.field)] = value }
++    }
++
+     func prune(to ids: Set<String>) {
+         for key in values.keys.filter({ !ids.contains($0.id) }) { values.removeValue(forKey: key) }
+     }
+diff --git a/ios/Hapi/Features/Chat/ChatTranscriptView.swift b/ios/Hapi/Features/Chat/ChatTranscriptView.swift
+index 136a29f0eaa7caa973e9531206582feb935a951d..b712b202db4c5189a5cdacf8dbbd4ed82b007176 100644
+--- a/ios/Hapi/Features/Chat/ChatTranscriptView.swift
++++ b/ios/Hapi/Features/Chat/ChatTranscriptView.swift
+@@ -15,6 +15,9 @@ enum TranscriptRow: Identifiable, Equatable {
+     /// actions. Same identity and rhythm as the wrapped row, so the action
+     /// row never changes the transcript's item count or anchors.
+     indirect case withActions(TranscriptRow, MessageFooter)
++    /// A stored message in the place of the live text it replaced. It keeps
++    /// the live row's identity, so the list neither jumps nor re-estimates.
++    indirect case replacingLiveText(TranscriptRow, liveID: String)
+ 
+     static let historyID = "chat-history-control"
+     static let thinkingID = "chat-thinking-footer"
+@@ -23,6 +26,7 @@ enum TranscriptRow: Identifiable, Equatable {
+         case .history: .history
+         case .thinking: .content
+         case .withActions(let row, _): row.role
++        case .replacingLiveText(let row, _): row.role
+         case .group: .tool
+         case .message(.toolGroup, _): .tool
+         case .message(.block(.userText), _): .user
+@@ -37,6 +41,7 @@ enum TranscriptRow: Identifiable, Equatable {
+         case .message(let block, _): block.stableId
+         case .group(let group): group.id
+         case .withActions(let row, _): row.id
++        case .replacingLiveText(_, let liveID): liveID
+         }
+     }
+ 
+@@ -53,7 +58,8 @@ enum TranscriptRow: Identifiable, Equatable {
+         case .history: return "history"
+         case .thinking: return "thinking"
+         case .group: return "tool-group"
+-        case .withActions(let inner, _): return inner.reuseIdentifier(markdownCache: markdownCache)
++        case .withActions(let inner, _), .replacingLiveText(let inner, _):
++            return inner.reuseIdentifier(markdownCache: markdownCache)
+         case .message(.toolGroup, _): return "tool-group"
+         case .message(.block(let block), _):
+             switch block {
+@@ -122,6 +128,7 @@ struct ChatTranscriptView: View {
+     }
+ 
+     private func rowView(_ row: TranscriptRow) -> AnyView {
++        if case .replacingLiveText(let message, _) = row { return rowView(message) }
+         guard case .withActions(let content, let footer) = row else { return AnyView(plainRowView(row)) }
+         return AnyView(VStack(alignment: .leading, spacing: 2) {
+             plainRowView(content)
+@@ -162,7 +169,7 @@ struct ChatTranscriptView: View {
+             ToolGroupBlockView(presentation: presentation)
+         case .thinking(let startedAtMs):
+             ActiveTurnFooterView(startedAtMs: startedAtMs)
+-        case .withActions:
++        case .withActions, .replacingLiveText:
+             // Unwrapped by `rowView`; rows are never nested twice.
+             EmptyView()
+         }
+diff --git a/ios/Hapi/Models/ChatSession.swift b/ios/Hapi/Models/ChatSession.swift
+index 0770352f2f5850d8310a150a0673ccdc86bab40f..0bce78205b9d09288da2d24e88aa0e467cf08a3e 100644
+--- a/ios/Hapi/Models/ChatSession.swift
++++ b/ios/Hapi/Models/ChatSession.swift
+@@ -46,6 +46,10 @@ final class ChatSession {
+     /// the chat model can re-run its pipeline over the freshly patched data.
+     @ObservationIgnored var onStoreActivity: (@MainActor () -> Void)?
+     @ObservationIgnored var onSessionRemoved: (@MainActor () -> Void)?
++    /// Text the agent is still writing. Not observed: it changes up to ten
++    /// times a second and the chat model paces its own updates.
++    @ObservationIgnored private(set) var liveText = LiveText()
++    @ObservationIgnored var onLiveTextActivity: (@MainActor () -> Void)?
+ 
+     private let baseURL: URL
+     private let api: APIClient
+@@ -130,6 +134,7 @@ final class ChatSession {
+         unregisterActive(self)
+         onStoreActivity = nil
+         onSessionRemoved = nil
++        onLiveTextActivity = nil
+         consumeTask?.cancel()
+         consumeTask = nil
+         reconnectNotice.update(.idle)
+@@ -194,7 +199,8 @@ final class ChatSession {
+         }
+     }
+ 
+-    private func handle(_ event: SSEClientEvent) async {
++    /// Internal so app-hosted tests can deliver events without a hub.
++    func handle(_ event: SSEClientEvent) async {
+         switch event {
+         case .stateChanged(let state):
+             reconnectNotice.update(state)
+@@ -203,18 +209,45 @@ final class ChatSession {
+         case .handshake(let resume, let subscriptionId):
+             self.subscriptionId = subscriptionId
+             onHandshake(subscriptionId)
++            if !liveText.isEmpty {
++                liveText.markStale()
++                updateLiveTextLater { $0.removeStale() }
++            }
+             // `.ok` = the replay that follows covers the gap. Anything else
+             // (including the verdict-less first connect) cannot prove
+             // continuity for this filter set.
+             if resume != .ok {
+                 recoverFromGap()
+             }
++        case .event(.messageDelta(_, let eventSessionId, let delta)):
++            // Live text changes no store, so it skips the full recompute.
++            guard eventSessionId == sessionId else { return }
++            liveText.apply(delta)
++            onLiveTextActivity?()
++            return
++        case .event(.messageDeltaEnd(_, let eventSessionId, let streamId)):
++            guard eventSessionId == sessionId else { return }
++            liveText.end(streamId)
++            onLiveTextActivity?()
++            return
+         case .event(let syncEvent):
+             await route(syncEvent)
+         }
+         onStoreActivity?()
+     }
+ 
++    /// The transcript hides live text in the same update that shows its
++    /// message. This removes what is left, also when the window has no place
++    /// for that message.
++    private func updateLiveTextLater(_ change: @escaping @MainActor (inout LiveText) -> Void) {
++        Task { [weak self] in
++            try? await Task.sleep(for: .milliseconds(1500))
++            guard let self, !self.stopped else { return }
++            change(&self.liveText)
++            self.onLiveTextActivity?()
++        }
++    }
++
+     private func route(_ event: SyncEvent) async {
+         switch event {
+         case .messageReceived, .messagesConsumed, .messagesIndeterminate,
+@@ -225,6 +258,12 @@ final class ChatSession {
+             if let controller = windowController {
+                 await controller.onMessageEvent(event)
+             }
++            if case .messageReceived(_, _, let message) = event {
++                let replaced = completedLiveStreamIds(message.content)
++                if liveText.streams.contains(where: { replaced.contains($0.id) }) {
++                    updateLiveTextLater { live in replaced.forEach { live.end($0) } }
++                }
++            }
+         case .sessionRemoved(_, let removedId):
+             router.route(event, scope: .session(sessionId))
+             if removedId == sessionId {
+diff --git a/ios/HapiTests/LiveTextPresentationTests.swift b/ios/HapiTests/LiveTextPresentationTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..9054b7d20992c35d968a1efe9555b8fa806f651b
+--- /dev/null
++++ b/ios/HapiTests/LiveTextPresentationTests.swift
+@@ -0,0 +1,87 @@
++import HapiClient
++import HapiUI
++import XCTest
++@testable import Hapi
++@testable import HapiProtocol
++
++/// Live text in the real ChatSession → ChatModel path. HTTP is faked; SSE
++/// targets closed loopback, so the test delivers the events itself.
++@MainActor
++final class LiveTextPresentationTests: XCTestCase {
++    func testStoredMessageTakesOverTheLiveRow() async throws {
++        let credentials = InMemoryCredentialStore()
++        let payload = Data(#"{"uid":1,"exp":4102444800,"ns":"test"}"#.utf8).base64EncodedString()
++        try credentials.store(HubCredentials(hubUrl: "http://127.0.0.1:1", accessToken: "test", jwt: "e30.\(payload).test"))
++        let hub = try XCTUnwrap(HubSession(hubUrl: "http://127.0.0.1:1/live-text-\(UUID().uuidString)",
++                                         credentialStore: credentials, performer: LiveTextHTTP()))
++        let model = ChatModel(session: hub, sessionId: "live-text")
++        defer { model.stop(); hub.shutdown() }
++        model.start()
++        try await eventually { model.blocks.count == 1 && !model.isSyncingTail }
++
++        await model.chat.handle(.event(.messageDelta(namespace: nil, sessionId: "live-text",
++            delta: LiveTextDelta(streamId: "stream", kind: .reasoning, offset: 0, text: "Reading"))))
++        await model.chat.handle(.event(.messageDelta(namespace: nil, sessionId: "live-text",
++            delta: LiveTextDelta(streamId: "stream", kind: .reasoning, offset: 7, text: " the code"))))
++        try await eventually { self.reasoning(model.transcriptMessageRows.last) == "Reading the code" }
++        XCTAssertEqual(model.transcriptMessageRows.map(\.id).last, "stream")
++        XCTAssertEqual(model.blocks.count, 1, "Live text is not part of the stored conversation")
++        model.presentationState.values[.init(id: "stream", field: "expanded")] = true
++
++        await model.chat.handle(.event(.messageReceived(namespace: nil, sessionId: "live-text", message: reply)))
++        try await eventually { model.blocks.count == 2 }
++        XCTAssertEqual(model.transcriptMessageRows.count, 2, "The live row and its message never show together")
++        XCTAssertEqual(model.transcriptMessageRows.last?.id, "stream", "The message keeps the reader's row")
++        XCTAssertEqual(reasoning(model.transcriptMessageRows.last), "Reading the code.")
++        let stored = try XCTUnwrap(model.blocks.last).stableId
++        XCTAssertEqual(model.presentationState.values[.init(id: stored, field: "expanded")] as? Bool, true)
++    }
++
++    private var reply: DecryptedMessage {
++        DecryptedMessage(id: "reply", seq: 2, content: ["role": "agent", "content": ["type": "output", "data": [
++            "type": "assistant", "isSidechain": false, "uuid": "6d1a9f30-4b2e-4c26-9d1c-a0f4c1e6b001",
++            "liveStreamIds": ["stream"],
++            "message": [
++                "id": "msg_01", "type": "message", "role": "assistant", "model": "claude",
++                "content": [["type": "thinking", "thinking": "Reading the code."]],
++            ],
++        ]]], createdAt: 1_755_000_005_200)
++    }
++
++    private func reasoning(_ row: TranscriptRow?) -> String? {
++        switch row {
++        case .withActions(let inner, _), .replacingLiveText(let inner, _): return reasoning(inner)
++        case .message(.block(.agentReasoning(let block)), _): return block.text
++        default: return nil
++        }
++    }
++
++    private func eventually(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
++        for _ in 0..<150 {
++            if condition() { return }
++            try await Task.sleep(for: .milliseconds(20))
++        }
++        XCTFail("Transcript did not settle", file: file, line: line)
++    }
++}
++
++private struct LiveTextHTTP: HTTPPerforming {
++    func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
++        let url = request.url!
++        guard url.lastPathComponent == "messages" else {
++            return (Data(#"{"error":"unused test endpoint"}"#.utf8),
++                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!)
++        }
++        let after = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "afterAt" } == true
++        let prompt = DecryptedMessage(id: "prompt", seq: 1,
++            content: ["role": "user", "content": ["type": "text", "text": "Why?"]],
++            createdAt: 1_755_000_000_000, invokedAt: 1_755_000_000_350)
++        let response = MessagesResponse(messages: after ? [] : [prompt], page: MessagesPage(
++            direction: after ? .after : .latest, limit: 200, epoch: 1, reset: false,
++            nextBeforeSeq: after ? nil : 1, nextBeforeAt: after ? nil : prompt.createdAt,
++            nextAfterSeq: after ? 1 : nil, nextAfterAt: after ? prompt.createdAt : nil,
++            snapshotHeadSeq: 1, snapshotHeadAt: prompt.createdAt, hasMore: false
++        ))
++        return (try JSONEncoder().encode(response), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
++    }
++}
+diff --git a/ios/Packages/HapiKit/Sources/HapiClient/Stores/SyncEventRouting.swift b/ios/Packages/HapiKit/Sources/HapiClient/Stores/SyncEventRouting.swift
+index d340bbb11893c6c13020326e19ce01fc45ae07cd..e4062e0f2b45c2eaeb3236ec89c5832dfef0db13 100644
+--- a/ios/Packages/HapiKit/Sources/HapiClient/Stores/SyncEventRouting.swift
++++ b/ios/Packages/HapiKit/Sources/HapiClient/Stores/SyncEventRouting.swift
+@@ -90,10 +90,10 @@ public struct SyncEventRouter {
+         case .toast(_, let payload):
+             onToast(payload)
+ 
+-        case .heartbeat, .connectionChanged, .unknown:
+-            // Heartbeats feed the SSE watchdog; the handshake surfaces
+-            // through `handleHandshake`; unknown types are forward-compat
+-            // no-ops.
++        case .messageDelta, .messageDeltaEnd, .heartbeat, .connectionChanged, .unknown:
++            // Live text belongs to the open chat (`ChatSession`); heartbeats
++            // feed the SSE watchdog; the handshake surfaces through
++            // `handleHandshake`; unknown types are forward-compat no-ops.
+             break
+         }
+     }
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Models/SyncEvent.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Models/SyncEvent.swift
+index 1ee0d1574123c2e0d7ac289a75cf5f5421979953..7854580719b7368543862526faec635fa1dabdb0 100644
+--- a/ios/Packages/HapiKit/Sources/HapiProtocol/Models/SyncEvent.swift
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Models/SyncEvent.swift
+@@ -142,6 +142,9 @@ public enum SyncEvent: Equatable, Sendable {
+     case messagesIndeterminate(namespace: String?, sessionId: String, localIds: [String])
+     case messagesRequeued(namespace: String?, sessionId: String, localIds: [String])
+     case messageCancelled(namespace: String?, sessionId: String, messageId: String, localId: String?)
++    /// Text the agent is still writing. Carries no SSE `id`; never stored.
++    case messageDelta(namespace: String?, sessionId: String, delta: LiveTextDelta)
++    case messageDeltaEnd(namespace: String?, sessionId: String, streamId: String)
+     /// Feeds the staleness watchdog only. Carries no SSE `id`.
+     case heartbeat(namespace: String?, timestamp: Int?)
+     /// Subscription handshake. Carries no SSE `id`.
+@@ -163,6 +166,8 @@ extension SyncEvent: Decodable {
+         case invokedAt
+         case messageId
+         case localId
++        case streamId
++        case kind
+     }
+ 
+     private struct HeartbeatData: Decodable {
+@@ -262,6 +267,23 @@ extension SyncEvent: Decodable {
+                 messageId: try container.decode(String.self, forKey: .messageId),
+                 localId: try container.decodeIfPresent(String.self, forKey: .localId)
+             )
++        case "message-delta":
++            // A kind this client cannot show still arrives as a full message.
++            guard LiveTextKind(rawValue: try container.decode(String.self, forKey: .kind)) != nil else {
++                self = .unknown(type: type, namespace: namespace)
++                return
++            }
++            self = .messageDelta(
++                namespace: namespace,
++                sessionId: try container.decode(String.self, forKey: .sessionId),
++                delta: try LiveTextDelta(from: decoder)
++            )
++        case "message-delta-end":
++            self = .messageDeltaEnd(
++                namespace: namespace,
++                sessionId: try container.decode(String.self, forKey: .sessionId),
++                streamId: try container.decode(String.self, forKey: .streamId)
++            )
+         case "heartbeat":
+             self = .heartbeat(
+                 namespace: namespace,
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Window/LiveText.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Window/LiveText.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..4eab57886fae6352bdd6567b373a4663fdd64610
+--- /dev/null
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Window/LiveText.swift
+@@ -0,0 +1,128 @@
++import Foundation
++
++public enum LiveTextKind: String, Codable, Sendable {
++    case text
++    case reasoning
++}
++
++/// Payload of a `message-delta` event: text the agent is still writing.
++public struct LiveTextDelta: Codable, Equatable, Sendable {
++    public var streamId: String
++    public var kind: LiveTextKind
++    /// Where `text` starts, in UTF-16 code units. 0 replaces the whole stream.
++    public var offset: Int
++    public var text: String
++
++    public init(streamId: String, kind: LiveTextKind, offset: Int, text: String) {
++        self.streamId = streamId
++        self.kind = kind
++        self.offset = offset
++        self.text = text
++    }
++}
++
++/// One answer or reasoning block the agent is still writing.
++public struct LiveTextStream: Equatable, Sendable, Identifiable {
++    public let id: String
++    public let kind: LiveTextKind
++    public fileprivate(set) var text: String
++    /// UTF-16 length received on this connection. After a reconnect `text` is
++    /// longer until the hub has sent the old part again.
++    public fileprivate(set) var length: Int
++    fileprivate var isStale = false
++
++    /// The stream as a transcript block, under the stream's id.
++    public var block: ChatBlock {
++        switch kind {
++        case .text: .agentText(AgentTextBlock(id: id, createdAt: 0, text: text))
++        case .reasoning: .agentReasoning(AgentReasoningBlock(id: id, createdAt: 0, text: text))
++        }
++    }
++}
++
++/// The open live streams of one session (`docs/api/client-contract/sse.md`,
++/// "Live text"). Never stored: the completed message is the only record.
++public struct LiveText: Equatable, Sendable {
++    public private(set) var streams: [LiveTextStream] = []
++
++    public init() {}
++
++    public var isEmpty: Bool { streams.isEmpty }
++
++    public mutating func apply(_ delta: LiveTextDelta) {
++        let index = streams.firstIndex { $0.id == delta.streamId }
++        if delta.offset == 0 {
++            if let index, streams[index].isStale, streams[index].text.utf16.starts(with: delta.text.utf16) {
++                streams[index].length = delta.text.utf16.count
++                streams[index].isStale = false
++                return
++            }
++            let stream = LiveTextStream(id: delta.streamId, kind: delta.kind,
++                                        text: delta.text, length: delta.text.utf16.count)
++            if let index { streams[index] = stream } else { streams.append(stream) }
++            return
++        }
++        guard let index else { return }
++        let known = streams[index].length - delta.offset
++        guard known >= 0 else {
++            // Text is missing: wait for the next full copy.
++            streams.remove(at: index)
++            return
++        }
++        let units = delta.text.utf16
++        guard known < units.count else { return }
++        let new = units.dropFirst(known)
++        let shown = streams[index].text.utf16
++        if !shown.dropFirst(streams[index].length).starts(with: new) {
++            let received = shown.prefix(streams[index].length)
++            streams[index].text = String(decoding: Array(received) + Array(new), as: UTF16.self)
++        }
++        streams[index].length += new.count
++    }
++
++    public mutating func end(_ streamId: String) {
++        streams.removeAll { $0.id == streamId }
++    }
++
++    /// After a reconnect the hub sends every open stream again. Keeping the
++    /// old text until then avoids a blink; `removeStale()` drops the rest.
++    public mutating func markStale() {
++        for index in streams.indices { streams[index].isStale = true }
++    }
++
++    public mutating func removeStale() {
++        streams.removeAll(where: \.isStale)
++    }
++
++    /// Streams that `messages` replace, with the id of the message.
++    public func replacements(in messages: [WindowMessage]) -> [String: String] {
++        guard !streams.isEmpty else { return [:] }
++        let open = Set(streams.map(\.id))
++        var result: [String: String] = [:]
++        for message in messages {
++            for id in completedLiveStreamIds(message.content) where open.contains(id) {
++                result[id] = message.id
++            }
++        }
++        return result
++    }
++}
++
++/// Port of `getCompletedLiveStreamIds`: the live streams this message replaces.
++public func completedLiveStreamIds(_ content: JSONValue) -> [String] {
++    guard let record = unwrapRoleWrappedRecordEnvelope(content), record.role == "agent",
++          let payload = record.content.objectValue, let data = payload["data"]?.objectValue
++    else { return [] }
++    switch payload["type"]?.stringValue {
++    case "output":
++        guard case .array(let ids)? = data["liveStreamIds"] else { return [] }
++        return ids.compactMap(\.stringValue)
++    case "codex":
++        guard ["message", "reasoning"].contains(data["type"]?.stringValue),
++              let id = data["id"]?.stringValue, !id.jsTrimmed.isEmpty
++        else { return [] }
++        return [id]
++    default:
++        return []
++    }
++}
+diff --git a/ios/Packages/HapiKit/Tests/HapiProtocolTests/LiveTextTests.swift b/ios/Packages/HapiKit/Tests/HapiProtocolTests/LiveTextTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..f66b55b083e7fe45ae1a4b7b2707681a0f4235e7
+--- /dev/null
++++ b/ios/Packages/HapiKit/Tests/HapiProtocolTests/LiveTextTests.swift
+@@ -0,0 +1,85 @@
++import Foundation
++import HapiProtocol
++import Testing
++
++/// Client rules of the "Live text" section in `docs/api/client-contract/sse.md`.
++@Suite("Live text")
++struct LiveTextTests {
++    private func delta(_ offset: Int, _ text: String, id: String = "s1") -> LiveTextDelta {
++        LiveTextDelta(streamId: id, kind: .text, offset: offset, text: text)
++    }
++
++    @Test("offsets count UTF-16 units, and known text is skipped")
++    func appendsByUTF16Offset() {
++        var live = LiveText()
++        live.apply(delta(0, "a😀"))
++        live.apply(delta(3, "b"))
++        live.apply(delta(1, "😀bc"))
++        live.apply(delta(1, "😀"))
++        #expect(live.streams.map(\.text) == ["a😀bc"])
++        live.apply(delta(0, "new"))
++        #expect(live.streams.map(\.text) == ["new"])
++    }
++
++    @Test("a gap drops the stream until the next full copy")
++    func dropsStreamAfterGap() {
++        var live = LiveText()
++        live.apply(delta(0, "abc"))
++        live.apply(delta(5, "f"))
++        live.apply(delta(3, "d"))
++        #expect(live.streams.isEmpty)
++        live.apply(delta(0, "abcdef"))
++        #expect(live.streams.map(\.text) == ["abcdef"])
++    }
++
++    @Test("a reconnect keeps only streams that the hub sends again")
++    func reconnectDropsStaleStreams() {
++        var live = LiveText()
++        live.apply(delta(0, "gone"))
++        live.apply(delta(0, "open", id: "s2"))
++        live.markStale()
++        #expect(live.streams.count == 2)
++        live.apply(delta(0, "open again", id: "s2"))
++        live.removeStale()
++        #expect(live.streams.map(\.text) == ["open again"])
++        // A long text comes back in several parts and never gets shorter.
++        live.markStale()
++        live.apply(delta(0, "open", id: "s2"))
++        #expect(live.streams.map(\.text) == ["open again"])
++        live.apply(delta(4, " again, more", id: "s2"))
++        #expect(live.streams.map(\.text) == ["open again, more"])
++    }
++
++    @Test("stored messages name the streams they replace")
++    func findsReplacements() {
++        var live = LiveText()
++        for id in ["claude", "codex", "open"] { live.apply(delta(0, "x", id: id)) }
++        let claude: JSONValue = ["role": "agent", "content": ["type": "output", "data": [
++            "type": "assistant", "liveStreamIds": ["claude"],
++        ]]]
++        let codex: JSONValue = ["role": "agent", "content": ["type": "codex", "data": [
++            "type": "message", "id": "codex", "message": "x",
++        ]]]
++        let tool: JSONValue = ["role": "agent", "content": ["type": "codex", "data": [
++            "type": "tool-call", "id": "open",
++        ]]]
++        let messages = [claude, codex, tool].enumerated().map { index, content in
++            WindowMessage(wire: DecryptedMessage(id: "m\(index)", seq: index, content: content,
++                                                 createdAt: index, invokedAt: nil))
++        }
++        #expect(live.replacements(in: messages) == ["claude": "m0", "codex": "m1"])
++    }
++
++    @Test("events decode, and an unknown kind is ignored")
++    func decodesEvents() throws {
++        func decode(_ json: String) throws -> SyncEvent {
++            try JSONDecoder().decode(SyncEvent.self, from: Data(json.utf8))
++        }
++        #expect(try decode(#"{"type":"message-delta","sessionId":"s","streamId":"s1","kind":"text","offset":0,"text":"hi"}"#)
++            == .messageDelta(namespace: nil, sessionId: "s", delta: delta(0, "hi")))
++        #expect(try decode(#"{"type":"message-delta-end","sessionId":"s","streamId":"s1"}"#)
++            == .messageDeltaEnd(namespace: nil, sessionId: "s", streamId: "s1"))
++        #expect(try decode(#"{"type":"message-delta","sessionId":"s","streamId":"s1","kind":"plan","offset":0,"text":"hi"}"#)
++            == .unknown(type: "message-delta", namespace: nil))
++    }
++}
+diff --git a/ios/README.md b/ios/README.md
+index 5dc36911ab8e59bb83463b5d03ab5530d39dd51a..e16bc12ee341b246893d35f14b4357c450e6915d 100644
+--- a/ios/README.md
++++ b/ios/README.md
+@@ -32,6 +32,10 @@ the leader's context menu archives members before the leader, with
+ unconfirmed-archive retry persistence. In-chat `/sessions/<id>`
+ citations also open the referenced session directly.
+ 
++Answers and reasoning appear while the agent writes them, when the hub sends
++[live text](../docs/api/client-contract/sse.md#live-text). The stored message
++then takes over the same transcript row.
++
+ Agent-displayed media (`display_image`, `display_video`, `display_media`) uses
+ MIME-based cards: images load automatically, while video, audio and other files
+ load only on request. Video/audio use native playback controls without autoplay;

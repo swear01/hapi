@@ -1,0 +1,2671 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 60/78] Carry upstream PR #3047: feat: stream live text for
+ Claude over a delta channel
+
+Upstream-PR: tiann/hapi#3047
+Source-head: c6cf94d0fa3ea54726734a75efbd1c40f0655ae0
+---
+ cli/src/api/apiSession.ts                     |  17 ++
+ cli/src/api/liveText.test.ts                  |  88 ++++++++++
+ cli/src/api/liveText.ts                       | 151 ++++++++++++++++
+ cli/src/claude/claudeRemote.ts                |   8 +
+ ...laudeRemoteLauncher.backgroundWork.test.ts |   2 +
+ ...claudeRemoteLauncher.launchFailure.test.ts |   2 +
+ .../claudeRemoteLauncher.modeGate.test.ts     |   2 +
+ .../claude/claudeRemoteLauncher.steer.test.ts |   2 +
+ cli/src/claude/claudeRemoteLauncher.test.ts   |   2 +
+ cli/src/claude/claudeRemoteLauncher.ts        |  26 +++
+ .../runClaude.localSwitchSettle.test.ts       |   2 +
+ cli/src/claude/sdk/query.ts                   |   2 +
+ cli/src/claude/sdk/types.ts                   |   2 +
+ cli/src/claude/types.ts                       |   2 +
+ cli/src/claude/utils/claudeLiveText.test.ts   |  44 +++++
+ cli/src/claude/utils/claudeLiveText.ts        |  66 +++++++
+ .../claude/agent-crash-respawn/golden.ts.json |   2 +
+ .../claude/ask-user-question/golden.ts.json   |   1 +
+ .../corpus/claude/attachment/golden.ts.json   |   1 +
+ .../cas-version-mismatch/golden.ts.json       |   1 +
+ .../corpus/claude/compact/golden.ts.json      |   1 +
+ .../golden.ts.json                            |   1 +
+ .../parity/corpus/claude/fork/golden.ts.json  |   1 +
+ .../corpus/claude/interrupt/golden.ts.json    |   1 +
+ .../claude/model-effort-switch/golden.ts.json |   1 +
+ .../corpus/claude/plain-turn/golden.ts.json   |   1 +
+ .../claude/plan-mode-approve/golden.ts.json   |   2 +
+ .../corpus/claude/queue-cancel/golden.ts.json |   1 +
+ .../parity/corpus/claude/steer/golden.ts.json |   1 +
+ .../corpus/claude/tool-approve/golden.ts.json |   1 +
+ .../corpus/claude/tool-deny/golden.ts.json    |   1 +
+ cli/src/test/idleLiveText.ts                  |   4 +
+ docs/api/client-contract/sse.md               |  22 ++-
+ hub/src/socket/handlers/cli/index.ts          |   9 +-
+ .../socket/handlers/cli/sessionHandlers.ts    |  22 ++-
+ hub/src/socket/server.ts                      |   3 +
+ hub/src/sse/liveTextRelay.test.ts             | 110 ++++++++++++
+ hub/src/sse/liveTextRelay.ts                  | 115 ++++++++++++
+ hub/src/sse/sseManager.ts                     | 136 +++++++++++++--
+ hub/src/startHub.ts                           |  10 ++
+ hub/src/web/routes/events.ts                  |   2 +
+ shared/package.json                           |   1 +
+ shared/src/index.ts                           |   1 +
+ shared/src/liveText.test.ts                   |  19 ++
+ shared/src/liveText.ts                        |  44 +++++
+ shared/src/schemas.ts                         |  10 ++
+ shared/src/socket.ts                          |   6 +
+ .../components/AssistantChat/HappyThread.tsx  |   2 +
+ .../AssistantChat/LiveText.test.tsx           |  64 +++++++
+ web/src/components/AssistantChat/LiveText.tsx | 110 ++++++++++++
+ .../messages/NotifySummaryText.tsx            |   2 +
+ .../assistant-ui/reasoning.test.tsx           |  37 +++-
+ web/src/components/assistant-ui/reasoning.tsx |  49 ++++--
+ web/src/hooks/useSSE.ts                       |  18 ++
+ web/src/lib/live-text-store.test.ts           |  46 +++++
+ web/src/lib/live-text-store.ts                | 164 ++++++++++++++++++
+ web/src/lib/markdown-block-splitter.test.ts   |  39 +++++
+ web/src/lib/markdown-block-splitter.ts        |  85 +++++++++
+ 58 files changed, 1536 insertions(+), 29 deletions(-)
+ create mode 100644 cli/src/api/liveText.test.ts
+ create mode 100644 cli/src/api/liveText.ts
+ create mode 100644 cli/src/claude/utils/claudeLiveText.test.ts
+ create mode 100644 cli/src/claude/utils/claudeLiveText.ts
+ create mode 100644 cli/src/test/idleLiveText.ts
+ create mode 100644 hub/src/sse/liveTextRelay.test.ts
+ create mode 100644 hub/src/sse/liveTextRelay.ts
+ create mode 100644 shared/src/liveText.test.ts
+ create mode 100644 shared/src/liveText.ts
+ create mode 100644 web/src/components/AssistantChat/LiveText.test.tsx
+ create mode 100644 web/src/components/AssistantChat/LiveText.tsx
+ create mode 100644 web/src/lib/live-text-store.test.ts
+ create mode 100644 web/src/lib/live-text-store.ts
+ create mode 100644 web/src/lib/markdown-block-splitter.test.ts
+ create mode 100644 web/src/lib/markdown-block-splitter.ts
+
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index 4670a18494521722431137604facc96d70e13bad..93bffc9dd7a29681d59fd6f1fedf766e60044c76 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
+ import { io, type Socket } from 'socket.io-client'
+ import axios from 'axios'
+ import type { ZodType } from 'zod'
++import { LiveTextPublisher } from './liveText'
+ import { logger } from '@/ui/logger'
+ import { backoff } from '@/utils/time'
+ import { apiValidationError } from '@/utils/errorUtils'
+@@ -136,6 +137,8 @@ import { SESSION_KEEP_ALIVE_INTERVAL_MS } from './keepAlive'
+ 
+ export { SESSION_KEEP_ALIVE_INTERVAL_MS }
+ const MAX_PENDING_DROPPABLE_EVENTS = 256
++/** Socket frames still waiting to go out before live text pauses. */
++const MAX_LIVE_TEXT_BACKLOG = 16
+ const MATERIALIZATION_RETRY_MIN_MS = 1_000
+ const MATERIALIZATION_RETRY_MAX_MS = 30_000
+ const UPDATE_METADATA_ACK_TIMEOUT_MS = 5_000
+@@ -233,6 +236,7 @@ export class ApiSessionClient extends EventEmitter {
+     private sessionEnded = false
+     readonly rpcHandlerManager: RpcHandlerManager
+     private readonly terminalManager: TerminalManager
++    readonly liveText: LiveTextPublisher
+     private agentTerminalResize: ((cols: number, rows: number) => void) | null = null
+     // Writes raw keystroke(s) from a web viewer into the agent PTY (interactive
+     // TUI navigation). Null until the agent is spawned and after it exits.
+@@ -310,8 +314,20 @@ export class ApiSessionClient extends EventEmitter {
+             onError: (payload) => this.socket.emit('terminal:error', payload)
+         })
+ 
++        this.liveText = new LiveTextPublisher({
++            ready: () => this.state === 'active' && this.socket.connected
++                && (this.socket.io.engine?.writeBuffer.length ?? 0) < MAX_LIVE_TEXT_BACKLOG,
++            delta: (delta) => this.socket.emit('live-text', { sid: this.sessionId, ...delta }),
++            end: (streamId) => this.socket.emit('live-text-end', { sid: this.sessionId, streamId })
++        })
++        this.socket.on('live-text:watch', ({ sessionId, active }) => {
++            if (sessionId === this.sessionId) this.liveText.setWatched(active)
++        })
++
+         this.socket.on('connect', () => {
+             logger.debug('Socket connected successfully')
++            // The hub announces viewers again on every connection.
++            this.liveText.setWatched(false)
+             this.emit('connection-start')
+             this.awaitingMaterializedConnection = false
+             this.rpcHandlerManager.onSocketConnect(this.socket)
+@@ -358,6 +374,7 @@ if (isReconnect) {
+             logger.debug('[API] Socket disconnected:', reason)
+             this.rpcHandlerManager.onSocketDisconnect()
+             this.terminalManager.closeAll()
++            this.liveText.setWatched(false)
+             if (!this.allowReconnect) {
+                 try {
+                     this.socket.io.opts.reconnection = false
+diff --git a/cli/src/api/liveText.test.ts b/cli/src/api/liveText.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..90692f3eae29e7bea80862ad82e0a783a400b0ef
+--- /dev/null
++++ b/cli/src/api/liveText.test.ts
+@@ -0,0 +1,88 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { applyLiveTextDelta, LIVE_TEXT_MAX_CHARS, type LiveTextDelta } from '@hapi/protocol/liveText'
++import { LiveTextPublisher } from './liveText'
++
++describe('LiveTextPublisher', () => {
++    beforeEach(() => { vi.useFakeTimers() })
++    afterEach(() => { vi.useRealTimers() })
++
++    function setup() {
++        const sent: LiveTextDelta[] = []
++        const state = { ready: true }
++        const end = vi.fn()
++        const live = new LiveTextPublisher({ ready: () => state.ready, delta: (delta) => sent.push(delta), end })
++        const received = () => sent.reduce<string | undefined>((text, delta) => applyLiveTextDelta(text, delta) ?? 'gap', undefined)
++        return { sent, state, end, live, received }
++    }
++
++    it('sends nothing until someone watches, then a full copy and merged deltas', () => {
++        const { sent, live, received } = setup()
++        live.append('a', 'text', 'One ')
++        vi.advanceTimersByTime(1_000)
++        expect(sent).toEqual([])
++        live.setWatched(true)
++        for (const word of ['two ', 'three ', 'four']) live.append('a', 'text', word)
++        vi.advanceTimersByTime(100)
++        expect(sent.map((delta) => [delta.offset, delta.text])).toEqual([[0, 'One '], [4, 'two three four']])
++        live.setWatched(false)
++        live.append('a', 'text', '!')
++        live.setWatched(true)
++        expect(received()).toBe('One two three four!')
++    })
++
++    it('merges while the socket is backed up and never splits a surrogate pair', () => {
++        const { sent, state, live, received } = setup()
++        live.setWatched(true)
++        state.ready = false
++        live.append('a', 'text', 'x\ud83d')
++        vi.advanceTimersByTime(500)
++        expect(sent).toEqual([])
++        state.ready = true
++        vi.advanceTimersByTime(100)
++        expect(sent.at(-1)?.text).toBe('x')
++        live.append('a', 'text', '\ude00')
++        vi.advanceTimersByTime(100)
++        expect(received()).toBe('x😀')
++    })
++
++    it('sends an end once the socket is no longer backed up', () => {
++        const { state, end, live } = setup()
++        live.setWatched(true)
++        live.append('r', 'reasoning', 'hmm')
++        vi.advanceTimersByTime(100)
++        state.ready = false
++        // Even when the socket has to reconnect first.
++        live.setWatched(false)
++        live.discard('r')
++        vi.advanceTimersByTime(300)
++        expect(end).not.toHaveBeenCalled()
++        expect(vi.getTimerCount()).toBe(0)
++        state.ready = true
++        live.setWatched(false)
++        expect(end.mock.calls).toEqual([['r']])
++    })
++
++    it('stops an oversized stream but still returns its text when interrupted', () => {
++        const { sent, end, live } = setup()
++        live.setWatched(true)
++        live.append('a', 'text', 'x'.repeat(LIVE_TEXT_MAX_CHARS))
++        vi.advanceTimersByTime(100)
++        live.append('a', 'text', 'y')
++        expect(end.mock.calls).toEqual([['a']])
++        live.setWatched(true)
++        expect(sent).toHaveLength(1)
++        expect(live.interrupt()[0]?.text).toHaveLength(LIVE_TEXT_MAX_CHARS)
++    })
++
++    it('returns unfinished answer text and ends unfinished reasoning', () => {
++        const { end, live } = setup()
++        live.setWatched(true)
++        live.append('r', 'reasoning', 'hmm')
++        live.append('a', 'text', 'partial')
++        live.append('done', 'text', 'done')
++        vi.advanceTimersByTime(100)
++        live.complete(['done'])
++        expect(live.interrupt()).toEqual([{ streamId: 'a', text: 'partial' }])
++        expect(end.mock.calls).toEqual([['r']])
++    })
++})
+diff --git a/cli/src/api/liveText.ts b/cli/src/api/liveText.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..716184bd39d041ecc8cbe591ae34bf134f0114ae
+--- /dev/null
++++ b/cli/src/api/liveText.ts
+@@ -0,0 +1,151 @@
++import { LIVE_TEXT_MAX_CHARS, LIVE_TEXT_MAX_STREAMS, type LiveTextDelta, type LiveTextKind } from '@hapi/protocol/liveText'
++
++const FLUSH_INTERVAL_MS = 100
++
++type LiveStream = {
++    kind: LiveTextKind
++    text: string
++    /** Not sent yet. Unused while the stream still owes an offset-0 frame. */
++    pending: string
++    /** UTF-16 units the hub has, or null when the next frame must start over. */
++    sent: number | null
++    /** The hub may hold a copy, which then needs an end. */
++    announced: boolean
++    /** Over a limit: stay silent until the completed message. */
++    muted: boolean
++}
++
++type LiveTextTransport = {
++    /** False while disconnected or backed up; text then waits and merges. */
++    ready: () => boolean
++    delta: (delta: LiveTextDelta) => void
++    end: (streamId: string) => void
++}
++
++/**
++ * Collects the text an agent is still writing and sends only what is new, at
++ * most every 100 ms, and only while someone is looking at the session.
++ */
++export class LiveTextPublisher {
++    private readonly streams = new Map<string, LiveStream>()
++    /** Ends that could not be sent while the transport was backed up. */
++    private readonly pendingEnds = new Set<string>()
++    private watched = false
++    private timer: ReturnType<typeof setTimeout> | null = null
++    private lastFlushAt = -Infinity
++
++    constructor(private readonly transport: LiveTextTransport) {}
++
++    setWatched(watched: boolean): void {
++        this.watched = watched
++        // The hub may have lost its copy, so every open stream starts over.
++        for (const stream of this.streams.values()) stream.sent = null
++        this.flush()
++    }
++
++    append(streamId: string, kind: LiveTextKind, text: string): void {
++        if (!text) return
++        let stream = this.streams.get(streamId)
++        if (!stream) {
++            stream = { kind, text: '', pending: '', sent: null, announced: false, muted: this.streams.size >= LIVE_TEXT_MAX_STREAMS }
++            this.streams.set(streamId, stream)
++        }
++        if (stream.muted) return
++        if (stream.text.length + text.length > LIVE_TEXT_MAX_CHARS) {
++            this.sendEnd(streamId, stream)
++            // Keep the text: an interrupted turn still has to store what was shown.
++            Object.assign(stream, { pending: '', sent: null, muted: true })
++            return
++        }
++        stream.text += text
++        if (!this.watched) return
++        if (stream.sent !== null) stream.pending += text
++        this.schedule()
++    }
++
++    /** The completed message is on its way and replaces these streams. */
++    complete(streamIds: Iterable<string>): void {
++        for (const streamId of streamIds) {
++            this.streams.delete(streamId)
++            this.pendingEnds.delete(streamId)
++        }
++    }
++
++    /** No completed message will follow. */
++    discard(streamId: string): void {
++        const stream = this.streams.get(streamId)
++        if (!stream) return
++        this.streams.delete(streamId)
++        this.sendEnd(streamId, stream)
++    }
++
++    /**
++     * Close the open streams because no completed message will come. Returns the
++     * answer text that the caller must store so that it does not vanish.
++     */
++    interrupt(): Array<{ streamId: string; text: string }> {
++        const unfinished: Array<{ streamId: string; text: string }> = []
++        for (const [streamId, stream] of [...this.streams]) {
++            if (stream.kind === 'text' && stream.text.trim()) {
++                unfinished.push({ streamId, text: stream.text })
++                this.streams.delete(streamId)
++                this.pendingEnds.delete(streamId)
++            } else {
++                this.discard(streamId)
++            }
++        }
++        return unfinished
++    }
++
++    private sendEnd(streamId: string, stream: LiveStream): void {
++        if (!stream.announced) return
++        stream.announced = false
++        this.pendingEnds.add(streamId)
++        if (this.transport.ready()) this.sendPendingEnds()
++        else if (this.watched) this.schedule()
++    }
++
++    private sendPendingEnds(): void {
++        for (const streamId of this.pendingEnds) this.transport.end(streamId)
++        this.pendingEnds.clear()
++    }
++
++    private schedule(): void {
++        if (this.timer) return
++        // The clock can move backwards, so never wait longer than one interval.
++        const wait = FLUSH_INTERVAL_MS - Math.max(0, Date.now() - this.lastFlushAt)
++        if (wait <= 0) {
++            this.flush()
++            return
++        }
++        this.timer = setTimeout(() => {
++            this.timer = null
++            this.flush()
++        }, wait)
++        this.timer.unref?.()
++    }
++
++    private flush(): void {
++        this.lastFlushAt = Date.now()
++        if (!this.transport.ready()) {
++            if (this.watched && (this.streams.size > 0 || this.pendingEnds.size > 0)) this.schedule()
++            return
++        }
++        this.sendPendingEnds()
++        if (!this.watched) return
++        for (const [streamId, stream] of this.streams) {
++            if (stream.muted) continue
++            const offset = stream.sent ?? 0
++            let text = stream.sent === null ? stream.text : stream.pending
++            // Hold back half of a surrogate pair until the rest arrives.
++            const last = text.charCodeAt(text.length - 1)
++            const held = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : ''
++            if (held) text = text.slice(0, -1)
++            if (!text) continue
++            this.transport.delta({ streamId, kind: stream.kind, offset, text })
++            stream.sent = offset + text.length
++            stream.announced = true
++            stream.pending = held
++        }
++    }
++}
+diff --git a/cli/src/claude/claudeRemote.ts b/cli/src/claude/claudeRemote.ts
+index 6638919d0a44e16093c7ddf846b034a16cdc7e90..5c546967cc0cf71b5e48af63fd612b3714f45211 100644
+--- a/cli/src/claude/claudeRemote.ts
++++ b/cli/src/claude/claudeRemote.ts
+@@ -121,6 +121,8 @@ export async function claudeRemote(opts: {
+     onSessionFound: (id: string, extras?: { forkedFrom?: string }) => void,
+     onThinkingChange?: (thinking: boolean) => void,
+     onMessage: (message: SDKMessage) => void,
++    /** Text Claude is still writing. High volume, so it skips onMessage and its logging. */
++    onStreamEvent?: (message: SDKMessage) => void,
+     /**
+      * Called with a result that counts for usage on arrival without being
+      * forwarded then: a late result of a timed-out command, or a command
+@@ -479,6 +481,7 @@ export async function claudeRemote(opts: {
+         additionalDirectories: [getHapiBlobsDir()],
+         // Steering acks a mid-turn message by its echo.
+         replayUserMessages: true,
++        includePartialMessages: opts.onStreamEvent !== undefined,
+     }
+ 
+     if (!awaitingForkInit && !awaitingResumeAtInit) {
+@@ -821,6 +824,11 @@ export async function claudeRemote(opts: {
+                 }
+                 message = next.value;
+             }
++            if (message.type === 'stream_event') {
++                const cleared = typeof message.session_id === 'string' && clearedSessionIds.has(message.session_id);
++                if (!cleared && compactState.active === null) opts.onStreamEvent?.(message);
++                continue;
++            }
+             streamMessageSeq += 1;
+             logger.debug(
+                 `${debugPrefix} stream message #${streamMessageSeq} type=${message.type} ` +
+diff --git a/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts b/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts
+index e4ea766f4a9cc5a60ac32e96f733953b659bf0fb..593793b466141d3190d4232987454e289ef4cb3b 100644
+--- a/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+ import { MessageQueue2 } from '@/utils/MessageQueue2'
+@@ -54,6 +55,7 @@ function createClientStub() {
+         emitMessagesConsumed: vi.fn(),
+         emitSteerIndeterminate: vi.fn(),
+         setSteerDeliveryState: vi.fn(async () => true),
++        liveText: idleLiveText(),
+         sendClaudeSessionMessage: (payload: any) => {
+             wireEvents.push({ channel: 'claude', payload })
+         },
+diff --git a/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts b/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts
+index 52e45f6acb689f8a479578d8b66c8634ffb4afdd..c03c08a4b405b0fa46739dd911e7ceee7a28760d 100644
+--- a/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ import { MessageQueue2 } from '@/utils/MessageQueue2';
+@@ -41,6 +42,7 @@ function makeClient() {
+             agentState = handler(agentState);
+         }),
+         sendSessionEvent: vi.fn(),
++        liveText: idleLiveText(),
+         sendClaudeSessionMessage: vi.fn(),
+         notePendingHubPromptEcho: vi.fn(),
+         discardPendingHubPromptEcho: vi.fn(),
+diff --git a/cli/src/claude/claudeRemoteLauncher.modeGate.test.ts b/cli/src/claude/claudeRemoteLauncher.modeGate.test.ts
+index d478c91e9027db30c69c4457ea0ae51a081a9d16..fc75f2cc926a9327bdda7954340c8c7fae08cb7f 100644
+--- a/cli/src/claude/claudeRemoteLauncher.modeGate.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.modeGate.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+ import { MessageQueue2 } from '@/utils/MessageQueue2'
+@@ -105,6 +106,7 @@ function createClientStub() {
+         getMetadata: () => ({}),
+         updateMetadata: (mutator: (metadata: any) => any) => { mutator({}) },
+         emitMessagesConsumed: () => {},
++        liveText: idleLiveText(),
+         sendClaudeSessionMessage: () => {},
+         sendSessionEvent: () => {},
+         notePendingHubPromptEcho: () => {},
+diff --git a/cli/src/claude/claudeRemoteLauncher.steer.test.ts b/cli/src/claude/claudeRemoteLauncher.steer.test.ts
+index b82c074bf4055e4ac4543dd18d7f16a500d8a822..0d90d2e34e3b27e7b073ecc4df4367e600e6bada 100644
+--- a/cli/src/claude/claudeRemoteLauncher.steer.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.steer.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+ import { MessageQueue2 } from '@/utils/MessageQueue2'
+@@ -100,6 +101,7 @@ function createClientStub() {
+         emitMessagesConsumed: vi.fn(),
+         emitSteerIndeterminate: vi.fn(),
+         setSteerDeliveryState: vi.fn(async () => true),
++        liveText: idleLiveText(),
+         sendClaudeSessionMessage: () => {},
+         sendSessionEvent: (_event: unknown) => {},
+         sendAgentMessage: vi.fn(),
+diff --git a/cli/src/claude/claudeRemoteLauncher.test.ts b/cli/src/claude/claudeRemoteLauncher.test.ts
+index ac1309647294c643d10831b10489904fcb4edb91..bd143f699b2da50938558f16c2118112ff3ae1bb 100644
+--- a/cli/src/claude/claudeRemoteLauncher.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
+ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+@@ -172,6 +173,7 @@ function createClientStub() {
+             harness.metadataWrites.push(mutator({}))
+         },
+         emitMessagesConsumed: () => {},
++        liveText: idleLiveText(),
+         sendClaudeSessionMessage: () => {},
+         sendSessionEvent: (_event: unknown) => {},
+         sendAgentMessage: vi.fn(),
+diff --git a/cli/src/claude/claudeRemoteLauncher.ts b/cli/src/claude/claudeRemoteLauncher.ts
+index b7f8adab933bb9f958ea78ea098f7b81957bfa8a..46869fbd1cc6fa9904e69548fbeb9b21f43550d0 100644
+--- a/cli/src/claude/claudeRemoteLauncher.ts
++++ b/cli/src/claude/claudeRemoteLauncher.ts
+@@ -9,6 +9,7 @@ import { SDKAssistantMessage, SDKMessage, SDKUserMessage } from "./sdk";
+ import { formatClaudeMessageForInk } from "@/ui/messageFormatterInk";
+ import { logger } from "@/ui/logger";
+ import { SDKToLogConverter } from "./utils/sdkToLogConverter";
++import { ClaudeLiveText } from "./utils/claudeLiveText";
+ import { ClaudeBackgroundWorkTracker } from "./utils/backgroundWork";
+ import { PLAN_FAKE_REJECT } from "./sdk/prompts";
+ import { claudeProcessModeKey, claudeBatchModeHash, EnhancedMode } from "./loop";
+@@ -312,7 +313,23 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+         const backgroundWork = new ClaudeBackgroundWorkTracker();
+         const handledNoticeUuids = new Set<string>();
+ 
++        const liveText = session.client.liveText;
++        const claudeLiveText = new ClaudeLiveText(liveText);
++
++        /** Keep the partial answer the user already saw when no completed message will replace it. */
++        const storeInterruptedText = () => {
++            for (const { streamId, text } of liveText.interrupt()) {
++                const logMessage = sdkToLogConverter.convert({
++                    type: 'assistant',
++                    message: { role: 'assistant', content: [{ type: 'text', text }] }
++                } as SDKAssistantMessage);
++                if (logMessage) messageQueue.enqueue({ ...logMessage, liveStreamIds: [streamId] } as typeof logMessage);
++            }
++        };
++
+         function onMessage(message: SDKMessage) {
++            claudeLiveText.observe(message);
++            if (message.type === 'result') storeInterruptedText();
+             formatClaudeMessageForInk(message, messageBuffer);
+             permissionHandler.onMessage(message);
+ 
+@@ -413,15 +430,21 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                 }
+             }
+ 
++            const liveStreamIds = message.type === 'assistant' ? claudeLiveText.match(message as SDKAssistantMessage) : [];
+             let logMessage = sdkToLogConverter.convert(msg);
+             if (logMessage?.type === 'assistant' && logMessage.parentUuid
+                 && handledNoticeUuids.has(logMessage.parentUuid)) {
+                 const reply = logMessage.message?.content;
+                 if (Array.isArray(reply) && reply.length === 1 && reply[0].type === 'text'
+                     && /^No response requested\.?$/.test(reply[0].text.trim())) {
++                    for (const streamId of liveStreamIds) liveText.discard(streamId);
+                     return;
+                 }
+             }
++            if (logMessage?.type === 'assistant' && liveStreamIds.length > 0) {
++                logMessage = { ...logMessage, liveStreamIds };
++                liveText.complete(liveStreamIds);
++            }
+             if (logMessage) {
+                 logMessage = backgroundWork.annotateLaunch(logMessage).logMessage;
+                 logMessage = backgroundWork.withSnapshotCallIds(logMessage);
+@@ -838,6 +861,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                         onThinkingChange: session.onThinkingChange,
+                         claudeEnvVars: session.claudeEnvVars,
+                         onMessage,
++                        onStreamEvent: (message) => claudeLiveText.observe(message),
+                         onDroppedResult: (message) => sdkToLogConverter.consumeResultForAccounting(message),
+                         onSpawn: (fresh) => {
+                             if (fresh) sdkToLogConverter.startFreshProcessBaseline();
+@@ -1070,6 +1094,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                     }
+                     ongoingToolCalls.clear();
+ 
++                    storeInterruptedText();
++
+                     logger.debug('[remote]: flushing message queue');
+                     await messageQueue.flush();
+                     messageQueue.destroy();
+diff --git a/cli/src/claude/runClaude.localSwitchSettle.test.ts b/cli/src/claude/runClaude.localSwitchSettle.test.ts
+index 67c5d35d26f8cf6aa3b6c7860b4723396db6449d..100d5d50f155d974f4dd074de4e07ae6c2ac5f78 100644
+--- a/cli/src/claude/runClaude.localSwitchSettle.test.ts
++++ b/cli/src/claude/runClaude.localSwitchSettle.test.ts
+@@ -108,6 +108,7 @@ const harness = vi.hoisted(() => {
+             }
+         },
+         sendAgentMessage: () => {},
++        liveText: { interrupt: () => [] },
+         sendClaudeSessionMessage: () => {},
+         sendSessionDeath: () => {},
+         flush: async () => true,
+@@ -585,6 +586,7 @@ describe('runClaude unknown rewind outcome before local mode', () => {
+             updateMetadata: (mutator: any) => { metadata = mutator(metadata) },
+             updateAgentState: () => {},
+             sendSessionEvent: (event: any) => { harness.sessionEvents.push(event) },
++            liveText: { interrupt: () => [] },
+             sendClaudeSessionMessage: () => {},
+             keepAlive: () => {}
+         }
+diff --git a/cli/src/claude/sdk/query.ts b/cli/src/claude/sdk/query.ts
+index 7700f8b2faaabea4c346b8782fef14ffcd16b322..b95be82055131e443afbf731ea9069befba77c8f 100644
+--- a/cli/src/claude/sdk/query.ts
++++ b/cli/src/claude/sdk/query.ts
+@@ -396,6 +396,7 @@ export function query(config: {
+             settingsPath,
+             strictMcpConfig,
+             replayUserMessages,
++            includePartialMessages,
+             canCallTool,
+             promptFailureCleanupTimeoutMs = DEFAULT_PROMPT_FAILURE_CLEANUP_TIMEOUT_MS
+         } = {}
+@@ -408,6 +409,7 @@ export function query(config: {
+ 
+     // Build command arguments
+     const args = ['--output-format', 'stream-json', '--verbose']
++    if (includePartialMessages) args.push('--include-partial-messages')
+     let cleanupMcpConfig: (() => void) | null = null
+ 
+     if (customSystemPrompt) args.push('--system-prompt', stripNewlinesForWindowsShellArg(customSystemPrompt))
+diff --git a/cli/src/claude/sdk/types.ts b/cli/src/claude/sdk/types.ts
+index 591682aa02730a3c69b73d6b158a5b304b1f0986..f7324c70e10295e587f787955e3d6a5935ade0f0 100644
+--- a/cli/src/claude/sdk/types.ts
++++ b/cli/src/claude/sdk/types.ts
+@@ -248,6 +248,8 @@ export interface QueryOptions {
+      * Claude starts processing it. Requires a streaming prompt.
+      */
+     replayUserMessages?: boolean
++    /** Also emit `stream_event` messages while Claude is still writing. */
++    includePartialMessages?: boolean
+     canCallTool?: CanCallToolCallback
+     promptFailureCleanupTimeoutMs?: number
+ }
+diff --git a/cli/src/claude/types.ts b/cli/src/claude/types.ts
+index c83c1822df1578bd66c0c13fd24518756188b3d8..ea195668862013ea11bea5b45229b6e48663f445 100644
+--- a/cli/src/claude/types.ts
++++ b/cli/src/claude/types.ts
+@@ -68,6 +68,8 @@ export const RawJSONLinesSchema = z.discriminatedUnion("type", [
+   RawJSONLinesBaseSchema.extend({
+     uuid: z.string(),
+     type: z.literal("assistant"),
++    // Live text streams that this message completes.
++    liveStreamIds: z.array(z.string()).optional(),
+     message: RawMessageSchema.optional(),
+     requestId: z.string().optional(),
+     // Set on Claude Code's synthetic API error messages (e.g. "Prompt is too long").
+diff --git a/cli/src/claude/utils/claudeLiveText.test.ts b/cli/src/claude/utils/claudeLiveText.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ed07367727a7b54dfdf8a734291d67c96942395
+--- /dev/null
++++ b/cli/src/claude/utils/claudeLiveText.test.ts
+@@ -0,0 +1,44 @@
++import { describe, expect, it } from 'vitest'
++import type { SDKAssistantMessage } from '@/claude/sdk'
++import { idleLiveText } from '@/test/idleLiveText'
++import { ClaudeLiveText } from './claudeLiveText'
++
++const event = (event: unknown, parent: string | null = null) => ({ type: 'stream_event', event, parent_tool_use_id: parent })
++const delta = (index: number, body: unknown) => event({ type: 'content_block_delta', index, delta: body })
++const assistant = (content: unknown) => ({ type: 'assistant', message: { id: 'msg', role: 'assistant', content: [content] } }) as unknown as SDKAssistantMessage
++
++describe('ClaudeLiveText', () => {
++    it('matches completed blocks to their streams and ignores subagents and compaction', () => {
++        const publisher = idleLiveText()
++        const live = new ClaudeLiveText(publisher)
++        live.observe(event({ type: 'message_start', message: { id: 'msg' } }))
++        live.observe(delta(0, { type: 'thinking_delta', thinking: 'hmm' }))
++        live.observe(delta(1, { type: 'text_delta', text: 'first' }))
++        live.observe({ ...delta(1, { type: 'text_delta', text: ' subagent' }), parent_tool_use_id: 'tool' })
++        expect(live.match(assistant({ type: 'thinking', thinking: 'hmm' }))).toEqual(['claude:msg:0'])
++        expect(live.match(assistant({ type: 'text', text: 'first' }))).toEqual(['claude:msg:1'])
++        publisher.complete(['claude:msg:0', 'claude:msg:1'])
++
++        live.observe(delta(3, { type: 'text_delta', text: 'second' }))
++        live.observe({ type: 'system', subtype: 'status', status: 'compacting' })
++        live.observe(delta(3, { type: 'text_delta', text: ' summary' }))
++        expect(publisher.interrupt()).toEqual([{ streamId: 'claude:msg:3', text: 'second' }])
++
++        for (const end of [{ type: 'result' }, { type: 'system', subtype: 'init' }]) {
++            live.observe({ type: 'system', subtype: 'status', status: 'compacting' })
++            live.observe(end)
++            live.observe(event({ type: 'message_start', message: { id: 'next' } }))
++            live.observe(delta(0, { type: 'text_delta', text: 'after' }))
++            expect(publisher.interrupt()).toEqual([{ streamId: 'claude:next:0', text: 'after' }])
++        }
++    })
++
++    it('drops a message that Claude restarts', () => {
++        const publisher = idleLiveText()
++        const live = new ClaudeLiveText(publisher)
++        live.observe(event({ type: 'message_start', message: { id: 'msg' } }))
++        live.observe(delta(0, { type: 'text_delta', text: 'lost' }))
++        live.observe(event({ type: 'message_start', message: { id: 'retry' } }))
++        expect(publisher.interrupt()).toEqual([])
++    })
++})
+diff --git a/cli/src/claude/utils/claudeLiveText.ts b/cli/src/claude/utils/claudeLiveText.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..57a891f4e9300e9fa6e9590afd926c6738b3896f
+--- /dev/null
++++ b/cli/src/claude/utils/claudeLiveText.ts
+@@ -0,0 +1,66 @@
++import { isObject } from '@hapi/protocol'
++import type { LiveTextKind } from '@hapi/protocol/liveText'
++import type { LiveTextPublisher } from '@/api/liveText'
++import type { SDKAssistantMessage, SDKMessage } from '@/claude/sdk'
++
++type LiveBlock = { streamId: string; kind: LiveTextKind; completed: boolean }
++
++/** Feeds the main agent's partial-message events into the live text channel. */
++export class ClaudeLiveText {
++    private messageId: string | null = null
++    private readonly blocks = new Map<number, LiveBlock>()
++    private compacting = false
++
++    constructor(private readonly publisher: LiveTextPublisher) {}
++
++    observe(message: SDKMessage): void {
++        if (message.type === 'system') {
++            // Claude writes its compaction summary through the same stream.
++            if (message.subtype === 'status') this.compacting = message.status === 'compacting'
++            // `init`: an aborted compaction never reports its end, but the next process starts over.
++            if (message.subtype === 'compact_boundary' || message.subtype === 'init') this.compacting = false
++            return
++        }
++        // A manual /compact may finish with only a result.
++        if (message.type === 'result') this.compacting = false
++        if (message.type !== 'stream_event' || message.parent_tool_use_id || this.compacting) return
++        const event = isObject(message.event) ? message.event : null
++        if (!event) return
++        if (event.type === 'message_start') {
++            // A retried request starts a new message without completing the old one.
++            for (const block of this.blocks.values()) if (!block.completed) this.publisher.discard(block.streamId)
++            this.blocks.clear()
++            this.messageId = isObject(event.message) && typeof event.message.id === 'string' ? event.message.id : null
++            return
++        }
++        if (event.type !== 'content_block_delta' || this.messageId === null || typeof event.index !== 'number') return
++        const delta = isObject(event.delta) ? event.delta : null
++        const kind = delta?.type === 'text_delta' ? 'text' : delta?.type === 'thinking_delta' ? 'reasoning' : null
++        const text = kind === 'text' ? delta?.text : delta?.thinking
++        if (!kind || typeof text !== 'string') return
++        let block = this.blocks.get(event.index)
++        if (!block) {
++            block = { streamId: `claude:${this.messageId}:${event.index}`, kind, completed: false }
++            this.blocks.set(event.index, block)
++        }
++        if (!block.completed) this.publisher.append(block.streamId, kind, text)
++    }
++
++    /**
++     * Streams that a completed assistant message replaces. Claude sends one
++     * message per finished block, in order and under the streamed message id.
++     */
++    match(message: SDKAssistantMessage): string[] {
++        if (message.parent_tool_use_id || (message.message as { id?: unknown }).id !== this.messageId) return []
++        if (!Array.isArray(message.message.content)) return []
++        const streamIds: string[] = []
++        for (const content of message.message.content) {
++            const kind = content.type === 'text' ? 'text' : content.type === 'thinking' ? 'reasoning' : null
++            const block = kind && [...this.blocks.values()].find((candidate) => !candidate.completed && candidate.kind === kind)
++            if (!block) continue
++            block.completed = true
++            streamIds.push(block.streamId)
++        }
++        return streamIds
++    }
++}
+diff --git a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+index 700f6375af9ed0b1a48b9816be2e09840697a7a4..10039df2e6c46b2721cfe52fec89d3aa66f29e38 100644
+--- a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+@@ -1489,6 +1489,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+@@ -1546,6 +1547,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+index 7a3e0575d976fe4e7ce11f03a75932779bb7b862..fae6cbe2b9b00193affd9169c572f71db2a02c58 100644
+--- a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
++++ b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+@@ -1660,6 +1660,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/attachment/golden.ts.json b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+index 6f6c5c581ac874bc11fa05660489782f679a096f..32035756e75d1c5ea2f1bd316f2f96f39230b865 100644
+--- a/cli/src/parity/corpus/claude/attachment/golden.ts.json
++++ b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+@@ -1271,6 +1271,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+index 9a38e70686ec06ee7373ea56b0052a9e04dcb730..568e228aea826dc9193805bcd528f2045eca9a95 100644
+--- a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+@@ -1477,6 +1477,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/compact/golden.ts.json b/cli/src/parity/corpus/claude/compact/golden.ts.json
+index d48eb976c9837a6c4dc62b3350eb2a12f8f98f07..5ee0dfc3a4610ac481b6ccfbf786be3cf50aea52 100644
+--- a/cli/src/parity/corpus/claude/compact/golden.ts.json
++++ b/cli/src/parity/corpus/claude/compact/golden.ts.json
+@@ -987,6 +987,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+index 7cd3a0875f691cc40566f550bf2c7daa734faad1..0514807baba4873ef6c363344af4c4b680e4a270 100644
+--- a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
++++ b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+@@ -1702,6 +1702,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/fork/golden.ts.json b/cli/src/parity/corpus/claude/fork/golden.ts.json
+index 18d02644638b568f978d8f1ef330d88211c2ec23..cb03938741c4c9c2858d308ad70ac3a87b9bd8cc 100644
+--- a/cli/src/parity/corpus/claude/fork/golden.ts.json
++++ b/cli/src/parity/corpus/claude/fork/golden.ts.json
+@@ -1292,6 +1292,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/interrupt/golden.ts.json b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+index dfbdedc9b464e4b669aa2aa5860eb3ff7196c8b8..a8d675a15203ee98a47dd6e0c3a747dedfaff9aa 100644
+--- a/cli/src/parity/corpus/claude/interrupt/golden.ts.json
++++ b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+@@ -1204,6 +1204,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+index fe07a4201a979e77559e5bbc6f3f5a8269680163..7da5ce460cbb7547d1ef57bf894e20928d8bfd2a 100644
+--- a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+@@ -1622,6 +1622,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--model",
+diff --git a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+index 5f8b23e345fc431d714af439328650ccdd9b25c8..77b53915af5992bdbd628b1f99c6fbcc7a1ca4e5 100644
+--- a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+@@ -1262,6 +1262,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+index 0e2012e43f909a4a817a4d291c7759096afb3d21..1a1fd4de8834d1f0b1a27d79405a5317901e3e0d 100644
+--- a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+@@ -1842,6 +1842,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+@@ -1924,6 +1925,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+index d8e3930497b2e9c4a3f7f304bedefbcc9dc1d24b..33e49cb618f2af04db66817b9fa7772792ddc8f3 100644
+--- a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
++++ b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+@@ -1130,6 +1130,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/steer/golden.ts.json b/cli/src/parity/corpus/claude/steer/golden.ts.json
+index b8870cf3ed98b0b024625bf2d205b134a8c79e64..5e37ca1b79ac5074a39f147960cf8ee28bf10d24 100644
+--- a/cli/src/parity/corpus/claude/steer/golden.ts.json
++++ b/cli/src/parity/corpus/claude/steer/golden.ts.json
+@@ -1493,6 +1493,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+index a361eb16c10a5a4a9ce3abf109c936627b5d983c..9f03b53ebd29926325f02273cc0986ae06295876 100644
+--- a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+@@ -1523,6 +1523,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+index 8c0308b4ed4416151c34c74fcc2253f07df8568e..1d0429fe63300f0373bfe79270a08352d83b580f 100644
+--- a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+@@ -1405,6 +1405,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",
+diff --git a/cli/src/test/idleLiveText.ts b/cli/src/test/idleLiveText.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2345884b0c5090546afd278d6908534ebb731f48
+--- /dev/null
++++ b/cli/src/test/idleLiveText.ts
+@@ -0,0 +1,4 @@
++import { LiveTextPublisher } from '@/api/liveText'
++
++/** A real publisher nobody watches, for session fakes that do not test live text. */
++export const idleLiveText = () => new LiveTextPublisher({ ready: () => false, delta: () => {}, end: () => {} })
+diff --git a/docs/api/client-contract/sse.md b/docs/api/client-contract/sse.md
+index aca99ab07bf827851f04b65763201d606f60ce20..77afcb1d7728d72f51a1e18f02f076338263344b 100644
+--- a/docs/api/client-contract/sse.md
++++ b/docs/api/client-contract/sse.md
+@@ -46,7 +46,7 @@ data: {"type":"session-updated","sessionId":"...","data":{...}}
+ ```
+ 
+ - **Broadcast events** (replayed and live) carry an `id:` field.
+-- **`connection-changed`, `heartbeat`, and `toast` frames carry NO `id`.** SSE cursors are sticky: a frame without `id` must keep the previously seen id (native `EventSource` does this automatically; hand-rolled parsers must replicate it). A heartbeat must never reset or blank your cursor.
++- **`connection-changed`, `heartbeat`, `toast`, `message-delta` and `message-delta-end` frames carry NO `id`.** SSE cursors are sticky: a frame without `id` must keep the previously seen id (native `EventSource` does this automatically; hand-rolled parsers must replicate it). A heartbeat must never reset or blank your cursor.
+ - The server never sends `retry:`; reconnect policy is entirely client-owned (see [Reconnect policy](#reconnect-policy-normative-recommendation)).
+ 
+ ### Event id format
+@@ -61,7 +61,7 @@ data: {"type":"session-updated","sessionId":"...","data":{...}}
+ 
+ ### Replay ring
+ 
+-The hub keeps the last **256** broadcast events, capped at **2 MiB** of JSON (oldest evicted first; the byte cap always keeps at least one entry). `toast` frames are not recorded (they are visibility-targeted, not broadcast).
++The hub keeps the last **256** broadcast events, capped at **2 MiB** of JSON (oldest evicted first; the byte cap always keeps at least one entry). `toast`, `message-delta` and `message-delta-end` frames are not recorded (they are visibility-targeted, not broadcast).
+ 
+ ---
+ 
+@@ -124,6 +124,8 @@ Hub-side delivery (`SSEManager.shouldSend`):
+ | `connection-changed` | the connection itself |
+ | `heartbeat` | every connection |
+ | `toast` | every **visible** connection in the namespace, regardless of filter (no `id`, never replayed) |
++| `message-delta` | **visible** connections with a matching `sessionId`; never `all=true` connections (no `id`, never replayed) |
++| `message-delta-end` | connections with a matching `sessionId`, visible or not; never `all=true` connections (no `id`, never replayed) |
+ | `message-received`, `scheduled-matured` | `all=true` connections + matching `sessionId` connections |
+ | `session-added` / `session-updated` / `session-removed` / `session-ended` / `messages-invalidated` / `messages-consumed` / `messages-indeterminate` / `messages-requeued` / `message-cancelled` | `all=true` connections + matching `sessionId` connections |
+ | `machine-updated`, `machine-agy-models-updated` | `all=true` connections + matching `machineId` connections |
+@@ -134,7 +136,7 @@ The two connections have **no ordering relationship with each other** — the sa
+ 
+ ---
+ 
+-## SyncEvent union (16 types)
++## SyncEvent union (18 types)
+ 
+ Schema: `SyncEventSchema` in `shared/src/schemas.ts` (discriminated on `type`). All events except `connection-changed` carry `namespace?: string`. Ignore unknown event types.
+ 
+@@ -144,6 +146,8 @@ Schema: `SyncEventSchema` in `shared/src/schemas.ts` (discriminated on `type`).
+ | `session-updated` | `sessionId`, `data?: Session \| SessionPatch` | See [Versioned patch algorithm](#versioned-patch-algorithm). |
+ | `session-removed` | `sessionId` | Drop the session from the list, drop its detail cache, clear its message window. |
+ | `message-received` | `sessionId`, `message: DecryptedMessage` | Ingest into the message window; advance the tail cursor (see [pagination](./pagination.md)). Also fired for the caller's own send (the localId echo). |
++| `message-delta` | `sessionId`, `streamId`, `kind: 'text'\|'reasoning'`, `offset`, `text` | Text the agent is still writing. See [Live text](#live-text). |
++| `message-delta-end` | `sessionId`, `streamId` | Drop this live stream. No completed message replaces it. |
+ | `messages-invalidated` | `sessionId`; rewind may also include `reason: 'rewind'` and `truncateFromLocalId` | Message history changed **structurally** (rewind, fork, import, clear). For a rewind, retain only the known prefix through the client boundary before tail-syncing; for every other invalidation, discard the whole window and run a fresh tail sync. Global scope: refetch the session list. |
+ | `scheduled-matured` | `sessionId` | A scheduled message became due and was handed to the agent. Refetch list/queue indicators. |
+ | `session-ended` | `sessionId`, `reason?: 'completed'\|'terminated'\|'error'\|'handoff'\|'cleared'` | Session lifecycle signal (the `session-updated` flow still carries the state change). |
+@@ -224,6 +228,18 @@ Client rules:
+ 
+ ---
+ 
++## Live text
++
++`message-delta` shows an answer while the agent writes it. It is optional: a client that ignores it still receives every completed message.
++
++- `offset` counts UTF-16 code units. `offset: 0` replaces the whole stream. Otherwise append `text` where `offset` equals the current length, and skip any part you already have.
++- If `offset` is past the current length, text is missing. Drop the stream and ignore it until the next `offset: 0`.
++- After every connect the hub sends each open stream from `offset: 0`, long ones in several frames. Clear your live streams on `connection-changed`. Keep them while hidden: ends and completed messages still arrive, and the missing text follows when the connection becomes visible again.
++- A stored message replaces the streams it names: `data.id` for `codex` content of type `message` or `reasoning`, and `data.liveStreamIds` for `output` content. Remove the live text in the same render that shows the message.
++- Live text is never stored. Do not use it for notifications, unread state, cursors or search.
++
++Reference: `shared/src/liveText.ts`, `web/src/lib/live-text-store.ts`.
++
+ ## Visibility
+ 
+ `POST /api/visibility` with body `{"subscriptionId": "<from connection-changed>", "visibility": "visible" | "hidden"}` → `{"ok": true}`. Errors: `400` invalid body, `404` unknown `subscriptionId` (or namespace mismatch), `503` hub not ready. Each new connection has a **new** `subscriptionId` — re-report after every reconnect (the web reference reports both of its connections on every foreground/background transition and retries a failed report after 2 s).
+diff --git a/hub/src/socket/handlers/cli/index.ts b/hub/src/socket/handlers/cli/index.ts
+index c93cc74f90e570541bc469d6784f3ed978375464..6b1357fd6619e0cad5b4beb567bf8094f01ed9cd 100644
+--- a/hub/src/socket/handlers/cli/index.ts
++++ b/hub/src/socket/handlers/cli/index.ts
+@@ -2,6 +2,7 @@ import type { BackgroundTask, CodexCollaborationMode, PermissionMode } from '@ha
+ import type { Store, StoredMachine, StoredSession } from '../../../store'
+ import type { RpcRegistry } from '../../rpcRegistry'
+ import type { SyncEvent } from '../../../sync/syncEngine'
++import type { LiveTextRelay } from '../../../sse/liveTextRelay'
+ import type { TerminalRegistry } from '../../terminalRegistry'
+ import type { CliSocketWithData, SocketServer } from '../../socketTypes'
+ import type { AccessErrorReason, AccessResult } from './types'
+@@ -41,6 +42,7 @@ type MachineAlivePayload = {
+ export type CliHandlersDeps = {
+     io: SocketServer
+     store: Store
++    liveText?: LiveTextRelay
+     rpcRegistry: RpcRegistry
+     terminalRegistry: TerminalRegistry
+     onSessionAlive?: (payload: SessionAlivePayload) => void
+@@ -87,7 +89,7 @@ const SESSION_ACCESS_CACHE_TTL_MS = 1_000
+ const SESSION_ACCESS_CACHE_MAX_SESSIONS = 64
+ 
+ export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlersDeps): void {
+-    const { io, store, rpcRegistry, terminalRegistry, onSessionAlive, onSessionReady, onSessionEnd, onMachineAlive, onSessionChildExited, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
++    const { io, store, liveText, rpcRegistry, terminalRegistry, onSessionAlive, onSessionReady, onSessionEnd, onMachineAlive, onSessionChildExited, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
+     const terminalNamespace = io.of('/terminal')
+     const namespace = typeof socket.data.namespace === 'string' ? socket.data.namespace : null
+ 
+@@ -156,6 +158,10 @@ export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlers
+     const sessionId = typeof auth?.sessionId === 'string' ? auth.sessionId : null
+     if (sessionId && resolveSessionAccess(sessionId).ok) {
+         socket.join(`session:${sessionId}`)
++        // The CLI that writes this session answers with its open streams from the start.
++        if (liveText?.isWatched(sessionId)) socket.emit('live-text:watch', { sessionId, active: true })
++        // Nobody is reading what a lost connection left behind, and this CLI does not know about it.
++        else liveText?.clear(sessionId)
+     }
+ 
+     const machineId = typeof auth?.machineId === 'string' ? auth.machineId : null
+@@ -175,6 +181,7 @@ export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlers
+     registerRpcHandlers(socket, rpcRegistry)
+     registerSessionHandlers(socket, {
+         store,
++        liveText,
+         resolveSessionAccess,
+         emitAccessError,
+         onSessionAlive,
+diff --git a/hub/src/socket/handlers/cli/sessionHandlers.ts b/hub/src/socket/handlers/cli/sessionHandlers.ts
+index 60dfb6fd2a49c78cedbe8e5b8117b16c88e4094e..a6a9581edf790c4181e7f6526ab23da21e0781ab 100644
+--- a/hub/src/socket/handlers/cli/sessionHandlers.ts
++++ b/hub/src/socket/handlers/cli/sessionHandlers.ts
+@@ -3,9 +3,11 @@ import { z } from 'zod'
+ import { randomUUID } from 'node:crypto'
+ import type { CopilotAgentMode } from '@hapi/protocol'
+ import type { AgentState, BackgroundTask, CodexCollaborationMode, Metadata, PermissionMode } from '@hapi/protocol/types'
++import { getCompletedLiveStreamIds, LiveTextDeltaSchema, LiveTextStreamIdSchema } from '@hapi/protocol/liveText'
+ import { getToolCallId, isRedundantGoalStatusEventContent } from '@hapi/protocol/messages'
+ import type { Store, StoredSession } from '../../../store'
+ import type { SyncEvent } from '../../../sync/syncEngine'
++import type { LiveTextRelay } from '../../../sse/liveTextRelay'
+ import { forgetSteerSentAt, takeSteerSentAt } from '../../../sync/steerSentAt'
+ import { extractTodoWriteTodosFromMessageContent } from '../../../sync/todos'
+ import { extractTeamStateFromMessageContent, applyTeamStateDelta } from '../../../sync/teams'
+@@ -119,8 +121,12 @@ function preserveHubOwnedMetadata(incoming: unknown, current: unknown): unknown
+     return next
+ }
+ 
++const liveTextSchema = LiveTextDeltaSchema.extend({ sid: z.string() })
++const liveTextEndSchema = z.object({ sid: z.string(), streamId: LiveTextStreamIdSchema })
++
+ export type SessionHandlersDeps = {
+     store: Store
++    liveText?: LiveTextRelay
+     resolveSessionAccess: ResolveSessionAccess
+     emitAccessError: EmitAccessError
+     onSessionAlive?: (payload: SessionAlivePayload) => void
+@@ -143,7 +149,7 @@ export type SessionHandlersDeps = {
+ }
+ 
+ export function registerSessionHandlers(socket: CliSocketWithData, deps: SessionHandlersDeps): void {
+-    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
++    const { store, liveText, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
+ 
+     socket.on('native-queue-message', data => {
+         const parsed = z.object({ sid: z.string(), localId: z.string().min(1), text: z.string().nullable() }).safeParse(data)
+@@ -169,6 +175,19 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
+         }
+     })
+ 
++    socket.on('live-text', (data: unknown) => {
++        const parsed = liveTextSchema.safeParse(data)
++        if (!parsed.success || !resolveSessionAccess(parsed.data.sid).ok) return
++        const { sid, ...delta } = parsed.data
++        liveText?.handleDelta(sid, delta, socket.id)
++    })
++
++    socket.on('live-text-end', (data: unknown) => {
++        const parsed = liveTextEndSchema.safeParse(data)
++        if (!parsed.success || !resolveSessionAccess(parsed.data.sid).ok) return
++        liveText?.handleEnd(parsed.data.sid, parsed.data.streamId)
++    })
++
+     socket.on('message', (data: unknown) => {
+         const parsed = messageSchema.safeParse(data)
+         if (!parsed.success) {
+@@ -220,6 +239,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
+             ? store.messages.upsertToolCallMessage(sid, content, callId, localId, createdAt)
+             : store.messages.addMessageSweepingLiveSnapshots(sid, content, localId, undefined, createdAt)
+         const msg = stored.message
++        liveText?.handleCompleted(sid, getCompletedLiveStreamIds(content))
+         // A merged row keeps its first snapshot's createdAt for stable
+         // ordering, but derived todo/team versions must strictly advance
+         // (setSessionTodos/setSessionTeamState gate on *_updated_at < candidate),
+diff --git a/hub/src/socket/server.ts b/hub/src/socket/server.ts
+index 5a5c7d6a60733c5bf7273b7d7b6a67d8e20a33c9..6f690b699c47ae85fda4dd2e53b0db296561f8f6 100644
+--- a/hub/src/socket/server.ts
++++ b/hub/src/socket/server.ts
+@@ -11,6 +11,7 @@ import { registerTerminalHandlers } from './handlers/terminal'
+ import { RpcRegistry } from './rpcRegistry'
+ import { SOCKET_MAX_HTTP_BUFFER_SIZE } from './socketLimits'
+ import type { BackgroundTask } from '@hapi/protocol/types'
++import type { LiveTextRelay } from '../sse/liveTextRelay'
+ import type { SyncEvent } from '../sync/syncEngine'
+ import { TerminalRegistry } from './terminalRegistry'
+ import { clearUserTerminalBuffer } from './userTerminalBuffer'
+@@ -35,6 +36,7 @@ function resolveEnvNumber(name: string, fallback: number): number {
+ 
+ export type SocketServerDeps = {
+     store: Store
++    liveText?: LiveTextRelay
+     jwtSecret: Uint8Array
+     corsOrigins?: string[]
+     getSession?: (sessionId: string) => { active: boolean; namespace: string } | null
+@@ -128,6 +130,7 @@ export function createSocketServer(deps: SocketServerDeps): {
+     cliNs.on('connection', (socket) => registerCliHandlers(socket as CliSocketWithData, {
+         io,
+         store: deps.store,
++        liveText: deps.liveText,
+         rpcRegistry,
+         terminalRegistry,
+         onSessionAlive: deps.onSessionAlive,
+diff --git a/hub/src/sse/liveTextRelay.test.ts b/hub/src/sse/liveTextRelay.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..67c0b7129234174b5740cf95557413116612d996
+--- /dev/null
++++ b/hub/src/sse/liveTextRelay.test.ts
+@@ -0,0 +1,110 @@
++import { describe, expect, it, jest } from 'bun:test'
++import type { SyncEvent } from '../sync/syncEngine'
++import { VisibilityTracker } from '../visibility/visibilityTracker'
++import { LiveTextRelay } from './liveTextRelay'
++import { SSEManager } from './sseManager'
++
++function setup() {
++    const tracker = new VisibilityTracker()
++    const sse = new SSEManager(0, tracker)
++    const watch: Array<[string, boolean]> = []
++    const relay = new LiveTextRelay(sse, (sessionId, active) => { watch.push([sessionId, active]) })
++    const connect = (id: string, options: { sessionId?: string; all?: boolean; visible?: boolean; send?: () => void | Promise<void> } = {}) => {
++        const events: SyncEvent[] = []
++        const ids: Array<string | undefined> = []
++        sse.subscribe({
++            id, namespace: 'default', all: options.all ?? !options.sessionId, sessionId: options.sessionId ?? null,
++            visibility: options.visible === false ? 'hidden' : 'visible',
++            send: (event, eventId) => { events.push(event); ids.push(eventId); return options.send?.() },
++            sendHeartbeat: () => {}
++        })
++        sse.startLive(id)
++        const texts = () => events.flatMap((event) => event.type === 'message-delta' ? [[event.offset, event.text]] : [])
++        return { events, ids, texts }
++    }
++    const delta = (offset: number, text: string) => relay.handleDelta('s', { streamId: 'a', kind: 'text', offset, text }, 'cli')
++    return { tracker, sse, relay, watch, connect, delta }
++}
++
++describe('LiveTextRelay', () => {
++    it('streams only to visible viewers of the session and catches up late ones', () => {
++        const { tracker, sse, relay, watch, connect, delta } = setup()
++        delta(0, 'nobody is watching')
++        const global = connect('global')
++        const both = connect('both', { sessionId: 's', all: true })
++        const hidden = connect('hidden', { sessionId: 's', visible: false })
++        expect(watch).toEqual([])
++        const first = connect('first', { sessionId: 's' })
++        expect(watch).toEqual([['s', true]])
++        delta(0, 'Hel')
++        delta(3, 'lo')
++        const second = connect('second', { sessionId: 's' })
++        expect(first.texts()).toEqual([[0, 'Hel'], [3, 'lo']])
++        expect(second.texts()).toEqual([[0, 'Hello']])
++        expect(first.ids).toEqual([undefined, undefined])
++        expect([global.events, both.events, hidden.events]).toEqual([[], [], []])
++        tracker.setVisibility('hidden', 'default', 'visible')
++        sse.refreshLive('hidden')
++        expect(hidden.texts()).toEqual([[0, 'Hello']])
++        relay.handleCompleted('s', ['a'])
++        expect(connect('third', { sessionId: 's' }).events).toEqual([])
++        relay.stop()
++    })
++
++    it('ends the old streams, on hidden pages too, when another connection takes over', () => {
++        const { tracker, sse, relay, connect, delta } = setup()
++        const viewer = connect('viewer', { sessionId: 's' })
++        const other = connect('other', { sessionId: 's' })
++        delta(0, 'Hello')
++        tracker.setVisibility('viewer', 'default', 'hidden')
++        sse.refreshLive('viewer')
++        relay.handleDelta('s', { streamId: 'b', kind: 'text', offset: 0, text: 'New' }, 'restarted cli')
++        expect(viewer.events.at(-1)?.type).toBe('message-delta-end')
++        expect(other.events.slice(-2).map(({ type }) => type)).toEqual(['message-delta-end', 'message-delta'])
++        relay.stop()
++    })
++
++    it('keeps open text for viewers that return after a long time', () => {
++        jest.useFakeTimers()
++        try {
++            const { tracker, sse, relay, watch, connect, delta } = setup()
++            const viewer = connect('viewer', { sessionId: 's' })
++            delta(0, 'Hello')
++            tracker.setVisibility('viewer', 'default', 'hidden')
++            sse.refreshLive('viewer')
++            jest.advanceTimersByTime(10_000)
++            expect(watch.at(-1)).toEqual(['s', false])
++            tracker.setVisibility('viewer', 'default', 'visible')
++            sse.refreshLive('viewer')
++            // The CLI starts over, but the viewer gets only what it lacks.
++            delta(0, 'Hello again')
++            expect(viewer.events.map(({ type }) => type)).toEqual(['message-delta', 'message-delta'])
++            expect(viewer.texts()).toEqual([[0, 'Hello'], [5, ' again']])
++            relay.stop()
++        } finally { jest.useRealTimers() }
++    })
++
++    it('never queues much for a slow viewer, and continues where it stopped', async () => {
++        const { tracker, sse, relay, connect, delta } = setup()
++        const writes: Array<() => void> = []
++        const viewer = connect('slow', { sessionId: 's', send: () => new Promise<void>((resolve) => { writes.push(resolve) }) })
++        const text = `x${'😀'.repeat(80_000)}`
++        delta(0, text)
++        delta(text.length, 'end')
++        for (const visibility of ['hidden', 'visible'] as const) {
++            tracker.setVisibility('slow', 'default', visibility)
++            sse.refreshLive('slow')
++        }
++        let most = 0
++        // Without waiting for another delta: the agent may have paused.
++        while (writes.length > 0) {
++            most = Math.max(most, writes.length)
++            writes.shift()!()
++            await new Promise((resolve) => setTimeout(resolve, 0))
++        }
++        expect(most).toBeLessThan(5)
++        expect(viewer.texts().map(([, part]) => part).join('')).toBe(`${text}end`)
++        expect(viewer.texts().filter(([, part]) => /[\ud800-\udbff]$/.test(String(part)))).toEqual([])
++        relay.stop()
++    })
++})
+diff --git a/hub/src/sse/liveTextRelay.ts b/hub/src/sse/liveTextRelay.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca6ae69413bc6a7f7d9ae754ffae5ba207e1548d
+--- /dev/null
++++ b/hub/src/sse/liveTextRelay.ts
+@@ -0,0 +1,115 @@
++import {
++    applyLiveTextDelta,
++    LIVE_TEXT_MAX_CHARS,
++    LIVE_TEXT_MAX_STREAMS,
++    type LiveTextDelta,
++    type LiveTextKind
++} from '@hapi/protocol/liveText'
++import type { SSEManager } from './sseManager'
++
++const UNWATCH_DELAY_MS = 5_000
++
++type Timer = ReturnType<typeof setTimeout>
++
++/**
++ * Passes live text from a CLI to the clients looking at its session. Nothing
++ * here touches the database. The CLI sends only while the session is watched.
++ * Open streams stay in memory for viewers that join or return, until the stream
++ * completes, another connection writes the session, or the session ends. After
++ * a CLI died this is the only copy: best effort, never stored.
++ */
++export class LiveTextRelay {
++    private readonly streams = new Map<string, Map<string, { kind: LiveTextKind; text: string }>>()
++    /** The connection each session's open streams came from. */
++    private readonly producers = new Map<string, string>()
++    private readonly watched = new Set<string>()
++    private readonly unwatchTimers = new Map<string, Timer>()
++
++    constructor(
++        private readonly sse: SSEManager,
++        private readonly sendWatch: (sessionId: string, active: boolean) => void
++    ) {
++        sse.setLiveSource({
++            onViewersChanged: (sessionId, viewers) => this.handleViewers(sessionId, viewers),
++            openStreams: (sessionId) => this.streams.get(sessionId)
++        })
++    }
++
++    isWatched(sessionId: string): boolean {
++        return this.watched.has(sessionId)
++    }
++
++    handleDelta(sessionId: string, delta: LiveTextDelta, producer: string): void {
++        if (!this.watched.has(sessionId)) return
++        if (this.producers.get(sessionId) !== producer) {
++            // A new connection sends every open stream again from the start.
++            this.clear(sessionId)
++            this.producers.set(sessionId, producer)
++        }
++        let streams = this.streams.get(sessionId)
++        const current = streams?.get(delta.streamId)
++        if (!current && (streams?.size ?? 0) >= LIVE_TEXT_MAX_STREAMS) return
++        const text = applyLiveTextDelta(current?.text, delta)
++        if (text === null || text.length > LIVE_TEXT_MAX_CHARS) {
++            this.handleEnd(sessionId, delta.streamId)
++            return
++        }
++        if (current?.text.startsWith(text)) return
++        // Viewers only ever append, so different text has to start over.
++        if (current && delta.offset === 0 && !text.startsWith(current.text)) this.handleEnd(sessionId, delta.streamId)
++        streams = this.streams.get(sessionId)
++        if (!streams) this.streams.set(sessionId, streams = new Map())
++        streams.set(delta.streamId, { kind: delta.kind, text })
++        this.sse.sendLive(sessionId)
++    }
++
++    handleEnd(sessionId: string, streamId: string): void {
++        if (this.drop(sessionId, streamId)) this.sse.endLive(sessionId, streamId)
++    }
++
++    /** Clients drop these themselves when the completed message reaches them. */
++    handleCompleted(sessionId: string, streamIds: string[]): void {
++        for (const streamId of streamIds) {
++            if (this.drop(sessionId, streamId)) this.sse.forgetLive(sessionId, streamId)
++        }
++    }
++
++    clear(sessionId: string): void {
++        this.producers.delete(sessionId)
++        for (const streamId of [...this.streams.get(sessionId)?.keys() ?? []]) this.handleEnd(sessionId, streamId)
++    }
++
++    stop(): void {
++        for (const timer of this.unwatchTimers.values()) clearTimeout(timer)
++        this.unwatchTimers.clear()
++        this.streams.clear()
++        this.producers.clear()
++        this.watched.clear()
++    }
++
++    private handleViewers(sessionId: string, viewers: number): void {
++        clearTimeout(this.unwatchTimers.get(sessionId))
++        this.unwatchTimers.delete(sessionId)
++        if (viewers > 0) {
++            if (this.watched.has(sessionId)) return
++            this.watched.add(sessionId)
++            this.sendWatch(sessionId, true)
++            return
++        }
++        if (!this.watched.has(sessionId)) return
++        const timer = setTimeout(() => {
++            this.unwatchTimers.delete(sessionId)
++            this.watched.delete(sessionId)
++            this.sendWatch(sessionId, false)
++        }, UNWATCH_DELAY_MS)
++        timer.unref?.()
++        this.unwatchTimers.set(sessionId, timer)
++    }
++
++    private drop(sessionId: string, streamId: string): boolean {
++        const streams = this.streams.get(sessionId)
++        if (!streams?.delete(streamId)) return false
++        if (streams.size === 0) this.streams.delete(sessionId)
++        return true
++    }
++}
+diff --git a/hub/src/sse/sseManager.ts b/hub/src/sse/sseManager.ts
+index 49bff5b243689adb76b8873f83852da5ec5c3f1e..6b402a9a6ca2b9d862929c4970f6b251e94a0472 100644
+--- a/hub/src/sse/sseManager.ts
++++ b/hub/src/sse/sseManager.ts
+@@ -1,4 +1,5 @@
+ import { createHash, randomUUID } from 'node:crypto'
++import type { LiveTextKind } from '@hapi/protocol/liveText'
+ import type { SyncEvent } from '../sync/syncEngine'
+ import type { VisibilityState } from '../visibility/visibilityTracker'
+ import type { VisibilityTracker } from '../visibility/visibilityTracker'
+@@ -18,6 +19,11 @@ type SSEConnection = SSESubscription & {
+     inflight: number
+     inflightBytes: number
+     pendingBytes: number
++    /** Counted as a viewer: handshake done, session-scoped and visible. */
++    live: boolean
++    liveReady: boolean
++    /** Characters of each open stream already written to this connection. */
++    liveSent: Map<string, number>
+     /**
+      * Non-null while a resumed connection is still writing its replay: live
+      * broadcasts land here instead of on the wire so replayed events keep
+@@ -41,7 +47,17 @@ const EVENT_BUFFER_CAPACITY = 256
+  */
+ const EVENT_BUFFER_MAX_BYTES = 2 * 1024 * 1024
+ 
++/** Above this backlog a connection gets no more live text until its writes drain. */
++const LIVE_BACKLOG_BYTES = 64 * 1024
++const LIVE_FRAME_CHARS = 16 * 1024
++
++type LiveTextSource = {
++    onViewersChanged: (sessionId: string, viewers: number) => void
++    openStreams: (sessionId: string) => ReadonlyMap<string, { kind: LiveTextKind; text: string }> | undefined
++}
++
+ export class SSEManager {
++    private liveSource: LiveTextSource | null = null
+     private readonly connections: Map<string, SSEConnection> = new Map()
+     private heartbeatTimer: NodeJS.Timeout | null = null
+     private readonly heartbeatMs: number
+@@ -91,6 +107,9 @@ export class SSEManager {
+             inflight: 0,
+             inflightBytes: 0,
+             pendingBytes: 0,
++            live: false,
++            liveReady: false,
++            liveSent: new Map(),
+             pending: null
+         }
+ 
+@@ -217,8 +236,12 @@ export class SSEManager {
+     }
+ 
+     unsubscribe(id: string): void {
++        const connection = this.connections.get(id)
+         this.connections.delete(id)
+         this.visibilityTracker.removeConnection(id)
++        if (connection?.live && connection.sessionId) {
++            this.liveSource?.onViewersChanged(connection.sessionId, this.countViewers(connection.sessionId))
++        }
+         if (this.connections.size === 0) {
+             this.stopHeartbeat()
+         }
+@@ -292,21 +315,108 @@ export class SSEManager {
+                 connection.close?.()
+                 continue
+             }
+-            try {
+-                const result = connection.send(event, eventId, serialized)
+-                if (result) {
+-                    connection.inflight++
+-                    connection.inflightBytes += eventBytes
+-                    void Promise.resolve(result).catch(() => {
+-                        this.unsubscribe(connection.id)
+-                        connection.close?.()
+-                    }).finally(() => { connection.inflight--; connection.inflightBytes -= eventBytes })
+-                }
+-            } catch {
+-                this.unsubscribe(connection.id)
+-                connection.close?.()
++            this.write(connection, event, serialized, eventId)
++        }
++    }
++
++    private write(connection: SSEConnection, event: SyncEvent, serialized: string, eventId?: string): void {
++        const eventBytes = serialized.length * 2
++        try {
++            const result = connection.send(event, eventId, serialized)
++            if (result) {
++                connection.inflight++
++                connection.inflightBytes += eventBytes
++                void Promise.resolve(result).catch(() => {
++                    this.unsubscribe(connection.id)
++                    connection.close?.()
++                }).finally(() => {
++                    connection.inflight--
++                    connection.inflightBytes -= eventBytes
++                    // The agent may pause here, so do not wait for its next delta.
++                    this.pumpLive(connection)
++                })
+             }
++        } catch {
++            this.unsubscribe(connection.id)
++            connection.close?.()
++        }
++    }
++
++    setLiveSource(source: LiveTextSource): void {
++        this.liveSource = source
++    }
++
++    /** Call once the handshake and any replay are on the wire. */
++    startLive(id: string): void {
++        const connection = this.connections.get(id)
++        if (!connection) return
++        connection.liveReady = true
++        this.refreshLive(id)
++    }
++
++    /** Re-evaluate a connection after its visibility changed. */
++    refreshLive(id: string): void {
++        const connection = this.connections.get(id)
++        if (!connection?.sessionId || connection.all || !this.liveSource) return
++        const live = connection.liveReady && this.visibilityTracker.isVisibleConnection(id)
++        if (live === connection.live) return
++        connection.live = live
++        this.liveSource.onViewersChanged(connection.sessionId, this.countViewers(connection.sessionId))
++        this.pumpLive(connection)
++    }
++
++    /** Send the session's viewers whatever live text they do not have yet. */
++    sendLive(sessionId: string): void {
++        for (const connection of this.connections.values()) {
++            if (connection.sessionId === sessionId) this.pumpLive(connection)
++        }
++    }
++
++    /** Hidden pages keep the text they had, so they are told as well. */
++    endLive(sessionId: string, streamId: string): void {
++        const event: SyncEvent = { type: 'message-delta-end', sessionId, streamId }
++        const serialized = JSON.stringify(event)
++        for (const connection of this.connections.values()) {
++            if (connection.sessionId === sessionId && connection.liveSent.delete(streamId)) {
++                this.write(connection, event, serialized)
++            }
++        }
++    }
++
++    /** The completed message replaces the stream, so clients need no end. */
++    forgetLive(sessionId: string, streamId: string): void {
++        for (const connection of this.connections.values()) {
++            if (connection.sessionId === sessionId) connection.liveSent.delete(streamId)
++        }
++    }
++
++    /**
++     * Continue where this connection's copy of each stream stops. Frames carry
++     * no id and skip the replay buffer: a new connection starts from nothing.
++     */
++    private pumpLive(connection: SSEConnection): void {
++        if (!connection.live) return
++        const sessionId = connection.sessionId!
++        for (const [streamId, { kind, text }] of this.liveSource?.openStreams(sessionId) ?? []) {
++            for (let offset = connection.liveSent.get(streamId) ?? 0; offset < text.length;) {
++                if (connection.inflightBytes > LIVE_BACKLOG_BYTES || !this.connections.has(connection.id)) return
++                let end = offset + LIVE_FRAME_CHARS
++                // Never cut a surrogate pair: the next frame may take a while.
++                if (/[\ud800-\udbff]/.test(text.charAt(end - 1))) end--
++                const event: SyncEvent = { type: 'message-delta', sessionId, streamId, kind, offset, text: text.slice(offset, end) }
++                offset += event.text.length
++                connection.liveSent.set(streamId, offset)
++                this.write(connection, event, JSON.stringify(event))
++            }
++        }
++    }
++
++    private countViewers(sessionId: string): number {
++        let viewers = 0
++        for (const connection of this.connections.values()) {
++            if (connection.live && connection.sessionId === sessionId) viewers++
+         }
++        return viewers
+     }
+ 
+     stop(): void {
+diff --git a/hub/src/startHub.ts b/hub/src/startHub.ts
+index 7bb24d0d9d7cfb5ba171989cc1c04b4fdaa0d445..5919a7c79eee875941358638049175bc29460b73 100644
+--- a/hub/src/startHub.ts
++++ b/hub/src/startHub.ts
+@@ -13,6 +13,7 @@ import { getOrCreateJwtSecret } from './config/jwtSecret'
+ import { getOrCreateOwnerId } from './config/ownerId'
+ import { createSocketServer } from './socket/server'
+ import { SSEManager } from './sse/sseManager'
++import { LiveTextRelay } from './sse/liveTextRelay'
+ import { getOrCreateVapidKeys } from './config/vapidKeys'
+ import { PushService } from './push/pushService'
+ import { PushNotificationChannel } from './push/pushNotificationChannel'
+@@ -201,8 +202,13 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
+     visibilityTracker = new VisibilityTracker()
+     sseManager = new SSEManager(30_000, visibilityTracker)
+ 
++    const liveText = new LiveTextRelay(sseManager, (sessionId, active) => {
++        socketServer.io.of('/cli').to(`session:${sessionId}`).emit('live-text:watch', { sessionId, active })
++    })
++
+     const socketServer = createSocketServer({
+         store,
++        liveText,
+         jwtSecret,
+         corsOrigins,
+         getSession: (sessionId) => {
+@@ -228,6 +234,9 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
+     })
+ 
+     syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
++    syncEngine.subscribe((event) => {
++        if (event.type === 'session-ended' || event.type === 'session-removed') liveText.clear(event.sessionId)
++    })
+     // Accountable principal for A2A work-graph notify ingest (P3).
+     syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
+     // #1717: hubs upgraded mid-flight would otherwise show no blocked chrome
+@@ -443,6 +452,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
+             await happyBot?.stop()
+             notificationHub?.stop()
+             syncEngine?.stop()
++            liveText.stop()
+             sseManager?.stop()
+             webServer?.stop()
+         }
+diff --git a/hub/src/web/routes/events.ts b/hub/src/web/routes/events.ts
+index aa5cec956cba50eb1956ed688bbbe3f455e249f4..a23051f1d6328e10e91d774e8b0a0846717f3b8b 100644
+--- a/hub/src/web/routes/events.ts
++++ b/hub/src/web/routes/events.ts
+@@ -130,6 +130,7 @@ export function createEventsRoutes(
+                     await stream.writeSSE({ data: item.serialized, id: item.eventId })
+                 }
+                 await manager.drainPending(subscriptionId)
++                manager.startLive(subscriptionId)
+ 
+                 await new Promise<void>((resolve) => {
+                     const done = () => resolve()
+@@ -162,6 +163,7 @@ export function createEventsRoutes(
+         if (!updated) {
+             return c.json({ error: 'Subscription not found' }, 404)
+         }
++        getSseManager()?.refreshLive(parsed.data.subscriptionId)
+ 
+         return c.json({ ok: true })
+     })
+diff --git a/shared/package.json b/shared/package.json
+index c3c80fdc597b00dd06cce75350a2cb87d8fabf1d..a8b6aafe3d9761cd01957aee20a6fbdb30527c60 100644
+--- a/shared/package.json
++++ b/shared/package.json
+@@ -13,6 +13,7 @@
+ "./forkBoundary": "./src/forkBoundary.ts",
+         "./localTranscript": "./src/localTranscript.ts",
+         "./messages": "./src/messages.ts",
++        "./liveText": "./src/liveText.ts",
+         "./slashCommands": "./src/slashCommands.ts",
+         "./buildInfo": "./src/buildInfo.ts",
+         "./conversationHistory": "./src/conversationHistory.ts",
+diff --git a/shared/src/index.ts b/shared/src/index.ts
+index 7619ab6dd706839c037cb7c60b26f649af434da6..9eaed4587f44d359e4b5487c18edfa61cd93e503 100644
+--- a/shared/src/index.ts
++++ b/shared/src/index.ts
+@@ -10,6 +10,7 @@ export * from './externalRefs'
+ export * from './projectRegistry'
+ export * from './prChipDisplay'
+ export * from './messages'
++export * from './liveText'
+ export * from './notifyAttention'
+ export * from './buildInfo'
+ export * from './conversationHistory'
+diff --git a/shared/src/liveText.test.ts b/shared/src/liveText.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dea600808320ff94285b6200463505772bf699e
+--- /dev/null
++++ b/shared/src/liveText.test.ts
+@@ -0,0 +1,19 @@
++import { describe, expect, it } from 'bun:test'
++import { applyLiveTextDelta, getCompletedLiveStreamIds } from './liveText'
++
++describe('live text', () => {
++    it('appends deltas, skips known text and reports gaps', () => {
++        expect(applyLiveTextDelta(undefined, { offset: 0, text: 'Hel' })).toBe('Hel')
++        expect(applyLiveTextDelta('Hel', { offset: 2, text: 'llo' })).toBe('Hello')
++        expect(applyLiveTextDelta('Hello', { offset: 1, text: 'el' })).toBe('Hello')
++        expect(applyLiveTextDelta('Hel', { offset: 4, text: 'o' })).toBeNull()
++        expect(applyLiveTextDelta(undefined, { offset: 1, text: 'x' })).toBeNull()
++    })
++
++    it('finds the streams that a stored message replaces', () => {
++        const agent = (type: string, data: unknown) => ({ role: 'agent', content: { type, data } })
++        expect(getCompletedLiveStreamIds(agent('output', { liveStreamIds: ['a', 1, 'b'] }))).toEqual(['a', 'b'])
++        expect(getCompletedLiveStreamIds(agent('codex', { type: 'reasoning', id: 'r' }))).toEqual(['r'])
++        expect(getCompletedLiveStreamIds(agent('codex', { type: 'tool-call', id: 't' }))).toEqual([])
++    })
++})
+diff --git a/shared/src/liveText.ts b/shared/src/liveText.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2595a0874bc2e30dfef923cd1eeca25d6f72eaf3
+--- /dev/null
++++ b/shared/src/liveText.ts
+@@ -0,0 +1,44 @@
++import { z } from 'zod'
++import { getReasoningStreamId, getTextStreamId, unwrapRoleWrappedRecordEnvelope } from './messages'
++import { isObject } from './utils'
++
++/** Bound the hub's memory. A stream that outgrows these falls back to its completed message. */
++export const LIVE_TEXT_MAX_CHARS = 256 * 1024
++export const LIVE_TEXT_MAX_STREAMS = 8
++
++export const LiveTextStreamIdSchema = z.string().min(1).max(512)
++
++/**
++ * Text an agent is still writing. Never stored: the completed message is the
++ * only durable record. `offset` is the UTF-16 position where `text` starts,
++ * and offset 0 replaces the whole stream.
++ */
++export const LiveTextDeltaSchema = z.object({
++    streamId: LiveTextStreamIdSchema,
++    kind: z.enum(['text', 'reasoning']),
++    offset: z.number().int().nonnegative(),
++    text: z.string().max(LIVE_TEXT_MAX_CHARS)
++})
++
++export type LiveTextDelta = z.infer<typeof LiveTextDeltaSchema>
++export type LiveTextKind = LiveTextDelta['kind']
++
++/** The stream's text after `delta`, or null when text in between is missing. */
++export function applyLiveTextDelta(current: string | undefined, delta: Pick<LiveTextDelta, 'offset' | 'text'>): string | null {
++    if (delta.offset === 0) return delta.text
++    if (current === undefined || delta.offset > current.length) return null
++    const known = current.length - delta.offset
++    return known >= delta.text.length ? current : current + delta.text.slice(known)
++}
++
++/** Live streams that this stored message replaces. */
++export function getCompletedLiveStreamIds(value: unknown): string[] {
++    const record = unwrapRoleWrappedRecordEnvelope(value)
++    if (record?.role !== 'agent' || !isObject(record.content)) return []
++    if (record.content.type === 'output') {
++        const ids = isObject(record.content.data) ? record.content.data.liveStreamIds : null
++        return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []
++    }
++    const streamId = getTextStreamId(value) ?? getReasoningStreamId(value)
++    return streamId === null ? [] : [streamId]
++}
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index 2d1d969ecb605628ddc037fe11d33193b99a4db7..ed9febc3d254d8f604315d23a96ee382270036b1 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -3,6 +3,7 @@ import { SessionReadStateSchema } from './sessionReadState'
+ import { COPILOT_AGENT_MODES, type CopilotAgentMode } from './copilotModes'
+ import { CODEX_COLLABORATION_MODES, PERMISSION_MODES } from './modes'
+ import { AgentConfigDescriptorSchema } from './agentConfig'
++import { LiveTextDeltaSchema, LiveTextStreamIdSchema } from './liveText'
+ import { githubPrIdentityKey, isValidGitHubHost } from './projectRegistry'
+ import { SUPPORTED_LIVE_DISMISSAL_CAP } from './sessionSummary'
+ 
+@@ -1095,6 +1096,15 @@ export const SyncEventSchema = z.discriminatedUnion('type', [
+         type: z.literal('message-received'),
+         message: DecryptedMessageSchema
+     }),
++    // Live text frames carry no SSE id and are never replayed.
++    SessionChangedSchema.extend({
++        type: z.literal('message-delta'),
++        ...LiveTextDeltaSchema.shape
++    }),
++    SessionChangedSchema.extend({
++        type: z.literal('message-delta-end'),
++        streamId: LiveTextStreamIdSchema
++    }),
+     SessionChangedSchema.extend({
+         type: z.literal('messages-invalidated'),
+         reason: z.literal('rewind').optional(),
+diff --git a/shared/src/socket.ts b/shared/src/socket.ts
+index 9b4923df1357480415603e56c6a1a274082f9bb5..e612763fb290028c90784e45a991c76925ed100b 100644
+--- a/shared/src/socket.ts
++++ b/shared/src/socket.ts
+@@ -2,6 +2,7 @@ import { z } from 'zod'
+ import type { CodexCollaborationMode, PermissionMode } from './modes'
+ import type { CopilotAgentMode } from './copilotModes'
+ import type { SessionEndReason } from './schemas'
++import type { LiveTextDelta } from './liveText'
+ export { SessionEndReasonSchema, type SessionEndReason } from './schemas'
+ 
+ export type SocketErrorReason = 'namespace-missing' | 'access-denied' | 'not-found'
+@@ -249,6 +250,8 @@ export interface ServerToClientEvents {
+     // Sent to the CLI when the last agent-terminal viewer leaves, so it stops
+     // streaming PTY output to the hub until someone subscribes again.
+     'agent-terminal:idle': (data: AgentTerminalRefreshPayload) => void
++    // Whether anyone is looking at the session. The CLI sends live text only while true.
++    'live-text:watch': (data: { sessionId: string; active: boolean }) => void
+     error: (data: { message: string; code?: SocketErrorReason; scope?: 'session' | 'machine'; id?: string }) => void
+ }
+ 
+@@ -258,6 +261,9 @@ export interface ClientToServerEvents {
+     // only honored by the hub for agent messages (no localId) — see
+     // messages.ts addMessage. Absent -> hub falls back to Date.now().
+     message: (data: { sid: string; message: unknown; localId?: string; createdAt?: number }) => void
++    'live-text': (data: LiveTextDelta & { sid: string }) => void
++    /** The stream was dropped without a completed message. */
++    'live-text-end': (data: { sid: string; streamId: string }) => void
+     'session-alive': (data: {
+         sid: string
+         time: number
+diff --git a/web/src/components/AssistantChat/HappyThread.tsx b/web/src/components/AssistantChat/HappyThread.tsx
+index 9cc5a5ed8b1b368dc18746e87104188c3ee038d9..87cc9444ed3c396759fb9d14d4607953e700515b 100644
+--- a/web/src/components/AssistantChat/HappyThread.tsx
++++ b/web/src/components/AssistantChat/HappyThread.tsx
+@@ -18,6 +18,7 @@ import {
+     type HappyChatContextValue,
+     type OlderHistoryLoadResult
+ } from '@/components/AssistantChat/context'
++import { LiveText } from '@/components/AssistantChat/LiveText'
+ import { HappyAssistantMessage } from '@/components/AssistantChat/messages/AssistantMessage'
+ import { HappyUserMessage } from '@/components/AssistantChat/messages/UserMessage'
+ import { HappySystemMessage } from '@/components/AssistantChat/messages/SystemMessage'
+@@ -3098,6 +3099,7 @@ export function HappyThread(props: {
+                             <div ref={messagesRef} className="happy-thread-messages flex flex-col gap-3">
+                                 <ThreadMessagesById components={THREAD_MESSAGE_COMPONENTS} />
+                             </div>
++                            <LiveText sessionId={props.sessionId} hidden={props.hasMoreNewerMessages} />
+                         </div>
+                     </div>
+                 </ThreadPrimitive.Viewport>
+diff --git a/web/src/components/AssistantChat/LiveText.test.tsx b/web/src/components/AssistantChat/LiveText.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2cff7eb167f8e3c4a29b3eda6dae350b061e46e
+--- /dev/null
++++ b/web/src/components/AssistantChat/LiveText.test.tsx
+@@ -0,0 +1,64 @@
++import { act, cleanup, render, renderHook } from '@testing-library/react'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { useConciseChatMode } from '@/hooks/useConciseChatMode'
++import { I18nProvider } from '@/lib/i18n-context'
++import { applyLiveText } from '@/lib/live-text-store'
++import { hideLiveSummaryFooter, LiveText } from './LiveText'
++
++vi.mock('@assistant-ui/react', async (importOriginal) => ({
++    ...await importOriginal<typeof import('@assistant-ui/react')>(),
++    useAuiState: () => ''
++}))
++
++describe('LiveText', () => {
++    beforeEach(() => { vi.useFakeTimers() })
++    afterEach(() => { cleanup(); vi.runAllTimers(); vi.useRealTimers() })
++
++    it.each(['AGENT_NOTI', 'AGENT_NOTIFY_SUMMARY {"status":', 'AGENT_NOTIFY_SUMMARY {"status":"done"}\n'])('hides the footer %j', (footer) => {
++        expect(hideLiveSummaryFooter(`Done.\n${footer}`).trim()).toBe('Done.')
++    })
++
++    it('links a reference whose definition comes in a later block', () => {
++        const { container } = render(<I18nProvider><LiveText sessionId="r" /></I18nProvider>)
++        act(() => {
++            applyLiveText('r', { streamId: 'a', kind: 'text', offset: 0, text: 'See [setup][guide].\n\nMore.\n\n[guide]: https://example.com/setup\n' })
++            vi.advanceTimersByTime(200)
++        })
++        expect(container.querySelector('a')?.textContent).toBe('setup')
++        expect(container.textContent).not.toContain('example.com')
++    })
++
++    it('leaves reasoning out of the concise view', () => {
++        const { result } = renderHook(() => useConciseChatMode())
++        const { container } = render(<I18nProvider><LiveText sessionId="c" /></I18nProvider>)
++        act(() => {
++            applyLiveText('c', { streamId: 'r', kind: 'reasoning', offset: 0, text: 'thinking' })
++            applyLiveText('c', { streamId: 'a', kind: 'text', offset: 0, text: 'answer' })
++            vi.advanceTimersByTime(200)
++        })
++        expect(container.textContent).toContain('thinking')
++        act(() => result.current.setConciseChatMode(true))
++        expect(container.textContent).toBe('answer')
++        act(() => result.current.setConciseChatMode(false))
++    })
++
++    it('shows finished and open blocks, and keeps them while hidden', () => {
++        const view = (hidden: boolean) => <I18nProvider><LiveText sessionId="s" hidden={hidden} /></I18nProvider>
++        const { container, rerender } = render(view(false))
++        act(() => {
++            applyLiveText('s', { streamId: 'a', kind: 'text', offset: 0, text: 'The **tide**\n\nrises' })
++            vi.advanceTimersByTime(200)
++        })
++        expect(container.querySelector('strong')?.textContent).toBe('tide')
++        expect(container.textContent).toContain('rises')
++
++        rerender(view(true))
++        expect(container.textContent).toBe('')
++        act(() => {
++            applyLiveText('s', { streamId: 'a', kind: 'text', offset: 19, text: ' twice' })
++            vi.advanceTimersByTime(200)
++        })
++        rerender(view(false))
++        expect(container.textContent).toContain('rises twice')
++    })
++})
+diff --git a/web/src/components/AssistantChat/LiveText.tsx b/web/src/components/AssistantChat/LiveText.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..7df9a535c646454fa1e35e8706ee958023925dea
+--- /dev/null
++++ b/web/src/components/AssistantChat/LiveText.tsx
+@@ -0,0 +1,110 @@
++import { memo, useCallback, useLayoutEffect, useSyncExternalStore } from 'react'
++import { stripNotifySummaryFooter } from '@hapi/protocol/messages'
++import { useAuiState } from '@assistant-ui/react'
++import { MarkdownRenderer } from '@/components/MarkdownRenderer'
++import { ReasoningPanel } from '@/components/assistant-ui/reasoning'
++import { useConciseChatMode } from '@/hooks/useConciseChatMode'
++import { useSessionSummaryInChat } from '@/hooks/useSessionSummaryInChat'
++import type { HappyChatMessageMetadata } from '@/lib/assistant-runtime'
++import { getLiveText, getPanelOpen, rememberPanelOpen, reportLiveTextRenderCost, subscribeLiveText, type LiveTextView } from '@/lib/live-text-store'
++
++const SUMMARY_MARKER = 'AGENT_NOTIFY_SUMMARY'
++
++/** Drops the machine footer, including one whose marker is only partly written. */
++export function hideLiveSummaryFooter(text: string): string {
++    const stripped = stripNotifySummaryFooter(text)
++    if (stripped !== text) return stripped
++    const lineStart = text.lastIndexOf('\n') + 1
++    const lastLine = text.slice(lineStart).trimStart()
++    if (lastLine.startsWith(SUMMARY_MARKER) || (lastLine.length >= 4 && SUMMARY_MARKER.startsWith(lastLine))) {
++        return text.slice(0, lineStart)
++    }
++    return text
++}
++
++/** Blocks are parsed on their own, so a reference link needs its definition from another block. */
++function withDefinitions(block: string, definitions: string): string {
++    return definitions && block.includes('[') ? `${block}\n\n${definitions}` : block
++}
++
++const LiveBlock = memo(function LiveBlock({ text, className }: { text: string; className?: string }) {
++    return <MarkdownRenderer content={text} className={className} />
++})
++
++/** An unfinished code fence stays plain: highlighting it again on every update is expensive. */
++function OpenBlock({ text, inFence, className }: { text: string; inFence: boolean; className?: string }) {
++    if (!text.trim()) return null
++    const code = inFence ? /^ {0,3}(?:`{3,}|~{3,})[^\n]*\n?([\s\S]*)$/.exec(text) : null
++    if (!code) return <LiveBlock text={text} className={className} />
++    return (
++        <pre className="overflow-x-auto rounded-md bg-[var(--app-code-bg)] p-2 font-mono text-sm">
++            <code>{code[1]}</code>
++        </pre>
++    )
++}
++
++function LiveStream({ view }: { view: LiveTextView }) {
++    const showSummary = useSessionSummaryInChat()
++    const reasoning = view.kind === 'reasoning'
++    const className = reasoning ? 'aui-reasoning-content text-[13.5px] text-[var(--app-hint)]' : undefined
++    const open = reasoning || showSummary || view.openInFence ? view.open : hideLiveSummaryFooter(view.open)
++    const content = (
++        <div className="flex min-w-0 flex-col gap-3">
++            {view.blocks.map((block, index) => <LiveBlock key={index} text={withDefinitions(block, view.definitions)} className={className} />)}
++            <OpenBlock text={view.openInFence ? open : withDefinitions(open, view.definitions)} inFence={view.openInFence} className={className} />
++        </div>
++    )
++    return reasoning
++        ? (
++            <ReasoningPanel streaming defaultOpen={getPanelOpen(view.streamId)} onToggle={(isOpen) => rememberPanelOpen(view.streamId, isOpen)}>
++                {content}
++            </ReasoningPanel>
++        )
++        : content
++}
++
++/**
++ * Text the agent is still writing, below the stored messages. Hidden while the
++ * reader browses older messages.
++ */
++export function LiveText({ sessionId, hidden = false }: { sessionId: string; hidden?: boolean }) {
++    const startedAt = performance.now()
++    const { conciseChatMode } = useConciseChatMode()
++    const views = useSyncExternalStore(
++        useCallback((listener) => subscribeLiveText(sessionId, listener), [sessionId]),
++        useCallback(() => getLiveText(sessionId), [sessionId])
++    )
++    // Hide a stream in the same render that shows its completed message.
++    const shownIds = useAuiState((state) => {
++        const completed = views.flatMap((view) => view.completedBy ?? [])
++        if (completed.length === 0) return ''
++        const recent = state.thread.messages.slice(-10).flatMap((message) =>
++            (message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined)?.sourceMessageIds ?? [])
++        return completed.filter((id) => recent.includes(id)).join(' ')
++    })
++
++    useLayoutEffect(() => {
++        // A hidden page gets no frames, so the time would include all of that wait.
++        if (views.length === 0 || document.hidden) return
++        // Observers, layout and paint often cost more than the render, so measure
++        // until the first task after the next frame.
++        let timer: ReturnType<typeof setTimeout> | undefined
++        const frame = requestAnimationFrame(() => {
++            timer = setTimeout(() => reportLiveTextRenderCost(performance.now() - startedAt))
++        })
++        return () => {
++            cancelAnimationFrame(frame)
++            clearTimeout(timer)
++        }
++    }, [views])
++
++    const shown = shownIds.split(' ')
++    const visible = views.filter((view) => (!view.completedBy || !shown.includes(view.completedBy))
++        && !(conciseChatMode && view.kind === 'reasoning'))
++    if (hidden || visible.length === 0) return null
++    return (
++        <div data-testid="live-text" className="mt-3 flex min-w-0 max-w-full flex-col gap-3 overflow-x-hidden px-1">
++            {visible.map((view) => <LiveStream key={view.streamId} view={view} />)}
++        </div>
++    )
++}
+diff --git a/web/src/components/AssistantChat/messages/NotifySummaryText.tsx b/web/src/components/AssistantChat/messages/NotifySummaryText.tsx
+index 333618a31dcf8dac460a5b22df645a77abc2d898..e49039c38df788430a1b66d8635787a269dce2ff 100644
+--- a/web/src/components/AssistantChat/messages/NotifySummaryText.tsx
++++ b/web/src/components/AssistantChat/messages/NotifySummaryText.tsx
+@@ -6,6 +6,7 @@ import { MarkdownRenderer } from '@/components/MarkdownRenderer'
+ import { MarkdownText } from '@/components/assistant-ui/markdown-text'
+ import { CheckIcon } from '@/components/icons'
+ import { useSessionSummaryInChat } from '@/hooks/useSessionSummaryInChat'
++import { wasShownLive } from '@/lib/live-text-store'
+ import { useTranslation } from '@/lib/use-translation'
+ 
+ type SummaryStatusPresentation = {
+@@ -153,6 +154,7 @@ export const NotifySummaryText: TextMessagePartComponent = (props) => {
+     }
+     const smooth = status.type === 'running'
+         && (runStartedWithRunningRef.current || hasTextChangedDuringRunRef.current)
++        && !wasShownLive(sourceMessageId)
+ 
+     previousTextRef.current = text
+ 
+diff --git a/web/src/components/assistant-ui/reasoning.test.tsx b/web/src/components/assistant-ui/reasoning.test.tsx
+index 991e3a2323dc925d59aa685a8b4b0af6afcc1865..c2104c3f9c2de798f9112274f5260f77c363975b 100644
+--- a/web/src/components/assistant-ui/reasoning.test.tsx
++++ b/web/src/components/assistant-ui/reasoning.test.tsx
+@@ -1,6 +1,7 @@
+ import { describe, expect, it, vi, beforeEach } from 'vitest'
+ import { render, fireEvent, act, cleanup, screen } from '@testing-library/react'
+ import React from 'react'
++import { applyLiveText, completeLiveText, rememberPanelOpen } from '@/lib/live-text-store'
+ 
+ // ReasoningGroup consumes assistant-ui message state. Mock it so the message
+ // status and per-part status can be controlled per test.
+@@ -8,7 +9,7 @@ const { mockMessage, onNestedScrollFollowChange } = vi.hoisted(() => ({
+     mockMessage: {
+         status: null as { type: string } | null,
+         content: [] as { type: string }[],
+-        parts: [] as { type: string; status: { type: string } }[],
++        parts: [] as { type: string; status: { type: string }; sourceMessageId?: string }[],
+     },
+     onNestedScrollFollowChange: vi.fn(),
+ }))
+@@ -128,6 +129,20 @@ describe('ReasoningGroup', () => {
+         expect(isCollapsed(container)).toBe(false)
+     })
+ 
++    it('opens as the reader left the live panel that it replaces', () => {
++        window.localStorage.setItem(STORAGE_KEY, 'true')
++        // The live panel was mounted first, so the shared preference is loaded.
++        renderGroup().unmount()
++        applyLiveText('s', { streamId: 'r', kind: 'reasoning', offset: 0, text: 'thinking' })
++        rememberPanelOpen('r', true)
++        completeLiveText('s', { id: 'm', content: { role: 'agent', content: { type: 'codex', data: { type: 'reasoning', id: 'r' } } } })
++        mockMessage.parts = [{ type: 'reasoning', status: { type: 'complete' }, sourceMessageId: 'm' }]
++        const { container } = renderGroup()
++        expect(isCollapsed(container)).toBe(false)
++        fireEvent.click(container.querySelector('button')!)
++        expect(isCollapsed(container)).toBe(true)
++    })
++
+     it('stays collapsed while streaming when the preference is enabled', () => {
+         window.localStorage.setItem(STORAGE_KEY, 'true')
+         const { container, rerender } = renderGroup()
+@@ -198,6 +213,22 @@ describe('ReasoningGroup', () => {
+         expect(scroll.scrollTop).toBe(700)
+     })
+ 
++    it('keeps following when more text arrived before the scroll event', () => {
++        setStreaming()
++        const view = renderGroup()
++        const scroll = view.container.querySelector('[data-hapi-nested-scroll]') as HTMLDivElement
++        let scrollHeight = 500
++        Object.defineProperties(scroll, {
++            scrollHeight: { configurable: true, get: () => scrollHeight },
++            clientHeight: { configurable: true, value: 100 },
++        })
++        scroll.scrollTop = 400
++        scrollHeight = 700
++        fireEvent.scroll(scroll)
++        expect(onNestedScrollFollowChange).toHaveBeenLastCalledWith(true)
++        expect(scroll.scrollTop).toBe(700)
++    })
++
+     it('stops following new output after the user scrolls away from the bottom', () => {
+         setStreaming()
+         const { container, rerender } = renderGroup()
+@@ -207,6 +238,8 @@ describe('ReasoningGroup', () => {
+             scrollHeight: { configurable: true, get: () => scrollHeight },
+             clientHeight: { configurable: true, get: () => 100 },
+         })
++        scroll.scrollTop = 400
++        fireEvent.scroll(scroll)
+         scroll.scrollTop = 100
+         fireEvent.scroll(scroll)
+ 
+@@ -227,6 +260,8 @@ describe('ReasoningGroup', () => {
+             scrollHeight: { configurable: true, value: 500 },
+             clientHeight: { configurable: true, value: 100 },
+         })
++        scroll.scrollTop = 400
++        fireEvent.scroll(scroll)
+         scroll.scrollTop = 100
+         fireEvent.scroll(scroll)
+         expect(onNestedScrollFollowChange).toHaveBeenLastCalledWith(false)
+diff --git a/web/src/components/assistant-ui/reasoning.tsx b/web/src/components/assistant-ui/reasoning.tsx
+index f402627affa0408f931fb8de805124e2838c8e58..1a525ec5f3cb31e602961fc5f461bb9e0a9ba6d3 100644
+--- a/web/src/components/assistant-ui/reasoning.tsx
++++ b/web/src/components/assistant-ui/reasoning.tsx
+@@ -5,6 +5,7 @@ import {
+     type ReasoningMessagePartComponent,
+ } from '@assistant-ui/react'
+ import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown'
++import { getPanelOpen, wasShownLive } from '@/lib/live-text-store'
+ import { cn } from '@/lib/utils'
+ import { consumeCodeWrapScroll } from '@/lib/code-wrap-scroll'
+ import { useReasoningCollapse } from '@/hooks/useReasoningCollapse'
+@@ -49,7 +50,8 @@ function ShimmerDot() {
+     )
+ }
+ 
+-export const Reasoning: ReasoningMessagePartComponent = ({ text, status }) => {
++export const Reasoning: ReasoningMessagePartComponent = (props) => {
++    const { text, status } = props
+     const previousTextRef = useRef(text)
+     const runStartedWithRunningRef = useRef(status.type === 'running')
+     const hasTextChangedDuringRunRef = useRef(false)
+@@ -68,6 +70,7 @@ export const Reasoning: ReasoningMessagePartComponent = ({ text, status }) => {
+     }
+     const smooth = status.type === 'running'
+         && (runStartedWithRunningRef.current || hasTextChangedDuringRunRef.current)
++        && !wasShownLive((props as { sourceMessageId?: string }).sourceMessageId)
+ 
+     previousTextRef.current = text
+ 
+@@ -95,26 +98,41 @@ export const ReasoningGroup: FC<HappyReasoningGroupProps> = ({
+     startIndex = 0,
+     endIndex,
+ }) => {
++    const isStreaming = useAuiState((state) => {
++        const parts = state.message.parts.slice(startIndex, endIndex === undefined ? undefined : endIndex + 1)
++        return parts.some((part) => part.type === 'reasoning' && part.status.type === 'running')
++    })
++    // Keep the panel as the reader left it when it replaces live reasoning.
++    const defaultOpen = useAuiState((state) =>
++        getPanelOpen((state.message.parts[startIndex] as { sourceMessageId?: string } | undefined)?.sourceMessageId))
++    return <ReasoningPanel streaming={isStreaming} defaultOpen={defaultOpen}>{children}</ReasoningPanel>
++}
++
++export function ReasoningPanel({ streaming: isStreaming, defaultOpen, onToggle, children }: PropsWithChildren<{
++    streaming: boolean
++    defaultOpen?: boolean
++    onToggle?: (isOpen: boolean) => void
++}>) {
+     const { reasoningCollapsed } = useReasoningCollapse()
+-    const [isOpen, setIsOpen] = useState(() => !reasoningCollapsed)
++    const [isOpen, setIsOpen] = useState(() => defaultOpen ?? !reasoningCollapsed)
++    const appliedCollapsedRef = useRef(reasoningCollapsed)
+     const scrollRef = useRef<HTMLDivElement | null>(null)
+     const followLatestRef = useRef(true)
++    const lastScrollTopRef = useRef(0)
+     const pointerActiveRef = useRef(false)
+     const pointerCleanupRef = useRef<(() => void) | null>(null)
+     const followSyncFrameRef = useRef<number | null>(null)
+-
+-    const isStreaming = useAuiState((state) => {
+-        const parts = state.message.parts.slice(startIndex, endIndex === undefined ? undefined : endIndex + 1)
+-        return parts.some((part) => part.type === 'reasoning' && part.status.type === 'running')
+-    })
+     const chatContext = useOptionalHappyChatContext()
+ 
+     useEffect(() => {
++        if (appliedCollapsedRef.current === reasoningCollapsed) return
++        appliedCollapsedRef.current = reasoningCollapsed
+         const nextOpen = !reasoningCollapsed
+         if (nextOpen) {
+             followLatestRef.current = true
+         }
+         setIsOpen(nextOpen)
++        onToggle?.(nextOpen)
+     }, [reasoningCollapsed])
+ 
+     useEffect(() => {
+@@ -127,6 +145,7 @@ export const ReasoningGroup: FC<HappyReasoningGroupProps> = ({
+         const scroll = scrollRef.current
+         if (!scroll || !isOpen || !isStreaming || !followLatestRef.current) return
+         scroll.scrollTop = scroll.scrollHeight
++        lastScrollTopRef.current = scroll.scrollTop
+     })
+ 
+     const handleToggle = () => {
+@@ -135,19 +154,29 @@ export const ReasoningGroup: FC<HappyReasoningGroupProps> = ({
+             followLatestRef.current = true
+         }
+         setIsOpen(nextOpen)
++        onToggle?.(nextOpen)
+     }
+ 
+     const syncNestedFollow = useCallback(() => {
+         const scroll = scrollRef.current
+         if (!scroll) return
+         const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 8
+-        const followLatest = atBottom && !pointerActiveRef.current
++        const movedUp = scroll.scrollTop < lastScrollTopRef.current
++        // Text that arrived since the scroll also leaves a gap. Only a reader
++        // who moves up stops following.
++        const followLatest = !pointerActiveRef.current
++            && (atBottom || (isStreaming && followLatestRef.current && !movedUp))
++        if (followLatest && !atBottom) scroll.scrollTop = scroll.scrollHeight
++        lastScrollTopRef.current = scroll.scrollTop
+         followLatestRef.current = followLatest
+         chatContext?.onNestedScrollFollowChange?.(followLatest)
+-    }, [chatContext])
++    }, [chatContext, isStreaming])
+ 
+     const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+-        if (consumeCodeWrapScroll(event.currentTarget)) return
++        if (consumeCodeWrapScroll(event.currentTarget)) {
++            lastScrollTopRef.current = event.currentTarget.scrollTop
++            return
++        }
+         syncNestedFollow()
+     }
+ 
+diff --git a/web/src/hooks/useSSE.ts b/web/src/hooks/useSSE.ts
+index 25e0222cfbbe1f6cc4c984614289a7828e86e531..9aff9a05744701c660aaff5c867af0e6b8144430 100644
+--- a/web/src/hooks/useSSE.ts
++++ b/web/src/hooks/useSSE.ts
+@@ -29,6 +29,7 @@ import { observeSessionDetail } from '@/lib/sessionDetailRead'
+ import { observeSessionMembership } from '@/lib/sessionListRead'
+ import { queryKeys } from '@/lib/query-keys'
+ import { applyAgyCatalogAnnouncement } from '@/lib/agyCatalogAnnouncement'
++import { applyLiveText, completeLiveText, endLiveText, resetLiveText } from '@/lib/live-text-store'
+ import { clearMessageWindow, getMessageWindowState, ingestIncomingMessages, markMessagesConsumed, markMessagesIndeterminate, markMessagesDispatching, markMessagesRequeued, removeOptimisticMessage, updateMessageStatus } from '@/lib/message-window-store'
+ import {
+     applySessionDetailPatch,
+@@ -329,6 +330,10 @@ export function useSSE(options: {
+     const subscriptionKey = useMemo(() => {
+         return `${scope}|${subscription.all ? '1' : '0'}|${subscription.sessionId ?? ''}|${subscription.machineId ?? ''}`
+     }, [scope, subscription.all, subscription.sessionId, subscription.machineId])
++    const liveSessionId = scope === 'full' ? subscription.sessionId : undefined
++    // Live text belongs to the subscription, not to the chat view: it must outlive
++    // a visit to another page of the session, and reconnects.
++    useEffect(() => liveSessionId ? () => resetLiveText(liveSessionId) : undefined, [liveSessionId])
+ 
+     useEffect(() => {
+         if (!options.enabled) {
+@@ -901,7 +906,19 @@ export function useSSE(options: {
+                 return
+             }
+ 
++            if (event.type === 'message-delta') {
++                if (scope === 'full') applyLiveText(event.sessionId, event)
++                return
++            }
++
++            if (event.type === 'message-delta-end') {
++                if (scope === 'full') endLiveText(event.sessionId, event.streamId)
++                return
++            }
++
+             if (event.type === 'connection-changed') {
++                // The hub sends every open stream again right after this event.
++                if (scope === 'full' && subscription.sessionId) resetLiveText(subscription.sessionId)
+                 const data = event.data
+                 if (data && typeof data === 'object' && 'subscriptionId' in data) {
+                     const nextId = (data as { subscriptionId?: unknown }).subscriptionId
+@@ -983,6 +1000,7 @@ export function useSSE(options: {
+             }
+ 
+             if (event.type === 'message-received') {
++                completeLiveText(event.sessionId, event.message)
+                 ingestIncomingMessages(event.sessionId, [event.message])
+             }
+ 
+diff --git a/web/src/lib/live-text-store.test.ts b/web/src/lib/live-text-store.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..eaaa9e3e331ffaa4ab5601e3acdc5fbd905dd48e
+--- /dev/null
++++ b/web/src/lib/live-text-store.test.ts
+@@ -0,0 +1,46 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { applyLiveText, completeLiveText, getLiveText, getPanelOpen, rememberPanelOpen, resetLiveText, subscribeLiveText, wasShownLive } from './live-text-store'
++
++const text = () => getLiveText('s').map((view) => [...view.blocks, view.open].join(''))
++
++describe('live text store', () => {
++    beforeEach(() => { vi.useFakeTimers() })
++    afterEach(() => { resetLiveText('s'); vi.runAllTimers(); vi.useRealTimers() })
++
++    it('appends deltas, accepts a full copy, and drops a stream with a gap', () => {
++        const listener = vi.fn()
++        const unsubscribe = subscribeLiveText('s', listener)
++        applyLiveText('s', { streamId: 'a', kind: 'text', offset: 0, text: 'Hel' })
++        applyLiveText('s', { streamId: 'a', kind: 'text', offset: 3, text: 'lo' })
++        vi.runOnlyPendingTimers()
++        expect(text()).toEqual(['Hello'])
++        expect(listener).toHaveBeenCalledTimes(1)
++        applyLiveText('s', { streamId: 'a', kind: 'text', offset: 0, text: 'Hello again' })
++        vi.runOnlyPendingTimers()
++        expect(text()).toEqual(['Hello again'])
++        applyLiveText('s', { streamId: 'a', kind: 'text', offset: 50, text: 'x' })
++        vi.runOnlyPendingTimers()
++        expect(text()).toEqual([])
++        unsubscribe()
++    })
++
++    it('removes the old view when the message arrives in the replay after a reconnect', () => {
++        applyLiveText('s', { streamId: 'a', kind: 'text', offset: 0, text: 'Hello' })
++        vi.runOnlyPendingTimers()
++        rememberPanelOpen('a', true)
++        resetLiveText('s')
++        expect(text()).toEqual(['Hello'])
++        completeLiveText('s', { id: 'm0', content: { role: 'agent', content: { type: 'codex', data: { type: 'message', id: 'a', message: 'Hello' } } } })
++        expect(text()).toEqual([])
++        expect(getPanelOpen('m0')).toBe(true)
++    })
++
++    it('keeps completed text until its message is shown, with a time limit', () => {
++        applyLiveText('s', { streamId: 'a', kind: 'text', offset: 0, text: 'Hello' })
++        completeLiveText('s', { id: 'm1', content: { role: 'agent', content: { type: 'codex', data: { type: 'message', id: 'a', message: 'Hello' } } } })
++        expect(getLiveText('s')[0]?.completedBy).toBe('m1')
++        expect(wasShownLive('m1')).toBe(true)
++        vi.advanceTimersByTime(3_000)
++        expect(text()).toEqual([])
++    })
++})
+diff --git a/web/src/lib/live-text-store.ts b/web/src/lib/live-text-store.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..93d4e39095e299c449f7d7cbb325d5b6585e8ff6
+--- /dev/null
++++ b/web/src/lib/live-text-store.ts
+@@ -0,0 +1,164 @@
++import { applyLiveTextDelta, getCompletedLiveStreamIds, type LiveTextDelta, type LiveTextKind } from '@hapi/protocol/liveText'
++import { MarkdownBlockSplitter } from '@/lib/markdown-block-splitter'
++
++export type LiveTextView = {
++    streamId: string
++    kind: LiveTextKind
++    blocks: readonly string[]
++    open: string
++    openInFence: boolean
++    /** Link reference definitions seen so far. */
++    definitions: string
++    /** The message that replaces this stream, once it has arrived. */
++    completedBy: string | null
++}
++
++type LiveStream = { kind: LiveTextKind; text: string; markdown: MarkdownBlockSplitter; completedBy: string | null }
++type LiveSession = { streams: Map<string, LiveStream>; views: readonly LiveTextView[]; listeners: Set<() => void> }
++
++const MIN_PUBLISH_INTERVAL_MS = 100
++/** Rendering live text may use about a fifth of the main thread. */
++const RENDER_COST_FACTOR = 5
++const MAX_PUBLISH_INTERVAL_MS = 2_000
++/** Removes completed text even when its message is filtered out of the chat. */
++const COMPLETED_LINGER_MS = 1_500
++const MAX_REMEMBERED_MESSAGES = 200
++
++const NO_VIEWS: readonly LiveTextView[] = []
++const sessions = new Map<string, LiveSession>()
++const messagesShownLive = new Set<string>()
++/** Reasoning panels the reader opened or closed, by stream and later by message. */
++const panelsOpen = new Map<string, boolean>()
++const dirty = new Set<string>()
++let publishTimer: ReturnType<typeof setTimeout> | null = null
++let lastPublishAt = 0
++let publishIntervalMs = MIN_PUBLISH_INTERVAL_MS
++
++function getSession(sessionId: string): LiveSession {
++    let session = sessions.get(sessionId)
++    if (!session) sessions.set(sessionId, session = { streams: new Map(), views: NO_VIEWS, listeners: new Set() })
++    return session
++}
++
++function publish(): void {
++    publishTimer = null
++    lastPublishAt = Date.now()
++    const sessionIds = [...dirty]
++    dirty.clear()
++    for (const sessionId of sessionIds) {
++        const session = sessions.get(sessionId)
++        if (!session) continue
++        session.views = session.streams.size === 0 ? NO_VIEWS : [...session.streams].map(([streamId, stream]) => ({
++            streamId,
++            kind: stream.kind,
++            blocks: stream.markdown.blocks,
++            open: stream.markdown.open,
++            openInFence: stream.markdown.inFence,
++            definitions: stream.markdown.definitions,
++            completedBy: stream.completedBy
++        }))
++        for (const listener of session.listeners) listener()
++        if (session.streams.size === 0 && session.listeners.size === 0) sessions.delete(sessionId)
++    }
++}
++
++function schedulePublish(sessionId: string): void {
++    dirty.add(sessionId)
++    if (publishTimer !== null) return
++    // The clock can move backwards, so never wait longer than one interval.
++    const elapsed = Math.max(0, Date.now() - lastPublishAt)
++    publishTimer = setTimeout(publish, Math.max(0, publishIntervalMs - elapsed))
++}
++
++export function applyLiveText(sessionId: string, delta: LiveTextDelta): void {
++    const { streams } = getSession(sessionId)
++    const current = streams.get(delta.streamId)
++    const text = applyLiveTextDelta(current?.text, delta)
++    if (text === null) {
++        // A gap: wait for the next full copy or the completed message.
++        if (streams.delete(delta.streamId)) schedulePublish(sessionId)
++        return
++    }
++    if (text === current?.text) return
++    if (current && text.startsWith(current.text)) {
++        current.markdown.append(text.slice(current.text.length))
++        current.text = text
++    } else {
++        const markdown = new MarkdownBlockSplitter()
++        markdown.append(text)
++        streams.set(delta.streamId, { kind: delta.kind, text, markdown, completedBy: null })
++    }
++    schedulePublish(sessionId)
++}
++
++export function endLiveText(sessionId: string, streamId: string): void {
++    if (sessions.get(sessionId)?.streams.delete(streamId)) schedulePublish(sessionId)
++}
++
++/** Marks streams as replaced. They stay visible until the chat shows `message`. */
++export function completeLiveText(sessionId: string, message: { id: string; content: unknown }): void {
++    const session = sessions.get(sessionId)
++    if (!session) return
++    let completed = false
++    for (const streamId of getCompletedLiveStreamIds(message.content)) {
++        const stream = session.streams.get(streamId)
++        // A reconnect drops the stream, but its last view can still be on screen.
++        if (!stream && !session.views.some((view) => view.streamId === streamId)) continue
++        completed = true
++        messagesShownLive.add(message.id)
++        if (messagesShownLive.size > MAX_REMEMBERED_MESSAGES) {
++            messagesShownLive.delete(messagesShownLive.values().next().value!)
++        }
++        const open = panelsOpen.get(streamId)
++        if (open !== undefined) rememberPanelOpen(message.id, open)
++        if (!stream) continue
++        stream.completedBy = message.id
++        setTimeout(() => {
++            if (session.streams.get(streamId) === stream) endLiveText(sessionId, streamId)
++        }, COMPLETED_LINGER_MS)
++    }
++    if (!completed) return
++    // Publish now: the view must know before the chat renders the message.
++    dirty.add(sessionId)
++    if (publishTimer !== null) clearTimeout(publishTimer)
++    publish()
++}
++
++/** True when the reader already watched this message being written. */
++export function wasShownLive(messageId: string | undefined): boolean {
++    return messageId !== undefined && messagesShownLive.has(messageId)
++}
++
++export function rememberPanelOpen(id: string, open: boolean): void {
++    panelsOpen.set(id, open)
++    if (panelsOpen.size > MAX_REMEMBERED_MESSAGES) panelsOpen.delete(panelsOpen.keys().next().value!)
++}
++
++export function getPanelOpen(id: string | undefined): boolean | undefined {
++    return id === undefined ? undefined : panelsOpen.get(id)
++}
++
++export function resetLiveText(sessionId: string): void {
++    const session = sessions.get(sessionId)
++    if (!session || session.streams.size === 0) return
++    session.streams.clear()
++    schedulePublish(sessionId)
++}
++
++/** Slower renders lower the update rate. */
++export function reportLiveTextRenderCost(ms: number): void {
++    publishIntervalMs = Math.min(MAX_PUBLISH_INTERVAL_MS, Math.max(MIN_PUBLISH_INTERVAL_MS, ms * RENDER_COST_FACTOR))
++}
++
++export function getLiveText(sessionId: string): readonly LiveTextView[] {
++    return sessions.get(sessionId)?.views ?? NO_VIEWS
++}
++
++export function subscribeLiveText(sessionId: string, listener: () => void): () => void {
++    const session = getSession(sessionId)
++    session.listeners.add(listener)
++    return () => {
++        session.listeners.delete(listener)
++        if (session.listeners.size === 0 && session.streams.size === 0) sessions.delete(sessionId)
++    }
++}
+diff --git a/web/src/lib/markdown-block-splitter.test.ts b/web/src/lib/markdown-block-splitter.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b184a2c030adddade9eba2ebb7a230bd19e5c6f
+--- /dev/null
++++ b/web/src/lib/markdown-block-splitter.test.ts
+@@ -0,0 +1,39 @@
++import { describe, expect, it } from 'vitest'
++import { MarkdownBlockSplitter } from './markdown-block-splitter'
++
++const SOURCE = 'Intro line\ncontinued\n\n- one\n\n- two\n\nCode:\n```ts\nconst a = 1\n\nconst b = 2\n```\nAfter\n\n$$\nx\n\ny\n$$\n\n1. first\n\n   nested\n\nLast'
++
++describe('MarkdownBlockSplitter', () => {
++    it('gives the same finished blocks for any chunking and never cuts a fence, list or formula', () => {
++        for (const size of [1, 7, SOURCE.length]) {
++            const splitter = new MarkdownBlockSplitter()
++            for (let i = 0; i < SOURCE.length; i += size) splitter.append(SOURCE.slice(i, i + size))
++            expect([...splitter.blocks, splitter.open].join('')).toBe(SOURCE)
++            expect(splitter.blocks.map((block) => block.trim())).toEqual([
++                'Intro line\ncontinued', '- one\n\n- two', 'Code:',
++                '```ts\nconst a = 1\n\nconst b = 2\n```', 'After', '$$\nx\n\ny\n$$'
++            ])
++        }
++    })
++
++    it('collects definitions, also with the destination on the next line, but not from code', () => {
++        const splitter = new MarkdownBlockSplitter()
++        splitter.append('[a]: /one\n\n[b]:\n  /two\n\n[x]:\n```\n[c]: /three\n```\ntext\n[^d]: note\n')
++        expect(splitter.definitions).toBe('[a]: /one\n[b]: /two\n')
++    })
++
++    it('joins the blocks when a footnote needs them in one document', () => {
++        const splitter = new MarkdownBlockSplitter()
++        const text = 'One[^1].\n\nTwo.\n\n[^1]: Note\n\nThree.\n'
++        for (const char of text) splitter.append(char)
++        expect(splitter.blocks).toEqual([])
++        expect(splitter.open).toBe(text)
++    })
++
++    it('reports an unfinished fence', () => {
++        const splitter = new MarkdownBlockSplitter()
++        splitter.append('Hi\n```js\nlet a')
++        expect(splitter.inFence).toBe(true)
++        expect(splitter.open).toBe('```js\nlet a')
++    })
++})
+diff --git a/web/src/lib/markdown-block-splitter.ts b/web/src/lib/markdown-block-splitter.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c5ce2bf975e211bda87a42ae384b568a3af0296
+--- /dev/null
++++ b/web/src/lib/markdown-block-splitter.ts
+@@ -0,0 +1,85 @@
++const FENCE = /^ {0,3}(`{3,}|~{3,})/
++const DEFINITION = /^ {0,3}\[(?!\^)[^\]]+\]:\s*(\S)?/
++const FOOTNOTE = /^ {0,3}\[\^[^\]\s]+\]:/
++const LIST_ITEM = /^ {0,3}(?:[-*+]|\d{1,9}[.)])\s/
++
++/**
++ * Splits Markdown that is still being written into finished blocks and one open
++ * block. Finished blocks never change, so only the open one is parsed again.
++ * A footnote is the exception: it needs its references in the same document, so
++ * it joins everything into one open block.
++ */
++export class MarkdownBlockSplitter {
++    blocks: readonly string[] = []
++    open = ''
++    /** Link reference definitions of the whole text, one per line. */
++    definitions = ''
++    /** Position in `open` up to which complete lines were already scanned. */
++    private scanned = 0
++    private fence: string | null = null
++    private math = false
++    private joined = false
++    private definitionLabel = ''
++    private afterBlank = false
++
++    /** True while the open block is inside a code fence. */
++    get inFence(): boolean {
++        return this.fence !== null
++    }
++
++    append(text: string): void {
++        this.open += text
++        for (let end = this.open.indexOf('\n', this.scanned); end !== -1; end = this.open.indexOf('\n', this.scanned)) {
++            const line = this.open.slice(this.scanned, end)
++            if (this.startsBlock(line)) {
++                this.blocks = [...this.blocks, this.open.slice(0, this.scanned)]
++                this.open = this.open.slice(this.scanned)
++                end = line.length
++            }
++            this.scanned = end + 1
++            this.track(line)
++        }
++    }
++
++    private startsBlock(line: string): boolean {
++        if (this.joined) return false
++        // An unindented fence interrupts a paragraph even without a blank line.
++        if (!this.fence && !this.math && /^(?:`{3}|~{3})/.test(line) && this.open.slice(0, this.scanned).trim()) return true
++        if (!this.afterBlank || this.fence || this.math || !line.trim() || /^\s/.test(line)) return false
++        // Items separated by blank lines are still one list.
++        return !(LIST_ITEM.test(line) && LIST_ITEM.test(this.open.trimStart()))
++    }
++
++    private track(line: string): void {
++        const marker = FENCE.exec(line)?.[1]
++        const label = this.definitionLabel
++        this.definitionLabel = ''
++        if (this.fence) {
++            if (marker && marker[0] === this.fence[0] && marker.length >= this.fence.length && !line.trim().slice(marker.length)) {
++                this.fence = null
++                this.afterBlank = true
++                return
++            }
++        } else if (marker) {
++            this.fence = marker
++        } else if (line.trim() === '$$') {
++            this.math = !this.math
++        } else if (!this.math) {
++            const definition = DEFINITION.exec(line)
++            // The destination may be on the next line.
++            if (definition?.[1]) this.definitions += `${line}\n`
++            else if (definition) this.definitionLabel = line
++            else if (label && line.trim()) this.definitions += `${label} ${line.trim()}\n`
++            if (!this.joined && FOOTNOTE.test(line)) this.join()
++        }
++        this.afterBlank = !line.trim() && this.open.trim() !== ''
++    }
++
++    private join(): void {
++        const before = this.blocks.join('')
++        this.blocks = []
++        this.open = before + this.open
++        this.scanned += before.length
++        this.joined = true
++    }
++}

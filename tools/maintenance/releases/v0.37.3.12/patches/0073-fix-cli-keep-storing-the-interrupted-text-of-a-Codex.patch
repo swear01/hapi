@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:29:52 +0800
+Subject: [PATCH 73/78] fix(cli): keep storing the interrupted text of a Codex
+ turn
+
+#3055 shows every `live: true` message on the live channel instead of storing
+it. #3048 stores the text of an interrupted Codex turn with such a message
+under its own local id, so with both the text was only stored later, without
+the local id that lets history and a reconnect replace it.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/src/api/apiSession.test.ts | 15 +++++++++++++++
+ cli/src/api/apiSession.ts      |  4 +++-
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/cli/src/api/apiSession.test.ts b/cli/src/api/apiSession.test.ts
+index 4d03658fc16540139b69b0884c186ba038bd4c09..d4029e7a884028101da970857f328374305ef791 100644
+--- a/cli/src/api/apiSession.test.ts
++++ b/cli/src/api/apiSession.test.ts
+@@ -760,6 +760,21 @@ describe('ApiSessionClient live snapshots', () => {
+         expect(stored().at(-1)).toEqual(['Background job done.', false])
+         client.close()
+     })
++
++    it('stores the interrupted text Codex sends under its own local id', () => {
++        const { client } = setup()
++        const update = vi.spyOn(client.liveText, 'update')
++        const partial = { type: 'message', id: 'codex:t:item:agent_message', message: 'Half an ans', streamSnapshot: true, live: true }
++        client.keepAlive(true, 'remote')
++        client.sendAgentMessage(partial, `${partial.id}:partial`)
++        const sent = () => socketHarness.sockets[0]!.emitted.filter((entry) => entry.event === 'message').map((entry) => entry.args[0])
++        expect(sent()).toMatchObject([{ localId: `${partial.id}:partial`, message: { content: { data: partial } } }])
++        // The end of the turn must not store it a second time without its local id.
++        client.keepAlive(false, 'remote')
++        expect(sent()).toHaveLength(1)
++        expect(update).not.toHaveBeenCalled()
++        client.close()
++    })
+ })
+ 
+ describe('ApiSessionClient incoming user messages', () => {
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index 486b359a31e13628166b4f2ef374690ae902adcf..c69f066330606b2059320d3abb5f71a093a92498 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -1303,12 +1303,14 @@ if (isReconnect) {
+      * A `live: true` body is the text so far of a message still being written:
+      * it is shown live and not stored. The settled body with the same id is.
+      * An empty live body takes back what was shown.
++     * With a `localId`, a live body is stored instead: Codex keeps the text of an
++     * interrupted turn that way until its native history brings the full item.
+      */
+     sendAgentMessage(body: unknown, localId?: string): void {
+         const content = buildAgentMessageContent(body)
+         const textId = getTextLiveStreamId(content)
+         const liveId = textId ?? getLiveReasoningStreamId(content)
+-        if (liveId !== null) {
++        if (liveId !== null && localId === undefined) {
+             const text = isObject(body) && typeof body.message === 'string' ? body.message : ''
+             if (text) {
+                 this.openSnapshots.set(liveId, body)

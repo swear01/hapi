@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 19 Dec 2026 04:23:53 +0800
+Subject: [PATCH 59/78] docs: describe changes in the 0.37.3.10 maintenance
+ release
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .github/release-notes/v0.37.3.10.md | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.10.md
+
+diff --git a/.github/release-notes/v0.37.3.10.md b/.github/release-notes/v0.37.3.10.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd7bbc00c218e5f7b56b9671d64f2669d165b3fb
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.10.md
+@@ -0,0 +1,23 @@
++# HAPI v0.37.3.10
++
++## Compared with the previous maintained release
++
++- New upstream base: `main` at `133b4f53a` (47 commits past official `v0.37.3`). It adds the Cursor-only `display_links` MCP (`#2741`) and the hub work-graph open-loops query (`#2735`), which this fork previously carried and now comes from upstream.
++- Pi peer tools: `#2906` was rebuilt against `#2741`'s rule. With peer tools off, Pi gets only the display-links loopback and no HAPI MCP server. With peer tools on, it gets display, session job/waiting, `link_pr` and the peer tools.
++- Codex: when a `UserPromptSubmit` hook blocks a prompt, HAPI now posts the hook's reason as a session notice (`#2990`). The queued row keeps its unknown delivery outcome, because Codex gives no reliable link from the blocked turn to the queued prompt. Late archive confirmations on shared roots are now reconciled (`#2962`).
++- Peer receipts: when a peer session resumes on its own after its receipt went out, the hub posts a follow-up receipt, and a hub restart no longer loses a follow-up waiting on retry (`#2932`). Three HAPI Bot Minor findings remain open: agy inactivity markers can look like turn ends, restart recovery can resend an older reply, and a follow-up can be queued after the caller is archived.
++- Web: the session list keeps live additions and removals during refetches (`#2987`). A gentle upward scroll no longer snaps back to the bottom (`#2940`, replacing fork PR `#119`). The path menu opens on folders in the directory tree (`#2956`). Icons keep their default size when a caller passes only a colour class (`#2952`).
++- CLI: compiled child sessions honor the requested workspace (`#2961`). ACP sessions cap the automatic approvals they keep in agent state (`#2948`).
++- Updated head: `#2855` (manual pinned section collapse).
++
++## Compared with the official release
++
++- Builds on upstream `main` at `133b4f53aa03339b6b8be7e4f1c1a598dfc67a22`, 47 commits past official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`), with 48 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#1892`, `#2316`, `#2459`, `#2499`, `#2628`, `#2629`, `#2631`, `#2644`, `#2645`, `#2647`, `#2649`, `#2661`, `#2721`, `#2771`, `#2780`, `#2816`, `#2855`, `#2856`, `#2858`, `#2869`, `#2870`, `#2876`, `#2879`, `#2882`, `#2902`, `#2906`, `#2909`, `#2912`, `#2915`, `#2921`, `#2923`, `#2926`, `#2927`, `#2931`, `#2932`, `#2940`, `#2948`, `#2952`, `#2956`, `#2961`, `#2962`, `#2987`, `#2990`) and reviewed maintenance overlays including manual session groups.
++- Includes every open upstream PR by the fork owner except deferred `#2929` and `#2933`; `#2933` (Grok and Cursor self-started turns) still has one HAPI Bot Major for Cursor wakeup failure tracking. Gate exceptions are listed in `tools/maintenance/releases/v0.37.3.10/pr-audit.tsv` (`PERSONAL_PR_POLICY_EXCEPTION`). `#2855`, `#2948` and `#2987` are carried with `OPERATOR_CARRY_EXCEPTION` for HAPI Bot Minor findings. `#2952` is carried with `OPERATOR_CARRY_EXCEPTION` for maintainer silence only.
++- Uses four-part version `0.37.3.10` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases reach schema `42` on first start, unchanged from v0.37.3.9. A maintained v38 database is still reconciled before it moves on. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- Changed: the runGrok tests stub the display-links loopback that `#2741` now starts.
++- Unchanged: manual session groups, pinned rows' quick-action pending state, the iOS chat window cache fix, and the Cursor-replaced-by-Grok `--version` memo.

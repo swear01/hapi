@@ -1,0 +1,1009 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HeavyGee <133152184+heavygee@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 07/78] Carry upstream PR #2714: fix(cli): stop cleanupAndExit
+ exit-retry loop, cap log file size
+
+Upstream-PR: tiann/hapi#2714
+Source-head: 11ef85f6fafe0190a36a023e13662980e086bf21
+---
+ cli/src/agent/runnerLifecycle.test.ts     | 170 +++++++++++++
+ cli/src/agent/runnerLifecycle.ts          |  75 +++++-
+ cli/src/test/orchestratorWatchdog.test.ts |  80 ++++++
+ cli/src/test/orchestratorWatchdog.ts      |  49 ++++
+ cli/src/test/setup.ts                     |  10 +
+ cli/src/ui/logger.test.ts                 | 282 ++++++++++++++++++++++
+ cli/src/ui/logger.ts                      | 140 ++++++++++-
+ 7 files changed, 789 insertions(+), 17 deletions(-)
+ create mode 100644 cli/src/test/orchestratorWatchdog.test.ts
+ create mode 100644 cli/src/test/orchestratorWatchdog.ts
+ create mode 100644 cli/src/ui/logger.test.ts
+
+diff --git a/cli/src/agent/runnerLifecycle.test.ts b/cli/src/agent/runnerLifecycle.test.ts
+index 7923a9647ebf39671531de123439e97363d92d99..e6f82f5e04300990ed415a89112ed77f1221c4b1 100644
+--- a/cli/src/agent/runnerLifecycle.test.ts
++++ b/cli/src/agent/runnerLifecycle.test.ts
+@@ -221,3 +221,173 @@ describe('createRunnerLifecycle archiveReason defaults (tiann/hapi#914)', () =>
+         })
+     })
+ })
++
++// Postmortem 2026-12-01 (oos-linux root disk fill): inside a vitest worker
++// process.exit() throws instead of exiting. The old cleanupAndExit caught
++// that and retried process.exit(1) inside its own catch, which threw again
++// and escaped as a rejected promise -> unhandledRejection -> markCrash ->
++// cleanupAndExit(1) -> same throw, forever, logging at CPU speed until the
++// disk filled. These tests pin the fix: re-entrancy is a no-op, a throwing
++// process.exit falls back to a kill signal instead of retrying itself, and
++// logging stays bounded no matter how many times handlers re-fire.
++describe('createRunnerLifecycle exit-retry loop (postmortem 2026-12-01)', () => {
++    // logger.debug is one shared vi.fn() across the whole file (per the
++    // top-of-file vi.mock); clear its call history so this block's
++    // assertions on call counts aren't polluted by other describe blocks.
++    beforeEach(() => {
++        vi.clearAllMocks()
++    })
++
++    it('falls back to SIGKILL, without retrying process.exit, when process.exit throws', async () => {
++        const session = createMockApiSession()
++        const lifecycle = createRunnerLifecycle({ session, logTag: 'test' })
++        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
++            throw new Error('process.exit is not supported in this environment')
++        })
++        const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true)
++
++        await expect(lifecycle.cleanupAndExit(1)).resolves.toBeUndefined()
++
++        expect(exitSpy).toHaveBeenCalledTimes(1)
++        expect(killSpy).toHaveBeenCalledWith(process.pid, 'SIGKILL')
++
++        exitSpy.mockRestore()
++        killSpy.mockRestore()
++    })
++
++    it('is a no-op on re-entry, so cleanup/close only ever run once', async () => {
++        const session = createMockApiSession()
++        const lifecycle = createRunnerLifecycle({ session, logTag: 'test' })
++        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
++            throw new Error('process.exit is not supported in this environment')
++        })
++        const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true)
++
++        // Mirrors how SIGTERM/SIGINT/uncaughtException/unhandledRejection
++        // handlers all call this independently with `void cleanupAndExit()`.
++        const first = lifecycle.cleanupAndExit()
++        const second = lifecycle.cleanupAndExit(1)
++        await Promise.all([first, second])
++
++        expect(session.close).toHaveBeenCalledTimes(1)
++
++        exitSpy.mockRestore()
++        killSpy.mockRestore()
++    })
++
++    it('a second caller racing in mid-cleanup cannot clobber the exit code of the in-flight call', async () => {
++        // e.g. localHandoff.ts's HandoffLocal RPC handler calling
++        // cleanupAndExit(0) while an uncaughtException's cleanupAndExit(1)
++        // is still in flight. Re-entrancy is checked (and `exiting` set)
++        // synchronously before cleanupAndExit's first await, so firing both
++        // calls back-to-back — without awaiting the first — reproduces the
++        // race regardless of how long cleanup() itself takes.
++        const session = createMockApiSession()
++        const lifecycle = createRunnerLifecycle({ session, logTag: 'test' })
++        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never)
++
++        const first = lifecycle.cleanupAndExit(1)
++        const second = lifecycle.cleanupAndExit(0)
++        await Promise.all([first, second])
++
++        expect(exitSpy).toHaveBeenCalledTimes(1)
++        expect(exitSpy).toHaveBeenCalledWith(1)
++
++        exitSpy.mockRestore()
++    })
++
++    it('bounds "Unhandled error" logging to once per process, however many times markCrash fires', async () => {
++        const { logger } = await import('@/ui/logger')
++        const session = createMockApiSession()
++        const lifecycle = createRunnerLifecycle({ session, logTag: 'test' })
++
++        lifecycle.markCrash(new Error('first'))
++        lifecycle.markCrash(new Error('second'))
++        lifecycle.markCrash(new Error('third'))
++
++        const crashLogLines = (logger.debug as ReturnType<typeof vi.fn>).mock.calls
++            .filter(([prefixedMessage]) => String(prefixedMessage).includes('Unhandled error:'))
++        expect(crashLogLines).toHaveLength(1)
++    })
++
++    it('still calls process.exit when shutdown logging throws', async () => {
++        const { logger } = await import('@/ui/logger')
++        ;(logger.debug as ReturnType<typeof vi.fn>).mockImplementation(() => {
++            throw new Error('log filesystem full')
++        })
++        const session = createMockApiSession()
++        const lifecycle = createRunnerLifecycle({ session, logTag: 'test' })
++        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never)
++
++        await expect(lifecycle.cleanupAndExit(1)).resolves.toBeUndefined()
++        expect(exitSpy).toHaveBeenCalledWith(1)
++
++        exitSpy.mockRestore()
++        ;(logger.debug as ReturnType<typeof vi.fn>).mockReset()
++    })
++
++    it('records a fatal error that arrives while graceful cleanup is still in flight', async () => {
++        let releaseFlush: (() => void) | undefined
++        const session = createMockApiSession()
++        session.flush = vi.fn(() => new Promise<void>((resolve) => {
++            releaseFlush = resolve
++        })) as unknown as typeof session.flush
++        const lifecycle = createRunnerLifecycle({ session, logTag: 'test' })
++        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never)
++
++        const before = {
++            uncaughtException: process.listeners('uncaughtException'),
++            unhandledRejection: process.listeners('unhandledRejection'),
++            SIGTERM: process.listeners('SIGTERM'),
++            SIGINT: process.listeners('SIGINT'),
++        }
++        lifecycle.registerProcessHandlers()
++        const added = {
++            uncaughtException: process.listeners('uncaughtException').filter((listener) => !before.uncaughtException.includes(listener)),
++            unhandledRejection: process.listeners('unhandledRejection').filter((listener) => !before.unhandledRejection.includes(listener)),
++            SIGTERM: process.listeners('SIGTERM').filter((listener) => !before.SIGTERM.includes(listener)),
++            SIGINT: process.listeners('SIGINT').filter((listener) => !before.SIGINT.includes(listener)),
++        }
++
++        try {
++            const shutdown = lifecycle.cleanupAndExit()
++            await vi.waitFor(() => {
++                expect(session.flush).toHaveBeenCalled()
++            })
++
++            expect(added.uncaughtException).toHaveLength(1)
++            added.uncaughtException[0](new Error('fatal during cleanup'), 'uncaughtException')
++            releaseFlush?.()
++            await shutdown
++
++            expect(exitSpy).toHaveBeenCalledWith(1)
++        } finally {
++            for (const listener of added.uncaughtException) process.removeListener('uncaughtException', listener)
++            for (const listener of added.unhandledRejection) process.removeListener('unhandledRejection', listener)
++            for (const listener of added.SIGTERM) process.removeListener('SIGTERM', listener)
++            for (const listener of added.SIGINT) process.removeListener('SIGINT', listener)
++            exitSpy.mockRestore()
++        }
++    })
++
++    it('still SIGKILLs when process.exit throws and the fallback diagnostic also throws', async () => {
++        const { logger } = await import('@/ui/logger')
++        ;(logger.debug as ReturnType<typeof vi.fn>).mockImplementation(() => {
++            throw new Error('log filesystem full')
++        })
++        const session = createMockApiSession()
++        const lifecycle = createRunnerLifecycle({ session, logTag: 'test' })
++        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
++            throw new Error('process.exit is not supported in this environment')
++        })
++        const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true)
++
++        await expect(lifecycle.cleanupAndExit(1)).resolves.toBeUndefined()
++        expect(exitSpy).toHaveBeenCalledTimes(1)
++        expect(killSpy).toHaveBeenCalledWith(process.pid, 'SIGKILL')
++
++        exitSpy.mockRestore()
++        killSpy.mockRestore()
++        ;(logger.debug as ReturnType<typeof vi.fn>).mockReset()
++    })
++})
+diff --git a/cli/src/agent/runnerLifecycle.ts b/cli/src/agent/runnerLifecycle.ts
+index 83ff6e7466dcdf60f065af06bec4723575a081cf..f35a782ed6610e13d4955882f50229b6c8de7f56 100644
+--- a/cli/src/agent/runnerLifecycle.ts
++++ b/cli/src/agent/runnerLifecycle.ts
+@@ -52,9 +52,29 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+     let cleanupPromise: Promise<void> | null = null
+     let confirmedCleanupPrepared = false
+     let confirmedCleanupComplete = false
++    // Guards against the exit-retry loop that filled oos-linux's root disk
++    // (postmortem 2026-12-01): a vitest worker where process.exit() throws
++    // instead of exiting turned "catch -> process.exit(1) again" into an
++    // unbounded unhandledRejection -> markCrash -> cleanupAndExit cascade.
++    // Once exiting, every further call is a no-op.
++    let exiting = false
++    let exitAttemptStarted = false
++    let crashLogged = false
+ 
+     const logPrefix = `[${options.logTag}]`
+ 
++    // Shutdown diagnostics are best-effort: with DEBUG enabled, logger.debug
++    // rethrows append failures (full/unwritable filesystem). A throw here
++    // must never skip process.exit() or the SIGKILL fallback — the re-entry
++    // guard would then ignore later SIGTERM and leave the wrapper alive.
++    const debugBestEffort = (message: string, ...args: unknown[]) => {
++        try {
++            logger.debug(message, ...args)
++        } catch {
++            // Ignore log filesystem failures during shutdown.
++        }
++    }
++
+     const archiveAndClose = async () => {
+         options.session.updateMetadata((currentMetadata) => ({
+             ...currentMetadata,
+@@ -76,19 +96,19 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+ 
+         cleanupStarted = true
+         cleanupPromise = (async () => {
+-            logger.debug(`${logPrefix} Cleanup start`)
++            debugBestEffort(`${logPrefix} Cleanup start`)
+             restoreTerminalState()
+ 
+             try {
+                 options.stopKeepAlive?.()
+                 await options.onBeforeClose?.()
+                 await archiveAndClose()
+-                logger.debug(`${logPrefix} Cleanup complete`)
++                debugBestEffort(`${logPrefix} Cleanup complete`)
+             } finally {
+                 try {
+                     await options.onAfterClose?.()
+                 } catch (error) {
+-                    logger.debug(`${logPrefix} Error during post-cleanup:`, error)
++                    debugBestEffort(`${logPrefix} Error during post-cleanup:`, error)
+                 }
+             }
+         })()
+@@ -102,7 +122,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+         }
+         cleanupStarted = true
+         if (!confirmedCleanupPrepared) {
+-            logger.debug(`${logPrefix} Confirmed cleanup start`)
++            debugBestEffort(`${logPrefix} Confirmed cleanup start`)
+             restoreTerminalState()
+             options.stopKeepAlive?.()
+             await options.onBeforeClose?.()
+@@ -127,22 +147,51 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+         try {
+             await options.onAfterClose?.()
+         } catch (error) {
+-            logger.debug(`${logPrefix} Error during post-cleanup:`, error)
++            debugBestEffort(`${logPrefix} Error during post-cleanup:`, error)
+         }
+-        logger.debug(`${logPrefix} Confirmed cleanup complete`)
++        debugBestEffort(`${logPrefix} Confirmed cleanup complete`)
+     }
+ 
+     const cleanupAndExit = async (codeOverride?: number) => {
++        // Check re-entrancy BEFORE touching exitCode: cleanupAndExit has
++        // multiple independent callers (SIGTERM/SIGINT, uncaughtException/
++        // unhandledRejection, the HandoffLocal RPC handler). If a second
++        // caller's codeOverride were applied while the first call's cleanup
++        // is still in flight, it would silently clobber the exit code the
++        // in-flight call is about to use.
++        if (exiting) {
++            return
++        }
++        exiting = true
++
+         if (codeOverride !== undefined) {
+             exitCode = codeOverride
+         }
+ 
+         try {
+             await cleanup()
++        } catch (error) {
++            debugBestEffort(`${logPrefix} Error during cleanup:`, error)
++            exitCode = 1
++        }
++
++        // Fatal events during the cleanup await still need to update the
++        // crash state. Once the actual exit attempt begins, ignore them.
++        exitAttemptStarted = true
++
++        try {
+             process.exit(exitCode)
+         } catch (error) {
+-            logger.debug(`${logPrefix} Error during cleanup:`, error)
+-            process.exit(1)
++            // process.exit() throwing (e.g. intercepted by a test harness)
++            // must never retry via process.exit again — that is exactly what
++            // produced the runaway loop. Fall back to an OS-level kill, which
++            // can't be intercepted the way a stubbed process.exit can.
++            debugBestEffort(`${logPrefix} process.exit threw, forcing termination:`, error)
++            try {
++                process.kill(process.pid, 'SIGKILL')
++            } catch {
++                // Nothing else to try.
++            }
+         }
+     }
+ 
+@@ -174,7 +223,13 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+     const hasExplicitSessionEndReason = () => sessionEndReasonExplicit
+ 
+     const markCrash = (error: unknown) => {
+-        logger.debug(`${logPrefix} Unhandled error:`, error)
++        // Log at most once per process: if cleanupAndExit's own exit path
++        // fails, process-level handlers can re-fire markCrash repeatedly —
++        // bound the logging regardless of how many times that happens.
++        if (!crashLogged) {
++            crashLogged = true
++            debugBestEffort(`${logPrefix} Unhandled error:`, error)
++        }
+         exitCode = 1
+         archiveReason = 'Session crashed'
+         sessionEndReason = 'error'
+@@ -198,11 +253,13 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+         })
+ 
+         process.on('uncaughtException', (error) => {
++            if (exitAttemptStarted) return
+             markCrash(error)
+             void cleanupAndExit(1)
+         })
+ 
+         process.on('unhandledRejection', (reason) => {
++            if (exitAttemptStarted) return
+             markCrash(reason)
+             void cleanupAndExit(1)
+         })
+diff --git a/cli/src/test/orchestratorWatchdog.test.ts b/cli/src/test/orchestratorWatchdog.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5cc8795e696c5f0bc5e02a4a93a9fec8b6fd443
+--- /dev/null
++++ b/cli/src/test/orchestratorWatchdog.test.ts
+@@ -0,0 +1,80 @@
++import { EventEmitter } from 'node:events'
++import { describe, expect, it, vi } from 'vitest'
++import { installOrchestratorWatchdog } from './orchestratorWatchdog'
++
++function fakeWorker(overrides: {
++    pid?: number
++    ppid?: number
++    connected?: boolean
++} = {}) {
++    const emitter = new EventEmitter()
++    const kill = vi.fn()
++    return {
++        pid: overrides.pid ?? 4242,
++        ppid: overrides.ppid ?? 100,
++        connected: overrides.connected,
++        on: emitter.on.bind(emitter),
++        emit: emitter.emit.bind(emitter),
++        kill,
++    }
++}
++
++describe('installOrchestratorWatchdog', () => {
++    it('does not kill a healthy fork worker whose parent is PID 1', () => {
++        const worker = fakeWorker({ ppid: 1, connected: true })
++
++        installOrchestratorWatchdog(worker)
++
++        expect(worker.kill).not.toHaveBeenCalled()
++    })
++
++    it('kills immediately when the worker is already disconnected at setup', () => {
++        const worker = fakeWorker({ ppid: 99, connected: false })
++
++        installOrchestratorWatchdog(worker)
++
++        expect(worker.kill).toHaveBeenCalledWith(4242, 'SIGKILL')
++    })
++
++    it('kills when the orchestrator IPC connection drops, even if a subreaper adopted the worker', () => {
++        const worker = fakeWorker({ ppid: 77, connected: true })
++
++        installOrchestratorWatchdog(worker)
++        expect(worker.kill).not.toHaveBeenCalled()
++
++        worker.emit('disconnect')
++
++        expect(worker.kill).toHaveBeenCalledWith(4242, 'SIGKILL')
++    })
++
++    it('does nothing in a process that has no orchestrator IPC channel', () => {
++        const worker = fakeWorker({ ppid: 1, connected: undefined })
++
++        installOrchestratorWatchdog(worker)
++
++        expect(worker.kill).not.toHaveBeenCalled()
++    })
++
++    it('registers one disconnect listener when installed twice on the same worker', () => {
++        const worker = fakeWorker({ connected: true })
++
++        installOrchestratorWatchdog(worker)
++        installOrchestratorWatchdog(worker)
++        worker.emit('disconnect')
++
++        expect(worker.kill).toHaveBeenCalledTimes(1)
++    })
++
++    it('does not stack listeners after a module reset on the same reused worker', async () => {
++        const worker = fakeWorker({ connected: true })
++
++        const first = await import('./orchestratorWatchdog')
++        first.installOrchestratorWatchdog(worker)
++        vi.resetModules()
++        const second = await import('./orchestratorWatchdog')
++        second.installOrchestratorWatchdog(worker)
++        worker.emit('disconnect')
++
++        expect(worker.kill).toHaveBeenCalledTimes(1)
++    })
++})
+diff --git a/cli/src/test/orchestratorWatchdog.ts b/cli/src/test/orchestratorWatchdog.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a843e613bc09658a158720e7c8aba21934d34ff5
+--- /dev/null
++++ b/cli/src/test/orchestratorWatchdog.ts
+@@ -0,0 +1,49 @@
++// Postmortem 2026-12-01: a vitest worker outlived its orchestrator and kept
++// running. Detect orchestrator loss via the fork IPC channel rather than
++// process.ppid === 1: PID 1 can be a live container orchestrator, and a
++// child subreaper can adopt an orphan so its parent PID stays above 1.
++export type OrchestratorWatchdogTarget = {
++    pid: number
++    connected?: boolean
++    on: (event: 'disconnect', listener: () => void) => unknown
++    kill: (pid: number, signal: NodeJS.Signals) => unknown
++}
++
++// Survive vi.resetModules() on a reused Vitest fork. A module-scoped WeakSet
++// is cleared when the module reloads, which would stack disconnect listeners.
++const WATCHDOG_INSTALLED = Symbol.for('hapi.cli.orchestratorWatchdogInstalled')
++
++type WatchdogHost = OrchestratorWatchdogTarget & {
++    [WATCHDOG_INSTALLED]?: boolean
++}
++
++export function installOrchestratorWatchdog(
++    target: OrchestratorWatchdogTarget = process
++): void {
++    // Threads / non-fork processes have no IPC channel; do not treat that
++    // as orchestrator loss.
++    if (target.connected === undefined) {
++        return
++    }
++
++    const host = target as WatchdogHost
++    if (host[WATCHDOG_INSTALLED]) {
++        return
++    }
++    host[WATCHDOG_INSTALLED] = true
++
++    const terminate = () => {
++        try {
++            target.kill(target.pid, 'SIGKILL')
++        } catch {
++            // Already exiting, or kill is unavailable.
++        }
++    }
++
++    if (target.connected === false) {
++        terminate()
++        return
++    }
++
++    target.on('disconnect', terminate)
++}
+diff --git a/cli/src/test/setup.ts b/cli/src/test/setup.ts
+index a942a930ce30fb94d9e89f96619a795e6c069ed0..11b109a22d8d16f64209e08efdb70caeeaa323c0 100644
+--- a/cli/src/test/setup.ts
++++ b/cli/src/test/setup.ts
+@@ -1,6 +1,7 @@
+ import { readFileSync, existsSync } from 'node:fs'
+ import { inject } from 'vitest'
+ import { HAPI_TEST_CONFIG_PROVIDE_KEY, requireInjectedTestConfigFile } from './testConfigPath'
++import { installOrchestratorWatchdog } from './orchestratorWatchdog'
+ 
+ // This file runs at the top level of each vitest worker, before any test file
+ // is imported. It reads the hub config written by globalSetup.ts and injects
+@@ -40,3 +41,12 @@ process.env.HAPI_RUNNER_HEARTBEAT_INTERVAL ??= '30000'
+ 
+ // Tests that count agy launches must not depend on this machine's agy login.
+ process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = 'true'
++
++// Postmortem 2026-12-01 (oos-linux root disk fill): a vitest worker outlived
++// its orchestrator and kept running — including, in that incident, a runner
++// lifecycle stuck in a log-spamming retry loop — with nothing left to reap
++// it. globalSetup's own teardown only runs if the orchestrator gets to run
++// it; this is the independent backstop for when it doesn't. Watch the fork
++// IPC channel rather than ppid === 1: a container orchestrator can itself be
++// PID 1, and a child subreaper can adopt an orphan so ppid stays above 1.
++installOrchestratorWatchdog()
+diff --git a/cli/src/ui/logger.test.ts b/cli/src/ui/logger.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..80050fee706c1d606b159781c4ef069f688d7fb1
+--- /dev/null
++++ b/cli/src/ui/logger.test.ts
+@@ -0,0 +1,282 @@
++import { describe, it, expect, afterEach, vi } from 'vitest'
++import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { Logger } from './logger'
++
++// Postmortem 2026-12-01 (oos-linux root disk fill): a runaway retry loop
++// wrote thousands of lines/sec until a single CLI log file reached 19.8GB
++// and filled the host's root filesystem. This is the backstop: once a
++// logger's file hits its byte cap, it must stop growing, permanently, no
++// matter how many more lines are thrown at it.
++describe('Logger size cap', () => {
++    let scratchDir: string
++
++    afterEach(() => {
++        if (scratchDir) rmSync(scratchDir, { recursive: true, force: true })
++    })
++
++    it('stops growing the file once the byte cap is reached, however many more lines are logged', { timeout: 15_000 }, () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 500
++        const logger = new Logger(logFilePath, cap)
++
++        // Each line is well under the cap individually, but thousands of
++        // them (the exact failure mode in the incident) must not add up
++        // past it.
++        for (let i = 0; i < 5_000; i++) {
++            logger.debug('spam line', { i })
++        }
++
++        const sizeAfterSpam = statSync(logFilePath).size
++        expect(sizeAfterSpam).toBeLessThanOrEqual(cap)
++
++        // Logging thousands more after the cap must not grow the file further.
++        for (let i = 0; i < 5_000; i++) {
++            logger.debug('more spam after cap', { i })
++        }
++        expect(statSync(logFilePath).size).toBe(sizeAfterSpam)
++
++        const contents = readFileSync(logFilePath, 'utf8')
++        expect(contents).toContain(`${cap} byte log cap reached`)
++        // The sentinel line itself is written exactly once.
++        expect(contents.split('byte log cap reached').length - 1).toBe(1)
++    })
++
++    it('refuses a single record larger than the remaining budget, keeping the file at or below the cap', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 400
++        const logger = new Logger(logFilePath, cap)
++
++        logger.debug('tiny')
++        const sizeBeforeOversized = statSync(logFilePath).size
++        expect(sizeBeforeOversized).toBeLessThan(cap)
++
++        logger.debug('X'.repeat(2_000))
++
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++        expect(readFileSync(logFilePath, 'utf8')).not.toContain('X'.repeat(50))
++
++        logger.debug('short after oversized')
++        const contents = readFileSync(logFilePath, 'utf8')
++        expect(contents).toContain('short after oversized')
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++    })
++
++    it('keeps later short records after skipping one that exceeds only the remaining budget', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 500
++        const logger = new Logger(logFilePath, cap)
++
++        for (let i = 0; i < 8; i++) {
++            logger.debug('pad', { i, n: 'xxxx' })
++        }
++        const sizeAfterPad = statSync(logFilePath).size
++        expect(sizeAfterPad).toBeGreaterThan(200)
++        expect(sizeAfterPad).toBeLessThan(cap)
++
++        // Fits an empty file's write budget, but not the space left after pad.
++        logger.debug('M'.repeat(220))
++        expect(readFileSync(logFilePath, 'utf8')).not.toContain('M'.repeat(40))
++
++        logger.debug('short after remainder miss')
++        const contents = readFileSync(logFilePath, 'utf8')
++        expect(contents).toContain('short after remainder miss')
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++    })
++
++    it('counts multibyte UTF-8 records against the remaining budget', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 280
++        const logger = new Logger(logFilePath, cap)
++
++        logger.debug('tiny')
++        const sizeBefore = statSync(logFilePath).size
++        const notice = `[00:00:00.000] [LOGGER] ${cap} byte log cap reached; suppressing further writes to this file\n`
++        const remaining = cap - Buffer.byteLength(notice) - sizeBefore
++
++        // U+1F4A9 is two UTF-16 code units and four UTF-8 bytes. Seventy of
++        // them make a line whose JavaScript length still fits the remaining
++        // budget while the UTF-8 byte length does not.
++        const payload = '💩'.repeat(70)
++        const line = `[00:00:00.000] ${payload} \n`
++        expect(line.length).toBeLessThanOrEqual(remaining)
++        expect(Buffer.byteLength(line)).toBeGreaterThan(remaining)
++
++        logger.debug(payload)
++
++        expect(statSync(logFilePath).size).toBe(sizeBefore)
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++        expect(readFileSync(logFilePath, 'utf8')).not.toContain('💩')
++    })
++
++    it('recreates a deleted capped log on the next write, still within the cap', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 500
++        const logger = new Logger(logFilePath, cap)
++
++        for (let i = 0; i < 5_000; i++) {
++            logger.debug('spam line', { i })
++        }
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++        expect(readFileSync(logFilePath, 'utf8')).toContain('log cap reached')
++
++        rmSync(logFilePath)
++        logger.debug('after operator deleted the capped log')
++
++        const contents = readFileSync(logFilePath, 'utf8')
++        expect(contents).toContain('after operator deleted the capped log')
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++    })
++
++    it('resumes local writes after a capped log is truncated in place', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 500
++        const logger = new Logger(logFilePath, cap)
++
++        for (let i = 0; i < 5_000; i++) {
++            logger.debug('spam line', { i })
++        }
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++        expect(readFileSync(logFilePath, 'utf8')).toContain('log cap reached')
++
++        truncateSync(logFilePath, 0)
++        logger.debug('after operator truncated the capped log')
++
++        const contents = readFileSync(logFilePath, 'utf8')
++        expect(contents).toContain('after operator truncated the capped log')
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++    })
++
++    it('logs normally while under the cap', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const logger = new Logger(logFilePath, 100 * 1024 * 1024)
++
++        logger.debug('hello world')
++
++        const contents = readFileSync(logFilePath, 'utf8')
++        expect(contents).toContain('hello world')
++        expect(contents).not.toContain('log cap reached')
++    })
++
++    it('keeps sending to the remote debug server after the local file cap is reached — the two are independent', async () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const fetchSpy = vi.fn(async () => ({ ok: true }))
++        vi.stubGlobal('fetch', fetchSpy)
++        process.env.DANGEROUSLY_LOG_TO_SERVER_FOR_AI_AUTO_DEBUGGING = '1'
++        process.env.HAPI_API_URL = 'http://example.invalid'
++
++        try {
++            const logger = new Logger(logFilePath, 50)
++
++            for (let i = 0; i < 20; i++) {
++                logger.debug('line', { i })
++            }
++            // Flush the fire-and-forget sendToRemoteServer() microtasks.
++            await Promise.resolve()
++            await Promise.resolve()
++
++            // The local file stopped growing well before 20 lines, but remote
++            // sending — a disk-space-independent debug channel — must not be
++            // cut off by the local cap.
++            expect(fetchSpy).toHaveBeenCalledTimes(20)
++        } finally {
++            delete process.env.DANGEROUSLY_LOG_TO_SERVER_FOR_AI_AUTO_DEBUGGING
++            delete process.env.HAPI_API_URL
++            vi.unstubAllGlobals()
++        }
++    })
++
++    it('reconciles the byte counter after a partial append failure so later writes cannot pass the cap', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 500
++        let failNextAppend = false
++        const logger = new Logger(logFilePath, cap, (path, data) => {
++            if (!failNextAppend) {
++                appendFileSync(path, data)
++                return
++            }
++            failNextAppend = false
++            const buf = typeof data === 'string' ? Buffer.from(data) : Buffer.from(data)
++            appendFileSync(path, buf.subarray(0, Math.max(1, Math.floor(buf.length / 2))))
++            throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
++        })
++
++        logger.debug('tiny')
++        const sizeBefore = statSync(logFilePath).size
++
++        failNextAppend = true
++        try {
++            logger.debug('T'.repeat(240))
++        } catch {
++            // DEBUG mode may rethrow; production swallows.
++        }
++
++        expect(statSync(logFilePath).size).toBeGreaterThan(sizeBefore)
++
++        for (let i = 0; i < 200; i++) {
++            logger.debug('resume after partial write', { i })
++        }
++
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++    })
++
++    it('seeds the byte budget from an existing file so a new Logger cannot grow past the cap', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        const cap = 500
++        writeFileSync(logFilePath, 'P'.repeat(490))
++
++        const logger = new Logger(logFilePath, cap)
++        logger.debug('X'.repeat(30))
++
++        expect(statSync(logFilePath).size).toBeLessThanOrEqual(cap)
++        expect(readFileSync(logFilePath, 'utf8')).not.toContain('X'.repeat(30))
++    })
++
++    it('resumes local writes after a failed first append once the filesystem recovers', () => {
++        scratchDir = mkdtempSync(join(tmpdir(), 'hapi-logger-test-'))
++        const logFilePath = join(scratchDir, 'test.log')
++        let failNextAppend = true
++        const logger = new Logger(logFilePath, 500, (path, data) => {
++            if (failNextAppend) {
++                failNextAppend = false
++                throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
++            }
++            appendFileSync(path, data)
++        })
++
++        try {
++            logger.debug('first append fails before the file exists')
++        } catch {
++            // DEBUG mode may rethrow; production swallows.
++        }
++        expect(existsSync(logFilePath)).toBe(false)
++
++        logger.debug('recovered after space returned')
++
++        const contents = readFileSync(logFilePath, 'utf8')
++        expect(contents).toContain('recovered after space returned')
++        expect(contents).not.toContain('log cap reached')
++    })
++
++    it('gives each default log file a unique path even when timestamps and PIDs match', () => {
++        const first = new Logger()
++        const second = new Logger()
++        try {
++            expect(first.logFilePath).not.toBe(second.logFilePath)
++        } finally {
++            rmSync(first.logFilePath, { force: true })
++            rmSync(second.logFilePath, { force: true })
++        }
++    })
++})
+diff --git a/cli/src/ui/logger.ts b/cli/src/ui/logger.ts
+index 3ebb34d802e03434960f905b2bccbaf0fe4c11b9..92e5324984918146f84855d34e2a2613e1cf4871 100644
+--- a/cli/src/ui/logger.ts
++++ b/cli/src/ui/logger.ts
+@@ -8,10 +8,19 @@
+ import chalk from 'chalk'
+ import { appendFileSync } from 'fs'
+ import { configuration } from '@/configuration'
++import { randomBytes } from 'node:crypto'
+ import { existsSync, readdirSync, statSync } from 'node:fs'
+ import { join, basename } from 'node:path'
+ import { readRunnerState } from '@/persistence'
+ 
++// Postmortem 2026-12-01: a runaway retry loop in runnerLifecycle.ts wrote
++// thousands of lines/sec to its log file for ~8 hours, growing it to 19.8GB
++// and filling the host's root filesystem, which crashed the production hub
++// (SQLITE_FULL). This cap is the backstop for that failure mode in general —
++// whatever future bug causes unbounded rapid logging, no single CLI log file
++// can grow past this size, ever.
++const MAX_LOG_FILE_BYTES = 100 * 1024 * 1024
++
+ /**
+  * Consistent date/time formatting functions
+  */
+@@ -24,7 +33,11 @@ function createTimestampForFilename(date: Date = new Date()): string {
+     hour: '2-digit',
+     minute: '2-digit',
+     second: '2-digit',
+-  }).replace(/[: ]/g, '-').replace(/,/g, '') + '-pid-' + process.pid
++  }).replace(/[: ]/g, '-').replace(/,/g, '')
++    + '-pid-' + process.pid
++    // Second resolution plus PID is not unique across PID namespaces that
++    // share a log directory, and a reused PID can collide in the same second.
++    + '-' + randomBytes(4).toString('hex')
+ }
+ 
+ function createTimestampForLogEntry(date: Date = new Date()): string {
+@@ -44,11 +57,20 @@ function getSessionLogPath(): string {
+   return join(configuration.logsDir, filename)
+ }
+ 
+-class Logger {
++export class Logger {
+   private dangerouslyUnencryptedServerLoggingUrl: string | undefined
++  private bytesWrittenToFile = 0
++  private capSentinelWritten = false
++  private capNoticeReserveBytes: number | null = null
+ 
+   constructor(
+-    public readonly logFilePath = getSessionLogPath()
++    public readonly logFilePath = getSessionLogPath(),
++    // Overridable only so tests can exercise the cap without writing 100MB.
++    private readonly maxLogFileBytes: number = MAX_LOG_FILE_BYTES,
++    // Overridable only so tests can simulate a partial append + ENOSPC.
++    private readonly appendFile: (path: string, data: string | Uint8Array) => void = (path, data) => {
++      appendFileSync(path, data)
++    }
+   ) {
+     // Remote logging enabled only when explicitly set with API URL
+     if (process.env.DANGEROUSLY_LOG_TO_SERVER_FOR_AI_AUTO_DEBUGGING
+@@ -56,6 +78,10 @@ class Logger {
+       this.dangerouslyUnencryptedServerLoggingUrl = process.env.HAPI_API_URL
+       console.log(chalk.yellow('[REMOTE LOGGING] Sending logs to server for AI debugging'))
+     }
++
++    // Seed from disk so a Logger opened on an existing file cannot treat the
++    // cap as unused and grow past it on the first append.
++    this.refreshFileSizeFromDisk()
+   }
+ 
+   // Use local timezone for simplicity of locating the logs,
+@@ -200,11 +226,15 @@ class Logger {
+   }
+ 
+   private logToFile(prefix: string, message: string, ...args: unknown[]): void {
+-    const logLine = `${prefix} ${message} ${args.map(arg => 
++    const logLine = `${prefix} ${message} ${args.map(arg =>
+       typeof arg === 'string' ? arg : JSON.stringify(arg)
+     ).join(' ')}\n`
+-    
+-    // Send to remote server if configured
++
++    // Send to remote server if configured. This is independent of local disk
++    // space (opt-in via two env vars; see constructor) — the byte cap below
++    // guards local file writes only, so it must never also cut off the one
++    // channel that stays visible during the kind of runaway-logging incident
++    // the cap exists to contain.
+     if (this.dangerouslyUnencryptedServerLoggingUrl) {
+       // Determine log level from prefix
+       let level = 'info'
+@@ -216,11 +246,48 @@ class Logger {
+         // Silently ignore remote logging errors to prevent loops
+       })
+     }
+-    
++
++    // Hard disk-fill backstop (see MAX_LOG_FILE_BYTES above). Check the next
++    // record's UTF-8 size against the remaining budget *before* appending so
++    // a single oversized or multibyte line cannot push the file past the cap.
++    // Reserve room for the one-time notice; write the notice only if it fits.
++    const recordBytes = Buffer.byteLength(logLine)
++    const noticeBytes = this.reservedCapNoticeBytes()
++    const writeBudget = Math.max(0, this.maxLogFileBytes - noticeBytes)
++
++    if (!this.refreshFileSizeFromDisk()) {
++      // Size is unknown: skip both the record and the cap notice until a
++      // later call can verify the file. A missing file is treated as empty.
++      return
++    }
++
++    // The sentinel tracks the current file, not the logger lifetime. If an
++    // operator deletes or truncates a capped log, later records may resume.
++    if (this.capSentinelWritten && writeBudget - this.bytesWrittenToFile >= this.minUsefulRecordBytes()) {
++      this.capSentinelWritten = false
++    }
++
++    if (this.capSentinelWritten) {
++      return
++    }
++
++    const remainingBudget = writeBudget - this.bytesWrittenToFile
++    if (recordBytes > remainingBudget) {
++      // Skip only this record. A later shorter diagnostic may still fit.
++      this.sealIfNoUsefulRecordFits(writeBudget)
++      return
++    }
++
+     // Handle async file path
+     try {
+-      appendFileSync(this.logFilePath, logLine)
++      this.appendFile(this.logFilePath, logLine)
++      this.bytesWrittenToFile += recordBytes
++      this.sealIfNoUsefulRecordFits(writeBudget)
+     } catch (appendError) {
++      // appendFileSync can persist a prefix and then throw ENOSPC. The
++      // success-only counter would then understate the file, and later
++      // writes could pass the cap once space returns.
++      this.refreshFileSizeFromDisk()
+       if (process.env.DEBUG) {
+         console.error('[DEV MODE ONLY THROWING] Failed to append to log file:', appendError)
+         throw appendError
+@@ -228,6 +295,63 @@ class Logger {
+       // In production, fail silently to avoid disturbing Claude session
+     }
+   }
++
++  private refreshFileSizeFromDisk(): boolean {
++    try {
++      this.bytesWrittenToFile = statSync(this.logFilePath).size
++      return true
++    } catch (error) {
++      const code = error && typeof error === 'object' && 'code' in error
++        ? (error as { code?: unknown }).code
++        : undefined
++      if (code === 'ENOENT') {
++        this.bytesWrittenToFile = 0
++        return true
++      }
++      return false
++    }
++  }
++
++  private capNoticeLine(): string {
++    return `[${this.localTimezoneTimestamp()}] [LOGGER] ${this.maxLogFileBytes} byte log cap reached; suppressing further writes to this file\n`
++  }
++
++  private reservedCapNoticeBytes(): number {
++    if (this.capNoticeReserveBytes === null) {
++      this.capNoticeReserveBytes = Buffer.byteLength(this.capNoticeLine())
++    }
++    return this.capNoticeReserveBytes
++  }
++
++  private minUsefulRecordBytes(): number {
++    // Smallest debug() line: timestamp prefix, empty message, trailing space
++    // and newline. If less than this remains, no later record can fit.
++    return Buffer.byteLength(`[${this.localTimezoneTimestamp()}]  \n`)
++  }
++
++  private sealIfNoUsefulRecordFits(writeBudget: number): void {
++    if (writeBudget - this.bytesWrittenToFile < this.minUsefulRecordBytes()) {
++      this.writeCapSentinelIfFits()
++    }
++  }
++
++  private writeCapSentinelIfFits(): void {
++    if (this.capSentinelWritten) {
++      return
++    }
++    this.capSentinelWritten = true
++    const notice = this.capNoticeLine()
++    const actualNoticeBytes = Buffer.byteLength(notice)
++    if (this.bytesWrittenToFile + actualNoticeBytes > this.maxLogFileBytes) {
++      return
++    }
++    try {
++      this.appendFile(this.logFilePath, notice)
++      this.bytesWrittenToFile += actualNoticeBytes
++    } catch {
++      this.refreshFileSizeFromDisk()
++    }
++  }
+ }
+ 
+ // Will be initialized immideately on startup

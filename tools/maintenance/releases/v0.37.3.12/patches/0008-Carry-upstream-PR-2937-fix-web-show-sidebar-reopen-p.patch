@@ -1,0 +1,1197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT3166 <lovecarbon@hotmail.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 08/78] Carry upstream PR #2937: fix(web): show sidebar reopen
+ progress and keep the current chat selected
+
+Upstream-PR: tiann/hapi#2937
+Source-head: c4636459b9d6a49a3c85e244623e6da8d56e49a4
+---
+ e2e/auth-network-recovery.spec.ts             |  93 +++++++++
+ web/src/components/SessionHeader.tsx          |  24 +--
+ .../SessionList.quick-archive.test.tsx        | 172 ++++++++++++++++-
+ web/src/components/SessionList.tsx            | 182 +++++++++---------
+ web/src/hooks/mutations/useSessionActions.ts  |  32 ++-
+ web/src/lib/locales/en.ts                     |   5 +
+ web/src/lib/locales/ja.ts                     |   5 +
+ web/src/lib/locales/ru.ts                     |   5 +
+ web/src/lib/locales/zh-CN.ts                  |   5 +
+ web/src/lib/reopenError.ts                    |  10 +
+ web/src/lib/toast-context.tsx                 |  19 +-
+ web/src/router.tsx                            |  92 ++++-----
+ 12 files changed, 468 insertions(+), 176 deletions(-)
+
+diff --git a/e2e/auth-network-recovery.spec.ts b/e2e/auth-network-recovery.spec.ts
+index 564f14d8af0cb015b297b47afa4a0927571557b4..4716dbdee820f600571e878edef3cd0fa0d7013f 100644
+--- a/e2e/auth-network-recovery.spec.ts
++++ b/e2e/auth-network-recovery.spec.ts
+@@ -10,6 +10,8 @@ const stalledAuth = new Set<ServerResponse>()
+ let authAttempts = 0
+ let closeGlobalOnce = false
+ let skewedRunner = false
++let delayedReopen: Promise<string> | undefined
++let reopenRequests = 0
+ const now = Date.now()
+ // Keep the project group open: inactive-only folders start collapsed and, since
+ // #2564, no longer peek unread rows. These cases navigate the rows directly.
+@@ -53,6 +55,11 @@ test.beforeAll(async () => {
+             const timer = setInterval(() => res.write('data: {"type":"heartbeat"}\n\n'), 1000)
+             res.on('close', () => { clearInterval(timer); streams.delete(res) }); return
+         }
++        if (path === '/api/sessions/network-chat-B/reopen' && delayedReopen) {
++            reopenRequests++
++            void delayedReopen.then(sessionId => json({ ok: true, resumed: true, sessionId }))
++            return
++        }
+         if (path === '/api/sessions') { json({ sessions }); return }
+         if (path === '/api/features') { json({ githubPrAwareness: { enabled: false, source: 'default' } }); return }
+         if (path === '/api/machines') {
+@@ -63,6 +70,13 @@ test.beforeAll(async () => {
+         }
+         const session = sessions.find(s => path.startsWith('/api/sessions/' + s.id))
+         if (session && path.endsWith('/messages')) {
++            if (req.method === 'POST' && session.id === 'network-chat-B' && delayedReopen) {
++                session.active = false
++                const event = { type: 'session-updated', sessionId: session.id, data: session }
++                for (const stream of streams) stream.write('data: ' + JSON.stringify(event) + '\n\n')
++                json({ error: 'Session is inactive', code: 'session_inactive' }, 409)
++                return
++            }
+             const text = 'Cached message ' + session.id.slice(-1)
+             json({ messages: [{ id: session.id + '-message', seq: 1, createdAt: now, invokedAt: now,
+                 content: { role: 'user', content: { type: 'text', text } } }], page: {
+@@ -81,6 +95,7 @@ test.beforeAll(async () => {
+ test.afterAll(async () => { disconnect(); hub.closeAllConnections(); await new Promise<void>(resolve => hub.close(() => resolve())) })
+ test.beforeEach(async ({ page }, testInfo) => {
+     mode = 'ok'; disconnect()
++    reopenRequests = 0
+     for (const response of stalledAuth) response.destroy()
+     stalledAuth.clear(); authAttempts = 0; closeGlobalOnce = false; skewedRunner = false
+     await page.addInitScript(({ server, passkey }) => {
+@@ -270,6 +285,84 @@ test('restored sign-in shows connection recovery, identifies offline, and reconn
+     await expect(page.getByText('Reconnecting to hub', { exact: true })).toHaveCount(0)
+ })
+ 
++test('offline composer reopen fails immediately and stays cancelled on reconnect', async ({ page, context }) => {
++    delayedReopen = Promise.resolve('network-chat-A')
++    try {
++        await page.goto('/sessions/network-chat-B')
++        await page.getByTestId('rich-composer-input').click()
++        await page.keyboard.type('keep this draft')
++        await page.keyboard.press('Enter')
++        const reopen = page.getByTestId('composer-send-error-action')
++        await expect(reopen).toBeVisible()
++        await context.setOffline(true)
++        disconnect()
++        await expect(page.getByText(/Your device is offline/)).toBeVisible()
++        await reopen.click()
++        await expect.soft(page.getByText('Resume failed', { exact: true })).toBeVisible()
++        await context.setOffline(false)
++        await expect.poll(() => streams.size).toBeGreaterThan(0)
++        expect(reopenRequests).toBe(0)
++        await expect(reopen).toBeEnabled()
++    } finally {
++        sessions[1]!.active = true
++        delayedReopen = undefined
++    }
++})
++
++test('composer recovery and sidebar reopen share one request and preserve the draft', async ({ page }) => {
++    let finish!: (sessionId: string) => void
++    delayedReopen = new Promise<string>(resolve => { finish = resolve })
++    const editor = page.getByTestId('rich-composer-input')
++    try {
++        await page.goto('/sessions/network-chat-B')
++        await editor.click()
++        await page.keyboard.type('keep this draft')
++        await expect.poll(() => streams.size).toBeGreaterThan(0)
++        await page.keyboard.press('Enter')
++        await page.getByTestId('composer-send-error-action').click()
++        await expect.poll(() => reopenRequests).toBe(1)
++        await page.locator('[data-session-id="network-chat-B"]').click({ button: 'right' })
++        const reopen = page.getByRole('menuitem', { name: 'Reopen' })
++        await reopen.dispatchEvent('click')
++        await expect(reopen).toBeDisabled()
++    } finally {
++        sessions[1]!.active = true
++        delayedReopen = undefined
++        finish('network-chat-A')
++    }
++    await expect(page).toHaveURL(/\/sessions\/network-chat-A$/)
++    await expect(editor).toContainText('keep this draft')
++    expect(reopenRequests).toBe(1)
++})
++
++test('a pending reopen stays visible when a narrow screen switches to another chat', async ({ page }) => {
++    await page.setViewportSize({ width: 390, height: 844 })
++    let finish!: (sessionId: string) => void
++    delayedReopen = new Promise<string>(resolve => { finish = resolve })
++    sessions[1]!.active = false
++    const progress = page.getByText('Reopening…', { exact: true }).filter({ visible: true })
++    try {
++        await page.goto('/sessions')
++        await page.getByText('Offline fixture B', { exact: true }).click({ button: 'right' })
++        await page.getByRole('menuitem', { name: 'Reopen' }).click()
++        await expect(progress).toBeVisible()
++        await page.getByText('Offline fixture A', { exact: true }).click()
++        await expect(page.getByText('Cached message A', { exact: true })).toBeVisible()
++        await expect(progress).toBeVisible()
++        await page.setViewportSize({ width: 1200, height: 844 })
++        await expect(progress).toHaveCount(1)
++        await page.setViewportSize({ width: 390, height: 844 })
++        await expect(progress).toBeInViewport()
++    } finally {
++        sessions[1]!.active = true
++        delayedReopen = undefined
++        finish('network-chat-B')
++    }
++    await expect(page.getByRole('button', { name: 'Enter session' })).toBeVisible()
++    await expect(progress).toHaveCount(0)
++    await expect(page).toHaveURL(/\/sessions\/network-chat-A$/)
++})
++
+ test('cached chats remain navigable during a server outage and recover without reload', async ({ page, context }) => {
+     test.setTimeout(60_000)
+     await page.clock.install()
+diff --git a/web/src/components/SessionHeader.tsx b/web/src/components/SessionHeader.tsx
+index ffdbc69080235672b757756d22cf7b4552c0d68f..107c68a93197192c7b39cbea95cf1734813d3a96 100644
+--- a/web/src/components/SessionHeader.tsx
++++ b/web/src/components/SessionHeader.tsx
+@@ -5,7 +5,7 @@ import { useIsMutating, useQueryClient } from '@tanstack/react-query'
+ import type { Session } from '@/types/api'
+ import type { ApiClient } from '@/api/client'
+ import { isTelegramApp } from '@/hooks/useTelegram'
+-import { sessionArchiveMutationKey, sessionModelMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
++import { sessionArchiveMutationKey, sessionModelMutationKey, sessionReopenMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
+ import { SessionActionMenu } from '@/components/SessionActionMenu'
+ import { SessionExportDialog } from '@/components/SessionExportDialog'
+ import { RenameSessionDialog } from '@/components/RenameSessionDialog'
+@@ -14,7 +14,7 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+ import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
+ import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
+ import { useScratchlistCount } from '@/lib/use-scratchlist-count'
+-import { formatReopenError } from '@/lib/reopenError'
++import { reopenErrorFeedback } from '@/lib/reopenError'
+ import { formatReasoningLabel, getReasoningEffortForFlavor } from '@/lib/codexStatusLabels'
+ import { retargetSharePendingTransfer } from '@/lib/sharePendingState'
+ import { getSessionModelLabel } from '@/lib/sessionModelLabel'
+@@ -291,8 +291,9 @@ export function SessionHeader(props: {
+         session.metadata?.flavor ?? null
+     )
+     const isArchiving = useIsMutating({ mutationKey: sessionArchiveMutationKey(session.id), exact: true }) > 0
++    const isReopening = useIsMutating({ mutationKey: sessionReopenMutationKey(session.id), exact: true }) > 0
+     const isPending = isActionPending || isArchiving
+-    const [reopenError, setReopenError] = useState<string | null>(null)
++    const [reopenError, setReopenError] = useState<{ title: string; description: string } | null>(null)
+ 
+     const handleSetPinMode = async (mode: 'none' | 'project' | 'global') => {
+         try {
+@@ -333,13 +334,12 @@ export function SessionHeader(props: {
+     const handleReopen = async () => {
+         setReopenError(null)
+         try {
+-            const result = await reopenSession()
+-            if (result.sessionId && result.sessionId !== session.id) {
+-                retargetSharePendingTransfer(session.id, result.sessionId)
+-                await onSessionReopened?.(result.sessionId)
+-            }
++            await reopenSession((targetId) => {
++                retargetSharePendingTransfer(session.id, targetId)
++                return onSessionReopened?.(targetId)
++            })
+         } catch (error) {
+-            setReopenError(formatReopenError(error))
++            setReopenError(reopenErrorFeedback(error, t))
+         }
+     }
+ 
+@@ -649,7 +649,7 @@ export function SessionHeader(props: {
+                 onSyncPi={api && piSessionId && !session.active ? handleSyncPi : undefined}
+                 onArchive={() => setArchiveOpen(true)}
+                 onReopen={props.canReopen === false ? undefined : handleReopen}
+-                reopenDisabledReason={props.reopenDisabledReason}
++                reopenDisabledReason={isReopening ? t('session.reopen.pending') : props.reopenDisabledReason}
+                 reopenHint={props.reopenHint}
+                 onDelete={() => setDeleteOpen(true)}
+                 anchorPoint={menuAnchorPoint}
+@@ -660,8 +660,8 @@ export function SessionHeader(props: {
+                 <ConfirmDialog
+                     isOpen={true}
+                     onClose={() => setReopenError(null)}
+-                    title={t('dialog.reopen.errorTitle')}
+-                    description={reopenError}
++                    title={reopenError.title}
++                    description={reopenError.description}
+                     confirmLabel={t('dialog.reopen.dismiss')}
+                     confirmingLabel={t('dialog.reopen.dismiss')}
+                     onConfirm={async () => setReopenError(null)}
+diff --git a/web/src/components/SessionList.quick-archive.test.tsx b/web/src/components/SessionList.quick-archive.test.tsx
+index 68bc00eb51155c407f4d8567af332baf4b492fc2..fbea0ecd34643d7236aa0dabce1f12bda18fe8f5 100644
+--- a/web/src/components/SessionList.quick-archive.test.tsx
++++ b/web/src/components/SessionList.quick-archive.test.tsx
+@@ -1,9 +1,12 @@
+ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+ import { useState } from 'react'
+ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+-import { afterEach, describe, expect, it, vi } from 'vitest'
+-import { ApiError, type ApiClient } from '@/api/client'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { ApiClient, ApiError } from '@/api/client'
+ import type { SessionSummary } from '@/types/api'
++import * as attachments from '@/lib/composer-attachment-drafts'
++import { forgetComposerDraftHandoff } from '@/lib/composer-draft-transfer'
++import { getDraft, saveDraft } from '@/lib/composer-drafts'
+ import { I18nProvider } from '@/lib/i18n-context'
+ import { ToastProvider, useToast, type Toast } from '@/lib/toast-context'
+ import * as sessionActions from '@/hooks/mutations/useSessionActions'
+@@ -31,20 +34,24 @@ function ToastProbe() {
+     return null
+ }
+ 
+-function renderList(sessions: SessionSummary[], api: Partial<ApiClient>) {
++function renderList(sessions: SessionSummary[], api: Partial<ApiClient>, selectedId: string | null = null) {
++    const onSelect = vi.fn()
++    const client = new QueryClient()
+     toasts = []
+-    render(
+-        <QueryClientProvider client={new QueryClient({ defaultOptions: { mutations: { retry: false } } })}>
++    const list = (id: string | null, items = sessions) => (
++        <QueryClientProvider client={client}>
+             <ToastProvider>
+                 <I18nProvider>
+                     <ToastProbe />
+-                    <SessionList sessions={sessions} selectedSessionId={null} onSelect={vi.fn()}
++                    <SessionList sessions={items} selectedSessionId={id} onSelect={onSelect}
+                         onNewSession={vi.fn()} onRefresh={vi.fn()} isLoading={false} renderHeader={false}
+                         api={api as ApiClient} />
+                 </I18nProvider>
+             </ToastProvider>
+         </QueryClientProvider>
+     )
++    const { rerender } = render(list(selectedId))
++    return { onSelect, select: (id: string, items?: SessionSummary[]) => rerender(list(id, items)) }
+ }
+ 
+ function renderUpdatableRow(session: SessionSummary) {
+@@ -138,6 +145,151 @@ describe('session row render isolation', () => {
+     })
+ })
+ 
++describe('sidebar reopen', () => {
++    const rows = [makeSession({ id: 'current' }), makeSession({ id: 'stopped', active: false })]
++    beforeEach(() => {
++        forgetComposerDraftHandoff('stopped')
++        vi.spyOn(attachments, 'getDraftAttachments').mockResolvedValue([])
++        vi.spyOn(attachments, 'moveDraftAttachments').mockImplementation(async (_, __, read) => read())
++    })
++
++    function reopenFromMenu() {
++        fireEvent.contextMenu(screen.getByText('Title stopped'))
++        fireEvent.click(screen.getByRole('menuitem', { name: 'Reopen' }))
++    }
++
++    it.each([
++        { ok: true, resumed: true },
++        { ok: true, resumed: true, sessionId: '' },
++        { ok: true, resumed: true, sessionId: '   ' },
++        { ok: false, resumed: false, sessionId: 'invalid' },
++    ])('keeps the draft when HTTP 200 returns an invalid reopen result %j', async body => {
++        const api = new ApiClient('fixture')
++        vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(body))
++        saveDraft('stopped', 'keep this')
++        const { onSelect } = renderList(rows, { reopenSession: api.reopenSession.bind(api) }, 'current')
++        reopenFromMenu()
++        await waitFor(() => expect(toasts).toHaveLength(1))
++        expect(getDraft('stopped')).toBe('keep this')
++        expect(attachments.moveDraftAttachments).not.toHaveBeenCalled()
++        expect(toasts[0]?.title).toContain('Reopen status unknown')
++        expect(toasts[0]?.action).toBeUndefined()
++        expect(onSelect).not.toHaveBeenCalled()
++    })
++
++    it('shows progress when Active only hides the session reopened from the archive toast', async () => {
++        localStorage.setItem('hapi-session-list-status', 'active')
++        try {
++            let finish!: () => void
++            const pending = new Promise<void>(resolve => { finish = resolve })
++            const { select, onSelect } = renderList([makeSession({ id: 'current' }), makeSession({ id: 'stopped' })], {
++                archiveSession: async () => {},
++                reopenSession: async () => {
++                    await pending
++                    return { ok: true, sessionId: 'stopped', resumed: true }
++                }
++            }, 'current')
++            const row = screen.getByText('Title stopped').closest<HTMLElement>('[data-session-row-id]')!
++            fireEvent.click(within(row).getByRole('button', { name: 'Archive' }))
++            await waitFor(() => expect(toasts[0]?.action?.label).toBe('Reopen'))
++            select('current', rows)
++            expect(screen.queryByText('Title stopped')).toBeNull()
++            await act(async () => toasts[0]?.action?.onClick())
++            expect(await screen.findByText('Reopening…')).toBeInTheDocument()
++            finish()
++            await waitFor(() => expect(toasts[0]?.action?.label).toBe('Enter session'))
++            await waitFor(() => expect(screen.queryByText('Reopening…')).toBeNull())
++            expect(onSelect).not.toHaveBeenCalled()
++        } finally {
++            localStorage.removeItem('hapi-session-list-status')
++        }
++    })
++
++    it('retires the archive action when a row reopen transfers the draft', async () => {
++        const reopenSession = vi.fn(async () => ({ ok: true as const, sessionId: 'live', resumed: true }))
++        const { select } = renderList([makeSession({ id: 'current' }), makeSession({ id: 'stopped' })], {
++            archiveSession: async () => {}, reopenSession
++        }, 'current')
++        const row = screen.getByText('Title stopped').closest<HTMLElement>('[data-session-row-id]')!
++        fireEvent.click(within(row).getByRole('button', { name: 'Archive' }))
++        await waitFor(() => expect(toasts[0]?.action?.label).toBe('Reopen'))
++        const staleAction = toasts[0]!.action!
++        select('current', rows)
++        saveDraft('stopped', 'keep this')
++        let finishMove!: () => void
++        const moving = new Promise<void>(resolve => { finishMove = resolve })
++        vi.mocked(attachments.moveDraftAttachments).mockImplementationOnce(async (_, __, read) => {
++            await moving
++            return read()
++        })
++        reopenFromMenu()
++        await waitFor(() => expect(attachments.moveDraftAttachments).toHaveBeenCalled())
++        expect(await screen.findByText('Reopening…')).toBeInTheDocument()
++        select('current', [makeSession({ id: 'current' }), makeSession({ id: 'live' })])
++        expect(screen.queryByText('Title stopped')).toBeNull()
++        expect(screen.getByText('Reopening…')).toBeInTheDocument()
++        expect(toasts).toHaveLength(0)
++        await act(async () => staleAction.onClick())
++        expect(reopenSession).toHaveBeenCalledTimes(1)
++        finishMove()
++        await waitFor(() => expect(getDraft('live')).toBe('keep this'))
++        await waitFor(() => expect(screen.queryByText('Reopening…')).toBeNull())
++        reopenSession.mockResolvedValue({ ok: true, sessionId: 'live', resumed: false })
++        await act(async () => staleAction.onClick())
++        expect(getDraft('live')).toBe('keep this')
++        expect(reopenSession).toHaveBeenCalledTimes(1)
++        expect(toasts.map(toast => toast.action?.label)).toEqual(['Enter session'])
++    })
++
++    it('shows progress, prevents repeat requests and offers entry after moving the draft', async () => {
++        let finish!: () => void
++        const pending = new Promise<void>(resolve => { finish = resolve })
++        const reopenSession = vi.fn(async () => {
++            await pending
++            return { ok: true as const, sessionId: 'replacement', resumed: true }
++        })
++        saveDraft('stopped', 'unfinished')
++        const { onSelect } = renderList(rows, { reopenSession }, 'current')
++        reopenFromMenu()
++        expect(await screen.findByText('Reopening…')).toBeInTheDocument()
++        const row = screen.getByText('Title stopped').closest<HTMLElement>('[data-session-row-id]')!
++        expect(within(row).getByRole('status', { name: 'Reopening…' })).toBeInTheDocument()
++        fireEvent.contextMenu(screen.getByText('Title stopped'))
++        const repeat = screen.getByRole('menuitem', { name: /Reopen/ })
++        expect(repeat).toHaveAttribute('aria-disabled', 'true')
++        fireEvent.click(repeat)
++        expect(reopenSession).toHaveBeenCalledTimes(1)
++        finish()
++        await waitFor(() => expect(toasts[0]?.action?.label).toBe('Enter session'))
++        expect(getDraft('replacement')).toBe('unfinished')
++        expect(onSelect).not.toHaveBeenCalled()
++        toasts[0]?.action?.onClick()
++        expect(onSelect).toHaveBeenCalledWith('replacement')
++    })
++
++    it.each(['current', 'stopped'])('respects the selection at completion (%s)', async selected => {
++        const reopenSession = async () => ({ ok: true as const, sessionId: 'new-id', resumed: true })
++        const { onSelect, select } = renderList(rows, { reopenSession }, 'stopped')
++        reopenFromMenu()
++        select(selected)
++        await waitFor(() => expect(toasts[0]?.title).toBe('Session reopened'))
++        if (selected === 'stopped') expect(onSelect).toHaveBeenCalledWith('new-id')
++        else expect(onSelect).not.toHaveBeenCalled()
++    })
++
++    it.each([
++        [new ApiError('offline', 503, 'no_machine_online', '{"error":"Runner offline"}'), 'Runner offline'],
++        [new ApiError('gateway', 503, 'Service unavailable'), 'Refresh the session list'],
++        [new TypeError('Failed to fetch'), 'Refresh the session list'],
++    ] as const)('reports the outcome for %s', async (error, message) => {
++        const { onSelect } = renderList(rows, { reopenSession: async () => { throw error } }, 'current')
++        reopenFromMenu()
++        await waitFor(() => expect(toasts[0]?.body).toContain(message))
++        expect(toasts[0]?.title).toContain('Title stopped')
++        expect(onSelect).not.toHaveBeenCalled()
++    })
++})
++
+ describe('session row hover archive', () => {
+     it('archives an idle session in one click and offers Reopen in the toast', async () => {
+         const archiveSession = vi.fn(async () => {})
+@@ -150,8 +302,14 @@ describe('session row hover archive', () => {
+         await waitFor(() => expect(toasts.map(toast => toast.title)).toEqual(['Session archived']))
+         expect(toasts[0]?.action?.label).toBe('Reopen')
+ 
+-        await act(async () => toasts[0]?.action?.onClick())
++        const reopen = toasts[0]?.action?.onClick
++        await act(async () => {
++            reopen?.()
++            reopen?.()
++        })
+         await waitFor(() => expect(reopenSession).toHaveBeenCalledWith('idle'))
++        expect(reopenSession).toHaveBeenCalledTimes(1)
++        await waitFor(() => expect(toasts[0]?.action?.label).toBe('Enter session'))
+     })
+ 
+     it.each([
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index c9981db40a417a929b661c913a41bfad4c18beb1..48f71f86b1850913986c5b79ca88797f7fef9b5d 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -16,8 +16,11 @@ import {
+ import { useLongPress } from '@/hooks/useLongPress'
+ import { useLowRateAnimation } from '@/hooks/useLowRateAnimation'
+ import { usePlatform } from '@/hooks/usePlatform'
+-import { sessionArchiveMutationKey, sessionPinMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
+-import { useMutationState } from '@tanstack/react-query'
++import {
++    archiveToastId, sessionArchiveMutationKey, sessionPinMutationKey,
++    sessionReopenMutationPrefix, useSessionActions
++} from '@/hooks/mutations/useSessionActions'
++import { useIsMutating, useMutationState } from '@tanstack/react-query'
+ import { SessionActionMenu } from '@/components/SessionActionMenu'
+ import { SessionExportDialog } from '@/components/SessionExportDialog'
+ import { RenameSessionDialog } from '@/components/RenameSessionDialog'
+@@ -145,7 +148,7 @@ import {
+     useSessionLastSeenVersion
+ } from '@/lib/sessionLastSeen'
+ import { useSessionRowTooltipIds } from '@/components/HoverTooltip'
+-import { formatReopenError } from '@/lib/reopenError'
++import { reopenErrorFeedback } from '@/lib/reopenError'
+ import { resolveCursorReopenGate } from '@/lib/sessionResume'
+ import { getSessionTitle, hasSessionTitleSignal } from '@/lib/sessionTitle'
+ import { isMentionableSession, SESSION_MENTION_DRAG_MIME } from '@/lib/sessionReference'
+@@ -180,7 +183,7 @@ import { useScratchlistSessionIds } from '@/hooks/queries/useScratchlistSessionI
+ import { CalendarIcon, formatDateValue, parseLocalDate, SessionDateRangePicker } from '@/components/SessionDateFilter'
+ import { UnblockReasonDialog } from '@/components/UnblockReasonDialog'
+ import { Spinner } from '@/components/Spinner'
+-import { transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
++import { composerDraftWasHandedOff, transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
+ import { useAddToast } from '@/lib/toast-context'
+ import {
+     shedToolbarSlots,
+@@ -2052,62 +2055,40 @@ function CollapsiblePanel(props: { open: boolean; children: ReactNode }) {
+ 
+ const SESSION_PIN_MUTATION_KEY_PREFIX = sessionPinMutationKey(null)[0]
+ const SESSION_ARCHIVE_MUTATION_KEY_PREFIX = sessionArchiveMutationKey(null)[0]
+-const EMPTY_SESSION_ID_SET: ReadonlySet<string> = new Set()
+-
+-function extractExactSessionMutationId(
+-    mutationKey: readonly unknown[] | undefined,
+-    prefix: string
+-): string | null {
+-    if (!Array.isArray(mutationKey) || mutationKey.length !== 2) {
+-        return null
+-    }
+-    if (mutationKey[0] !== prefix || typeof mutationKey[1] !== 'string') {
+-        return null
+-    }
+-    return mutationKey[1]
+-}
+-
+ // Subscribe at the list level rather than inside each SessionItem row so
+ // mutation cache notifications stay O(1) instead of scaling with row count.
+ // Reading from the shared mutation cache also preserves spinners when a row
+ // remounts across sections (e.g. leaving Pinned or Active) before settling.
+-function usePendingSessionQuickActions(): {
+-    quickUnpinPendingIds: ReadonlySet<string>
+-    quickArchivePendingIds: ReadonlySet<string>
+-} {
+-    const pendingUnpinIds = useMutationState({
++function usePendingSessionQuickActions() {
++    const pendingKeys = useMutationState({
+         filters: {
+-            mutationKey: [SESSION_PIN_MUTATION_KEY_PREFIX],
+             status: 'pending',
+-            predicate: (mutation) =>
+-                extractExactSessionMutationId(mutation.options.mutationKey, SESSION_PIN_MUTATION_KEY_PREFIX) !== null
+-                && mutation.state.variables === 'none',
+-        },
+-        select: (mutation) => mutation.options.mutationKey?.[1] as string,
+-    })
+-    const pendingArchiveIds = useMutationState({
+-        filters: {
+-            mutationKey: [SESSION_ARCHIVE_MUTATION_KEY_PREFIX],
+-            status: 'pending',
+-            predicate: (mutation) =>
+-                extractExactSessionMutationId(mutation.options.mutationKey, SESSION_ARCHIVE_MUTATION_KEY_PREFIX) !== null,
++            predicate: (mutation) => {
++                const key = mutation.options.mutationKey
++                if (key?.length !== 2 || typeof key[1] !== 'string') return false
++                return key[0] === SESSION_ARCHIVE_MUTATION_KEY_PREFIX
++                    || key[0] === sessionReopenMutationPrefix[0]
++                    || (key[0] === SESSION_PIN_MUTATION_KEY_PREFIX && mutation.state.variables === 'none')
++            },
+         },
+-        select: (mutation) => mutation.options.mutationKey?.[1] as string,
++        select: (mutation) => mutation.options.mutationKey as readonly [string, string],
+     })
+ 
+-    const quickUnpinPendingIds = useMemo(
+-        () => (pendingUnpinIds.length > 0 ? new Set(pendingUnpinIds) : EMPTY_SESSION_ID_SET),
+-        [pendingUnpinIds]
+-    )
+-    const quickArchivePendingIds = useMemo(
+-        () => (pendingArchiveIds.length > 0 ? new Set(pendingArchiveIds) : EMPTY_SESSION_ID_SET),
+-        [pendingArchiveIds]
+-    )
+-
+-    return { quickUnpinPendingIds, quickArchivePendingIds }
++    return useMemo(() => {
++        const quickUnpinPendingIds = new Set<string>()
++        const quickArchivePendingIds = new Set<string>()
++        const reopeningIds = new Set<string>()
++        for (const [action, id] of pendingKeys) {
++            if (action === SESSION_PIN_MUTATION_KEY_PREFIX) quickUnpinPendingIds.add(id)
++            if (action === SESSION_ARCHIVE_MUTATION_KEY_PREFIX) quickArchivePendingIds.add(id)
++            if (action === sessionReopenMutationPrefix[0]) reopeningIds.add(id)
++        }
++        return { quickUnpinPendingIds, quickArchivePendingIds, reopeningIds }
++    }, [pendingKeys])
+ }
+ 
+ type SessionItemProps = {
++    getSelectedSessionId: () => string | null | undefined
+     onRequestDelete: (session: SessionSummary) => void
+     session: SessionSummary
+     onSelect: (sessionId: string, targetMessageId?: string, targetMessageQuery?: string, pendingRequestId?: string) => void
+@@ -2137,6 +2118,7 @@ type SessionItemProps = {
+     groupMembers?: readonly SessionSummary[]
+     onToggleGroup?: (leaderId: string, open: boolean) => void
+     quickUnpinPending: boolean
++    reopening: boolean
+     quickArchivePending: boolean
+ }
+ 
+@@ -2249,6 +2231,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+         groupMembers,
+         onToggleGroup,
+         quickUnpinPending,
++        reopening,
+         quickArchivePending
+     } = props
+     const { haptic, isTouch } = usePlatform()
+@@ -2326,12 +2309,11 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+         s.id,
+         s.metadata?.flavor ?? null
+     )
+-    const [reopenError, setReopenError] = useState<string | null>(null)
+     const holdPanel = useContext(CollapsiblePanelHoldContext)
+     // `unblockOpen` belongs here with the other dialogs: without it, a row
+     // revealed by the jump exemption unmounted two seconds later and took the
+     // open Mark-unblocked dialog with it, mid-entry.
+-    const overlayOpen = menuOpen || renameOpen || linkPrOpen || exportOpen || archiveOpen || dissolveOpen || forkFlowOpen || unblockOpen || reopenError !== null
++    const overlayOpen = menuOpen || renameOpen || linkPrOpen || exportOpen || archiveOpen || dissolveOpen || forkFlowOpen || unblockOpen
+     useEffect(() => {
+         if (!overlayOpen || !holdPanel) return
+         holdPanel(true)
+@@ -2351,23 +2333,39 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+         }
+     }
+ 
+-    const handleReopen = async (onError: (message: string) => void = setReopenError) => {
+-        setReopenError(null)
++    const handleReopen = async () => {
++        // An archive toast can outlive its row, so check the shared state at click time.
++        if (composerDraftWasHandedOff(s.id)) return
++        let targetId: string
+         try {
+-            const result = await reopenSession()
+-            // resumeSession may merge the row into a freshly-spawned sessionId.
+-            // Follow it so the operator lands on the live session.
+-            if (result.sessionId && result.sessionId !== s.id) {
+-                retargetSharePendingTransfer(s.id, result.sessionId)
+-                await transferComposerDraftThenNavigate(
+-                    s.id,
+-                    result.sessionId,
+-                    () => onSelect(result.sessionId),
+-                )
+-            }
++            const result = await reopenSession((id) => {
++                retargetSharePendingTransfer(s.id, id)
++                return transferComposerDraftThenNavigate(s.id, id, () => {
++                    if (props.getSelectedSessionId() === s.id) onSelect(id)
++                })
++            })
++            if (!result) return
++            targetId = result.sessionId
+         } catch (error) {
+-            onError(formatReopenError(error))
++            const feedback = reopenErrorFeedback(error, t)
++            addToast({
++                title: `${sessionName} · ${feedback.title}`,
++                body: feedback.description,
++                sessionId: '', url: ''
++            })
++            return
+         }
++
++        const currentId = props.getSelectedSessionId()
++        addToast({
++            title: t('session.reopen.success'),
++            body: sessionName,
++            sessionId: '', url: '',
++            action: currentId === s.id || currentId === targetId ? undefined : {
++                label: t('session.reopen.enter'),
++                onClick: () => onSelect(targetId)
++            }
++        })
+     }
+ 
+     const isPinned = Boolean(s.pinned || s.globalPinned)
+@@ -2444,14 +2442,9 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+                 url: `/sessions/${s.id}`,
+                 action: {
+                     label: t('session.action.reopen'),
+-                    onClick: () => void handleReopen((message) => addToast({
+-                        title: t('dialog.reopen.errorTitle'),
+-                        body: message,
+-                        sessionId: s.id,
+-                        url: `/sessions/${s.id}`
+-                    }))
++                    onClick: () => void handleReopen()
+                 }
+-            })
++            }, archiveToastId(s.id))
+         } catch (error) {
+             addToast({
+                 title: t('dialog.archive.error'),
+@@ -2636,6 +2629,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+                         trailingClassName={hasQuickAction ? 'session-row-trailing' : undefined}
+                         showStoppedTime={showStoppedTime}
+                     />
++                    {reopening ? <Spinner size="sm" label={t('session.reopen.pending')} className="text-[var(--app-link)]" /> : null}
+                 </button>
+                 {githubPrAwarenessEnabled && primaryPrRef ? (
+                     <div
+@@ -2729,7 +2723,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+                 onArchive={() => setArchiveOpen(true)}
+                 onDissolveGroup={canDissolve ? () => setDissolveOpen(true) : undefined}
+                 onReopen={cursorReopenDisabledReason ? undefined : () => void handleReopen()}
+-                reopenDisabledReason={cursorReopenDisabledReason}
++                reopenDisabledReason={reopening ? t('session.reopen.pending') : cursorReopenDisabledReason}
+                 reopenHint={cursorReopenUnverifiedHint}
+                 onDelete={() => props.onRequestDelete(s)}
+                 anchorPoint={menuAnchorPoint}
+@@ -2781,20 +2775,6 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+                 />
+             ) : null}
+ 
+-            {reopenError ? (
+-                <ConfirmDialog
+-                    isOpen={true}
+-                    onClose={() => setReopenError(null)}
+-                    title={t('dialog.reopen.errorTitle')}
+-                    description={reopenError}
+-                    confirmLabel={t('dialog.reopen.dismiss')}
+-                    confirmingLabel={t('dialog.reopen.dismiss')}
+-                    onConfirm={async () => setReopenError(null)}
+-                    isPending={false}
+-                    centerTitle
+-                />
+-            ) : null}
+-
+             {renameOpen ? (
+                 <RenameSessionDialog
+                     isOpen={true}
+@@ -2902,6 +2882,18 @@ function PullRefreshIcon(props: { rotation: number }) {
+     )
+ }
+ 
++// Reopen can outlive the source row and the sidebar can be hidden while switching chats.
++export function ReopenStatus({ className }: { className?: string }) {
++    const { t } = useTranslation()
++    const reopening = useIsMutating({ mutationKey: sessionReopenMutationPrefix }) > 0
++    if (!reopening) return null
++    return (
++        <div role="status" className={cn('shrink-0 px-3 py-1 text-xs text-[var(--app-link)]', className)}>
++            {t('session.reopen.pending')}
++        </div>
++    )
++}
++
+ export function SessionList(props: {
+     sessions: SessionSummary[]
+     onSelect: (sessionId: string, targetMessageId?: string, targetMessageQuery?: string, pendingRequestId?: string) => void
+@@ -2930,6 +2922,13 @@ export function SessionList(props: {
+         machinesById = {},
+         onNewSessionInDirectory
+     } = props
++    // A row may move or disappear while the request or draft transfer is in flight.
++    const selectedIdRef = useRef(selectedSessionId)
++    useLayoutEffect(() => {
++        selectedIdRef.current = selectedSessionId
++        return () => { selectedIdRef.current = null }
++    }, [selectedSessionId])
++    const getSelectedSessionId = useCallback(() => selectedIdRef.current, [])
+     const [deleteTarget, setDeleteTarget] = useState<SessionSummary | null>(null)
+     const { features } = useFeatures(api)
+     const githubPrAwarenessEnabled = Boolean(features?.githubPrAwareness.enabled)
+@@ -2955,7 +2954,7 @@ export function SessionList(props: {
+         [listView]
+     )
+     const lastSeenVersion = useSessionLastSeenVersion()
+-    const { quickUnpinPendingIds, quickArchivePendingIds } = usePendingSessionQuickActions()
++    const { quickUnpinPendingIds, quickArchivePendingIds, reopeningIds } = usePendingSessionQuickActions()
+ 
+     // Date, scratchlist, active, and working are transient; unread uses the
+     // upstream view store. showActiveOnly is deliberately independent of
+@@ -4127,6 +4126,7 @@ export function SessionList(props: {
+                                             onRequestDelete={setDeleteTarget}
+                                             session={s}
+                                             onSelect={props.onSelect}
++                                            getSelectedSessionId={getSelectedSessionId}
+                                             showPath={false}
+                                             api={api}
+                                             features={features}
+@@ -4147,6 +4147,7 @@ export function SessionList(props: {
+                                             showStoppedTime={stoppedTimeShown}
+                                             {...getGroupRowProps(s)}
+                                             quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++                                            reopening={reopeningIds.has(s.id)}
+                                             quickArchivePending={quickArchivePendingIds.has(s.id)}
+                                         />
+                                         {renderGroupMembers(s)}
+@@ -4286,6 +4287,7 @@ export function SessionList(props: {
+             onRequestDelete={setDeleteTarget}
+             session={s}
+             onSelect={props.onSelect}
++            getSelectedSessionId={getSelectedSessionId}
+             showPath={false}
+             api={api}
+             features={features}
+@@ -4304,6 +4306,7 @@ export function SessionList(props: {
+             // Labels are passed for nested members only; members never lead here.
+             {...(labels ? {} : getGroupRowProps(s))}
+             quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++            reopening={reopeningIds.has(s.id)}
+             quickArchivePending={quickArchivePendingIds.has(s.id)}
+         />
+     )
+@@ -5632,6 +5635,7 @@ export function SessionList(props: {
+             ) : singleMachineItem ? (
+                 <MachineSummaryRow machine={singleMachineItem} />
+             ) : null}
++            <ReopenStatus />
+             </div>
+ 
+             <div className="relative flex min-h-0 flex-1 flex-col">
+@@ -5759,6 +5763,7 @@ export function SessionList(props: {
+                                             onRequestDelete={setDeleteTarget}
+                                             session={s}
+                                             onSelect={props.onSelect}
++                                            getSelectedSessionId={getSelectedSessionId}
+                                             showPath={false}
+                                             api={api}
+                                             features={features}
+@@ -5780,6 +5785,7 @@ export function SessionList(props: {
+                                             showStoppedTime={stoppedTimeShown}
+                                             {...getGroupRowProps(s)}
+                                             quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++                                            reopening={reopeningIds.has(s.id)}
+                                             quickArchivePending={quickArchivePendingIds.has(s.id)}
+                                         />
+                                         {renderGroupMembers(s)}
+@@ -5834,6 +5840,7 @@ export function SessionList(props: {
+                                         <SessionItem
+                                             session={s}
+                                             onSelect={props.onSelect}
++                                            getSelectedSessionId={getSelectedSessionId}
+                                             showPath={false}
+                                             api={api}
+                                             features={features}
+@@ -5859,6 +5866,7 @@ export function SessionList(props: {
+                                             showStoppedTime={stoppedTimeShown}
+                                             {...getGroupRowProps(s)}
+                                             quickUnpinPending={quickUnpinPendingIds.has(s.id)}
++                                            reopening={reopeningIds.has(s.id)}
+                                             quickArchivePending={quickArchivePendingIds.has(s.id)}
+                                         />
+                                         {renderGroupMembers(s)}
+diff --git a/web/src/hooks/mutations/useSessionActions.ts b/web/src/hooks/mutations/useSessionActions.ts
+index ae2334e9ca035b80ba8f6a95397952ec2f69eb83..0a8044b6848327cd428b55637aaba7eda9b2aae5 100644
+--- a/web/src/hooks/mutations/useSessionActions.ts
++++ b/web/src/hooks/mutations/useSessionActions.ts
+@@ -3,15 +3,21 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
+ import { isPermissionModeAllowedForFlavor } from '@hapi/protocol'
+ import type { ApiClient } from '@/api/client'
+ import type { CodexCollaborationMode, CopilotAgentMode, PermissionMode, SessionResponse, SessionsResponse } from '@/types/api'
+-import type { ReopenSessionResponse } from '@hapi/protocol/apiTypes'
++import { ReopenSessionResponseSchema, type ReopenSessionResponse } from '@hapi/protocol/apiTypes'
++import { useOptionalRemoveToast } from '@/lib/toast-context'
+ import { queryKeys } from '@/lib/query-keys'
+ import { clearMessageWindow } from '@/lib/message-window-store'
+ import { isKnownFlavor } from '@hapi/protocol'
+ 
+ export const sessionModelMutationKey = (sessionId: string) => ['session-model', sessionId] as const
+ export const sessionArchiveMutationKey = (sessionId: string | null) => ['session-archive', sessionId] as const
++export const sessionReopenMutationPrefix = ['session-reopen'] as const
++export const sessionReopenMutationKey = (sessionId: string | null) => [...sessionReopenMutationPrefix, sessionId] as const
+ export const sessionPinMutationKey = (sessionId: string | null) => ['session-pin', sessionId] as const
+ 
++export const archiveToastId = (sessionId: string) => `archive:${sessionId}`
++type ReopenHandoff = (targetId: string) => void | Promise<void>
++
+ export function useSessionActions(
+     api: ApiClient | null,
+     sessionId: string | null,
+@@ -21,7 +27,7 @@ export function useSessionActions(
+     abortSession: () => Promise<void>
+     isAborting: boolean
+     archiveSession: () => Promise<void>
+-    reopenSession: () => Promise<ReopenSessionResponse>
++    reopenSession: (handoff?: ReopenHandoff) => Promise<ReopenSessionResponse | undefined>
+     switchSession: () => Promise<void>
+     setPermissionMode: (mode: PermissionMode) => Promise<void>
+     setCollaborationMode: (mode: CodexCollaborationMode) => Promise<void>
+@@ -43,6 +49,7 @@ export function useSessionActions(
+     isPending: boolean
+ } {
+     const queryClient = useQueryClient()
++    const removeToast = useOptionalRemoveToast()
+ 
+     const markSessionActiveInCache = (targetSessionId: string) => {
+         // 中文注释：恢复/重开接口成功后，session-alive SSE 可能已经先到或稍后才到。
+@@ -107,14 +114,21 @@ export function useSessionActions(
+         onSuccess: () => void invalidateSession(),
+     })
+ 
+-    const reopenMutation = useMutation<ReopenSessionResponse, Error, void>({
++    const reopenMutation = useMutation<ReopenSessionResponse, Error, ReopenHandoff | undefined>({
++        mutationKey: sessionReopenMutationKey(sessionId),
++        networkMode: 'always',
+         mutationFn: async () => {
+             if (!api || !sessionId) {
+                 throw new Error('Session unavailable')
+             }
+-            return await api.reopenSession(sessionId)
++            const result = ReopenSessionResponseSchema.safeParse(await api.reopenSession(sessionId))
++            if (!result.success || !result.data.sessionId.trim()) {
++                throw new TypeError('Unable to confirm the reopened session')
++            }
++            return result.data
+         },
+-        onSuccess: (result) => {
++        onSuccess: (result, handoff) => {
++            if (sessionId) removeToast?.(archiveToastId(sessionId))
+             void (async () => {
+                 // When reopen merges into a different id, the source detail may
+                 // already be gone. Invalidating it while still on the source
+@@ -126,6 +140,8 @@ export function useSessionActions(
+                 }
+                 markSessionActiveInCache(result.sessionId)
+             })()
++            // Keep the shared mutation pending until the replacement owns the draft.
++            if (result.sessionId !== sessionId) return handoff?.(result.sessionId)
+         },
+     })
+ 
+@@ -344,7 +360,11 @@ export function useSessionActions(
+         abortSession: abortMutation.mutateAsync,
+         isAborting: abortMutation.isPending,
+         archiveSession: archiveMutation.mutateAsync,
+-        reopenSession: reopenMutation.mutateAsync,
++        reopenSession: async (handoff) => {
++            // Check synchronously across surfaces, even before disabled controls re-render.
++            if (queryClient.isMutating({ mutationKey: sessionReopenMutationKey(sessionId), exact: true })) return
++            return reopenMutation.mutateAsync(handoff)
++        },
+         switchSession: switchMutation.mutateAsync,
+         setPermissionMode: permissionMutation.mutateAsync,
+         setCollaborationMode: collaborationMutation.mutateAsync,
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index a7c9ec58c2a78775fcdc097bae056d0a743c22c8..8eebd5c6629080a64a015924167fb172c64f26d9 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -505,6 +505,11 @@ export default {
+   'session.action.syncPi': 'Sync session',
+   'session.action.archive': 'Archive',
+   'session.archived.title': 'Session archived',
++  'session.reopen.pending': 'Reopening…',
++  'session.reopen.success': 'Session reopened',
++  'session.reopen.enter': 'Enter session',
++  'session.reopen.unknown': 'Reopen status unknown',
++  'session.reopen.refresh': 'Refresh the session list to check whether the session reopened.',
+   'session.action.reopen': 'Reopen',
+   'session.action.reopenCursorChecking': 'Checking whether Cursor chat data is still available on the recorded machine.',
+   'session.action.reopenCursorMissing': 'Cursor chat data is no longer available on the recorded machine.',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index e330b17a844b0211627dbc23f9b8f0036d95366a..7b79208507e64d3a2145bd06d05cb48b969cef8c 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -449,6 +449,11 @@ export default {
+   'session.action.syncPi': 'Pi 履歴を同期',
+   'session.action.archive': 'アーカイブ',
+   'session.archived.title': 'セッションをアーカイブしました',
++  'session.reopen.pending': '再開中…',
++  'session.reopen.success': 'セッションを再開しました',
++  'session.reopen.enter': 'セッションを開く',
++  'session.reopen.unknown': '再開結果を確認できません',
++  'session.reopen.refresh': 'セッション一覧を更新して、再開できたか確認してください。',
+   'session.action.reopen': '再開',
+   'session.action.reopenCursorChecking': '記録されたマシン上で Cursor のチャットデータがまだ利用可能か確認しています。',
+   'session.action.reopenCursorMissing': '記録されたマシン上の Cursor チャットデータは利用できなくなりました。',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index ab3fc45a3aaf826ec4724a61edb65d0bb5bf4b4a..edf82ee5023d990ce1e028751c0475c0db0823d4 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -380,6 +380,11 @@ export default {
+   'session.action.syncPi': 'Синхронизировать историю Pi',
+   'session.action.archive': 'Архивировать',
+   'session.archived.title': 'Сессия архивирована',
++  'session.reopen.pending': 'Открываем заново…',
++  'session.reopen.success': 'Сессия снова открыта',
++  'session.reopen.enter': 'Перейти в сессию',
++  'session.reopen.unknown': 'Результат неизвестен',
++  'session.reopen.refresh': 'Обновите список сессий, чтобы проверить, открылась ли сессия.',
+   'session.action.reopen': 'Открыть заново',
+   'session.action.reopenCursorChecking': 'Проверка доступности данных чата Cursor на записанной машине.',
+   'session.action.reopenCursorMissing': 'Данные чата Cursor больше недоступны на записанной машине.',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index f7dffc10bdb5886855304430121f2cc0269dbc6b..3acdd18c64a6ea2c04884aa3fbd6f33fb411d728 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -505,6 +505,11 @@ export default {
+   'session.action.syncPi': '同步会话',
+   'session.action.archive': '归档',
+   'session.archived.title': '会话已归档',
++  'session.reopen.pending': '正在重新打开…',
++  'session.reopen.success': '会话已重新打开',
++  'session.reopen.enter': '进入会话',
++  'session.reopen.unknown': '暂时无法确认重开结果',
++  'session.reopen.refresh': '请刷新会话列表，查看会话是否已重新打开。',
+   'session.action.reopen': '重新打开',
+   'session.action.reopenCursorChecking': '正在检查记录设备上的 Cursor 聊天数据是否仍然可用。',
+   'session.action.reopenCursorMissing': '记录设备上的 Cursor 聊天数据已不可用。',
+diff --git a/web/src/lib/reopenError.ts b/web/src/lib/reopenError.ts
+index 7259f63440670b41734100ab9d405af30f913cb0..cdd4beb547d9d438028cd4d1999dee2a3d00d7b4 100644
+--- a/web/src/lib/reopenError.ts
++++ b/web/src/lib/reopenError.ts
+@@ -1,5 +1,15 @@
+ import { ApiError } from '@/api/client'
+ 
++export function reopenErrorFeedback(error: unknown, t: (key: string) => string) {
++    const uncertain = error instanceof TypeError || error instanceof SyntaxError
++        || (error instanceof DOMException && ['AbortError', 'TimeoutError'].includes(error.name))
++        || (error instanceof ApiError && (error.status === 408 || error.status >= 502) && error.code !== 'no_machine_online')
++    return {
++        title: t(uncertain ? 'session.reopen.unknown' : 'dialog.reopen.errorTitle'),
++        description: uncertain ? t('session.reopen.refresh') : formatReopenError(error)
++    }
++}
++
+ /**
+  * Extract a human-readable message from a Reopen failure.
+  *
+diff --git a/web/src/lib/toast-context.tsx b/web/src/lib/toast-context.tsx
+index 83a34017e512e4c0fe000c109a4d8418e5feb2c0..16d972ffce12ae0c95399d1afe526f38bf4514b0 100644
+--- a/web/src/lib/toast-context.tsx
++++ b/web/src/lib/toast-context.tsx
+@@ -13,12 +13,13 @@ export type Toast = {
+ 
+ export type ToastContextValue = {
+     toasts: Toast[]
+-    addToast: (toast: Omit<Toast, 'id'>) => void
++    addToast: (toast: Omit<Toast, 'id'>, id?: string) => void
+     removeToast: (id: string) => void
+ }
+ 
+ const ToastContext = createContext<ToastContextValue | null>(null)
+ const AddToastContext = createContext<ToastContextValue['addToast'] | null>(null)
++const RemoveToastContext = createContext<ToastContextValue['removeToast'] | null>(null)
+ const TOAST_DURATION_MS = 6000
+ 
+ function createToastId(): string {
+@@ -47,8 +48,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
+         }
+     }, [])
+ 
+-    const addToast = useCallback((toast: Omit<Toast, 'id'>) => {
+-        const id = createToastId()
++    const addToast = useCallback((toast: Omit<Toast, 'id'>, id = createToastId()) => {
++        if (timersRef.current.has(id)) removeToast(id)
+         setToasts((prev) => [...prev, { id, ...toast }])
+         const timer = setTimeout(() => {
+             removeToast(id)
+@@ -64,9 +65,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
+ 
+     return (
+         <AddToastContext.Provider value={addToast}>
+-            <ToastContext.Provider value={value}>
+-                {children}
+-            </ToastContext.Provider>
++            <RemoveToastContext.Provider value={removeToast}>
++                <ToastContext.Provider value={value}>
++                    {children}
++                </ToastContext.Provider>
++            </RemoveToastContext.Provider>
+         </AddToastContext.Provider>
+     )
+ }
+@@ -91,3 +94,7 @@ export function useAddToast(): ToastContextValue['addToast'] {
+ export function useOptionalAddToast(): ToastContextValue['addToast'] | null {
+     return useContext(AddToastContext)
+ }
++
++export function useOptionalRemoveToast() {
++    return useContext(RemoveToastContext)
++}
+diff --git a/web/src/router.tsx b/web/src/router.tsx
+index fb9ce4e4f85b8a201e5e9b61e1e8f46a4a4d9024..1918d31d38716af3f9e99fb01df43ec9deccce38 100644
+--- a/web/src/router.tsx
++++ b/web/src/router.tsx
+@@ -1,6 +1,6 @@
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+ import { NativeAppPromoButton, NativeAppPromoSheet } from '@/components/NativeAppPromo'
+-import { useQueryClient } from '@tanstack/react-query'
++import { useIsMutating, useQueryClient } from '@tanstack/react-query'
+ import {
+     Outlet,
+     createRootRoute,
+@@ -23,7 +23,7 @@ import {
+ } from '@/lib/sessionNavigation'
+ import { App } from '@/App'
+ import { SessionChat } from '@/components/SessionChat'
+-import { SessionList } from '@/components/SessionList'
++import { ReopenStatus, SessionList } from '@/components/SessionList'
+ import { SidebarShowButton } from '@/components/SidebarToggle'
+ import { NewSession } from '@/components/NewSession'
+ import { WorkspaceBrowser } from '@/components/WorkspaceBrowser'
+@@ -50,6 +50,7 @@ import { useSkills } from '@/hooks/queries/useSkills'
+ import { buildSessionMentionSuggestions } from '@/lib/sessionMentionSuggestions'
+ import { createDeferredSuggestions } from '@/lib/deferredSuggestions'
+ import type { Suggestion, SuggestionRequestContext } from '@/hooks/useActiveSuggestions'
++import { sessionReopenMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
+ import { useSendMessage, type SendErrorInfo } from '@/hooks/mutations/useSendMessage'
+ import type { ComposerSendError } from '@/components/AssistantChat/HappyComposer'
+ import { ApiError } from '@/api/client'
+@@ -395,6 +396,9 @@ function SessionsPage() {
+                 <div className="flex-1 min-h-0">
+                     <Outlet />
+                 </div>
++                {!isSessionsIndex && (
++                    <ReopenStatus className={`pb-[calc(env(safe-area-inset-bottom)+0.25rem)] ${shouldShowSidebar ? 'split:hidden' : ''}`} />
++                )}
+             </div>
+             </div>
+             <NativeAppPromoSheet enabled={isSessionsIndex} />
+@@ -507,11 +511,7 @@ function SessionPage() {
+     // it.  The bumped `id` still lets the composer dedupe restorations of
+     // identical text.
+     //
+-    // We persist the classifier `code` (not the bound action) so the
+-    // composer-visible action stays reactive to `reopeningSessionId` state
+-    // changes -- the action is built fresh on each render from {raw error
+-    // record} x {current reopen state}.  See classifySendError + the
+-    // Reopen affordance below.
++    // Store the error code so the action reflects the current shared reopen state.
+     type RawSendError = {
+         id: number
+         text: string
+@@ -523,7 +523,8 @@ function SessionPage() {
+         restoreSuppressed: boolean
+     }
+     const [sendErrors, setSendErrors] = useState<Record<string, RawSendError>>({})
+-    const [reopeningSessionId, setReopeningSessionId] = useState<string | null>(null)
++    const { reopenSession } = useSessionActions(api, sessionId)
++    const reopening = useIsMutating({ mutationKey: sessionReopenMutationKey(sessionId), exact: true }) > 0
+     const sendErrorIdRef = useRef(0)
+     const clearSendError = useCallback(() => {
+         setSendErrors((prev) => {
+@@ -545,55 +546,30 @@ function SessionPage() {
+         })
+     }, [sessionId])
+ 
+-    // Reopen recovery (#918): one-click affordance attached to the inline
+-    // composer error when the rejected send was inactive-session.  Mirrors
+-    // SessionList's Reopen UX -- POST /sessions/:id/reopen via
+-    // api.reopenSession -- so the operator's mental model is consistent
+-    // across surfaces.  We do NOT auto-replay the send: per #917 the reopen
+-    // path has known fragility, so the operator re-clicks Send on the
+-    // restored composer text once Reopen lands.
+-    const reopenFromErrorAffordance = useCallback((errorSessionId: string) => {
++    // Recover the draft after a rejected send, leaving the retry to the operator (#918).
++    const reopenFromErrorAffordance = async () => {
+         if (!api) return
+-        setReopeningSessionId((prev) => prev ?? errorSessionId)
+-        void (async () => {
+-            try {
+-                const result = await api.reopenSession(errorSessionId)
+-                // Clear the inline error -- the operator now has a live
+-                // session to retry against.
+-                setSendErrors((prev) => {
+-                    if (!(errorSessionId in prev)) return prev
+-                    const next = { ...prev }
+-                    delete next[errorSessionId]
+-                    return next
+-                })
+-                await queryClient.invalidateQueries({ queryKey: queryKeys.session(result.sessionId) })
+-                await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+-                if (result.sessionId && result.sessionId !== errorSessionId) {
+-                    retargetSharePendingTransfer(errorSessionId, result.sessionId)
+-                    await transferComposerDraftThenNavigate(
+-                        errorSessionId,
+-                        result.sessionId,
+-                        () => navigate({
+-                            to: '/sessions/$sessionId',
+-                            params: { sessionId: result.sessionId },
+-                            replace: true,
+-                            ...PRESERVE_SESSION_SIDEBAR_SCROLL,
+-                        }),
+-                    )
+-                }
+-            } catch (err) {
+-                const message = err instanceof Error ? err.message : t('dialog.error.default')
+-                addToast({
+-                    title: t('resume.failed.title'),
+-                    body: message,
+-                    sessionId: errorSessionId,
+-                    url: ''
+-                })
+-            } finally {
+-                setReopeningSessionId(null)
+-            }
+-        })()
+-    }, [api, queryClient, navigate, addToast, t])
++        try {
++            const result = await reopenSession(async targetId => {
++                await queryClient.invalidateQueries({ queryKey: queryKeys.session(targetId) })
++                retargetSharePendingTransfer(sessionId, targetId)
++                await transferComposerDraftThenNavigate(sessionId, targetId, () => navigate({
++                    to: '/sessions/$sessionId',
++                    params: { sessionId: targetId },
++                    replace: true,
++                    ...PRESERVE_SESSION_SIDEBAR_SCROLL,
++                }))
++            })
++            if (result) clearSendError()
++        } catch (err) {
++            addToast({
++                title: t('resume.failed.title'),
++                body: err instanceof Error ? err.message : t('dialog.error.default'),
++                sessionId,
++                url: ''
++            })
++        }
++    }
+ 
+     const cursorReopenGate = resolveCursorReopenGate({
+         applicable: cursorChatStoreApplicable,
+@@ -625,8 +601,8 @@ function SessionPage() {
+             action: rawSendError.code === 'session_inactive' && canOfferInactiveReopen
+                 ? {
+                     label: t('chat.sendError.sessionInactive.action'),
+-                    onClick: () => reopenFromErrorAffordance(sessionId),
+-                    pending: reopeningSessionId === sessionId
++                    onClick: reopenFromErrorAffordance,
++                    pending: reopening
+                 }
+                 : null
+         }

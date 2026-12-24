@@ -1,0 +1,2983 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:29:12 +0800
+Subject: [PATCH 67/78] Carry upstream PR #3078: feat(cli): report the build a
+ session runs and what it would lose on restart
+
+Upstream-PR: tiann/hapi#3078
+Source-head: 67d946ec93e5b6ad74131a7dce8fdc1b27f4e8de
+---
+ cli/src/agent/sessionFactory.test.ts          |  2 +
+ cli/src/agent/sessionFactory.ts               |  3 +-
+ cli/src/api/apiSession.test.ts                | 47 +++++++++++++++++++
+ cli/src/api/apiSession.ts                     | 29 ++++++++++--
+ ...laudeRemoteLauncher.backgroundWork.test.ts | 33 +++++++++++++
+ cli/src/claude/claudeRemoteLauncher.ts        |  9 +++-
+ cli/src/claude/utils/backgroundWork.ts        | 10 ++++
+ .../utils/startHappyServer.replyVia.test.ts   |  3 +-
+ cli/src/claude/utils/startHappyServer.test.ts |  3 +-
+ cli/src/claude/utils/startHappyServer.ts      |  2 +-
+ .../claude/agent-crash-respawn/golden.ts.json | 20 ++++++++
+ .../claude/ask-user-question/golden.ts.json   | 18 +++++++
+ .../corpus/claude/attachment/golden.ts.json   | 18 +++++++
+ .../cas-version-mismatch/golden.ts.json       | 20 ++++++++
+ .../corpus/claude/compact/golden.ts.json      | 14 ++++++
+ .../golden.ts.json                            | 20 ++++++++
+ .../parity/corpus/claude/fork/golden.ts.json  | 18 +++++++
+ .../corpus/claude/hub-archived/golden.ts.json | 10 ++++
+ .../corpus/claude/interrupt/golden.ts.json    | 16 +++++++
+ .../corpus/claude/kill-session/golden.ts.json | 12 +++++
+ .../claude/model-effort-switch/golden.ts.json | 20 ++++++++
+ .../corpus/claude/plain-turn/golden.ts.json   | 18 +++++++
+ .../claude/plan-mode-approve/golden.ts.json   | 20 ++++++++
+ .../corpus/claude/queue-cancel/golden.ts.json | 16 +++++++
+ .../corpus/claude/sigterm/golden.ts.json      | 12 +++++
+ .../parity/corpus/claude/steer/golden.ts.json | 20 ++++++++
+ .../corpus/claude/tool-approve/golden.ts.json | 18 +++++++
+ .../corpus/claude/tool-deny/golden.ts.json    | 16 +++++++
+ cli/src/parity/normalize.ts                   |  4 ++
+ cli/src/runner/controlClient.ts               |  3 ++
+ hub/src/sync/sessionIdentity.test.ts          | 15 ++++++
+ hub/src/sync/syncEngine.ts                    |  3 ++
+ shared/src/runnerCapabilities.ts              |  3 ++
+ shared/src/schemas.ts                         |  4 ++
+ 34 files changed, 469 insertions(+), 10 deletions(-)
+
+diff --git a/cli/src/agent/sessionFactory.test.ts b/cli/src/agent/sessionFactory.test.ts
+index 6a1deefd25d3b5a9d7a41c11c2ef3c40b6b26020..ccdb1449ab5831f6770a52b6bf81560de1cb9086 100644
+--- a/cli/src/agent/sessionFactory.test.ts
++++ b/cli/src/agent/sessionFactory.test.ts
+@@ -38,6 +38,7 @@ vi.mock('@/api/api', () => ({
+ vi.mock('@/runner/controlClient', () => ({
+     notifyRunnerSessionStarted: notifyRunnerSessionStartedMock,
+     getInstalledCliMtimeMs: () => 1_700_000_000_000,
++    startedCliMtimeMs: 1_600_000_000_000,
+ }))
+ 
+ vi.mock('@/persistence', () => ({
+@@ -597,6 +598,7 @@ describe('bootstrapExistingSession', () => {
+         })
+ 
+         expect(metadata.capabilities?.terminal).toBe(true)
++        expect(metadata.startedCliMtimeMs).toBe(1_600_000_000_000)
+     })
+ 
+     it('reports the start marker of its own process next to hostPid', () => {
+diff --git a/cli/src/agent/sessionFactory.ts b/cli/src/agent/sessionFactory.ts
+index 3c780f95e54f41e3223545b9a149007fb007db4b..cda360e24dd378ba193218d2ddc8c00c70aa87bf 100644
+--- a/cli/src/agent/sessionFactory.ts
++++ b/cli/src/agent/sessionFactory.ts
+@@ -7,7 +7,7 @@ import { z } from 'zod'
+ import { ApiClient } from '@/api/api'
+ import type { ApiSessionClient } from '@/api/apiSession'
+ import type { AgentState, MachineMetadata, Metadata, Session } from '@/api/types'
+-import { getInstalledCliMtimeMs, notifyRunnerSessionStarted } from '@/runner/controlClient'
++import { getInstalledCliMtimeMs, notifyRunnerSessionStarted, startedCliMtimeMs as processStartedCliMtimeMs } from '@/runner/controlClient'
+ import { readSettings } from '@/persistence'
+ import { configuration } from '@/configuration'
+ import { logger } from '@/ui/logger'
+@@ -126,6 +126,7 @@ export function buildSessionMetadata(options: {
+         path: options.workingDirectory,
+         host: process.env.HAPI_HOSTNAME || os.hostname(),
+         version: packageJson.version,
++        startedCliMtimeMs: processStartedCliMtimeMs,
+         os: os.platform(),
+         machineId: options.machineId,
+         homeDir: os.homedir(),
+diff --git a/cli/src/api/apiSession.test.ts b/cli/src/api/apiSession.test.ts
+index 52208b9387aeee59f1b3767724b6e2c43fab026c..086940544d731a2e0c5030485eec6887d235c453 100644
+--- a/cli/src/api/apiSession.test.ts
++++ b/cli/src/api/apiSession.test.ts
+@@ -2649,3 +2649,50 @@ describe('ApiSessionClient after session-end', () => {
+         }
+     })
+ })
++
++describe('ApiSessionClient background task snapshot', () => {
++    it('repeats the latest snapshot before the heartbeat when it reconnects', () => {
++        socketHarness.sockets.length = 0
++        const client = new ApiSessionClient('token', createSession())
++        const socket = socketHarness.sockets[0]!
++        client.keepAlive(false, 'remote')
++        client.sendClaudeSessionMessage({
++            type: 'system',
++            subtype: 'background_tasks_changed',
++            uuid: 'snapshot-1',
++            tasks: [{ task_id: 'bg-1', task_type: 'shell', description: 'build' }]
++        } as never)
++        socket.connected = false
++        socket.trigger('disconnect', 'transport close')
++        socket.emitted.length = 0
++        socket.triggerConnect()
++
++        try {
++            expect(socket.emitted.map((entry) => entry.event)
++                .filter((event) => event === 'message' || event === 'session-alive')).toEqual(['message', 'session-alive'])
++            expect(JSON.stringify(socket.emitted.find((entry) => entry.event === 'message'))).toContain('bg-1')
++        } finally {
++            client.close()
++        }
++    })
++})
++
++describe('ApiSessionClient peer reply waits', () => {
++    it('counts overlapping waits, and one that fails', async () => {
++        const client = new ApiSessionClient('token', createSession())
++        const counts: Array<number | undefined> = []
++        vi.spyOn(client, 'updateMetadata').mockImplementation((handler) => {
++            counts.push(handler({ path: '/', host: 'h' } as never).peerReplyWaits)
++        })
++        try {
++            let reply!: () => void
++            const first = client.trackPeerReplyWait(new Promise<void>((resolve) => { reply = resolve }))
++            await expect(client.trackPeerReplyWait(Promise.reject(new Error('gone')))).rejects.toThrow('gone')
++            reply()
++            await first
++            expect(counts).toEqual([1, 2, 1, 0])
++        } finally {
++            client.close()
++        }
++    })
++})
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index 8cd22f03bf1e703445e42e5c50570634113c3274..4a1a1f0b0c172e1e4fadc1db6276da1495ac49a3 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -244,6 +244,9 @@ export class ApiSessionClient extends EventEmitter {
+     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
+     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
+     private lastSentKeepAlive: string | null = null
++    /** Latest background-task snapshot, replayed on (re)connect. */
++    private backgroundTasksSnapshot: Parameters<ClientToServerEvents['message']>[0] | null = null
++    private peerReplyWaits = 0
+     /**
+      * Set once session-end is sent. The hub marks a session active on every
+      * session-alive, so nothing may send one afterwards: not a late heartbeat,
+@@ -377,6 +380,10 @@ if (isReconnect) {
+             this.hasConnectedOnce = true
+             if (this.sessionEnded) return
+             this.lastSentKeepAlive = JSON.stringify(this.latestKeepAlive)
++            // The hub keeps the task list in memory and Claude reports it only
++            // on change, so a restarted hub would read this session as idle.
++            // Sent before the heartbeat that marks the session active.
++            if (this.backgroundTasksSnapshot) this.socket.emit('message', this.backgroundTasksSnapshot)
+             this.socket.emit('session-alive', {
+                 sid: this.sessionId,
+                 time: Date.now(),
+@@ -1233,12 +1240,14 @@ if (isReconnect) {
+             }
+         }
+ 
++        const payload = {
++            sid: this.sessionId,
++            message: content,
++            ...(createdAt !== undefined ? { createdAt } : {})
++        }
++        if (body.type === 'system' && body.subtype === 'background_tasks_changed') this.backgroundTasksSnapshot = payload
+         this.emitOrQueue(() => {
+-            this.socket.emit('message', {
+-                sid: this.sessionId,
+-                message: content,
+-                ...(createdAt !== undefined ? { createdAt } : {})
+-            })
++            this.socket.emit('message', payload)
+         })
+ 
+         if (body.type === 'summary' && 'summary' in body && 'leafUuid' in body) {
+@@ -1593,6 +1602,16 @@ if (isReconnect) {
+         })
+     }
+ 
++    /** Tell the hub how many peer replies this process is watching for; they are lost if it stops. */
++    trackPeerReplyWait<T>(wait: Promise<T>): Promise<T> {
++        const report = (change: 1 | -1) => {
++            this.peerReplyWaits += change
++            this.updateMetadata((metadata) => ({ ...metadata, peerReplyWaits: this.peerReplyWaits }))
++        }
++        report(1)
++        return wait.finally(() => report(-1))
++    }
++
+     /**
+      * Stamp metadata.waiting for externally blocked work (#2020 / #2616).
+      * Prefer MCP `session_waiting` action=set from agent turns; this helper
+diff --git a/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts b/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts
+index 593793b466141d3190d4232987454e289ef4cb3b..03597382dd131c2d7f1d3046e9ffc42a5512093c 100644
+--- a/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.backgroundWork.test.ts
+@@ -172,6 +172,39 @@ describe('claudeRemoteLauncher background work', () => {
+         expect(client.wireEvents[3]!.payload.message.content).toContain('Monitor "CLI test run finish" stream ended')
+     })
+ 
++    it('reports that background tasks are gone when the Claude process holding them exits', async () => {
++        const client = createClientStub()
++        const queue = new MessageQueue2<EnhancedMode>((mode) => JSON.stringify(mode))
++        const session = createSession(client, queue)
++        queue.push('Start a server', DEFAULT_MODE, 'u-1')
++        const seenByNext: unknown[] = []
++        const snapshots = () => client.wireEvents.map((event) => event.payload)
++            .filter((payload) => payload.subtype === 'background_tasks_changed').map((payload) => payload.tasks.length)
++
++        harness.runScript = async (opts) => {
++            await opts.nextMessage()
++            opts.onSessionFound('sess-1')
++            opts.onMessage({ type: 'system', subtype: 'background_tasks_changed', uuid: 'snap-1',
++                tasks: [{ task_id: 'bash_1', task_type: 'local_bash', description: 'server' }] })
++            harness.runScript = async (next) => {
++                seenByNext.push(...snapshots())
++                await next.onReady()
++                client.rpcHandlers.get(RPC_METHODS.Switch)?.()
++            }
++            queue.push('again', DEFAULT_MODE, 'u-2')
++            throw new Error('Claude Code process exited with code 1')
++        }
++
++        const done = claudeRemoteLauncher(session as any)
++        // Not only once the respawn delay is over.
++        await vi.waitFor(() => expect(snapshots()).toEqual([1, 0]))
++        expect(seenByNext).toEqual([])
++        await done
++        session.stopKeepAlive()
++        expect(seenByNext).toEqual([1, 0])
++        expect(snapshots()).toEqual([1, 0])
++    })
++
+     it('leaves a subagent background command to its raw notification', async () => {
+         const client = createClientStub()
+         const queue = new MessageQueue2<EnhancedMode>((mode) => JSON.stringify(mode))
+diff --git a/cli/src/claude/claudeRemoteLauncher.ts b/cli/src/claude/claudeRemoteLauncher.ts
+index 46869fbd1cc6fa9904e69548fbeb9b21f43550d0..acc9811e2795a2c1532a7687f58b40683170ce58 100644
+--- a/cli/src/claude/claudeRemoteLauncher.ts
++++ b/cli/src/claude/claudeRemoteLauncher.ts
+@@ -311,6 +311,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+         let planModeToolCalls = new Set<string>();
+         let ongoingToolCalls = new Map<string, { parentToolCallId: string | null }>();
+         const backgroundWork = new ClaudeBackgroundWorkTracker();
++        /** The Claude process exited and its background tasks with it; the next one reports only its own. */
++        const reportTasksGone = async () => {
++            await messageQueue.flush();
++            const closed = backgroundWork.closeSnapshot();
++            if (closed) session.client.sendClaudeSessionMessage(closed);
++        };
+         const handledNoticeUuids = new Set<string>();
+ 
+         const liveText = session.client.liveText;
+@@ -1071,6 +1077,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                         } else {
+                             restoreInFlightMessage();
+                             session.client.sendSessionEvent({ type: 'message', message: `Process exited unexpectedly: ${detail}` });
++                            await reportTasksGone();
+                             await this.respawnBackoff(getRespawnBackoffMs(), controller.signal);
+                             continue;
+                         }
+@@ -1097,7 +1104,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                     storeInterruptedText();
+ 
+                     logger.debug('[remote]: flushing message queue');
+-                    await messageQueue.flush();
++                    await reportTasksGone();
+                     messageQueue.destroy();
+                     logger.debug('[remote]: message queue flushed');
+ 
+diff --git a/cli/src/claude/utils/backgroundWork.ts b/cli/src/claude/utils/backgroundWork.ts
+index f44f40d3697d4e60d7891838dd50d6e17055760f..4bbc6aa45dabb4172defe12da8da0eac19221bfc 100644
+--- a/cli/src/claude/utils/backgroundWork.ts
++++ b/cli/src/claude/utils/backgroundWork.ts
+@@ -1,3 +1,4 @@
++import { randomUUID } from 'node:crypto';
+ import type { BackgroundTerminal, BackgroundWorkRef } from '@hapi/protocol/backgroundWork';
+ import { findClaudeBackgroundLaunchId, findClaudeMovedToBackgroundId } from '@hapi/protocol/backgroundWork';
+ import type { RawJSONLines } from '../types';
+@@ -43,6 +44,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
+  * take over a live binding.
+  */
+ export class ClaudeBackgroundWorkTracker {
++    private reportedTasks = false;
+     private readonly callIdByNativeId = new Map<string, string>();
+     private readonly backgroundCallIds = new Set<string>();
+     private readonly bashCallIds = new Set<string>();
+@@ -156,10 +158,18 @@ export class ClaudeBackgroundWorkTracker {
+         };
+     }
+ 
++    /** The empty snapshot to send once the Claude process is gone, or null when its last one was empty already. */
++    closeSnapshot(): RawJSONLines | null {
++        if (!this.reportedTasks) return null;
++        this.reportedTasks = false;
++        return { type: 'system', subtype: 'background_tasks_changed', uuid: randomUUID(), tasks: [] } as RawJSONLines;
++    }
++
+     withSnapshotCallIds(logMessage: RawJSONLines): RawJSONLines {
+         if (logMessage.type !== 'system' || logMessage.subtype !== 'background_tasks_changed') return logMessage;
+         const tasks = (logMessage as RawJSONLines & { tasks?: unknown }).tasks;
+         if (!Array.isArray(tasks)) return logMessage;
++        this.reportedTasks = tasks.length > 0;
+ 
+         const linked = tasks.map((task) => {
+             const record = asRecord(task);
+diff --git a/cli/src/claude/utils/startHappyServer.replyVia.test.ts b/cli/src/claude/utils/startHappyServer.replyVia.test.ts
+index 88797dd8a728159efef412e2c2dc4a0015362e6a..0469c702cb322c4f3dd351134a6f722c0e0e9f3b 100644
+--- a/cli/src/claude/utils/startHappyServer.replyVia.test.ts
++++ b/cli/src/claude/utils/startHappyServer.replyVia.test.ts
+@@ -27,7 +27,8 @@ function sessionClient(): ApiSessionClient {
+         getMetadata: () => ({ name: 'Home', path: '/home/me/project', flavor: 'claude' }),
+         updateMetadata: vi.fn(),
+         sendAgentMessage: vi.fn(),
+-        sendClaudeSessionMessage: vi.fn()
++        sendClaudeSessionMessage: vi.fn(),
++        trackPeerReplyWait: (wait: Promise<unknown>) => wait
+     } as unknown as ApiSessionClient
+ }
+ 
+diff --git a/cli/src/claude/utils/startHappyServer.test.ts b/cli/src/claude/utils/startHappyServer.test.ts
+index cdd348e86e6c66689d4803ea5295e1ef328fd7e0..4add7d653273cc83e14f5f8d70720f37acd3cba1 100644
+--- a/cli/src/claude/utils/startHappyServer.test.ts
++++ b/cli/src/claude/utils/startHappyServer.test.ts
+@@ -69,7 +69,8 @@ describe('startHappyServer skill_lookup', () => {
+             getMetadata: () => ({ name: 'Parent', path: workingDirectory, flavor: 'codex' }),
+             updateMetadata: vi.fn(),
+             sendAgentMessage,
+-            sendClaudeSessionMessage: vi.fn()
++            sendClaudeSessionMessage: vi.fn(),
++            trackPeerReplyWait: (wait: Promise<unknown>) => wait
+         } as unknown as ApiSessionClient
+         const server = await startHappyServer(sessionClient, enableSkillLookup
+             ? {
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index 289a1b1c90d966ad6436ebee6b20bdbde93e3ebf..e4ea62833ba2e337de755790f8f56ac723dd6347 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -523,7 +523,7 @@ function createHapiMcpServer(
+             flavorSupported: supportsPeerReply(task.flavor),
+             // The MCP server outlives the tool call, so the watch runs detached.
+             forward: async ({ peerSessionId, taskLocalId, callerSessionId }) => {
+-                forwardPeerReply({ peerSessionId, taskLocalId, callerSessionId })
++                client.trackPeerReplyWait(forwardPeerReply({ peerSessionId, taskLocalId, callerSessionId }))
+                     .catch((error) => logger.debug('[hapiMCP] peer reply forwarding failed:', error));
+             },
+             registerReceipt: registerSessionReceipt
+diff --git a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+index 10039df2e6c46b2721cfe52fec89d3aa66f29e38..218226031dac2bd9bf61615ab3c4020d1455d5fa 100644
+--- a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -735,6 +745,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -784,6 +795,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -834,6 +846,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -883,6 +896,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -934,6 +948,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -984,6 +999,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1035,6 +1051,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1089,6 +1106,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1344,6 +1362,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1400,6 +1419,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+index fae6cbe2b9b00193affd9169c572f71db2a02c58..faeb18ce356b8e5ede664ed7cd7e5ad76870f619 100644
+--- a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
++++ b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -657,6 +667,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -706,6 +717,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -757,6 +769,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -807,6 +820,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1163,6 +1177,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1217,6 +1232,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1515,6 +1531,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1571,6 +1588,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/attachment/golden.ts.json b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+index 32035756e75d1c5ea2f1bd316f2f96f39230b865..50b228e111af1a85e25b8c39114702c32210f895 100644
+--- a/cli/src/parity/corpus/claude/attachment/golden.ts.json
++++ b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -709,6 +719,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -758,6 +769,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -809,6 +821,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -859,6 +872,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -910,6 +924,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -964,6 +979,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1126,6 +1142,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1182,6 +1199,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+index 568e228aea826dc9193805bcd528f2045eca9a95..901e511fe7f4b216b2bb783baf92ec7246e38ada 100644
+--- a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -777,6 +787,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -826,6 +837,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -877,6 +889,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -927,6 +940,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -979,6 +993,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1030,6 +1045,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1082,6 +1098,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1137,6 +1154,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1331,6 +1349,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1388,6 +1407,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/compact/golden.ts.json b/cli/src/parity/corpus/claude/compact/golden.ts.json
+index 5ee0dfc3a4610ac481b6ccfbf786be3cf50aea52..570b1e54fa834a69d27a1f23421a90aa30ce0f5d 100644
+--- a/cli/src/parity/corpus/claude/compact/golden.ts.json
++++ b/cli/src/parity/corpus/claude/compact/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -685,6 +695,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -729,6 +740,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -856,6 +868,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -902,6 +915,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+diff --git a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+index 0514807baba4873ef6c363344af4c4b680e4a270..a0a614a3020336ec7a0c51fcb6a94c3ae74b49c2 100644
+--- a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
++++ b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+@@ -185,6 +185,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -218,6 +219,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -251,6 +253,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -281,6 +284,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -318,6 +322,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -354,6 +359,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -391,6 +397,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -428,6 +435,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -469,6 +477,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -512,6 +521,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -759,6 +769,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -808,6 +819,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -859,6 +871,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -909,6 +922,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -960,6 +974,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1014,6 +1029,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1335,6 +1351,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1391,6 +1408,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1555,6 +1573,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1613,6 +1632,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/fork/golden.ts.json b/cli/src/parity/corpus/claude/fork/golden.ts.json
+index cb03938741c4c9c2858d308ad70ac3a87b9bd8cc..af66399b897c7f02a9bb1db5e5402258ad8e2eab 100644
+--- a/cli/src/parity/corpus/claude/fork/golden.ts.json
++++ b/cli/src/parity/corpus/claude/fork/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -700,6 +710,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -749,6 +760,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -800,6 +812,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -850,6 +863,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -901,6 +915,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -955,6 +970,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1147,6 +1163,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1203,6 +1220,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/hub-archived/golden.ts.json b/cli/src/parity/corpus/claude/hub-archived/golden.ts.json
+index 5ded5d40c916d18448dc3a353e585422224a695a..ad7c0f2660f6d632fd5805f1c77b8a1475f910ba 100644
+--- a/cli/src/parity/corpus/claude/hub-archived/golden.ts.json
++++ b/cli/src/parity/corpus/claude/hub-archived/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+diff --git a/cli/src/parity/corpus/claude/interrupt/golden.ts.json b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+index a8d675a15203ee98a47dd6e0c3a747dedfaff9aa..328fd3bc870b1bb4f6cc8b761b94704553aaa4ae 100644
+--- a/cli/src/parity/corpus/claude/interrupt/golden.ts.json
++++ b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -632,6 +642,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -681,6 +692,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -732,6 +744,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -782,6 +795,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1067,6 +1081,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1119,6 +1134,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+diff --git a/cli/src/parity/corpus/claude/kill-session/golden.ts.json b/cli/src/parity/corpus/claude/kill-session/golden.ts.json
+index a84e58bbecc43a014f44d4a4c05951bf15c8b84a..26700aed891da801221f46d3866f96e86cc30cce 100644
+--- a/cli/src/parity/corpus/claude/kill-session/golden.ts.json
++++ b/cli/src/parity/corpus/claude/kill-session/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -735,6 +745,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -780,6 +791,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+diff --git a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+index 7da5ce460cbb7547d1ef57bf894e20928d8bfd2a..bdf3469d9181dbe7471ec88b3209b2d3d4aba684 100644
+--- a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -732,6 +742,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -781,6 +792,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -832,6 +844,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -882,6 +895,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -933,6 +947,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -987,6 +1002,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1255,6 +1271,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1311,6 +1328,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1475,6 +1493,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1533,6 +1552,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+index 77b53915af5992bdbd628b1f99c6fbcc7a1ca4e5..77e85619857b33f55dd70167902ed4d923b35573 100644
+--- a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -700,6 +710,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -749,6 +760,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -800,6 +812,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -850,6 +863,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -901,6 +915,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -955,6 +970,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1117,6 +1133,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1173,6 +1190,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+index 1a1fd4de8834d1f0b1a27d79405a5317901e3e0d..98b030b83bffa01810b624436423eaf88d28eac5 100644
+--- a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -641,6 +651,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -690,6 +701,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -741,6 +753,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -791,6 +804,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1116,6 +1130,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1166,6 +1181,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1217,6 +1233,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1271,6 +1288,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1697,6 +1715,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1753,6 +1772,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+index 33e49cb618f2af04db66817b9fa7772792ddc8f3..4cbe24cd4f31c724ab4fc87229386459e83c0a8e 100644
+--- a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
++++ b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -632,6 +642,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -681,6 +692,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -732,6 +744,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -782,6 +795,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -993,6 +1007,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1045,6 +1060,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+diff --git a/cli/src/parity/corpus/claude/sigterm/golden.ts.json b/cli/src/parity/corpus/claude/sigterm/golden.ts.json
+index 4a3dc762a16c407d4db1743baf1c3d15b3440d5e..60da394eba20a76f630a0069e18184eac0d55228 100644
+--- a/cli/src/parity/corpus/claude/sigterm/golden.ts.json
++++ b/cli/src/parity/corpus/claude/sigterm/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -575,6 +585,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -620,6 +631,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+diff --git a/cli/src/parity/corpus/claude/steer/golden.ts.json b/cli/src/parity/corpus/claude/steer/golden.ts.json
+index 5e37ca1b79ac5074a39f147960cf8ee28bf10d24..c0a21d2d0c019e462719ef87201068f2dc54af8c 100644
+--- a/cli/src/parity/corpus/claude/steer/golden.ts.json
++++ b/cli/src/parity/corpus/claude/steer/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -632,6 +642,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -681,6 +692,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -732,6 +744,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -782,6 +795,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1048,6 +1062,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1100,6 +1115,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1153,6 +1169,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1209,6 +1226,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1346,6 +1364,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1404,6 +1423,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+index 9f03b53ebd29926325f02273cc0986ae06295876..81db171c914cc03fa1ac19192249cc126b339d3b 100644
+--- a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -641,6 +651,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -690,6 +701,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -741,6 +753,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -791,6 +804,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1110,6 +1124,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1164,6 +1179,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1378,6 +1394,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+@@ -1434,6 +1451,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "summary": {
+diff --git a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+index 1d0429fe63300f0373bfe79270a08352d83b580f..a3e72d98c0007a0b97e02b562859010c55bdb13f 100644
+--- a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+@@ -126,6 +126,7 @@
+                 "os": "linux",
+                 "path": "<tmp>/project",
+                 "startedBy": "runner",
++                "startedCliMtimeMs": "<build>",
+                 "startedFromRunner": true,
+                 "version": "<version>"
+               },
+@@ -159,6 +160,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -192,6 +194,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -222,6 +225,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -259,6 +263,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -295,6 +300,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "version": "<version>"
+             },
+@@ -332,6 +338,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -369,6 +376,7 @@
+               "os": "linux",
+               "path": "<tmp>/project",
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "version": "<version>"
+@@ -410,6 +418,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -453,6 +462,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -641,6 +651,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -690,6 +701,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -741,6 +753,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -791,6 +804,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1268,6 +1282,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+@@ -1320,6 +1335,7 @@
+                 "compact"
+               ],
+               "startedBy": "runner",
++              "startedCliMtimeMs": "<build>",
+               "startedFromRunner": true,
+               "startingMode": "remote",
+               "tools": [
+diff --git a/cli/src/parity/normalize.ts b/cli/src/parity/normalize.ts
+index 84a1da0dada85a034228b82c5ccb2d820c4c56c9..dcd118abf9829cdfc91a6a100577b1e6ce927c6b 100644
+--- a/cli/src/parity/normalize.ts
++++ b/cli/src/parity/normalize.ts
+@@ -84,6 +84,10 @@ export function normalize(rows: Row[], facts: ProcessFacts, launches: unknown[],
+             assert.equal(value, pkg.version)
+             return '<version>'
+         }
++        if (path.endsWith('/metadata/startedCliMtimeMs')) {
++            assert.ok(typeof value === 'number' && value > 0, path)
++            return '<build>'
++        }
+         if (key === 'happyLibDir') { assert.equal(value, runtimeDir); return '<lib>' }
+         if (key === 'happyToolsDir') { assert.equal(value, join(runtimeDir, 'tools/unpacked')); return '<tools>' }
+         if (typeof value !== 'string') return value
+diff --git a/cli/src/runner/controlClient.ts b/cli/src/runner/controlClient.ts
+index e3450ab62ad3362d1346c06579f8570f73d9c718..cef6dc6870c4d554096d817626d74f67e1028925 100644
+--- a/cli/src/runner/controlClient.ts
++++ b/cli/src/runner/controlClient.ts
+@@ -35,6 +35,9 @@ export function getInstalledCliMtimeMs(): number | undefined {
+   }
+ }
+ 
++/** Read once at startup: the file on disk may be replaced while this process runs. */
++export const startedCliMtimeMs = getInstalledCliMtimeMs();
++
+ async function runnerPost(path: string, body?: any): Promise<{ error?: string } | any> {
+   const state = await readRunnerState();
+   if (!state?.httpPort) {
+diff --git a/hub/src/sync/sessionIdentity.test.ts b/hub/src/sync/sessionIdentity.test.ts
+index 61bd2fdd0cd59fe902b07bfb9671dc7898b32f78..8d47e24fc07462b5232efc06845248d396551227 100644
+--- a/hub/src/sync/sessionIdentity.test.ts
++++ b/hub/src/sync/sessionIdentity.test.ts
+@@ -216,6 +216,21 @@ describe('SyncEngine.prepareLocalResume', () => {
+         }
+     })
+ 
++    it('ignores the background tasks a hub-archived session repeats when it reconnects', () => {
++        const { engine } = setup()
++        try {
++            const tasks = [{ id: 't', type: 'local_bash', description: 'build' }]
++            const archived = engine.getOrCreateSession('archived-tasks', claudeMetadata({ lifecycleState: 'archived', archivedBy: 'hub' }), null, 'default')
++            const live = engine.getOrCreateSession('live-tasks', claudeMetadata({}), null, 'default')
++            engine.handleBackgroundTasks(archived.id, tasks)
++            engine.handleBackgroundTasks(live.id, tasks)
++            expect(engine.getSession(archived.id)?.backgroundTasks ?? []).toEqual([])
++            expect(engine.getSession(live.id)?.backgroundTasks).toEqual(tasks)
++        } finally {
++            engine.stop()
++        }
++    })
++
+     it('leaves CLI-archived and live-lifecycle rows alone', async () => {
+         const { engine } = setup()
+         try {
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index 68d1eb96dc722885968571a04e246f34f394c5c2..05aa4dc915fa7a052fe0c935da65f2c38b273e6a 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -2299,6 +2299,9 @@ export class SyncEngine {
+     }
+ 
+     handleBackgroundTasks(sessionId: string, tasks: BackgroundTask[]): void {
++        // A CLI repeats its list on reconnect, also when the hub archived it meanwhile.
++        const metadata = this.sessionCache.getSession(sessionId)?.metadata
++        if (metadata?.lifecycleState === 'archived' && metadata.archivedBy === 'hub') return
+         this.sessionCache.setBackgroundTasks(sessionId, tasks)
+     }
+ 
+diff --git a/shared/src/runnerCapabilities.ts b/shared/src/runnerCapabilities.ts
+index e26aa0b6254e37713c7c8d8d49fb38f493bad521..301305ea344b2c6daf348fc7515306212dd48dd1 100644
+--- a/shared/src/runnerCapabilities.ts
++++ b/shared/src/runnerCapabilities.ts
+@@ -43,6 +43,8 @@ export const MACHINE_CAPABILITIES = {
+     CodexModelFamilies: 'codex-model-families',
+     /** PrepareCursorImport honors minBlobCount (hub auto-upgrade of remote legacy Cursor). */
+     CursorLegacyUpgrade: 'cursor-legacy-upgrade',
++    /** Sessions this runner starts report the build they run (`metadata.startedCliMtimeMs`). */
++    SessionBuildReport: 'session-build-report',
+ } as const
+ 
+ export type MachineCapability =
+@@ -60,6 +62,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
+     MACHINE_CAPABILITIES.LocalSessionImport,
+     MACHINE_CAPABILITIES.CodexModelFamilies,
+     MACHINE_CAPABILITIES.CursorLegacyUpgrade,
++    MACHINE_CAPABILITIES.SessionBuildReport,
+ ]
+ 
+ /**
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index ed9febc3d254d8f604315d23a96ee382270036b1..ed58cc9384d1bc48392670116b648f728f6728bb 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -441,6 +441,10 @@ export const MetadataSchema = z.object({
+         boundaryLocalId: z.string().optional(), boundaryTurnId: z.string().optional(),
+         nativeSessionId: z.string().optional(), spawnAttempted: z.boolean().optional()
+     }).optional(),
++    /** CLI binary/package mtime this process started from; compare with its runner's (tiann/hapi#2057). */
++    startedCliMtimeMs: z.number().optional(),
++    /** Replies this process itself is watching for (`replyVia: caller`); the watch dies with it. */
++    peerReplyWaits: z.number().optional(),
+     // A timed-out resume can still activate later; retain until native ready or proven stopped.
+     codexResumePending: z.object({ machineId: z.string(), nativeSessionId: z.string() }).optional(),
+     worktree: WorktreeMetadataSchema.optional(),

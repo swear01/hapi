@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:36:37 +0800
+Subject: [PATCH 78/78] docs: describe changes in the 0.37.3.12 maintenance
+ release
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .github/release-notes/v0.37.3.12.md | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.12.md
+
+diff --git a/.github/release-notes/v0.37.3.12.md b/.github/release-notes/v0.37.3.12.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..74de3d9a92bbec98bc6a42812c03f226ef02ba6a
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.12.md
+@@ -0,0 +1,29 @@
++# HAPI v0.37.3.12
++
++## Compared with the previous maintained release
++
++- **Idle sessions move to the new build after an upgrade** (`#3078`, `#3079`, `#3080`). Once a runner has been upgraded, the hub stops each idle session it started and resumes it on the new build, one at a time per machine, with the same id, history and settings. A session with a running turn, background task, job, open terminal, upload or waiting question is left alone until that is done. The chat shows a banner with the reason and a **Restart now** button.
++  - **The first upgrade from an older version is not automatic.** Sessions started before v0.37.3.12 stay on their old build until you press **Restart now**. Later upgrades are automatic.
++  - Set `HAPI_AUTO_RESTART_SESSIONS=0` on the hub to turn automatic restarts off. **Restart now** still works.
++  - If a restart fails, the session shows the error and the other sessions on that machine wait. A message sent to a session whose restart failed is refused, not stored; recover it with **Restart now** and send again.
++- **Live text everywhere.** Cursor, Grok, Kimi, Copilot, Antigravity, DeepSeek Harness, OpenCode and Pi now show answers while they are written, like Claude and Codex (`#3055`). The iOS (`#3051`) and Android (`#3052`) apps show live text too.
++- **Working status.** The chat shows what each agent's own terminal shows, with the elapsed time where the terminal has it (`#3068`). A finished turn no longer keeps showing as working for up to 25 seconds (`#3067`), and scheduled or waiting prompts record when their turn starts (`#3073`).
++- **Files → Changes.** Files with non-ASCII names, such as Chinese, open and show their diff (`#3083`), and a staged rename is listed under its new name (`#3084`).
++- **Smaller fixes.** Git checks ignore an inherited `GIT_DIR` (`#3058`). Storage and usage data of the owner no longer shows after switching accounts in the same tab (`#3060`). Merging sessions no longer hides a blocked request you have not seen (`#3056`).
++- **Agent fixes.** Antigravity ends a finished turn that it never answers (`#2929`), Grok availability checks no longer run the CLI (`#2771`), Cursor permission changes and legacy upgrades are safer against late replies (`#2628`, `#2644`), Pi keeps its HAPI tools when peer tools are turned off (`#2906`), and the Pi done notification waits for queued prompts (`#2915`). `hapi resume --help` prints its usage (`#3086`).
++- Updated heads: `#2628`, `#2629`, `#2644`, `#2645`, `#2647`, `#2649`, `#2771`, `#2869`, `#2870`, `#2902`, `#2906`, `#2909`, `#2915`, `#3047`.
++- New upstream base: `main` at `1dbb7710d`. Besides merged PRs that this fork already carried, it adds the open-session mark on the scroll rail (`#3049`), relative time labels up to one year (`#3014`), faster Codex history replay (`#2511`) and a refusal of peer messages with a forged `From:` (`#3085`).
++- Now part of upstream instead of carried: `#2855`, `#2928`, `#2961`, `#3006`, `#3025`, `#3034`, `#3045`, `#3050`. No carried PR was dropped.
++
++## Compared with the official release
++
++- Builds on upstream `main` at `1dbb7710da76686d917e7b3f7bc586cb4eb98b2a`, past official `v0.37.3`, with 39 audited open upstream PRs (`#1711`, `#1892`, `#2316`, `#2459`, `#2628`, `#2629`, `#2644`, `#2645`, `#2647`, `#2649`, `#2661`, `#2714`, `#2771`, `#2816`, `#2869`, `#2870`, `#2882`, `#2902`, `#2906`, `#2909`, `#2915`, `#2929`, `#2937`, `#2962`, `#3005`, `#3031`, `#3041`, `#3047`, `#3048`, `#3051`, `#3052`, `#3055`, `#3067`, `#3068`, `#3078`, `#3079`, `#3080`, `#3084`, `#3086`) and reviewed maintenance overlays including manual session groups.
++- Includes every open upstream PR by the fork owner except deferred `#2933`. Gate exceptions are listed in `tools/maintenance/releases/v0.37.3.12/pr-audit.tsv`. The review bot still asks for changes on `#3079` and `#3080`; the remaining points are answered in those PRs and accepted for this release.
++- Uses four-part version `0.37.3.12` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases stay at schema `42`, unchanged from v0.37.3.11. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- New: the text of an interrupted Codex turn is still stored when `#3048` and `#3055` are combined.
++- New: the offline cache limit for the web entry file is 3.5 MiB instead of 3 MiB. With the carried PRs the file passed the old limit and the production build failed.
++- Unchanged: skill discovery roots, manual session groups, the iOS chat window cache fix, and the Cursor-replaced-by-Grok `--version` memo.
