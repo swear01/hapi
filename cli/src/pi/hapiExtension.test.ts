@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PEER_CONTACT_SUMMARY } from '@hapi/protocol/sessionCitation';
+import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
 import { materializePiExtension, PI_EXTENSION_SOURCE, writePiPermissionModeFile } from './hapiExtension';
 
 describe('pi bundled extension source', () => {
@@ -102,6 +103,7 @@ describe('pi peer MCP integration', () => {
             url: 'http://127.0.0.1:12345/',
             exposure: 'direct',
             description: 'HAPI tools for this HAPI session',
+            timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000,
         });
         expect(harness.prompt()).toContain('read it with mcp__hapi__inspect_peer');
         expect(harness.prompt()).toContain(PEER_CONTACT_SUMMARY);
@@ -134,6 +136,8 @@ describe('pi peer MCP integration', () => {
         expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__list_peers' }));
         expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__search_peers' }));
         expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__spawn_peer' }));
+        expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__answer_peer_permission' }));
+        expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__delete_peer' }));
         // Parity with MCP zod .max(256) so Pi advertises the limit before the forward.
         expect(harness.registeredTools.get('mcp__hapi__search_peers')?.parameters?.query).toMatchObject({
             minLength: 1,

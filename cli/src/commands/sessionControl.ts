@@ -1,11 +1,16 @@
 import chalk from 'chalk'
 import { stripTerminalControls } from '@hapi/protocol/peerDisplayTitle'
 import { initializeToken } from '@/ui/tokenInit'
-import { PingPeerError, exitCodeForPingPeerError } from '@/modules/pingPeer/pingPeer'
+import { HAPI_SESSION_ID_ENV } from '@/agent/hapiSessionEnv'
+import { PingPeerError, exitCodeForPingPeerError, formatRequestArguments } from '@/modules/pingPeer/pingPeer'
 import {
     archiveSession,
+    assertShellMayDecide,
     changeSessionGroup,
     getSessionGroup,
+    listPeerRequests,
+    preparePermissionAnswer,
+    prepareSessionDelete,
     renameSession,
     setSessionEffort,
     setSessionModel,
@@ -19,6 +24,7 @@ type Spec = {
     usage: string[]
     notes: string[]
     flags?: string[]
+    fullId?: boolean
     /** Returns the action, which returns the lines to print, or null when the arguments do not fit. */
     parse: (args: string[], flags: Set<string>) => (() => Promise<string[]>) | null
 }
@@ -27,6 +33,39 @@ const label = (session: SessionRef): string => `${session.id} (${session.name})`
 
 /** Output can quote arguments and hub data. Line breaks stay. */
 const printable = (text: string): string => text.split('\n').map((line) => stripTerminalControls(line)).join('\n')
+
+const callerSessionId = (): string | undefined => process.env[HAPI_SESSION_ID_ENV]?.trim() || undefined
+const YOLO_NOTE = 'A shell inside an agent session may do this only in YOLO mode.'
+
+function permissionSpec(name: 'approve' | 'deny'): Spec {
+    return {
+        name,
+        summary: `${name === 'approve' ? 'Approve' : 'Deny'} a permission request of a session`,
+        usage: [
+            `hapi ${name} <session>               List its pending requests`,
+            `hapi ${name} <session> <request-id>  ${name === 'approve' ? 'Approve' : 'Deny'} one request`
+        ],
+        notes: ['Listing works everywhere. Answering in a shell inside an agent session needs YOLO mode.'],
+        parse: ([target, requestId, ...rest]) => {
+            if (!target || rest.length > 0) return null
+            if (!requestId) {
+                return async () => {
+                    const { session, requests } = await listPeerRequests(target)
+                    if (requests.length === 0) return [`${label(session)} has no pending requests`]
+                    return requests.map((request) =>
+                        `${request.id}  ${JSON.stringify(request.tool)} ${formatRequestArguments(request.arguments)}`)
+                }
+            }
+            return async () => {
+                const options = { callerSessionId: callerSessionId() }
+                await assertShellMayDecide('answer_peer_permission', options)
+                const action = await preparePermissionAnswer(target, requestId, name === 'approve', options)
+                await action.run()
+                return [`${name === 'approve' ? 'approved' : 'denied'} ${requestId} in ${label(action.session)}`]
+            }
+        }
+    }
+}
 
 const SPECS: Spec[] = [
     {
@@ -110,6 +149,25 @@ const SPECS: Spec[] = [
             if (!session || !effort || rest.length > 0) return null
             return async () => [`${label(await setSessionEffort(session, effort))} now uses effort ${effort}`]
         }
+    },
+    permissionSpec('approve'),
+    permissionSpec('deny'),
+    {
+        name: 'delete',
+        summary: 'Permanently delete an inactive session',
+        usage: ['hapi delete <full-session-id>'],
+        fullId: true,
+        notes: ['This cannot be undone. Needs the full id. Archive a running session first.', YOLO_NOTE],
+        parse: ([session, ...rest]) => {
+            if (!session || rest.length > 0) return null
+            return async () => {
+                const options = { callerSessionId: callerSessionId() }
+                await assertShellMayDecide('delete_peer', options)
+                const action = await prepareSessionDelete(session, options)
+                await action.run()
+                return [`${label(action.session)} deleted`]
+            }
+        }
     }
 ]
 
@@ -121,7 +179,7 @@ ${chalk.bold('Usage:')}
 ${spec.usage.map((line) => `  ${line}`).join('\n')}
 
 ${chalk.bold('Notes:')}
-${[...spec.notes, '<session> is an id or a unique id prefix.'].map((line) => `  ${line}`).join('\n')}
+${[...spec.notes, ...(spec.fullId ? [] : ['<session> is an id or a unique id prefix.'])].map((line) => `  ${line}`).join('\n')}
 `
 }
 

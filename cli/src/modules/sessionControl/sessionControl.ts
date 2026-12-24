@@ -1,14 +1,18 @@
 /**
- * Operator actions on an existing session: group, archive, rename, model and
- * effort. The same hub routes as the web session menu, for scripts and shells.
+ * Operator actions on an existing session: group, archive, rename, model,
+ * effort, permission answers and delete. The same hub routes as the web session
+ * menu, for scripts, shells and the MCP tools.
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import axios, { type AxiosInstance } from 'axios'
-import { SESSION_NAME_MAX_LENGTH, usesModelReasoningEffort } from '@hapi/protocol'
+import { isObject, SESSION_NAME_MAX_LENGTH, usesModelReasoningEffort } from '@hapi/protocol'
 import type { UpdateSessionGroupRequest } from '@hapi/protocol/apiTypes'
 import { normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
+import { isHumanApprovalId, isYoloMode } from './humanApproval'
 import {
     PingPeerError,
+    assertPeerToolsEnabled,
     authHeaders,
     exchangeJwt,
     getSession,
@@ -16,10 +20,12 @@ import {
     groupLeaderOf,
     groupMembersOf,
     listSessions,
+    pendingPeerRequests,
     resolveAccessToken,
     resolveApiUrl,
     resolvePeerSessionLabel,
     resolveSessionByPrefix,
+    type PeerRequest,
     type PingPeerSessionSummary
 } from '@/modules/pingPeer/pingPeer'
 
@@ -31,6 +37,8 @@ export type SessionControlOptions = {
     apiUrl?: string
     accessToken?: string
     http?: AxiosInstance
+    /** The HAPI session this process runs in, if any. */
+    callerSessionId?: string
 }
 
 export type SessionRef = { id: string; name: string }
@@ -192,4 +200,111 @@ export async function setSessionEffort(prefix: string, effort: string, options: 
         ? await hub.send('post', `${id}/model-reasoning-effort`, { modelReasoningEffort: value })
         : await hub.send('post', `${id}/effort`, { effort: value }), 'set-effort')
     return sessionRef(session)
+}
+
+// ── actions that need the user, unless the calling session is in YOLO mode ──
+
+export async function listPeerRequests(
+    prefix: string,
+    options: SessionControlOptions = {}
+): Promise<{ session: SessionRef; requests: PeerRequest[] }> {
+    assertPeerToolsEnabled()
+    const hub = await connectHub(options)
+    const session = hub.find(prefix)
+    return { session: sessionRef(session), requests: pendingPeerRequests(await hub.load(session.id)) }
+}
+
+export type PreparedPeerAction = {
+    session: SessionRef
+    /** What the user sees before deciding. */
+    details: Record<string, unknown>
+    run: () => Promise<void>
+}
+
+export async function preparePermissionAnswer(
+    prefix: string,
+    requestId: string,
+    approve: boolean,
+    options: SessionControlOptions = {}
+): Promise<PreparedPeerAction> {
+    assertPeerToolsEnabled()
+    const hub = await connectHub(options)
+    const session = hub.find(prefix)
+    if (session.id === options.callerSessionId) {
+        throw new PingPeerError('bad_args', 'a session cannot answer its own permission requests')
+    }
+    if (options.callerSessionId && isHumanApprovalId(requestId)) {
+        throw new PingPeerError('bad_args', 'only the user can answer this request; no agent may, not even in YOLO mode')
+    }
+    const live = await hub.load(session.id)
+    if (!live.active) throw new PingPeerError('inactive', `${session.id} is not running, so its requests cannot be answered`)
+    const request = pendingPeerRequests(live).find(({ id }) => id === requestId)
+    if (!request) throw new PingPeerError('not_found', `no pending request '${requestId}' in ${session.id}`)
+    if (isObject(request.arguments) && Array.isArray(request.arguments.questions)) {
+        throw new PingPeerError('bad_args', 'this request asks the user a question; it needs an answer in the web app')
+    }
+    const ref = sessionRef(session)
+    const action = approve ? 'approve' : 'deny'
+    return {
+        session: ref,
+        details: { action, session: ref.name, sessionId: ref.id, tool: request.tool, arguments: request.arguments },
+        run: async () => {
+            // An agent can reuse an id while the user decides; the answer is for the request they saw.
+            const current = pendingPeerRequests(await hub.load(ref.id)).find(({ id }) => id === requestId)
+            if (!isDeepStrictEqual(current, request)) {
+                throw new PingPeerError('apply_failed', `request '${requestId}' was settled or changed in the meantime; nothing was answered`)
+            }
+            requireApplied(
+                await hub.send('post', `${encodeURIComponent(ref.id)}/permissions/${encodeURIComponent(requestId)}/${action}`, {}),
+                action
+            )
+        }
+    }
+}
+
+export async function prepareSessionDelete(
+    sessionId: string,
+    options: SessionControlOptions = {}
+): Promise<PreparedPeerAction> {
+    assertPeerToolsEnabled()
+    const hub = await connectHub(options)
+    // Deleting is final, so a prefix that happens to be unique is not enough.
+    const session = hub.sessions.find(({ id }) => id === normalizeSessionIdPrefix(sessionId))
+    if (!session) throw new PingPeerError('not_found', `no session with the full id '${sessionId}'`)
+    if (session.id === options.callerSessionId) {
+        throw new PingPeerError('bad_args', 'a session cannot delete itself')
+    }
+    if (session.active) {
+        throw new PingPeerError('apply_failed', 'the session is active; archive it first')
+    }
+    if (session.attachedJob) {
+        throw new PingPeerError('apply_failed', 'the session has a running job; complete or clear it first')
+    }
+    const ref = sessionRef(session)
+    return {
+        session: ref,
+        details: { action: 'delete', session: ref.name, sessionId: ref.id, cwd: session.metadata?.path ?? null },
+        run: async () => requireApplied(await hub.send('delete', encodeURIComponent(ref.id)), 'delete')
+    }
+}
+
+/**
+ * A shell inside an agent session has no permission card, so outside YOLO mode
+ * it is sent to the MCP tool, which asks the user. This guides an agent; it does
+ * not contain one: a shell can clear HAPI_SESSION_ID or call the hub with the
+ * CLI token it can read. Only the agent's own shell permissions stop that.
+ */
+export async function assertShellMayDecide(mcpTool: string, options: SessionControlOptions = {}): Promise<void> {
+    assertPeerToolsEnabled()
+    if (!options.callerSessionId) return
+    const apiUrl = resolveApiUrl(options.apiUrl)
+    const http = options.http ?? axios
+    const jwt = await exchangeJwt(apiUrl, resolveAccessToken(options.accessToken), http)
+    const caller = await getSession(apiUrl, jwt, options.callerSessionId, http)
+    if (!isYoloMode(caller.permissionMode)) {
+        throw new PingPeerError(
+            'bad_args',
+            `the user has to approve this, because this session is not in YOLO mode. Call the MCP tool ${mcpTool}, which asks them`
+        )
+    }
 }

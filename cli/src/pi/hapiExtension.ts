@@ -16,6 +16,8 @@ import {
     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
 } from '@hapi/protocol/sessionCitation';
 import packageJson from '../../package.json';
+import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
+import { ANSWER_PEER_PERMISSION_TOOL_DESCRIPTION, DELETE_PEER_TOOL_DESCRIPTION } from '@/modules/sessionControl/peerActionMcp';
 import { PI_DISPLAY_IMAGE_TOOL_DESCRIPTION } from '@/modules/common/displayToolDescriptions';
 
 // Switching the session to yolo approves dialogs with exactly this title (see runPi).
@@ -49,7 +51,9 @@ const PEER_TOOL_NAMES = Object.freeze({
     ping: 'mcp__hapi__ping_peer',
     spawn: 'mcp__hapi__spawn_peer',
     list: 'mcp__hapi__list_peers',
-    search: 'mcp__hapi__search_peers'
+    search: 'mcp__hapi__search_peers',
+    answer: 'mcp__hapi__answer_peer_permission',
+    remove: 'mcp__hapi__delete_peer'
 });
 const PEER_TOOL_APPROVALS = Object.freeze({
     [PEER_TOOL_NAMES.inspect]: 'Read metadata and recent messages from another HAPI session?',
@@ -96,7 +100,9 @@ export default function hapiPiExtension(pi) {
                 pi.registerMcpServer(MCP_SERVER_NAME, {
                     url: mcpUrl,
                     exposure: 'direct',
-                    description: 'HAPI tools for this HAPI session'
+                    description: 'HAPI tools for this HAPI session',
+                    // Seconds. Pi's default of 60 is too short for a call that waits for the user.
+                    timeout: ${HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000}
                 });
                 peerToolsAvailable = !peerToolsDisabled;
             } catch (error) {
@@ -326,6 +332,33 @@ export default function hapiPiExtension(pi) {
             }),
             async execute(_toolCallId, params, third, _fourth, fifth) {
                 return await executePeerTool('spawn_peer', params, extractSignal(third, fifth));
+            }
+        });
+
+        // The server asks the user about these two, so PEER_TOOL_APPROVALS does not.
+        piInstance.registerTool({
+            name: PEER_TOOL_NAMES.answer,
+            label: 'Answer Peer Permission',
+            description: ${JSON.stringify(ANSWER_PEER_PERMISSION_TOOL_DESCRIPTION)},
+            parameters: Type.Object({
+                sessionIdPrefix: Type.String({ minLength: 1, description: ${JSON.stringify(SESSION_ID_PREFIX_PARAM_DESCRIPTION)} }),
+                requestId: Type.String({ minLength: 1, description: 'Id of the pending request, as shown by inspect_peer' }),
+                approve: Type.Boolean({ description: 'true approves this one request, false denies it' })
+            }),
+            async execute(_toolCallId, params, third, _fourth, fifth) {
+                return await executePeerTool('answer_peer_permission', params, extractSignal(third, fifth));
+            }
+        });
+
+        piInstance.registerTool({
+            name: PEER_TOOL_NAMES.remove,
+            label: 'Delete Peer Session',
+            description: ${JSON.stringify(DELETE_PEER_TOOL_DESCRIPTION)},
+            parameters: Type.Object({
+                sessionId: Type.String({ minLength: 1, description: 'Full session id (not a prefix) of an inactive session' })
+            }),
+            async execute(_toolCallId, params, third, _fourth, fifth) {
+                return await executePeerTool('delete_peer', params, extractSignal(third, fifth));
             }
         });
     }

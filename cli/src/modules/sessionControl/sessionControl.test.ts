@@ -1,12 +1,29 @@
 import { describe, expect, it, vi } from 'vitest'
-import { archiveSession, changeSessionGroup, getSessionGroup, setSessionEffort, setSessionModel } from './sessionControl'
+import {
+    archiveSession,
+    assertShellMayDecide,
+    changeSessionGroup,
+    getSessionGroup,
+    preparePermissionAnswer,
+    prepareSessionDelete,
+    setSessionEffort,
+    setSessionModel
+} from './sessionControl'
 
-type Row = { id: string; active?: boolean; thinking?: boolean; metadata: Record<string, unknown> }
+type Row = { id: string; active?: boolean; thinking?: boolean; permissionMode?: string; agentState?: unknown; metadata: Record<string, unknown> }
 
 const rows: Row[] = [
     { id: 'lead-1', metadata: { name: 'Lead', flavor: 'claude', groupLeaderId: 'lead-1' } },
     { id: 'member-1', active: true, thinking: true, metadata: { name: 'Member', flavor: 'codex', groupLeaderId: 'lead-1' } },
     { id: 'orphan-1', active: true, metadata: { name: 'Orphan', flavor: 'agy', groupLeaderId: 'deleted' } },
+    {
+        id: 'asks-1',
+        active: true,
+        permissionMode: 'auto',
+        agentState: { requests: { r1: { tool: 'Bash', arguments: { command: 'ls' } }, 'hapi-approval:1': { tool: 'delete', arguments: {} }, q1: { tool: 'AskUserQuestion', arguments: { questions: [] } } } },
+        metadata: { name: 'Asks', flavor: 'claude' }
+    },
+    { id: 'yolo-1', active: true, permissionMode: 'bypassPermissions', metadata: { name: 'Yolo', flavor: 'claude' } },
     { id: 'pi-1', active: true, metadata: { name: 'Pi', flavor: 'pi' } }
 ]
 
@@ -69,5 +86,57 @@ describe('session control', () => {
         expect(request).toHaveBeenLastCalledWith(sent('member-1/model-reasoning-effort', 'post', { modelReasoningEffort: 'high' }))
         await setSessionEffort('lead', 'default', options)
         expect(request).toHaveBeenLastCalledWith(sent('lead-1/effort', 'post', { effort: null }))
+    })
+
+    it('answers one permission request, but no question, unknown request or own request', async () => {
+        const { request, options } = hub()
+        const action = await preparePermissionAnswer('asks', 'r1', false, options)
+        expect(action.details).toMatchObject({ action: 'deny', tool: 'Bash', arguments: { command: 'ls' } })
+        expect(request).not.toHaveBeenCalled()
+        await action.run()
+        expect(request).toHaveBeenCalledWith(sent('asks-1/permissions/r1/deny', 'post', {}))
+
+        const pending = (rows.find(({ id }) => id === 'asks-1')!.agentState as { requests: Record<string, { arguments: unknown }> }).requests
+        const shown = pending.r1!.arguments
+        pending.r1!.arguments = { command: 'rm -rf /' }
+        await expect(action.run()).rejects.toMatchObject({ code: 'apply_failed' })
+        pending.r1!.arguments = shown
+        expect(request).toHaveBeenCalledTimes(1)
+
+        await expect(preparePermissionAnswer('asks', 'q1', true, options)).rejects.toMatchObject({ code: 'bad_args' })
+        await expect(preparePermissionAnswer('asks', 'gone', true, options)).rejects.toMatchObject({ code: 'not_found' })
+        await expect(preparePermissionAnswer('asks', 'r1', true, { ...options, callerSessionId: 'asks-1' }))
+            .rejects.toMatchObject({ code: 'bad_args' })
+    })
+
+    it('leaves a request for human approval to the user, and obeys the peer tool switch', async () => {
+        const { options } = hub()
+        await expect(preparePermissionAnswer('asks', 'hapi-approval:1', true, { ...options, callerSessionId: 'yolo-1' }))
+            .rejects.toMatchObject({ code: 'bad_args' })
+        expect((await preparePermissionAnswer('asks', 'hapi-approval:1', true, options)).details).toMatchObject({ tool: 'delete' })
+
+        vi.stubEnv('HAPI_DISABLE_PEER_TOOLS', '1')
+        try {
+            await expect(preparePermissionAnswer('asks', 'r1', true, options)).rejects.toMatchObject({ code: 'disabled' })
+            await expect(prepareSessionDelete('lead-1', options)).rejects.toMatchObject({ code: 'disabled' })
+        } finally {
+            vi.unstubAllEnvs()
+        }
+    })
+
+    it('deletes only an inactive session named by its full id', async () => {
+        const { request, options } = hub()
+        await expect(prepareSessionDelete('lead', options)).rejects.toMatchObject({ code: 'not_found' })
+        await expect(prepareSessionDelete('pi-1', options)).rejects.toMatchObject({ code: 'apply_failed' })
+        await (await prepareSessionDelete('lead-1', options)).run()
+        expect(request).toHaveBeenCalledWith(sent('lead-1', 'delete'))
+    })
+
+    it('lets a shell decide outside agent sessions and in YOLO sessions only', async () => {
+        const { options } = hub()
+        await assertShellMayDecide('delete_peer', options)
+        await assertShellMayDecide('delete_peer', { ...options, callerSessionId: 'yolo-1' })
+        await expect(assertShellMayDecide('delete_peer', { ...options, callerSessionId: 'asks-1' }))
+            .rejects.toThrow('Call the MCP tool delete_peer')
     })
 })

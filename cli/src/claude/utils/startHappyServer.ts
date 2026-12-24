@@ -34,7 +34,7 @@ import {
     parseDisplayLinksToolInput,
     toSessionSummaryMetadata,
 } from '@hapi/protocol'
-import { isPeerToolsDisabled } from "@/modules/common/peerTools";
+import { isPeerToolsDisabled, PEER_TOOL_NAMES } from "@/modules/common/peerTools";
 import {
     DISPLAY_LINKS_MCP_AUTH_ARG,
     DisplayLinksUnauthorizedError,
@@ -103,6 +103,8 @@ import {
     sessionWaitingInputSchema,
     type SessionWaitingToolArgs,
 } from "@/modules/sessionWaiting/sessionWaitingMcp";
+import { clearStaleApprovals } from "@/modules/sessionControl/humanApproval";
+import { PEER_ACTION_TOOLS } from "@/modules/sessionControl/peerActionMcp";
 import { SpawnPeerError, spawnPeer } from "@/modules/spawnPeer/spawnPeer";
 
 export type HapiMcpToolName =
@@ -117,6 +119,8 @@ export type HapiMcpToolName =
     | 'ping_peer'
     | 'inspect_peer'
     | 'spawn_peer'
+    | 'answer_peer_permission'
+    | 'delete_peer'
     | 'session_job'
     | 'session_waiting'
     | 'skill_lookup';
@@ -371,6 +375,8 @@ const CLAUDE_MANUAL_APPROVAL_HAPI_TOOLS = new Set([
  * Map HAPI MCP tool names to Claude `--allowedTools` entries.
  * Keeps `display_media` / `display_video` (arbitrary local-path readers), `ping_peer`,
  * `inspect_peer`, and `spawn_peer` off the auto-allow list so they still prompt.
+ * `answer_peer_permission` / `delete_peer` are allowed here because their handler asks the
+ * user itself outside YOLO modes, also where Claude's auto mode would not.
  * `list_peers` / `search_peers` stay allowed (discovery shortlist / keyword inventory).
  */
 export function toClaudeAllowedHapiMcpTools(toolNames: string[]): string[] {
@@ -378,6 +384,8 @@ export function toClaudeAllowedHapiMcpTools(toolNames: string[]): string[] {
         .filter((toolName) => !CLAUDE_MANUAL_APPROVAL_HAPI_TOOLS.has(toolName))
         .map((toolName) => `mcp__hapi__${toolName}`);
 }
+
+const STREAM_KEEP_ALIVE_MS = 60_000;
 
 type LinkPrMode = boolean | 'dynamic'
 
@@ -932,6 +940,13 @@ function createHapiMcpServer(
     });
 
     if (!peerToolsDisabled) {
+        for (const tool of PEER_ACTION_TOOLS) {
+            registerTool(tool.name, tool.config, (args: unknown, extra?: { signal?: AbortSignal }) => {
+                logger.debug(`[hapiMCP] ${tool.name}`);
+                return tool.run(client, args, extra?.signal);
+            });
+        }
+
         registerTool('ping_peer', {
             description: PING_PEER_TOOL_DESCRIPTION,
             title: 'Ping Peer Session',
@@ -1254,6 +1269,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
     const linkPrMode: LinkPrMode = options.enableLinkPr === undefined
         ? 'dynamic'
         : options.enableLinkPr;
+    clearStaleApprovals(client);
     const requestedTools = options.enabledTools ? new Set(options.enabledTools) : null;
     const includeTool = (name: HapiMcpToolName): boolean =>
         requestedTools === null || requestedTools.has(name);
@@ -1269,7 +1285,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
         toolNames.push(buildDisplayLinksToolName(client.sessionId));
     }
     if (!peerToolsDisabled) {
-        for (const name of ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'] as const) {
+        for (const name of PEER_TOOL_NAMES) {
             if (includeTool(name)) toolNames.push(name);
         }
     }
@@ -1388,12 +1404,19 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
                 return;
             }
 
+            // Clients drop a stream that is silent for 5 minutes, but a call may wait
+            // longer for the user. Only an event stream is still open by then, and
+            // its readers ignore comment lines.
+            const keepAlive = setInterval(() => {
+                if (res.headersSent && !res.writableEnded && !res.destroyed) res.write(': keep-alive\n\n');
+            }, STREAM_KEEP_ALIVE_MS);
+            res.once('close', () => clearInterval(keepAlive));
             await transport.handleRequest(req, res);
         } catch (error) {
             logger.debug("Error handling request:", error);
-            if (!res.headersSent) {
-                res.writeHead(500).end();
-            }
+            // Ending an open stream also stops its keep-alive.
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
         }
     });
 
