@@ -144,6 +144,31 @@ describe('inspectPeer', () => {
         expect(http.post.mock.calls.some((call) => String(call[0]).includes('/resume'))).toBe(false)
     })
 
+    it('reports a leader with its members, and no group when the leader is gone or is a member itself', async () => {
+        const rows = [
+            { id: 'lead-1', active: false, metadata: { name: 'Lead', groupLeaderId: 'lead-1' } },
+            { id: 'member-1', active: false, metadata: { name: 'Member', groupLeaderId: 'lead-1' } },
+            { id: 'orphan-1', active: false, metadata: { groupLeaderId: 'deleted' } },
+            { id: 'nested-1', active: false, metadata: { groupLeaderId: 'member-1' } }
+        ]
+        const http = createHttpMock({
+            post: () => ({ status: 200, data: { token: 'jwt' } }),
+            get: (url) => {
+                if (url.endsWith('/api/sessions')) return { status: 200, data: { sessions: rows } }
+                if (url.endsWith('/messages')) return { status: 200, data: { messages: [] } }
+                return { status: 200, data: { session: rows.find((row) => url.endsWith(`/${row.id}`)), machines: [] } }
+            }
+        })
+        const group = async (sessionIdPrefix: string) => formatInspectPeerReport(await inspectPeer({
+            sessionIdPrefix, accessToken: 'tok', apiUrl: 'http://hub.test', http: http as never
+        })).split('\n').filter((line) => line.startsWith('group:'))
+
+        expect(await group('lead-1')).toEqual(['group: leader, members: 1'])
+        expect(await group('member-1')).toEqual(['group: member of lead-1 (Lead)'])
+        expect(await group('orphan-1')).toEqual([])
+        expect(await group('nested-1')).toEqual([])
+    })
+
     it('respects messageLimit and refuses empty prefix', async () => {
         await expect(inspectPeer({
             sessionIdPrefix: '  ',
@@ -297,6 +322,8 @@ describe('formatInspectPeerReport', () => {
             path: '/tmp/x',
             machine: 'studio',
             lifecycleState: null,
+            groupLeader: { id: 'lead-1', name: 'Lead' },
+            groupMemberCount: 0,
             updatedAt: 1_700_000_000_000,
             messages: [
                 { id: '1', role: 'user', text: 'hello', createdAt: 1 },
@@ -305,6 +332,7 @@ describe('formatInspectPeerReport', () => {
         })
         expect(report).toContain('7d55ed21-8a9f-4309-b4f8-30069df36b4b')
         expect(report).toContain('hub runner version governance')
+        expect(report).toContain('group: member of lead-1 (Lead)')
         expect(report).toContain('[user] hello')
         expect(report).toContain('[agent] world')
         expect(report).toContain('/sessions/7d55ed21-8a9f-4309-b4f8-30069df36b4b')
