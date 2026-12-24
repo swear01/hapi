@@ -142,6 +142,33 @@ Active sessions switch immediately; inactive sessions use it on next resume.
 `<session>` may be an id prefix (8 characters is usually enough). An invalid
 mode prints the allowed list.
 
+### `hapi set-model <session> <model> [effort]` / `hapi set-effort <session> <effort>`
+
+Changes the model or reasoning effort of a running session. `default` goes back
+to the agent's own default. Pi models are written `provider/model`. Claude and
+Antigravity can change both in one step, for a model that does not offer the
+current effort.
+
+### `hapi group`
+
+| Command | Effect |
+|---------|--------|
+| `hapi group <session>` | Shows the leader and members. |
+| `hapi group join <session> <target>` | Moves the session into the group of `<target>`. A leader brings its members along. |
+| `hapi group leave <session>` | Takes the session out of its group. |
+| `hapi group promote <session>` | Makes a member the leader. |
+
+Groups have two levels, a leader and its members. Changing a group stops nothing.
+
+### `hapi rename <session> <title>`
+
+Changes the title of a session.
+
+### `hapi archive <session> [--force]`
+
+Stops a session and keeps its history. It refuses a session that is working or
+waiting for an answer, unless you pass `--force`.
+
 ### `hapi usage`
 
 Shows when agents were working across every machine on the hub.

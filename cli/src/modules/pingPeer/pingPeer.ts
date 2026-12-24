@@ -69,10 +69,13 @@ export type PingPeerSessionSummary = {
     id: string
     active: boolean
     thinking?: boolean
-    agentState?: { steeringActive?: boolean; controlledByUser?: boolean } | null
+    backgroundTaskCount?: number
+    derivedToolWork?: boolean
+    agentState?: { steeringActive?: boolean; controlledByUser?: boolean; requests?: Record<string, unknown> | null } | null
     updatedAt?: number
     metadata?: {
         name?: string
+        groupLeaderId?: string | null
         flavor?: string | null
         path?: string | null
         machineId?: string | null
@@ -287,7 +290,7 @@ export function resolveSessionByPrefix(
     return matches[0]!
 }
 
-async function listSessions(
+export async function listSessions(
     apiUrl: string,
     jwt: string,
     http: AxiosInstance,
@@ -334,7 +337,7 @@ async function listSessions(
     return sessions as PingPeerSessionSummary[]
 }
 
-async function getSession(
+export async function getSession(
     apiUrl: string,
     jwt: string,
     sessionId: string,
@@ -1059,6 +1062,25 @@ export function exitCodeForPingPeerError(error: PingPeerError): number {
 
 // ── inspect_peer (read twin; no resume) ─────────────────────────────────────
 
+/** Leader this session is a member under. A pointer to itself means it leads, as on the hub. */
+export function groupLeaderIdOf(session: PingPeerSessionSummary): string | null {
+    const leaderId = session.metadata?.groupLeaderId
+    return leaderId && leaderId !== session.id ? leaderId : null
+}
+
+/** As in the web list, a session whose leader is gone or is itself a member is on its own. */
+export function groupLeaderOf(sessions: PingPeerSessionSummary[], session: PingPeerSessionSummary): PingPeerSessionSummary | null {
+    const leaderId = groupLeaderIdOf(session)
+    const leader = leaderId ? sessions.find(({ id }) => id === leaderId) : undefined
+    return leader && !groupLeaderIdOf(leader) ? leader : null
+}
+
+export function groupMembersOf(sessions: PingPeerSessionSummary[], leaderId: string): PingPeerSessionSummary[] {
+    const leader = sessions.find(({ id }) => id === leaderId)
+    if (!leader || groupLeaderIdOf(leader)) return []
+    return sessions.filter((session) => groupLeaderIdOf(session) === leaderId)
+}
+
 export type InspectPeerOptions = {
     sessionIdPrefix: string
     /** Recent message page size (default 30, clamped 1..100). */
@@ -1088,6 +1110,10 @@ export type InspectPeerResult = {
     /** Hostname (or machine id prefix) the peer runs on. */
     machine: string | null
     lifecycleState: string | null
+    /** Leader of the session group this session is a member of. */
+    groupLeader: { id: string; name: string } | null
+    /** Members this session leads; 0 for a session that is a member itself. */
+    groupMemberCount: number
     updatedAt: number | null
     messages: InspectPeerMessage[]
 }
@@ -1220,6 +1246,7 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
     const matched = resolveSessionByPrefix(sessions, prefix)
     const live = await getSession(apiUrl, jwt, matched.id, http)
     const meta = live.metadata ?? matched.metadata ?? null
+    const groupLeader = groupLeaderOf(sessions, { ...live, metadata: meta })
     const [{ messages }, machineLabels] = await Promise.all([
         fetchSessionMessages(apiUrl, jwt, matched.id, messageLimit, http),
         fetchMachineLabels(apiUrl, jwt, http)
@@ -1234,6 +1261,8 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
         path: typeof meta?.path === 'string' ? meta.path : null,
         machine: resolveMachineLabel(meta?.machineId, machineLabels) ?? null,
         lifecycleState: typeof meta?.lifecycleState === 'string' ? meta.lifecycleState : null,
+        groupLeader: groupLeader ? { id: groupLeader.id, name: resolvePeerSessionLabel(groupLeader) } : null,
+        groupMemberCount: groupMembersOf(sessions, matched.id).length,
         updatedAt: typeof live.updatedAt === 'number'
             ? live.updatedAt
             : typeof matched.updatedAt === 'number'
@@ -1241,6 +1270,12 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
                 : null,
         messages
     }
+}
+
+function formatGroupLines(result: InspectPeerResult): string[] {
+    if (result.groupLeader) return [`group: member of ${result.groupLeader.id} (${result.groupLeader.name})`]
+    if (result.groupMemberCount > 0) return [`group: leader, members: ${result.groupMemberCount}`]
+    return []
 }
 
 /** Human/agent-readable report for MCP tool results and CLI stdout. */
@@ -1255,6 +1290,7 @@ export function formatInspectPeerReport(result: InspectPeerResult): string {
         `lifecycle: ${result.lifecycleState ?? '(none)'}`,
         `machine: ${result.machine ?? '(unknown)'}`,
         `cwd: ${result.path ?? '(unknown)'}`,
+        ...formatGroupLines(result),
         `updatedAt: ${result.updatedAt ?? '(unknown)'}`,
         `messages (text snippets, newest page): ${result.messages.length}`
     ]
