@@ -211,6 +211,8 @@ export class CodexAppServerClient extends JsonLineParser {
     private protocolError: Error | null = null;
 
     static readonly DEFAULT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000;
+    /** Codex reads its config, plugins and skills first, which takes long on a slow home directory. */
+    private static readonly SLOW_METHODS = ['thread/start', 'thread/resume', 'thread/fork'];
 
     constructor(private readonly options: CodexAppServerClientOptions = {}) {
         super();
@@ -347,7 +349,11 @@ export class CodexAppServerClient extends JsonLineParser {
         this.writePayload({ id, result });
     }
 
-    async request<T = unknown>(method: string, params?: unknown, timeoutMs = 20_000): Promise<T> {
+    async request<T = unknown>(
+        method: string,
+        params?: unknown,
+        timeoutMs = CodexAppServerClient.SLOW_METHODS.includes(method) ? 90_000 : 20_000
+    ): Promise<T> {
         return await this.sendRequest(method, params, { timeoutMs }) as T;
     }
 

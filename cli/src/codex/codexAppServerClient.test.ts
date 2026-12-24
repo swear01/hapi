@@ -178,6 +178,27 @@ describe('CodexAppServerClient process cwd', () => {
         }
     });
 
+    it.each([['thread/resume', 90_000], ['thread/read', 20_000]])('gives %s %i ms', async (method, timeoutMs) => {
+        vi.useFakeTimers();
+        try {
+            const child = fakeChild();
+            spawnMock.mockReturnValue(child);
+            const client = new CodexAppServerClient({ cwd: '/neutral-home' });
+
+            await client.connect();
+            let settled = false;
+            const response = client.request(method, {}).finally(() => { settled = true; });
+            const rejected = expect(response).rejects.toThrow(`timed out after ${timeoutMs}ms`);
+            await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+            expect(settled).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            await rejected;
+            await client.disconnect();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('steerTurn rejects dispatch when stdin write fails', async () => {
         const child = fakeChild();
         child.stdin.write = vi.fn((_data: unknown, cb?: (error?: Error | null) => void) => {
