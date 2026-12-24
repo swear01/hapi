@@ -760,6 +760,21 @@ describe('ApiSessionClient live snapshots', () => {
         expect(stored().at(-1)).toEqual(['Background job done.', false])
         client.close()
     })
+
+    it('stores the interrupted text Codex sends under its own local id', () => {
+        const { client } = setup()
+        const update = vi.spyOn(client.liveText, 'update')
+        const partial = { type: 'message', id: 'codex:t:item:agent_message', message: 'Half an ans', streamSnapshot: true, live: true }
+        client.keepAlive(true, 'remote')
+        client.sendAgentMessage(partial, `${partial.id}:partial`)
+        const sent = () => socketHarness.sockets[0]!.emitted.filter((entry) => entry.event === 'message').map((entry) => entry.args[0])
+        expect(sent()).toMatchObject([{ localId: `${partial.id}:partial`, message: { content: { data: partial } } }])
+        // The end of the turn must not store it a second time without its local id.
+        client.keepAlive(false, 'remote')
+        expect(sent()).toHaveLength(1)
+        expect(update).not.toHaveBeenCalled()
+        client.close()
+    })
 })
 
 describe('ApiSessionClient incoming user messages', () => {
