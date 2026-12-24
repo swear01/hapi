@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime } from 'bun:test'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
 import { Store } from '../store'
 import { RpcRegistry } from '../socket/rpcRegistry'
@@ -147,6 +147,16 @@ class World {
     record(id: string) { return this.engine.getSession(id)?.metadata?.buildRestart }
 }
 
+let priorAuto: string | undefined
+beforeAll(() => {
+    priorAuto = process.env.HAPI_AUTO_RESTART_SESSIONS
+    process.env.HAPI_AUTO_RESTART_SESSIONS = '1'
+})
+afterAll(() => {
+    if (priorAuto === undefined) delete process.env.HAPI_AUTO_RESTART_SESSIONS
+    else process.env.HAPI_AUTO_RESTART_SESSIONS = priorAuto
+})
+
 describe('restarting sessions on their runner\'s build (tiann/hapi#2057)', () => {
     let store: Store
     let world: World
@@ -178,6 +188,18 @@ describe('restarting sessions on their runner\'s build (tiann/hapi#2057)', () =>
         expect(world.engine.getSession('a')).toMatchObject({ active: true, permissionMode: 'acceptEdits' })
         expect(world.record('a')).toBeUndefined()
         expect(world.state('a')).toBeNull()
+    })
+
+    it('leaves an idle session for the operator unless automatic restarts are turned on', async () => {
+        world.engine.stop()
+        process.env.HAPI_AUTO_RESTART_SESSIONS = ''
+        try { world = new World(store) } finally { process.env.HAPI_AUTO_RESTART_SESSIONS = '1' }
+        world.machine('m1', NEW)
+        world.session('a')
+        pastBoot()
+        await world.settle()
+        expect(world.calls).toEqual([])
+        expect(world.state('a')?.waitingFor).toContain('automatic-off')
     })
 
     it('does nothing while the runner itself is out of date or says nothing about builds', async () => {
