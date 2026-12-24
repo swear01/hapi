@@ -125,6 +125,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
     private defaultBackendModel: string | null = null;
     private unregisterModelApplyHandler: (() => void) | null = null;
     private readonly modelApplyLock = new AsyncLock();
+    private pickerModePending = false;
     private activePromptModeHash: string | null = null;
     /** A slash-command turn runs alone: nothing may be steered into it. */
     private activePromptIsSlash = false;
@@ -2322,6 +2323,31 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
                 this.applyDisplayMode(mode);
             });
             this.maybeQueueAutoReviewSlash(mode);
+        };
+        session.applyPermissionMode = async (mode: PermissionMode) => {
+            const backend = this.backend;
+            const acpSessionId = this.acpSessionId;
+            // ACP holds mode writes until the turn and its steers end, past the hub's RPC timeout.
+            if (!backend || !acpSessionId || this.promptInFlight || this.softSteerOutstanding()
+                || this.acpRelaunchPromise || this.pickerModePending) {
+                session.setPermissionMode(mode);
+                return;
+            }
+            // Recorded before Cursor answers, so prompts and approvals meanwhile follow the picked mode.
+            const previousMode = session.getPermissionMode() as PermissionMode;
+            previousSetPermissionMode(mode);
+            this.pickerModePending = true;
+            const accepted = await applyCursorAcpMode(backend, acpSessionId, mode)
+                .finally(() => { this.pickerModePending = false; });
+            if (session.getPermissionMode() !== mode) return;
+            if (accepted) {
+                this.applyDisplayMode(mode);
+                this.maybeQueueAutoReviewSlash(mode);
+            } else if (!this.promptInFlight) {
+                // A prompt sent under the picked mode must not fall back to looser approvals.
+                previousSetPermissionMode(previousMode);
+                throw new Error(`Cursor did not accept ${mode} mode`);
+            }
         };
 
         this.unregisterModelApplyHandler = session.registerModelApplyHandler(async (model) => (
