@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import crossSpawn from 'cross-spawn'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getAgentAvailability } from './agentAvailability'
+import { getAgentAvailability, isNewSessionChoice } from './agentAvailability'
 import * as launchCommand from './agentLaunchCommand'
 import { identifyGrokAliases, resolveNewGrokCommand } from './grokCommand'
 
@@ -42,6 +42,18 @@ describe.skipIf(process.platform === 'win32')('new Grok chat command', () => {
         ['legacy grok and legacy Cursor', { grok: 'grok 0.2.93', agent: '2026.03.20-abc' }, undefined]
     ])('%s', async (_name, versions, expected) => {
         expect((await resolveNewGrokCommand(await envWith(versions)))?.alias).toBe(expected)
+    })
+
+    it.each([
+        ['unified', UNIFIED, false],
+        ['legacy Cursor', '2026.03.20-abc', true]
+    ])('lists Cursor for new sessions only when agent is not unified (%s)', async (_name, version, listed) => {
+        // An installed `grok` must not stop `agent` from being identified.
+        const env = await envWith({ grok: UNIFIED, agent: version })
+        await identifyGrokAliases(env)
+        expect(isNewSessionChoice('cursor', env)).toBe(listed)
+        // Existing Cursor chats still pass the runner's launch check.
+        expect(getAgentAvailability('cursor', env)).toEqual({ agent: 'cursor', available: true })
     })
 
     it('finds the installed alias independently of relative PATH entries', async () => {
