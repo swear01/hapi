@@ -1301,12 +1301,14 @@ if (isReconnect) {
      * A `live: true` body is the text so far of a message still being written:
      * it is shown live and not stored. The settled body with the same id is.
      * An empty live body takes back what was shown.
+     * With a `localId`, a live body is stored instead: Codex keeps the text of an
+     * interrupted turn that way until its native history brings the full item.
      */
     sendAgentMessage(body: unknown, localId?: string): void {
         const content = buildAgentMessageContent(body)
         const textId = getTextLiveStreamId(content)
         const liveId = textId ?? getLiveReasoningStreamId(content)
-        if (liveId !== null) {
+        if (liveId !== null && localId === undefined) {
             const text = isObject(body) && typeof body.message === 'string' ? body.message : ''
             if (text) {
                 this.openSnapshots.set(liveId, body)
