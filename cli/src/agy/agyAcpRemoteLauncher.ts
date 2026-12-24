@@ -15,7 +15,6 @@ import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSession
 import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
 import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
-import { PEER_ACTION_TOOLS } from '@/modules/sessionControl/peerActionMcp';
 import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
@@ -229,11 +228,7 @@ export function isAgyQuestionRequest(request: PermissionRequest): boolean {
     return Array.isArray(input?.questions) || /\bask_question\b/.test(request.title ?? '');
 }
 
-const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>([
-    ...AGY_SAFE_HAPI_MCP_TOOLS,
-    // Their handler asks the user itself; approving here avoids a second question.
-    ...PEER_ACTION_TOOLS.map((tool) => tool.name)
-]);
+const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>(AGY_SAFE_HAPI_MCP_TOOLS);
 
 const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
     [...AGY_SAFE_HAPI_MCP_TOOL_NAMES].map((tool) => `mcp__hapi__${tool}`)
@@ -242,9 +237,7 @@ const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
 /**
  * Auto-approves only verified safe HAPI MCP tools on the `hapi` server while
  * never matching free-text `run_command` titles or mutating/peer tools
- * (`ping_peer`, `inspect_peer`, `spawn_peer`, `link_pr`, `display_*`). The
- * `PEER_ACTION_TOOLS` do match: their handler asks the user itself. Do not add
- * a tool here that relies on agy to ask.
+ * (`ping_peer`, `inspect_peer`, `spawn_peer`, `link_pr`, `display_*`).
  */
 export function resolveAgyHapiMcpAutoApproval(
     request: PermissionRequest,

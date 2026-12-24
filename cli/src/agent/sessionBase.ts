@@ -69,7 +69,6 @@ export class AgentSessionBase<Mode> {
         this.sessionIdLabel = opts.sessionIdLabel;
         this.mode = opts.mode ?? 'local';
         this.permissionMode = opts.permissionMode;
-        this.client.permissionModeSource = () => this.permissionMode;
         this.model = opts.model;
         this.modelReasoningEffort = opts.modelReasoningEffort;
         this.effort = opts.effort;

@@ -16,13 +16,6 @@ const removedGeminiCommand: CommandDefinition = {
     }
 }
 
-const sessionControl = (name: string) => async (): Promise<CommandDefinition> => {
-    const { sessionControlCommands } = await import('./sessionControl')
-    const command = sessionControlCommands.find((entry) => entry.name === name)
-    if (!command) throw new Error(`Unknown session control command: ${name}`)
-    return command
-}
-
 const commandMap = new Map<string, () => Promise<CommandDefinition>>([
     ['agy', async () => (await import('./agy')).agyCommand],
     ['auth', async () => (await import('./auth')).authCommand],
@@ -56,14 +49,9 @@ const commandMap = new Map<string, () => Promise<CommandDefinition>>([
     ['display-links', async () => (await import('./displayLinks')).displayLinksCommand],
     ['spawn-peer', async () => (await import('./spawnPeer')).spawnPeerCommand],
     ['set-mode', async () => (await import('./setMode')).setModeCommand],
-    ['group', sessionControl('group')],
-    ['archive', sessionControl('archive')],
-    ['rename', sessionControl('rename')],
-    ['set-model', sessionControl('set-model')],
-    ['set-effort', sessionControl('set-effort')],
-    ['approve', sessionControl('approve')],
-    ['deny', sessionControl('deny')],
-    ['delete', sessionControl('delete')],
+    ...(['set-model', 'set-effort', 'rename', 'archive', 'delete', 'approve', 'deny'] as const).map((name) =>
+        [name, async () => (await import('./sessionControl')).sessionControlCommand(name)] as const),
+    ['group', async () => (await import('./sessionGroup')).sessionGroupCommand],
     ['job', async () => (await import('./job')).jobCommand],
     ['usage', async () => (await import('./usage')).usageCommand]
 ])

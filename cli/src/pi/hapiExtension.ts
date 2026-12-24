@@ -16,11 +16,7 @@ import {
     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
 } from '@hapi/protocol/sessionCitation';
 import packageJson from '../../package.json';
-import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
 import { PI_DISPLAY_IMAGE_TOOL_DESCRIPTION } from '@/modules/common/displayToolDescriptions';
-
-// Switching the session to yolo approves dialogs with exactly this title (see runPi).
-export const PI_PEER_TOOL_CONFIRM_TITLE = 'Allow HAPI peer tool?';
 
 const SESSION_CITATION_INSTRUCTION = buildSessionCitationSteerInstruction({
     inspectTool: 'mcp__hapi__inspect_peer',
@@ -50,12 +46,16 @@ const PEER_TOOL_NAMES = Object.freeze({
     ping: 'mcp__hapi__ping_peer',
     spawn: 'mcp__hapi__spawn_peer',
     list: 'mcp__hapi__list_peers',
-    search: 'mcp__hapi__search_peers'
+    search: 'mcp__hapi__search_peers',
+    answer: 'mcp__hapi__answer_peer_permission',
+    remove: 'mcp__hapi__delete_peer'
 });
 const PEER_TOOL_APPROVALS = Object.freeze({
     [PEER_TOOL_NAMES.inspect]: 'Read metadata and recent messages from another HAPI session?',
     [PEER_TOOL_NAMES.ping]: 'Send a message to another HAPI session?',
-    [PEER_TOOL_NAMES.spawn]: 'Create a new HAPI session with an injected work request?'
+    [PEER_TOOL_NAMES.spawn]: 'Create a new HAPI session with an injected work request?',
+    [PEER_TOOL_NAMES.answer]: 'Answer a permission request of another HAPI session?',
+    [PEER_TOOL_NAMES.remove]: 'Permanently delete another HAPI session?'
 });
 const SEARCH_PEERS_TOOL_DESCRIPTION = ${JSON.stringify('Search peer HAPI sessions on the same hub/namespace by keyword (name, summary/displayed title, path, agentSessionId, id). Not bounded by list_peers recency — finds quiet/aged sessions. Returns a dense table: legend `# id a=active|i=inactive flavor title` then one row per hit (full UUID; a=active i=inactive — same as list_peers, not "idle"; title truncated). Prefer this over /proc→SQLite archaeology. Then call inspect_peer / ping_peer with a returned id.')};
 
@@ -97,9 +97,7 @@ export default function hapiPiExtension(pi) {
                 pi.registerMcpServer(MCP_SERVER_NAME, {
                     url: mcpUrl,
                     exposure: 'direct',
-                    description: 'HAPI tools for this HAPI session',
-                    // Seconds. Pi's default of 60 is too short for a call that waits for the user.
-                    timeout: ${HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000}
+                    description: 'HAPI tools for this HAPI session'
                 });
                 peerToolsAvailable = !peerToolsDisabled;
             } catch (error) {
@@ -131,7 +129,7 @@ export default function hapiPiExtension(pi) {
 
         let approved = false;
         try {
-            approved = await ctx.ui.confirm(${JSON.stringify(PI_PEER_TOOL_CONFIRM_TITLE)}, approvalMessage);
+            approved = await ctx.ui.confirm('Allow HAPI peer tool?', approvalMessage);
         } catch (error) {
             process.stderr.write('[hapi] Peer tool confirmation failed closed: ' + (error && error.message ? error.message : String(error)) + '\\n');
         }
@@ -331,10 +329,6 @@ export default function hapiPiExtension(pi) {
                 return await executePeerTool('spawn_peer', params, extractSignal(third, fifth));
             }
         });
-
-        // answer_peer_permission and delete_peer are left out on purpose: this path
-        // cannot cancel a waiting call, so its approval card would outlive an aborted
-        // turn and a later click would still run it.
     }
 
     // The tool name is namespaced ('hapi_change_title', matching the OpenCode

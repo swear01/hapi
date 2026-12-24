@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { RpcHandlerManager } from './RpcHandlerManager'
 
 describe('RpcHandlerManager cancellation', () => {
@@ -64,19 +64,5 @@ describe('RpcHandlerManager cancellation', () => {
         expect(manager.cancelRequest('request-3')).toBe(true)
         await expect(request).resolves.toBe(JSON.stringify({ error: 'Request aborted' }))
         expect(logs).toEqual([])
-    })
-})
-
-describe('RpcHandlerManager interceptors', () => {
-    it('unregisters a method without a handler once its last interceptor is gone', () => {
-        const manager = new RpcHandlerManager({ scopePrefix: 'session-1' })
-        const emit = vi.fn()
-        manager.onSocketConnect({ emit } as never)
-        const removeFirst = manager.intercept('permission', () => false)
-        const removeSecond = manager.intercept('permission', () => false)
-        removeFirst()
-        expect(emit.mock.calls).toEqual([['rpc-register', { method: 'session-1:permission' }]])
-        removeSecond()
-        expect(emit).toHaveBeenLastCalledWith('rpc-unregister', { method: 'session-1:permission' })
     })
 })

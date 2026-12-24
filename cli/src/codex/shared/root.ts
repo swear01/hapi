@@ -116,7 +116,6 @@ export class SharedCodexRoot {
 
     constructor(readonly bootstrap: SessionBootstrapResult, private readonly host: RootHost) {
         this.session = bootstrap.session;
-        this.session.permissionModeSource = () => this.settings.permissionMode;
         this.client = new CodexAppServerClient({ endpoint: host.endpoint, token: host.token, cwd: bootstrap.workingDirectory });
         // The Hub can cache the first picker request before activate() registers controls.
         this.session.rpcHandlerManager.registerHandler(RPC_METHODS.ListSkills, () => this.listSessionSkills());

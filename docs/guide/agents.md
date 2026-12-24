@@ -476,8 +476,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   MCP bridge exposing `change_title`, `session_job`, and `skill_lookup`. When
   `agy acp` reports 1.5.27 or newer (verified with agy 1.5.26), the bridge also
   exposes the [peer tools](./peer-sessions.md), and their calls follow the
-  permission mode like any other agy tool, except that HAPI itself asks before
-  `answer_peer_permission` and `delete_peer` outside YOLO. Older servers get no peer tools:
+  permission mode like any other agy tool. Older servers get no peer tools:
   agy 1.5.2 ran MCP calls without asking
   ([antigravity-cli#1450](https://github.com/google-antigravity/antigravity-cli/issues/1450)). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
   inline image prompts (`promptCapabilities.image` with `@path` fallback), and
@@ -514,7 +513,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
   Pi sessions include a `hapi_display_image` tool for showing local PNG, JPEG, GIF, or WebP images up to 25 MiB in the chat. Images returned by Pi tools render inline even when the selected model has no vision support. The display tool also returns image bytes to Pi's model context.
 
-  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its MCP tools through Pi: `display_media`, `display_video`, `session_job`, `session_waiting`, `link_pr` (when GitHub PR awareness is enabled on the hub), and the peer-session tools `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides only the peer tools and keeps the disabled citation guidance in the system prompt. Pi covers `change_title`, `display_image`, and `skill_lookup` with `hapi_change_title`, `hapi_display_image`, and `$skill-name`.
+  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its MCP tools through Pi: `display_media`, `display_video`, `session_job`, `session_waiting`, `link_pr` (when GitHub PR awareness is enabled on the hub), and the peer-session tools `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, `spawn_peer`, `answer_peer_permission`, and `delete_peer`. Calls that act on another session, or read it, require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides only the peer tools and keeps the disabled citation guidance in the system prompt. Pi covers `change_title`, `display_image`, and `skill_lookup` with `hapi_change_title`, `hapi_display_image`, and `$skill-name`.
 
 ## Related
 

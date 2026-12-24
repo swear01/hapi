@@ -18,7 +18,7 @@ export const STALE_REQUEST_REASON = 'The agent process that asked this has stopp
  * approve/deny buttons that do nothing. If the new process asks again, the
  * request gets its own id on the same call card (see allocateRequestId).
  */
-export function settleRequestsOfPreviousAgentProcess(backend: Pick<AgentBackend, 'hasLiveRequest'>, session: SessionWithAgentState): void {
+export function settleRequestsOfPreviousAgentProcess(backend: AgentBackend, session: SessionWithAgentState): void {
     const hasLiveRequest = backend.hasLiveRequest?.bind(backend);
     if (!hasLiveRequest) return;
     const stored = session.getAgentStateSnapshot?.()?.requests;

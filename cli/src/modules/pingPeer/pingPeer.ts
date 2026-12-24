@@ -20,7 +20,6 @@ import {
     hasActiveSteeringTurn,
     type MessageDeliveryMode,
 } from '@hapi/protocol'
-import type { PermissionMode } from '@hapi/protocol/types'
 import { extractSessionCitationIds, normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
 import { configuration } from '@/configuration'
 import { isPeerToolsDisabled } from '@/modules/common/peerTools'
@@ -70,11 +69,11 @@ export type PingPeerSessionSummary = {
     id: string
     active: boolean
     thinking?: boolean
-    backgroundTaskCount?: number
-    derivedToolWork?: boolean
-    agentState?: { steeringActive?: boolean; controlledByUser?: boolean; requests?: Record<string, { tool: string; arguments?: unknown }> | null } | null
-    permissionMode?: PermissionMode
-    attachedJob?: unknown
+    agentState?: {
+        steeringActive?: boolean
+        controlledByUser?: boolean
+        requests?: Record<string, { tool: string; arguments?: unknown }> | null
+    } | null
     updatedAt?: number
     metadata?: {
         name?: string
@@ -1065,25 +1064,6 @@ export function exitCodeForPingPeerError(error: PingPeerError): number {
 
 // ── inspect_peer (read twin; no resume) ─────────────────────────────────────
 
-/** Leader this session is a member under. A pointer to itself means it leads, as on the hub. */
-export function groupLeaderIdOf(session: PingPeerSessionSummary): string | null {
-    const leaderId = session.metadata?.groupLeaderId
-    return leaderId && leaderId !== session.id ? leaderId : null
-}
-
-/** As in the web list, a session whose leader is gone or is itself a member is on its own. */
-export function groupLeaderOf(sessions: PingPeerSessionSummary[], session: PingPeerSessionSummary): PingPeerSessionSummary | null {
-    const leaderId = groupLeaderIdOf(session)
-    const leader = leaderId ? sessions.find(({ id }) => id === leaderId) : undefined
-    return leader && !groupLeaderIdOf(leader) ? leader : null
-}
-
-export function groupMembersOf(sessions: PingPeerSessionSummary[], leaderId: string): PingPeerSessionSummary[] {
-    const leader = sessions.find(({ id }) => id === leaderId)
-    if (!leader || groupLeaderIdOf(leader)) return []
-    return sessions.filter((session) => groupLeaderIdOf(session) === leaderId)
-}
-
 export type InspectPeerOptions = {
     sessionIdPrefix: string
     /** Recent message page size (default 30, clamped 1..100). */
@@ -1113,10 +1093,6 @@ export type InspectPeerResult = {
     /** Hostname (or machine id prefix) the peer runs on. */
     machine: string | null
     lifecycleState: string | null
-    /** Leader of the session group this session is a member of. */
-    groupLeader: { id: string; name: string } | null
-    /** Members this session leads; 0 for a session that is a member itself. */
-    groupMemberCount: number
     pendingRequests: Array<{ id: string; tool: string; arguments: string }>
     updatedAt: number | null
     messages: InspectPeerMessage[]
@@ -1125,6 +1101,7 @@ export type InspectPeerResult = {
 const DEFAULT_INSPECT_MESSAGE_LIMIT = 30
 const MAX_INSPECT_MESSAGE_LIMIT = 100
 const MAX_SNIPPET_CHARS = 1_200
+const MAX_REQUEST_ARGUMENTS_CHARS = 4_000
 
 function clampInspectMessageLimit(raw: number | undefined): number {
     const n = raw ?? DEFAULT_INSPECT_MESSAGE_LIMIT
@@ -1250,7 +1227,6 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
     const matched = resolveSessionByPrefix(sessions, prefix)
     const live = await getSession(apiUrl, jwt, matched.id, http)
     const meta = live.metadata ?? matched.metadata ?? null
-    const groupLeader = groupLeaderOf(sessions, { ...live, metadata: meta })
     const [{ messages }, machineLabels] = await Promise.all([
         fetchSessionMessages(apiUrl, jwt, matched.id, messageLimit, http),
         fetchMachineLabels(apiUrl, jwt, http)
@@ -1265,10 +1241,9 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
         path: typeof meta?.path === 'string' ? meta.path : null,
         machine: resolveMachineLabel(meta?.machineId, machineLabels) ?? null,
         lifecycleState: typeof meta?.lifecycleState === 'string' ? meta.lifecycleState : null,
-        groupLeader: groupLeader ? { id: groupLeader.id, name: resolvePeerSessionLabel(groupLeader) } : null,
-        groupMemberCount: groupMembersOf(sessions, matched.id).length,
-        pendingRequests: pendingPeerRequests(live).map((request) => ({
-            ...request,
+        pendingRequests: Object.entries(live.agentState?.requests ?? {}).map(([id, request]) => ({
+            id,
+            tool: request.tool,
             arguments: formatRequestArguments(request.arguments)
         })),
         updatedAt: typeof live.updatedAt === 'number'
@@ -1280,27 +1255,11 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
     }
 }
 
-export type PeerRequest = { id: string; tool: string; arguments: unknown }
-
-export function pendingPeerRequests(session: PingPeerSessionSummary): PeerRequest[] {
-    return Object.entries(session.agentState?.requests ?? {})
-        .map(([id, request]) => ({ id, tool: request.tool, arguments: request.arguments }))
-}
-
-const MAX_REQUEST_ARGUMENTS_CHARS = 4_000
-
-export function formatRequestArguments(value: unknown): string {
+function formatRequestArguments(value: unknown): string {
     const text = JSON.stringify(value) ?? ''
-    // Whoever answers must know that part of the request is missing here.
     return text.length > MAX_REQUEST_ARGUMENTS_CHARS
-        ? `${text.slice(0, MAX_REQUEST_ARGUMENTS_CHARS)} [cut: ${text.length} characters in total]`
+        ? `${text.slice(0, MAX_REQUEST_ARGUMENTS_CHARS)}… (${text.length} characters in total)`
         : text
-}
-
-function formatGroupLines(result: InspectPeerResult): string[] {
-    if (result.groupLeader) return [`group: member of ${result.groupLeader.id} (${result.groupLeader.name})`]
-    if (result.groupMemberCount > 0) return [`group: leader, members: ${result.groupMemberCount}`]
-    return []
 }
 
 /** Human/agent-readable report for MCP tool results and CLI stdout. */
@@ -1315,10 +1274,8 @@ export function formatInspectPeerReport(result: InspectPeerResult): string {
         `lifecycle: ${result.lifecycleState ?? '(none)'}`,
         `machine: ${result.machine ?? '(unknown)'}`,
         `cwd: ${result.path ?? '(unknown)'}`,
-        ...formatGroupLines(result),
         `updatedAt: ${result.updatedAt ?? '(unknown)'}`,
-        ...result.pendingRequests.map((request) =>
-            `pending request ${JSON.stringify(request.id)}: ${JSON.stringify(request.tool)} ${request.arguments}`),
+        ...result.pendingRequests.map((request) => terminalText(`pending request ${request.id}: ${request.tool} ${request.arguments}`)),
         `messages (text snippets, newest page): ${result.messages.length}`
     ]
     if (result.messages.length === 0) {

@@ -19,16 +19,12 @@ function isAbortError(error: unknown): boolean {
     return Boolean(error && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError')
 }
 
-/** Stands in for a missing handler while a method has interceptors; the hub only sends registered methods. */
-const interceptOnly: RpcHandler = () => ({ error: 'Method not found' })
-
 export class RpcHandlerManager {
     private handlers: RpcHandlerMap = new Map()
     private readonly scopePrefix: string
     private readonly logger: (message: string, data?: any) => void
     private socket: Socket | null = null
     private readonly inFlightRequests = new Map<string, AbortController>()
-    private readonly interceptors = new Map<string, Set<(params: unknown) => boolean>>()
 
     constructor(config: RpcHandlerConfig) {
         this.scopePrefix = config.scopePrefix
@@ -48,23 +44,6 @@ export class RpcHandlerManager {
         }
     }
 
-    /**
-     * See requests before the method's handler, including one registered later.
-     * An interceptor that returns true has answered the request. Returns the remover.
-     */
-    intercept(method: string, interceptor: (params: unknown) => boolean): () => void {
-        const prefixedMethod = this.getPrefixedMethod(method)
-        if (!this.handlers.has(prefixedMethod)) this.registerHandler(method, interceptOnly)
-        const interceptors = this.interceptors.get(prefixedMethod) ?? new Set()
-        this.interceptors.set(prefixedMethod, interceptors.add(interceptor))
-        return () => {
-            interceptors.delete(interceptor)
-            if (interceptors.size > 0 || this.handlers.get(prefixedMethod) !== interceptOnly) return
-            this.handlers.delete(prefixedMethod)
-            this.socket?.emit('rpc-unregister', { method: prefixedMethod })
-        }
-    }
-
     async handleRequest(request: RpcRequest): Promise<string> {
         const requestId = request.requestId
         const abortController = requestId ? new AbortController() : null
@@ -81,9 +60,6 @@ export class RpcHandlerManager {
             }
 
             const params = safeJsonParse(request.params)
-            for (const interceptor of this.interceptors.get(request.method) ?? []) {
-                if (interceptor(params)) return JSON.stringify(null)
-            }
             const result = await handler(params as any, abortController?.signal)
             return JSON.stringify(result)
         } catch (error) {

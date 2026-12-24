@@ -1,38 +1,40 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import * as control from '@/modules/sessionControl/sessionControl'
-import { initializeToken } from '@/ui/tokenInit'
-import { sessionControlCommands } from './sessionControl'
 
-vi.mock('@/ui/tokenInit', () => ({ initializeToken: vi.fn(async () => {}) }))
+const controlSession = vi.hoisted(() => vi.fn(async () => ({ sessionId: 'id', name: 'name' })))
+vi.mock('@/modules/sessionControl/sessionControl', () => ({ controlSession }))
+vi.mock('@/ui/tokenInit', () => ({ initializeToken: vi.fn() }))
 
-const run = (name: string, ...commandArgs: string[]) =>
-    sessionControlCommands.find((command) => command.name === name)!.run({ args: [], commandArgs })
+import { sessionControlCommand } from './sessionControl'
 
-describe('session control commands', () => {
-    afterEach(() => {
-        vi.restoreAllMocks()
-        vi.mocked(initializeToken).mockClear()
-    })
+const run = (type: Parameters<typeof sessionControlCommand>[0], ...commandArgs: string[]) =>
+    sessionControlCommand(type).run({ args: [type, ...commandArgs], subcommand: type, commandArgs })
 
-    it('takes flags in any place and everything after -- literally', async () => {
+describe('sessionControlCommand', () => {
+    afterEach(() => vi.restoreAllMocks())
+
+    it('takes everything after the session id as the title', async () => {
         vi.spyOn(console, 'log').mockImplementation(() => {})
-        const archive = vi.spyOn(control, 'archiveSession').mockResolvedValue({ id: 's1', name: 'S', alreadyInactive: false })
-        const rename = vi.spyOn(control, 'renameSession').mockResolvedValue({ id: 's1', name: '--help' })
-        await run('archive', '--force', 's1')
-        expect(archive).toHaveBeenCalledWith('s1', { force: true })
-        await run('rename', 's1', '--', '--help')
-        expect(rename).toHaveBeenCalledWith('s1', '--help')
+
+        await run('rename', 'abc', '- follow', '--help')
+
+        expect(controlSession).toHaveBeenCalledWith('abc', { type: 'rename', name: '- follow --help' })
     })
 
-    it.each([['archive', 's1', '--nope'], ['group', 'join', 's1'], ['group', 'leave', 's1', 's2'], ['rename', 's1']])(
-        'rejects %s %s %s', async (name, ...args) => {
-            const exit = vi.spyOn(process, 'exit').mockImplementation((() => {}) as never)
-            const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-            await run(name, ...args)
-            if (!args.includes('--nope')) expect(error.mock.calls[0]?.[1]).toContain(`usage:\n  hapi ${name} `)
-            expect(exit).toHaveBeenCalledWith(2)
-            // Wrong arguments must not ask for a token first.
-            expect(initializeToken).not.toHaveBeenCalled()
-        }
-    )
+    it('accepts a request id that starts with a dash', async () => {
+        vi.spyOn(console, 'log').mockImplementation(() => {})
+
+        await run('deny', 'abc', '-r1')
+
+        expect(controlSession).toHaveBeenCalledWith('abc', { type: 'deny', requestId: '-r1' })
+    })
+
+    it('shows help without contacting the hub', async () => {
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+        controlSession.mockClear()
+
+        await run('delete', 'abc', '--help')
+
+        expect(log.mock.calls.join()).toContain('hapi delete <session>')
+        expect(controlSession).not.toHaveBeenCalled()
+    })
 })

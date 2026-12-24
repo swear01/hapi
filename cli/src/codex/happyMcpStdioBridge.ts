@@ -40,9 +40,8 @@ import {
 } from '@hapi/protocol';
 import { CREATABLE_AGENT_FLAVORS } from '@hapi/protocol/modes';
 import { PermissionModeSchema } from '@hapi/protocol/schemas';
-import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
-import { PEER_ACTION_TOOLS } from '@/modules/sessionControl/peerActionMcp';
 import { isPeerToolsDisabled, PEER_TOOL_NAMES } from '@/modules/common/peerTools';
+import { SESSION_CONTROL_TOOLS } from '@/modules/sessionControl/sessionControlMcp';
 import {
   overlayOwnerAllowsDisplayLinks,
   overlayOwnerGenerationStillLive,
@@ -75,7 +74,8 @@ const DEFAULT_TOOL_NAMES = [
   'ping_peer',
   'inspect_peer',
   'spawn_peer',
-  ...PEER_ACTION_TOOLS.map((tool) => tool.name),
+  'answer_peer_permission',
+  'delete_peer',
   SESSION_JOB_TOOL_NAME,
   SESSION_WAITING_TOOL_NAME,
 ];
@@ -655,7 +655,7 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
       permissionMode: PermissionModeSchema.optional()
         .describe(
           'Permission mode for the new session. Omit to inherit hub peerSpawnDefaults, '
-          + 'falling back to stock yolo only when the hub has no override. '
+          + 'falling back to stock yolo only when the hub has no override (Pi: always default). '
           + 'Do not pass "default" — treated as omit (same hub-then-stock chain). '
           + 'Pass only to tighten or when the operator names a mode — do not clone the parent session. '
           + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for dsh. '
@@ -690,19 +690,15 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
       );
     }
 
-    for (const { name, config } of PEER_ACTION_TOOLS) {
+    for (const { name, config } of SESSION_CONTROL_TOOLS) {
       if (!toolNames.has(name)) continue;
-      server.registerTool<any, any>(name, config, async (args: Record<string, unknown>, extra: { signal?: AbortSignal }) => {
+      server.registerTool<any, any>(name, config, async (args: Record<string, unknown>) => {
         try {
           const client = await ensureHttpClient();
-          // The call waits for the user; canceling it here withdraws the question.
-          return await client.callTool({ name, arguments: args }, undefined, {
-            signal: extra.signal,
-            timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS,
-          }) as any;
+          return await client.callTool({ name, arguments: args }) as any;
         } catch (error) {
           return {
-            content: [{ type: 'text' as const, text: `Failed: ${error instanceof Error ? error.message : String(error)}` }],
+            content: [{ type: 'text' as const, text: `${name} failed: ${error instanceof Error ? error.message : String(error)}` }],
             isError: true,
           };
         }

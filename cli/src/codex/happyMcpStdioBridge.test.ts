@@ -6,14 +6,13 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readProcessStartTime } from '@/cursor/utils/cursorOverlayOwner'
-import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval'
 
 type ToolHandler = (args: Record<string, unknown>) => Promise<unknown>
 
 const harness = vi.hoisted(() => ({
     tools: new Map<string, ToolHandler>(),
     configs: new Map<string, Record<string, unknown>>(),
-    callTool: vi.fn(async (_request: unknown, _schema?: unknown, _options?: unknown) => ({
+    callTool: vi.fn(async (_request: unknown) => ({
         content: [{ type: 'text', text: 'forwarded' }],
         isError: false
     }))
@@ -38,8 +37,8 @@ vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
     Client: class {
         async connect(): Promise<void> {}
 
-        async callTool(...args: [unknown, unknown?, unknown?]): Promise<unknown> {
-            return harness.callTool(...args)
+        async callTool(request: unknown): Promise<unknown> {
+            return harness.callTool(request)
         }
     }
 }))
@@ -729,7 +728,9 @@ setInterval(() => {}, 1000)
 
         // Defaults include peer + session_job tools from upstream; link_pr stays opt-in.
         expect([...harness.tools.keys()].sort()).toEqual([
+            'answer_peer_permission',
             'change_title',
+            'delete_peer',
             'display_image',
             'display_media',
             'display_video',
@@ -740,8 +741,6 @@ setInterval(() => {}, 1000)
             'session_job',
             'session_waiting',
             'spawn_peer',
-            'answer_peer_permission',
-            'delete_peer',
         ].sort())
         expect(harness.tools.has('link_pr')).toBe(false)
     })
@@ -828,21 +827,6 @@ setInterval(() => {}, 1000)
             'display_media',
             'spawn_peer'
         ])
-    })
-
-    it('lets delete_peer wait for the user, passes on a cancel and reports a failure', async () => {
-        await runHappyMcpStdioBridge(['--url', 'http://127.0.0.1:43006', '--tools', 'delete_peer'])
-        const handler = harness.tools.get('delete_peer') as unknown as
-            (args: unknown, extra: { signal: AbortSignal }) => Promise<{ isError?: boolean }>
-        const { signal } = new AbortController()
-        await handler({ sessionId: 's1' }, { signal })
-        expect(harness.callTool).toHaveBeenCalledWith(
-            { name: 'delete_peer', arguments: { sessionId: 's1' } },
-            undefined,
-            { signal, timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS }
-        )
-        harness.callTool.mockRejectedValueOnce(new Error('gone'))
-        expect(await handler({ sessionId: 's1' }, { signal })).toMatchObject({ isError: true })
     })
 
     it('registers list_peers when included in --tools', async () => {

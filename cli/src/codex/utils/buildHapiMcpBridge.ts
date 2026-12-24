@@ -9,8 +9,6 @@ import { startHappyServer, type HapiMcpToolName } from '@/claude/utils/startHapp
 import { getHappyCliCommand } from '@/utils/spawnHappyCLI';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { exportHapiSessionEnv } from '@/agent/hapiSessionEnv';
-import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
-import { PEER_ACTION_TOOLS } from '@/modules/sessionControl/peerActionMcp';
 import { isPeerToolsDisabled } from '@/modules/common/peerTools';
 import { isDisplayLinksToolName } from '@hapi/protocol';
 import type { CodexMcpServerConfig } from './codexMcpServers';
@@ -168,18 +166,9 @@ export async function buildHapiMcpBridge(
             approval_mode: 'approve'
         };
     }
-    // Their handler asks the user itself outside YOLO modes. A native prompt could
-    // be answered by Codex's Auto Review instead.
-    for (const { name } of PEER_ACTION_TOOLS) {
-        if (!isPeerToolsDisabled() && enabledTools.has(name)) {
-            tools[name] = {
-                approval_mode: 'approve'
-            };
-        }
-    }
-    // ping_peer / inspect_peer / spawn_peer are registered on the HTTP MCP
-    // server / stdio bridge, but are not auto-approved: they target another
-    // session (resume + inject, read peer histories, or create + inject).
+    // The other peer tools are registered on the HTTP MCP server / stdio bridge,
+    // but are not auto-approved: they target another session (resume + inject,
+    // read histories, create + inject, answer its permission requests or delete it).
     if (options.skillLookup && enabledTools.has('skill_lookup')) {
         tools.skill_lookup = {
             approval_mode: 'approve'
@@ -195,8 +184,6 @@ export async function buildHapiMcpBridge(
             hapi: {
                 command: bridgeCommand.command,
                 args: bridgeCommand.args,
-                // Codex setting: leaves the user time to answer an approval card.
-                tool_timeout_sec: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000,
                 tools
             }
         }

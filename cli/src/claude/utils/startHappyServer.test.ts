@@ -133,7 +133,9 @@ describe('startHappyServer skill_lookup', () => {
         const tools = await mcp.listTools()
 
         expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
+            'answer_peer_permission',
             'change_title',
+            'delete_peer',
             'display_image',
             'display_media',
             'display_video',
@@ -144,9 +146,7 @@ describe('startHappyServer skill_lookup', () => {
             'session_job',
             'session_waiting',
             'spawn_peer',
-            'answer_peer_permission',
-            'delete_peer',
-        ].sort())
+        ])
     })
 
     it('invokes onChangeTitle when change_title succeeds', async () => {
@@ -509,6 +509,8 @@ describe('startHappyServer skill_lookup', () => {
             'session_waiting',
         ])
         expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
+            'answer_peer_permission',
+            'delete_peer',
             'display_image',
             'display_media',
             'display_video',
@@ -519,9 +521,7 @@ describe('startHappyServer skill_lookup', () => {
             'session_job',
             'session_waiting',
             'spawn_peer',
-            'answer_peer_permission',
-            'delete_peer',
-        ].sort())
+        ])
     })
 
 })
@@ -1202,9 +1202,6 @@ describe('toClaudeAllowedHapiMcpTools', () => {
             'mcp__hapi__display_image',
             'mcp__hapi__list_peers',
             'mcp__hapi__search_peers',
-            // Their handler asks the user itself.
-            'mcp__hapi__answer_peer_permission',
-            'mcp__hapi__delete_peer',
             'mcp__hapi__session_job',
             'mcp__hapi__session_waiting',
             'mcp__hapi__skill_lookup'
@@ -1769,7 +1766,6 @@ describe('startHappyServer default tool budget', () => {
         // longer description or a genuine new default tool should raise this
         // number deliberately — bump the constant in the same commit, with a
         // comment saying why — rather than let it drift unnoticed.
-        // 8200 + 600 for answer_peer_permission and delete_peer.
-        expect(totalDescriptionChars).toBeLessThanOrEqual(8800)
+        expect(totalDescriptionChars).toBeLessThanOrEqual(8200)
     })
 })

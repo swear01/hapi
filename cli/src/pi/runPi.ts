@@ -20,15 +20,15 @@ import type { PiImageContent, PiPermissionMode, PiThinkingLevel } from './types'
 import { parsePiSpecialCommand, parseLeadingSlashName, type PiSpecialCommand } from './specialCommands';
 import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promptQueue';
 import { PiSteerDispatcher } from './steerDispatcher';
-import { materializePiExtension, PI_PEER_TOOL_CONFIRM_TITLE, writePiPermissionModeFile } from './hapiExtension';
+import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
 import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
+import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { ListSkillsResponse, SkillSummary } from '@/modules/common/skills';
 import type { AttachmentMetadata } from '@/api/types';
 import { readBoundedAttachmentFile } from '@/modules/common/attachmentFile';
-import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import { MAX_UPLOAD_BYTES } from '@/modules/common/attachmentLimits';
 import { isAuthorizedUploadFile, isPathWithinUploadDir, type UploadFileIdentity } from '@/modules/common/handlers/uploads';
 
@@ -864,11 +864,6 @@ export async function runPi(opts: {
                 if (requestedPermissionMode !== undefined) {
                     await writePiPermissionModeFile(permissionModeFile, requestedPermissionMode);
                     piSession.currentPermissionMode = requestedPermissionMode;
-                    // The extension only reads the mode file before asking, so a
-                    // peer-tool dialog already open would otherwise stay blocked.
-                    if (requestedPermissionMode === 'yolo') {
-                        transportEvents?.approvePendingConfirms(PI_PEER_TOOL_CONFIRM_TITLE, 'Approved by switching to yolo');
-                    }
                 }
                 piSession.pushKeepAlive();
 

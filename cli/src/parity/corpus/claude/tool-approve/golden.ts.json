@@ -1549,7 +1549,7 @@
         "--settings",
         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
         "--allowedTools",
-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
         "--add-dir",
         "<tmp>/hapi-blobs",
         "--permission-mode",
@@ -1558,7 +1558,7 @@
         "stream-json",
         "--replay-user-messages",
         "--mcp-config",
-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
       ],
       "completed": 2,
       "env": {

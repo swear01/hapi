@@ -1447,7 +1447,8 @@ describe('NewSession launch preferences', () => {
         expect(piApi.importPiSessions).toHaveBeenCalledWith({
             sessionIds: ['pi-native-1'],
             cwd: 'C:\\repo',
-            machineId: 'machine-1'
+            machineId: 'machine-1',
+            permissionMode: 'default'
         })
         expect(piApi.reopenSession).toHaveBeenCalledWith('hapi-imported-1')
         expect(mocks.spawnSession).not.toHaveBeenCalled()
@@ -1680,7 +1681,8 @@ describe('NewSession launch preferences', () => {
         expect(piApi.importPiSessions).toHaveBeenCalledWith({
             sessionIds: ['pi-machine-b'],
             cwd: 'C:\\repo',
-            machineId: machineB.id
+            machineId: machineB.id,
+            permissionMode: 'default'
         })
     })
 
@@ -2208,22 +2210,19 @@ describe('NewSession launch preferences', () => {
         }))
     })
 
-    it.each([
-        { hubAgent: 'codex', expected: 'default' },
-        { hubAgent: 'pi', expected: 'yolo' }
-    ] as const)('starts Pi in $expected when the hub yolo default is for $hubAgent', async ({ hubAgent, expected }) => {
+    it('starts Pi in default when the hub default is yolo', async () => {
         savePreferredAgent('pi')
         mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'pi-session' })
         renderWithQuery(
             <NewSession api={api} machines={[machine]} initialMachineId="machine-1" initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
-            { agent: hubAgent, permissionMode: 'yolo' }
+            { agent: 'codex', permissionMode: 'yolo' }
         )
 
-        await waitFor(() => expect(screen.getByTestId('permission-mode')).toHaveTextContent(expected))
+        await waitFor(() => expect(screen.getByTestId('permission-mode')).toHaveTextContent('default'))
         fireEvent.click(screen.getByTestId('create'))
         await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({
             agent: 'pi',
-            permissionMode: expected
+            permissionMode: 'default'
         })))
     })
 
