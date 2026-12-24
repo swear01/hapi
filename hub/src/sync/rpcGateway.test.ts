@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import type { Server, Socket } from 'socket.io'
 import { getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS } from '@hapi/protocol/rpcMethods'
-import { RpcRegistry } from '../socket/rpcRegistry'
+import { RpcRegistry, rpcKey } from '../socket/rpcRegistry'
 import { PermissionRequestNotFoundError, RpcGateway, RpcTargetMissingError } from './rpcGateway'
 
 function createGateway() {
@@ -192,10 +192,10 @@ describe('RpcGateway no-target diagnostics (tiann/hapi#916)', () => {
         } }) })
         const old = fixture('old', 42)
         const newer = fixture('new', 43)
-        registry.register(old as unknown as Socket, `session-1:${RPC_METHODS.KillSession}`)
-        registry.register(newer as unknown as Socket, `session-1:${RPC_METHODS.KillSession}`)
-        registry.register(old as unknown as Socket, `session-1:${getSessionStopPreparationMethod('machine-1', 42)}`)
-        registry.register(newer as unknown as Socket, `session-1:${getSessionStopPreparationMethod('machine-1', 43)}`)
+        registry.register(old as unknown as Socket, rpcKey('session', 'session-1', `session-1:${RPC_METHODS.KillSession}`), () => true)
+        registry.register(newer as unknown as Socket, rpcKey('session', 'session-1', `session-1:${RPC_METHODS.KillSession}`), () => true)
+        registry.register(old as unknown as Socket, rpcKey('session', 'session-1', `session-1:${getSessionStopPreparationMethod('machine-1', 42)}`), () => true)
+        registry.register(newer as unknown as Socket, rpcKey('session', 'session-1', `session-1:${getSessionStopPreparationMethod('machine-1', 43)}`), () => true)
         const sockets = new Map([['old', old], ['new', newer]])
         const gateway = new RpcGateway({ of: () => ({ sockets }) } as unknown as Server, registry)
         const options = { prepareOnly: true, expectedMachineId: 'machine-1', expectedPid: 42, expectedProcessStartMarker: 'old-generation' }
@@ -220,18 +220,28 @@ describe('RpcGateway no-target diagnostics (tiann/hapi#916)', () => {
         const gateway = new RpcGateway({ of: () => ({ sockets }) } as unknown as Server, registry)
         const method = `machine-1:${RPC_METHODS.PrepareCursorImport}`
 
-        registry.register(sockets.get('owner') as unknown as Socket, method)
+        registry.register(sockets.get('owner') as unknown as Socket, rpcKey('machine', 'machine-1', method), () => true)
         await gateway.prepareCursorImportForMachine('machine-1', 'uuid', '/repo')
-        registry.register(sockets.get('other-namespace') as unknown as Socket, method)
+        registry.register(sockets.get('other-namespace') as unknown as Socket, rpcKey('machine', 'machine-1', method), () => true)
         await expect(gateway.prepareCursorImportForMachine('machine-1', 'uuid', '/repo'))
             .rejects.toBeInstanceOf(RpcTargetMissingError)
         expect(calls).toEqual(['owner'])
     })
 
+    it('finds the connection a spawn on a machine would use', () => {
+        const registry = new RpcRegistry()
+        const method = `machine-1:${RPC_METHODS.SpawnHappySession}`
+        registry.register({ id: 'runner' } as Socket, rpcKey('machine', 'machine-1', method), () => true)
+        const gateway = new RpcGateway({ of: () => ({ sockets: new Map([['runner', {}]]) }) } as unknown as Server, registry)
+
+        expect(gateway.spawnTarget('machine-1')).toBe('runner')
+        expect(gateway.spawnTarget('machine-2')).toBeUndefined()
+    })
+
     it('does not fall back to the newer generic wrapper when an older process alias is unavailable', async () => {
         const registry = new RpcRegistry()
         const newer = { id: 'new' } as Socket
-        registry.register(newer, `session-1:${RPC_METHODS.KillSession}`)
+        registry.register(newer, rpcKey('session', 'session-1', `session-1:${RPC_METHODS.KillSession}`), () => true)
         const gateway = new RpcGateway({ of: () => { throw new Error('must not call generic socket') } } as unknown as Server, registry)
         await expect(gateway.killSession('session-1', { prepareOnly: true, expectedMachineId: 'machine-1',
             expectedPid: 42, expectedProcessStartMarker: 'old-generation' })).rejects.toBeInstanceOf(RpcTargetMissingError)
