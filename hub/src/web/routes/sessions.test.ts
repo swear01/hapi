@@ -2365,11 +2365,13 @@ describe('sessions routes', () => {
             }
         })
 
+        let idleTimeoutDisabled = false
         const response = await app.request('/api/sessions/session-1/fork', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({})
-        })
+        }, { disableRequestIdleTimeout: () => { idleTimeoutDisabled = true } })
+        expect(idleTimeoutDisabled).toBe(true)
 
         expect(response.status).toBe(200)
         expect(await response.json()).toEqual({ sessionId: 'forked-child' })
