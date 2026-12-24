@@ -3,6 +3,9 @@ import type { SessionEndReason } from '@hapi/protocol'
 import { logger } from '@/ui/logger'
 import { restoreTerminalState } from '@/ui/terminalState'
 
+/** Nobody asked for the end, and nothing finished: the process was told to stop by a signal. */
+const DEFAULT_ARCHIVE_REASON = 'Hub restart'
+
 type RunnerLifecycleOptions = {
     session: ApiSessionClient
     logTag: string
@@ -45,7 +48,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
     // the runner can stamp `setArchiveReason` before SIGTERMing; tracked as
     // a follow-up to keep this PR focussed on the user-action lie that
     // motivated #914.
-    let archiveReason = 'Hub restart'
+    let archiveReason = DEFAULT_ARCHIVE_REASON
     let sessionEndReason: SessionEndReason = 'terminated'
     let sessionEndReasonExplicit = false
     let cleanupStarted = false
@@ -74,6 +77,10 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
             // Ignore log filesystem failures during shutdown.
         }
     }
+    /** After a mere signal or a failure the session is likely to be resumed, and its next process takes the uploads over. */
+    const sendSessionDeath = () => archiveReason === DEFAULT_ARCHIVE_REASON || sessionEndReason === 'error'
+        ? options.session.sendSessionDeath(sessionEndReason, { preserveUploads: true })
+        : options.session.sendSessionDeath(sessionEndReason)
 
     const archiveAndClose = async () => {
         options.session.updateMetadata((currentMetadata) => ({
@@ -84,7 +91,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
             archiveReason
         }))
 
-        options.session.sendSessionDeath(sessionEndReason)
+        sendSessionDeath()
         await options.session.flush({ timeoutMs: 1_000 })
         await options.session.close()
     }
@@ -133,7 +140,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
                 archivedBy: 'cli',
                 archiveReason
             }))
-            options.session.sendSessionDeath(sessionEndReason)
+            sendSessionDeath()
             confirmedCleanupPrepared = true
         }
 
@@ -215,7 +222,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
         // cascades. Flip the default to 'Session completed' when the end
         // reason transitions to 'completed' AND no caller has already
         // overridden the archive reason.
-        if (reason === 'completed' && archiveReason === 'Hub restart') {
+        if (reason === 'completed' && archiveReason === DEFAULT_ARCHIVE_REASON) {
             archiveReason = 'Session completed'
         }
     }

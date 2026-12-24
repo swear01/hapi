@@ -74,7 +74,7 @@ describe('ACP runner shutdown wiring', () => {
             await expect(lifecycle.cleanupAndExit()).resolves.toBeUndefined()
             expect(harness.kill).toHaveBeenCalledOnce()
             expect(harness.session.updateMetadata).toHaveBeenCalledWith(expect.any(Function))
-            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated')
+            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated', { preserveUploads: true })
             expect(harness.session.close).toHaveBeenCalledOnce()
         } finally {
             remoteLoop.resolve()
@@ -106,7 +106,7 @@ describe('ACP runner shutdown wiring', () => {
             disconnect.resolve()
             await cleaning
             await running
-            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated')
+            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated', { preserveUploads: true })
             expect(harness.session.close).toHaveBeenCalledOnce()
         } finally {
             remoteLoop.resolve()
