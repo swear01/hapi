@@ -3100,6 +3100,20 @@ export class SyncEngine {
         this.countOpenTerminals = count
     }
 
+    /**
+     * The operator's restart. Without `force` it answers `busy` when stopping the
+     * session would interrupt something.
+     */
+    async restartSession(session: Session, force: boolean): Promise<ReopenSessionResult | { type: 'busy' }> {
+        const running = this.restartTails.get(session.id)
+        if (running) return await running
+        if (!this.canBringBack(session)) {
+            return { type: 'error', message: 'This session cannot be restarted from here', code: 'resume_unavailable' }
+        }
+        if (!force && !this.canRestartOnNewBuild(session)) return { type: 'busy' }
+        return await this.archiveAndReopen(session)
+    }
+
     private archiveAndReopen(session: Session): Promise<ReopenSessionResult> {
         const running = this.restartTails.get(session.id)
         if (running) return running
@@ -3120,6 +3134,13 @@ export class SyncEngine {
         return restart
     }
 
+    private canBringBack(session: Session): boolean {
+        const { id, metadata, namespace } = session
+        if (!session.active || (metadata?.startedBy !== 'runner' && metadata?.startedFromRunner !== true)) return false
+        return this.resolveLocalResumeTarget(id, namespace).type === 'success'
+            || this.canFreshSpawnNeverStartedSession(session, id, namespace)
+    }
+
     /** Whether stopping the session loses nothing, and it can be brought back. */
     private canRestartOnNewBuild(session: Session): boolean {
         const { id, metadata, namespace } = session
@@ -3134,8 +3155,7 @@ export class SyncEngine {
         // Its process also runs another session.
         if (metadata?.hostPid !== undefined && this.sessionCache.getSessions().some((other) => other.id !== id && other.active
             && other.metadata?.machineId === metadata.machineId && other.metadata?.hostPid === metadata.hostPid)) return false
-        return this.resolveLocalResumeTarget(id, namespace).type === 'success'
-            || this.canFreshSpawnNeverStartedSession(session, id, namespace)
+        return this.canBringBack(session)
     }
 
     /**
