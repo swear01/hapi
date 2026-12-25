@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 14 Dec 2026 21:09:40 +0800
+Subject: [PATCH 67/84] Carry upstream PR #2923: fix(web): hide Dissolve group
+ on a leader whose members are all archived
+
+---
+ web/src/components/DissolveGroupDialog.tsx    | 16 ++++++++++
+ .../components/SessionList.groups.test.tsx    | 31 +++++++++++++++++++
+ web/src/components/SessionList.tsx            |  8 ++---
+ 3 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/web/src/components/DissolveGroupDialog.tsx b/web/src/components/DissolveGroupDialog.tsx
+index af0e9be52..8d230b3c1 100644
+--- a/web/src/components/DissolveGroupDialog.tsx
++++ b/web/src/components/DissolveGroupDialog.tsx
+@@ -75,6 +75,22 @@ export function getGroupDissolveTargets(
+     return { members: targetMembers, leader: liveLeader, live: [...targetMembers, ...liveLeader] }
+ }
+ 
++/**
++ * Whether the leader's menu offers Dissolve group: a member is left to archive
++ * or still starting, or an earlier dissolve owes the leader a retry. A running
++ * leader with only archived members is just Archive.
++ */
++export function canDissolveGroup(
++    leader: SessionSummary,
++    members: readonly SessionSummary[],
++    scope: string | null,
++    now: number
++): boolean {
++    if (getGroupDissolveTargets(leader, members, scope).members.length > 0) return true
++    if (readUnconfirmed(scope, leader.id).has(leader.id)) return true
++    return isArchivable(leader) && members.some(member => isStarting(member, now))
++}
++
+ /**
+  * Confirms and runs dissolving a session group: archives its members, then
+  * its leader. The group is only the spawn relationship, so nothing else has
+diff --git a/web/src/components/SessionList.groups.test.tsx b/web/src/components/SessionList.groups.test.tsx
+index 153dcbec0..b95b16b3c 100644
+--- a/web/src/components/SessionList.groups.test.tsx
++++ b/web/src/components/SessionList.groups.test.tsx
+@@ -597,6 +597,37 @@ describe('SessionList dissolve group', () => {
+         expect(within(screen.getByRole('dialog')).getByText(/Archive the 3 running sessions/)).toBeInTheDocument()
+     })
+ 
++    it('offers no dissolve on a running leader whose members are all archived', () => {
++        const [leader, ...members] = groupSessions()
++        renderWithApi([leader!, ...members.map(archived)], async () => {})
++
++        openLeaderMenu()
++        expect(screen.getByRole('menu')).toBeInTheDocument()
++        expect(screen.queryByRole('menuitem', { name: 'Dissolve group' })).not.toBeInTheDocument()
++    })
++
++    it('keeps dissolve on a running leader while its only remaining member is starting', () => {
++        const [leader, ...members] = groupSessions()
++        const starting = makeSession({
++            id: 'member-starting',
++            createdAt: Date.now(),
++            metadata: { path: PROJECT_PATH, flavor: 'claude', groupLeaderId: 'leader' },
++        })
++        renderWithApi([leader!, ...members.map(archived), starting], async () => {})
++
++        openLeaderMenu()
++        expect(screen.getByRole('menuitem', { name: 'Dissolve group' })).toBeInTheDocument()
++    })
++
++    it('keeps dissolve on a running leader that is owed an archive retry', () => {
++        localStorage.setItem('hapi.dissolve-unconfirmed.v1:test', JSON.stringify({ leader: ['leader'] }))
++        const [leader, ...members] = groupSessions()
++        renderWithApi([leader!, ...members.map(archived)], async () => {})
++
++        openLeaderMenu()
++        expect(screen.getByRole('menuitem', { name: 'Dissolve group' })).toBeInTheDocument()
++    })
++
+     it('offers nothing to dissolve once the whole group is archived', () => {
+         const archivedGroup = groupSessions().map(session => ({
+             ...session,
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index 3f8cb6a5d..8d062b0e2 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -5,7 +5,7 @@ import { SessionListScrollAnchor } from './SessionListScrollAnchor'
+ import type { SessionContentSearchResponse, SessionSummary } from '@/types/api'
+ import type { ApiClient } from '@/api/client'
+ import { collectGroupMembers, layoutSessionGroups, summarizeGroupMembers } from '@/lib/sessionGroups'
+-import { DissolveGroupDialog, getGroupDissolveTargets } from '@/components/DissolveGroupDialog'
++import { canDissolveGroup, DissolveGroupDialog } from '@/components/DissolveGroupDialog'
+ import {
+     buildSessionSearchScoreIndex,
+     compareSessionsBySearchRelevance,
+@@ -2346,8 +2346,8 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+     }
+     const sessionName = getSessionTitle(s)
+     // Read only while the menu is open: it consults the unconfirmed-archive store.
+-    const canDissolveGroup = menuOpen && api && groupMembers && groupMembers.length > 0
+-        ? getGroupDissolveTargets(s, groupMembers, api.getReadStateScope?.() ?? null).live.length > 0
++    const canDissolve = menuOpen && api && groupMembers && groupMembers.length > 0
++        ? canDissolveGroup(s, groupMembers, api.getReadStateScope?.() ?? null, api.hubClock?.now() ?? Date.now())
+         : false
+     const primaryPrRef = getPrimaryGithubPrRef(s.metadata?.externalRefs)
+     const linkedPr = useMemo(() => {
+@@ -2567,7 +2567,7 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
+                     }
+                     : undefined}
+                 onArchive={() => setArchiveOpen(true)}
+-                onDissolveGroup={canDissolveGroup ? () => setDissolveOpen(true) : undefined}
++                onDissolveGroup={canDissolve ? () => setDissolveOpen(true) : undefined}
+                 onReopen={cursorReopenDisabledReason ? undefined : () => void handleReopen()}
+                 reopenDisabledReason={cursorReopenDisabledReason}
+                 reopenHint={cursorReopenUnverifiedHint}

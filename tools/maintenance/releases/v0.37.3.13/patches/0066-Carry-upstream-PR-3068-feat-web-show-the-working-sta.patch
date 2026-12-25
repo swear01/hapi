@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:29:09 +0800
+Subject: [PATCH 66/86] Carry upstream PR #3068: feat(web): show the working
+ status each agent's own terminal shows
+
+Upstream-PR: tiann/hapi#3068
+Source-head: ea315d8e5c4e3303ee65e43f1a73fb16594f1b59
+---
+ web/src/chat/workingLabel.test.ts             |  69 +++++++++
+ web/src/chat/workingLabel.ts                  | 134 ++++++++++++++++++
+ .../AssistantChat/HappyComposer.tsx           |   6 +
+ .../AssistantChat/StatusBar.popover.test.tsx  |   4 +-
+ .../AssistantChat/StatusBar.thinking.test.tsx |  45 ++++++
+ .../components/AssistantChat/StatusBar.tsx    |  67 +++++----
+ web/src/components/SessionChat.tsx            |  32 +++++
+ web/src/hooks/useWorkingTurn.test.ts          |  36 +++++
+ web/src/hooks/useWorkingTurn.ts               |  27 ++++
+ 9 files changed, 393 insertions(+), 27 deletions(-)
+ create mode 100644 web/src/chat/workingLabel.test.ts
+ create mode 100644 web/src/chat/workingLabel.ts
+ create mode 100644 web/src/components/AssistantChat/StatusBar.thinking.test.tsx
+ create mode 100644 web/src/hooks/useWorkingTurn.test.ts
+ create mode 100644 web/src/hooks/useWorkingTurn.ts
+
+diff --git a/web/src/chat/workingLabel.test.ts b/web/src/chat/workingLabel.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..befd3a3f1bf481871629a60ce0dd04679687dccb
+--- /dev/null
++++ b/web/src/chat/workingLabel.test.ts
+@@ -0,0 +1,69 @@
++import { describe, expect, it } from 'vitest'
++import type { ChatBlock } from '@/chat/types'
++import { getWorkingLabel } from './workingLabel'
++
++const base = { localId: null, createdAt: 10, invokedAt: 10 }
++const oldReply = { ...base, kind: 'agent-text', id: 'o', text: 'earlier', createdAt: 1, invokedAt: 1 } as ChatBlock
++const prompt = { ...base, kind: 'user-text', id: 'u', text: 'go' } as ChatBlock
++const queued = { ...base, kind: 'user-text', id: 'q', text: 'next', invokedAt: null } as ChatBlock
++const reasoning = { ...base, kind: 'agent-reasoning', id: 'r', text: 'hm' } as ChatBlock
++const text = { ...base, kind: 'agent-text', id: 't', text: 'ok' } as ChatBlock
++const tool = (state: 'running' | 'completed', id: string) => ({
++    ...base,
++    kind: 'tool-call',
++    id,
++    children: [],
++    tool: { id, name: 'Bash', state, input: { command: 'sleep 8', description: '' }, description: null, nativeTitle: 'Wait a bit' }
++}) as unknown as ChatBlock
++
++function label(flavor: string, blocks: ChatBlock[] = [prompt], model: string | null = null, hubStartedAt: number | null = 5, startedAt = hubStartedAt) {
++    return getWorkingLabel({ flavor, model, blocks, metadata: null, hubStartedAt, startedAt, wordSeed: 7 })
++}
++
++describe('getWorkingLabel', () => {
++    it('keeps one Claude word for a turn, and only for Claude', () => {
++        const word = label('claude')
++        expect(word).toMatch(/^[A-Z][a-z]+… \(\{elapsed\}\)$/)
++        expect(label('claude', [prompt, tool('running', 'a')], null, 6)).toBe(word)
++        expect(label('codex')).toBe('Working ({elapsed})')
++        expect(label('pi')).toBe('Working')
++        expect(label('opencode')).toBeNull()
++    })
++
++    it('follows the phase for Grok', () => {
++        expect(label('grok', [oldReply, prompt, queued])).toBe('Waiting for response… {elapsed}')
++        expect(label('grok', [prompt, reasoning])).toBe('Thinking… {elapsed}')
++        expect(label('grok', [prompt, tool('running', 'a'), tool('completed', 'b')])).toBe('Wait a bit… {elapsed}')
++        expect(label('grok', [prompt, reasoning, tool('completed', 'a')])).toBe('Waiting for response… {elapsed}')
++        expect(label('grok', [prompt, text])).toBe('Responding… {elapsed}')
++    })
++
++    it('keeps the running tool when a prompt is steered into the turn', () => {
++        const steered = { ...prompt, id: 's', steered: true } as ChatBlock
++        expect(label('grok', [prompt, tool('running', 'a'), steered], null, null)).toBe('Wait a bit…')
++        // Reloaded from the hub, the steer has no flag.
++        expect(label('grok', [prompt, tool('running', 'a'), { ...prompt, id: 's' } as ChatBlock])).toBe('Wait a bit… {elapsed}')
++    })
++
++    it('does not take the phase from an earlier turn', () => {
++        expect(label('grok', [oldReply])).toBe('Waiting for response… {elapsed}')
++        expect(label('grok', [oldReply, queued])).toBe('Waiting for response… {elapsed}')
++        expect(label('grok', [tool('running', 'a'), prompt], null, null)).toBe('Waiting for response…')
++        expect(label('grok', [oldReply, prompt], null, null)).toBe('Waiting for response…')
++    })
++
++    it('takes the last delivered prompt as the boundary without a hub start', () => {
++        // The page saw the turn begin only after its first output.
++        expect(label('grok', [prompt, reasoning], null, null, 20)).toBe('Thinking… {elapsed}')
++        expect(label('grok', [prompt, text], null, null)).toBe('Responding…')
++    })
++
++    it('uses Cursor verbs and shows Kimi text only while it thinks or writes', () => {
++        expect(label('cursor', [prompt, reasoning])).toBe('Thinking')
++        expect(label('cursor', [prompt, tool('running', 'a')])).toBe('Running')
++        expect(label('cursor', [prompt, text], 'composer-2')).toBe('Composing')
++        expect(label('cursor', [prompt, text], 'gpt-6')).toBe('Working')
++        expect(label('kimi', [prompt, reasoning])).toBe('Working for {elapsed}')
++        expect(label('kimi', [prompt, tool('running', 'a')])).toBeNull()
++    })
++})
+diff --git a/web/src/chat/workingLabel.ts b/web/src/chat/workingLabel.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3953d086472cca506b2d9e339dd72406c6f8fe9b
+--- /dev/null
++++ b/web/src/chat/workingLabel.ts
+@@ -0,0 +1,134 @@
++import type { ChatBlock, ToolCallBlock } from '@/chat/types'
++import type { SessionMetadataSummary } from '@/types/api'
++import { formatDuration } from '@/chat/presentation'
++import { getToolGroupActionKind, type ToolGroupActionKind } from '@/chat/toolGroups'
++import { getToolPresentation } from '@/components/ToolCard/knownTools'
++
++/** Where a working label shows the turn's elapsed time. */
++export const ELAPSED = '{elapsed}'
++
++const CLAUDE_WORDS = [
++    "Accomplishing", "Actioning", "Actualizing", "Baking", "Booping", "Brewing",
++    "Calculating", "Cerebrating", "Channelling", "Churning", "Clauding", "Coalescing",
++    "Cogitating", "Computing", "Combobulating", "Concocting", "Conjuring", "Considering",
++    "Contemplating", "Cooking", "Crafting", "Creating", "Crunching", "Deciphering",
++    "Deliberating", "Determining", "Discombobulating", "Divining", "Doing", "Effecting",
++    "Elucidating", "Enchanting", "Envisioning", "Finagling", "Flibbertigibbeting",
++    "Forging", "Forming", "Frolicking", "Generating", "Germinating", "Hatching",
++    "Herding", "Honking", "Ideating", "Imagining", "Incubating", "Inferring",
++    "Manifesting", "Marinating", "Meandering", "Moseying", "Mulling", "Mustering",
++    "Musing", "Noodling", "Percolating", "Perusing", "Philosophising", "Pontificating",
++    "Pondering", "Processing", "Puttering", "Puzzling", "Reticulating", "Ruminating",
++    "Scheming", "Schlepping", "Shimmying", "Simmering", "Smooshing", "Spelunking",
++    "Spinning", "Stewing", "Sussing", "Synthesizing", "Thinking", "Tinkering",
++    "Transmuting", "Unfurling", "Unravelling", "Vibing", "Wandering", "Whirring",
++    "Wibbling", "Wizarding", "Working", "Wrangling"
++]
++
++const CURSOR_VERBS: Partial<Record<ToolGroupActionKind, string>> = {
++    read: 'Reading',
++    search: 'Searching',
++    web: 'Searching',
++    command: 'Running',
++    mutation: 'Editing'
++}
++
++type Phase = 'waiting' | 'thinking' | 'responding' | ToolCallBlock
++
++/**
++ * What the agent is doing, judged from this turn's newest blocks. The blocks on
++ * screen can belong to an earlier turn: a queued prompt is not shown yet, and
++ * history can replace the tail. The hub's start separates them; without one, the
++ * last delivered prompt does. When this page noticed the turn is no boundary: it
++ * can be later than the turn's first output.
++ */
++function getPhase(blocks: readonly ChatBlock[], hubStartedAt: number | null): Phase {
++    let afterTool = false
++    for (let index = blocks.length - 1; index >= 0; index -= 1) {
++        const block = blocks[index]
++        if (hubStartedAt !== null && (block.invokedAt ?? block.createdAt) < hubStartedAt) return 'waiting'
++        if (block.kind === 'tool-call') {
++            if (block.tool.state === 'running' || block.tool.state === 'pending') return block
++            // An older call of the same batch can still be running.
++            afterTool = true
++            continue
++        }
++        if (block.kind === 'agent-event') continue
++        if (block.kind === 'user-text') {
++            // Queued behind this turn, steered into it, or, within the hub's
++            // turn, either the prompt itself or a steer that lost its flag.
++            if (block.invokedAt == null || block.steered || hubStartedAt !== null) continue
++            return 'waiting'
++        }
++        if (afterTool) return 'waiting'
++        if (block.kind === 'agent-reasoning') return 'thinking'
++        if (block.kind === 'agent-text') return 'responding'
++        return 'waiting'
++    }
++    return 'waiting'
++}
++
++/**
++ * The status text the agent's own terminal shows during a turn, or null when
++ * it shows only an animation. Nothing one agent does is copied to another.
++ */
++export function getWorkingLabel(input: {
++    flavor: string | null
++    model: string | null
++    blocks: readonly ChatBlock[]
++    metadata: SessionMetadataSummary | null
++    /** Turn start stamped by the hub; it stamps only prompts sent to an idle agent. */
++    hubStartedAt: number | null
++    /** The hub's start, else when this page saw the turn begin, which can be late. */
++    startedAt: number | null
++    /** Fixed for the whole turn. */
++    wordSeed: number
++}): string | null {
++    const timed = input.startedAt !== null
++    switch (input.flavor) {
++        case 'claude': {
++            // Claude Code does not report the word its terminal shows, so pick one per turn.
++            const word = CLAUDE_WORDS[input.wordSeed % CLAUDE_WORDS.length]
++            return timed ? `${word}… (${ELAPSED})` : `${word}…`
++        }
++        case 'codex':
++            return timed ? `Working (${ELAPSED})` : 'Working'
++        case 'grok': {
++            const phase = getPhase(input.blocks, input.hubStartedAt)
++            const text = phase === 'waiting' ? 'Waiting for response'
++                : phase === 'thinking' ? 'Thinking'
++                    : phase === 'responding' ? 'Responding'
++                        : getToolPresentation({
++                            toolName: phase.tool.name,
++                            input: phase.tool.input,
++                            result: phase.tool.result,
++                            childrenCount: phase.children.length,
++                            description: phase.tool.nativeTitle ?? phase.tool.description,
++                            metadata: input.metadata
++                        }).title
++            return timed ? `${text}… ${ELAPSED}` : `${text}…`
++        }
++        case 'cursor': {
++            const phase = getPhase(input.blocks, input.hubStartedAt)
++            if (phase === 'thinking') return 'Thinking'
++            const verb = typeof phase === 'string' ? undefined : CURSOR_VERBS[getToolGroupActionKind(phase)]
++            return verb ?? (input.model?.toLowerCase().includes('composer') ? 'Composing' : 'Working')
++        }
++        case 'kimi': {
++            const phase = getPhase(input.blocks, input.hubStartedAt)
++            if (phase !== 'thinking' && phase !== 'responding') return null
++            return timed ? `Working for ${ELAPSED}` : 'Working…'
++        }
++        case 'opencode':
++            return null
++        case 'copilot':
++            return 'Thinking'
++        default:
++            return 'Working'
++    }
++}
++
++export function formatWorkingElapsed(ms: number): string {
++    const seconds = Math.max(0, Math.floor(ms / 1000))
++    return seconds < 60 ? `${seconds}s` : formatDuration(seconds * 1000)
++}
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index 11c040424cd5b5f1f200edb982b058fef369e151..93add6569a1d94b748a78e4411f2852f09adf92d 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -353,6 +353,8 @@ export function HappyComposer(props: {
+     active?: boolean
+     allowSendWhenInactive?: boolean
+     thinking?: boolean
++    workingLabel?: string | null
++    activeTurnStartedAt?: number | null
+     agentState?: AgentState | null
+     onPendingRequestClick?: (requestId: string) => void
+     /** Quick toggle for hub input translation; omitted when the hub has no provider. */
+@@ -482,6 +484,8 @@ export function HappyComposer(props: {
+         active = true,
+         allowSendWhenInactive = false,
+         thinking = false,
++        workingLabel,
++        activeTurnStartedAt,
+         agentState,
+         onPendingRequestClick,
+         inputTranslation,
+@@ -2574,6 +2578,8 @@ export function HappyComposer(props: {
+                         active={active}
+                         machineId={machineId}
+                         thinking={thinking}
++                        workingLabel={workingLabel}
++                        activeTurnStartedAt={activeTurnStartedAt}
+                         agentState={agentState}
+                         onPendingRequestClick={onPendingRequestClick}
+                         inputTranslation={inputTranslation}
+diff --git a/web/src/components/AssistantChat/StatusBar.popover.test.tsx b/web/src/components/AssistantChat/StatusBar.popover.test.tsx
+index 1bce24f78b6e05245593c8823962a7b30c1538f6..682a2b973fa5e76f11a136b91f8d55aee7ad7528 100644
+--- a/web/src/components/AssistantChat/StatusBar.popover.test.tsx
++++ b/web/src/components/AssistantChat/StatusBar.popover.test.tsx
+@@ -38,11 +38,11 @@ describe('StatusBar context details popover', () => {
+ 
+         rerender(
+             <I18nProvider>
+-                <StatusBar active thinking agentState={null} />
++                <StatusBar active thinking agentState={null} workingLabel="Working" />
+             </I18nProvider>
+         )
+ 
+-        const thinkingLabel = screen.getByText(/…$/)
++        const thinkingLabel = screen.getByText('Working').parentElement!.parentElement!
+         expect(thinkingLabel.className.split(' ')).not.toContain('top-px')
+         expect(thinkingLabel.previousElementSibling?.className.split(' ')).not.toContain('top-px')
+         expect(thinkingLabel.parentElement?.className.split(' ')).toContain('top-px')
+diff --git a/web/src/components/AssistantChat/StatusBar.thinking.test.tsx b/web/src/components/AssistantChat/StatusBar.thinking.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..963c7692da7426a6bc98be598bf5a81c631053af
+--- /dev/null
++++ b/web/src/components/AssistantChat/StatusBar.thinking.test.tsx
+@@ -0,0 +1,45 @@
++import { act, cleanup, render } from '@testing-library/react'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import { I18nProvider } from '@/lib/i18n-context'
++import { HubClock } from '@/lib/hubClock'
++import { StatusBar } from './StatusBar'
++
++const hub = vi.hoisted(() => ({ clock: undefined as HubClock | undefined }))
++vi.mock('@/lib/app-context', async (original) => ({ ...await original<object>(), useHubClock: () => hub.clock }))
++
++afterEach(() => {
++    cleanup()
++    vi.useRealTimers()
++    hub.clock = undefined
++})
++
++function renderBar(workingLabel: string | null) {
++    return render(
++        <I18nProvider>
++            <StatusBar active thinking agentState={null} workingLabel={workingLabel} activeTurnStartedAt={1_000} />
++        </I18nProvider>
++    ).container
++}
++
++describe('StatusBar working label', () => {
++    it('counts the turn up where the label asks for elapsed time', () => {
++        vi.useFakeTimers({ now: 10_000 })
++        const bar = renderBar('Working ({elapsed})')
++        expect(bar.textContent).toBe('Working (9s)')
++        act(() => { vi.advanceTimersByTime(56_000) })
++        expect(bar.textContent).toBe('Working (1m 5s)')
++    })
++
++    it('counts on the hub clock when the phone clock is behind', () => {
++        vi.useFakeTimers({ now: 0 })
++        hub.clock = new HubClock()
++        hub.clock.observe(13_000)
++        expect(renderBar('Working ({elapsed})').textContent).toBe('Working (12s)')
++    })
++
++    it('runs no timer when the label has no elapsed time', () => {
++        vi.useFakeTimers({ now: 10_000 })
++        expect(renderBar('Working').textContent).toBe('Working')
++        expect(vi.getTimerCount()).toBe(0)
++    })
++})
+diff --git a/web/src/components/AssistantChat/StatusBar.tsx b/web/src/components/AssistantChat/StatusBar.tsx
+index 28cf8f9bcd1436af95be7c668dbd8d8f39e2c70c..9f83d13c4bed83b331414867fc662099d6d9f419 100644
+--- a/web/src/components/AssistantChat/StatusBar.tsx
++++ b/web/src/components/AssistantChat/StatusBar.tsx
+@@ -7,10 +7,12 @@ import {
+ } from '@hapi/protocol'
+ import type { PermissionModeTone } from '@hapi/protocol'
+ import * as Popover from '@radix-ui/react-popover'
+-import { useMemo, useState } from 'react'
++import { useEffect, useMemo, useState } from 'react'
+ import type { AgentState, CodexCollaborationMode, PermissionMode } from '@/types/api'
+ import type { ConversationStatus } from '@/realtime/types'
+ import { getContextBudgetTokens } from '@/chat/modelConfig'
++import { useHubClock } from '@/lib/app-context'
++import { ELAPSED, formatWorkingElapsed } from '@/chat/workingLabel'
+ import {
+     formatReasoningLabel,
+     formatCompactReasoningLabel,
+@@ -28,25 +30,6 @@ import {
+     type PendingRequestEntry
+ } from '@/lib/pendingRequests'
+ 
+-// Vibing messages for thinking state
+-const VIBING_MESSAGES = [
+-    "Accomplishing", "Actioning", "Actualizing", "Baking", "Booping", "Brewing",
+-    "Calculating", "Cerebrating", "Channelling", "Churning", "Clauding", "Coalescing",
+-    "Cogitating", "Computing", "Combobulating", "Concocting", "Conjuring", "Considering",
+-    "Contemplating", "Cooking", "Crafting", "Creating", "Crunching", "Deciphering",
+-    "Deliberating", "Determining", "Discombobulating", "Divining", "Doing", "Effecting",
+-    "Elucidating", "Enchanting", "Envisioning", "Finagling", "Flibbertigibbeting",
+-    "Forging", "Forming", "Frolicking", "Generating", "Germinating", "Hatching",
+-    "Herding", "Honking", "Ideating", "Imagining", "Incubating", "Inferring",
+-    "Manifesting", "Marinating", "Meandering", "Moseying", "Mulling", "Mustering",
+-    "Musing", "Noodling", "Percolating", "Perusing", "Philosophising", "Pontificating",
+-    "Pondering", "Processing", "Puttering", "Puzzling", "Reticulating", "Ruminating",
+-    "Scheming", "Schlepping", "Shimmying", "Simmering", "Smooshing", "Spelunking",
+-    "Spinning", "Stewing", "Sussing", "Synthesizing", "Thinking", "Tinkering",
+-    "Transmuting", "Unfurling", "Unravelling", "Vibing", "Wandering", "Whirring",
+-    "Wibbling", "Wizarding", "Working", "Wrangling"
+-]
+-
+ const PERMISSION_TONE_CLASSES: Record<PermissionModeTone, string> = {
+     neutral: 'text-[var(--app-hint)]',
+     info: 'text-blue-500',
+@@ -64,7 +47,7 @@ function getConnectionStatus(
+     voiceStatus: ConversationStatus | undefined,
+     backgroundTaskCount: number,
+     t: (key: string) => string
+-): { text: string; color: string; dotColor: string; isPulsing: boolean; hasPendingRequests: boolean } {
++): { text: string; color: string; dotColor: string; isPulsing: boolean; hasPendingRequests: boolean; isWorking?: boolean } {
+     // Voice connecting takes priority
+     if (voiceStatus === 'connecting') {
+         return {
+@@ -98,13 +81,13 @@ function getConnectionStatus(
+     }
+ 
+     if (thinking) {
+-        const vibingMessage = VIBING_MESSAGES[Math.floor(Math.random() * VIBING_MESSAGES.length)].toLowerCase() + '…'
+         return {
+-            text: vibingMessage,
++            text: '',
+             color: 'text-[#007AFF]',
+             dotColor: 'bg-[#007AFF]',
+             isPulsing: true,
+-            hasPendingRequests: false
++            hasPendingRequests: false,
++            isWorking: true
+         }
+     }
+ 
+@@ -250,6 +233,35 @@ function InputTranslationChip(props: StatusBarInputTranslation) {
+     )
+ }
+ 
++/** Owns the one-second timer, so a tick re-renders only this text. */
++function WorkingLabel(props: { label: string | null | undefined; startedAt: number | null | undefined }) {
++    // `startedAt` is hub time, and a phone's clock can be off from it.
++    const hubClock = useHubClock()
++    const [now, setNow] = useState(() => hubClock?.now() ?? Date.now())
++    const [text, afterElapsed] = props.label?.split(ELAPSED) ?? []
++    const hasElapsed = afterElapsed !== undefined
++    useEffect(() => {
++        if (!hasElapsed) return
++        const tick = () => setNow(hubClock?.now() ?? Date.now())
++        tick()
++        const timer = window.setInterval(tick, 1000)
++        return () => window.clearInterval(timer)
++    }, [hasElapsed, props.startedAt, hubClock])
++
++    if (!text) return <span className="sr-only">Working</span>
++    const word = text.trimEnd()
++    return (
++        <span className="flex whitespace-pre">
++            <span className="max-w-[40vw] truncate sm:max-w-64">{word}</span>
++            {hasElapsed ? (
++                <span className="tabular-nums">
++                    {text.slice(word.length)}{formatWorkingElapsed(now - (props.startedAt ?? now))}{afterElapsed}
++                </span>
++            ) : null}
++        </span>
++    )
++}
++
+ export function StatusBar(props: {
+     inputTranslation?: StatusBarInputTranslation
+     active: boolean
+@@ -257,6 +269,9 @@ export function StatusBar(props: {
+     machineId?: string | null
+     thinking: boolean
+     agentState: AgentState | null | undefined
++    /** What the agent's own terminal would show now; see getWorkingLabel. */
++    workingLabel?: string | null
++    activeTurnStartedAt?: number | null
+     backgroundTaskCount?: number
+     contextSize?: number
+     contextCacheRead?: number
+@@ -458,7 +473,9 @@ export function StatusBar(props: {
+                             className={`h-2 w-2 rounded-full ${connectionStatus.dotColor} ${connectionStatus.isPulsing ? 'animate-pulse' : ''}`}
+                         />
+                         <span className={`whitespace-nowrap text-xs ${connectionStatus.color}`}>
+-                            {connectionStatus.text}
++                            {connectionStatus.isWorking
++                                ? <WorkingLabel label={props.workingLabel} startedAt={props.activeTurnStartedAt} />
++                                : connectionStatus.text}
+                         </span>
+                     </div>
+                 )}
+diff --git a/web/src/components/SessionChat.tsx b/web/src/components/SessionChat.tsx
+index e84259de2991f1e0b3ea0410b9dd85add9987560..01ed558c158d527876efdac42e28771f25307c6f 100644
+--- a/web/src/components/SessionChat.tsx
++++ b/web/src/components/SessionChat.tsx
+@@ -29,6 +29,8 @@ import { reconcileChatBlocks } from '@/chat/reconcile'
+ import { buildConversationOutline } from '@/chat/outline'
+ import { buildVisibleChatBlocks, isToolGroupBlock, type ToolGroupBlock, type VisibleChatBlock, visibleBlockRole } from '@/chat/toolGroups'
+ import { filterConciseChatBlocks } from '@/chat/conciseView'
++import { getWorkingLabel } from '@/chat/workingLabel'
++import { useWorkingTurn } from '@/hooks/useWorkingTurn'
+ import { getAssistantResponseGroups, hasUnambiguousResponseOwner, responseBlockKey, responseBlockIdentity, responseGroupIdentity } from '@/chat/responseGroups'
+ import { useUnseenBlockCount } from '@/hooks/useUnseenBlockCount'
+ import { useCodexExplorationCollapse } from '@/hooks/useCodexExplorationCollapse'
+@@ -1828,6 +1830,34 @@ function SessionChatInner(props: SessionChatProps) {
+         () => reconcileChatBlocks(reduced.blocks, blocksByIdRef.current),
+         [reduced.blocks]
+     )
++    const hubTurnStartedAt = props.session.activeTurnStartedAt ?? null
++    const workingTurn = useWorkingTurn(props.session.thinking, hubTurnStartedAt)
++    // A history window can end inside an older turn; only the hub's start tells it from this one.
++    const showsWorkingTurn = props.viewMode === 'tail' || hubTurnStartedAt !== null
++    // From the full list: the concise view hides the tool that is running.
++    const workingLabel = useMemo(
++        () => props.session.thinking
++            ? getWorkingLabel({
++                flavor: agentFlavor,
++                model: props.session.model ?? null,
++                blocks: showsWorkingTurn ? reconciled.blocks : [],
++                metadata: props.session.metadata,
++                hubStartedAt: hubTurnStartedAt,
++                startedAt: workingTurn.startedAt,
++                wordSeed: workingTurn.wordSeed
++            })
++            : null,
++        [
++            props.session.thinking,
++            props.session.model,
++            props.session.metadata,
++            hubTurnStartedAt,
++            showsWorkingTurn,
++            workingTurn,
++            agentFlavor,
++            reconciled.blocks
++        ]
++    )
+     const sessionStatus = useMemo(
+         () => buildSessionStatusData({
+             goal: reduced.latestGoal,
+@@ -2720,6 +2750,8 @@ function SessionChatInner(props: SessionChatProps) {
+                         onVoiceSessionResolved={props.onVoiceSessionResolved}
+                         onResumeStoredDraft={() => handleSend('', undefined, null)}
+                         thinking={props.session.thinking}
++                        workingLabel={workingLabel}
++                        activeTurnStartedAt={workingTurn.startedAt}
+                         agentState={props.session.agentState}
+                         onPendingRequestClick={locatePendingRequest}
+                         backgroundTaskCount={props.session.backgroundTaskCount}
+diff --git a/web/src/hooks/useWorkingTurn.test.ts b/web/src/hooks/useWorkingTurn.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d606c4c96a8340fd36c0929a2e973141b58be2b
+--- /dev/null
++++ b/web/src/hooks/useWorkingTurn.test.ts
+@@ -0,0 +1,36 @@
++import { renderHook } from '@testing-library/react'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import { useWorkingTurn } from './useWorkingTurn'
++
++afterEach(() => { vi.useRealTimers() })
++
++function renderTurn(thinking: boolean, startedAt: number | null) {
++    return renderHook((props: { thinking: boolean; startedAt: number | null }) => useWorkingTurn(props.thinking, props.startedAt), {
++        initialProps: { thinking, startedAt }
++    })
++}
++
++describe('useWorkingTurn', () => {
++    it('counts a turn typed in the terminal from when the page saw it begin', () => {
++        vi.useFakeTimers({ now: 5_000 })
++        const { result, rerender } = renderTurn(false, null)
++        rerender({ thinking: true, startedAt: null })
++        expect(result.current).toEqual({ startedAt: 5_000, wordSeed: 5_000 })
++        vi.setSystemTime(9_000)
++        rerender({ thinking: false, startedAt: null })
++        expect(result.current.startedAt).toBeNull()
++        rerender({ thinking: true, startedAt: null })
++        expect(result.current).toEqual({ startedAt: 9_000, wordSeed: 9_000 })
++    })
++
++    it('uses the hub start, and keeps the word when that start moves', () => {
++        const { result, rerender } = renderTurn(false, null)
++        rerender({ thinking: true, startedAt: 100 })
++        rerender({ thinking: true, startedAt: 300 })
++        expect(result.current).toEqual({ startedAt: 300, wordSeed: 100 })
++    })
++
++    it('has no start for a terminal turn that was already running', () => {
++        expect(renderTurn(true, null).result.current.startedAt).toBeNull()
++    })
++})
+diff --git a/web/src/hooks/useWorkingTurn.ts b/web/src/hooks/useWorkingTurn.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aacef5e1af4e39f609ee7198897bf8ba995c4ecf
+--- /dev/null
++++ b/web/src/hooks/useWorkingTurn.ts
+@@ -0,0 +1,27 @@
++import { useMemo, useState } from 'react'
++import { useHubClock } from '@/lib/app-context'
++
++/**
++ * Start time, on the hub's clock, and word seed of the running turn. The hub stamps
++ * only turns that begin with a prompt sent to an idle agent. For others, such as a
++ * scheduled prompt or one typed in the agent's terminal, use the moment this page
++ * saw the turn begin; a page opened later has no start to count from.
++ */
++export function useWorkingTurn(thinking: boolean, hubStartedAt: number | null): {
++    startedAt: number | null
++    wordSeed: number
++} {
++    const hubClock = useHubClock()
++    const readClock = () => Math.round(hubClock?.now() ?? Date.now())
++    const [turn, setTurn] = useState(() => ({ thinking, seenAt: null as number | null, wordSeed: hubStartedAt ?? readClock() }))
++    let current = turn
++    if (turn.thinking !== thinking) {
++        const now = readClock()
++        // The hub moves its start while the prompt waits in the queue; the seed stays.
++        current = { thinking, seenAt: thinking ? now : null, wordSeed: hubStartedAt ?? now }
++        setTurn(current)
++    }
++    const startedAt = hubStartedAt ?? current.seenAt
++    const { wordSeed } = current
++    return useMemo(() => ({ startedAt, wordSeed }), [startedAt, wordSeed])
++}

@@ -1,0 +1,2517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 9 Dec 2026 04:11:28 +0800
+Subject: [PATCH 07/42] Carry upstream PR #2459: fix(cli): send ready only when
+ no input is pending
+
+Source-PR: tiann/hapi#2459 @ 0ee9dae29af6136d824dbe095f1e747503676f35
+---
+ cli/src/agent/readyPolicy.guard.test.ts       |  33 +
+ cli/src/agent/readyPolicy.test.ts             |  14 +
+ cli/src/agent/readyPolicy.ts                  |   9 +
+ cli/src/agy/agyAcpRemoteLauncher.ts           |  17 +-
+ .../agy/legacyStreamJson/agyHeadlessDriver.ts |   5 +-
+ cli/src/claude/claudeRemoteLauncher.ts        |   3 +-
+ cli/src/codex/shared/projection.test.ts       |   6 +-
+ cli/src/codex/shared/projection.ts            |   4 +-
+ cli/src/codex/shared/queue.ts                 | 128 ++-
+ .../shared/root.ready.destination.test.ts     | 143 +++
+ cli/src/codex/shared/root.test.ts             | 972 +++++++++++++++++-
+ cli/src/codex/shared/root.ts                  | 264 ++++-
+ cli/src/codex/shared/runtime.ts               |   1 +
+ cli/src/copilot/copilotRemoteLauncher.ts      |   5 +-
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     |   3 +-
+ cli/src/cursor/cursorLegacyRemoteLauncher.ts  |   5 +-
+ cli/src/dsh/dshRemoteLauncher.ts              |  19 +-
+ cli/src/grok/grokRemoteLauncher.ts            |   5 +-
+ cli/src/kimi/kimiRemoteLauncher.ts            |   5 +-
+ cli/src/opencode/opencodeRemoteLauncher.ts    |   5 +-
+ 20 files changed, 1523 insertions(+), 123 deletions(-)
+ create mode 100644 cli/src/agent/readyPolicy.guard.test.ts
+ create mode 100644 cli/src/agent/readyPolicy.test.ts
+ create mode 100644 cli/src/agent/readyPolicy.ts
+ create mode 100644 cli/src/codex/shared/root.ready.destination.test.ts
+
+diff --git a/cli/src/agent/readyPolicy.guard.test.ts b/cli/src/agent/readyPolicy.guard.test.ts
+new file mode 100644
+index 000000000..f29641548
+--- /dev/null
++++ b/cli/src/agent/readyPolicy.guard.test.ts
+@@ -0,0 +1,33 @@
++import { readdir, readFile } from 'node:fs/promises';
++import { join, relative } from 'node:path';
++import { describe, expect, it } from 'vitest';
++
++const sourceRoot = join(import.meta.dirname, '..');
++// Platform separators on both sides: relative() returns backslashes on Windows.
++const policySource = join('agent', 'readyPolicy.ts');
++// Regression tripwire: catches the literal sendSessionEvent({ type: 'ready' })
++// form outside the policy. Novel indirections (prebuilt event objects, helper
++// wrappers) stay review concerns rather than covered shapes.
++const directReadyEvent = /sendSessionEvent\s*\(\s*\{\s*type\s*:\s*['"]ready['"]/;
++
++async function sourceFiles(directory: string): Promise<string[]> {
++    const entries = await readdir(directory, { withFileTypes: true });
++    const files = await Promise.all(entries.map(async entry => {
++        const path = join(directory, entry.name);
++        if (entry.isDirectory()) return sourceFiles(path);
++        return /\.(?:ts|tsx)$/.test(entry.name) && !/\.test\.(?:ts|tsx)$/.test(entry.name) ? [path] : [];
++    }));
++    return files.flat();
++}
++
++describe('ready event policy boundary', () => {
++    it('regression tripwire: no literal ready emits outside the shared policy', async () => {
++        const offenders: string[] = [];
++        for (const file of await sourceFiles(sourceRoot)) {
++            const path = relative(sourceRoot, file);
++            if (path === policySource || !directReadyEvent.test(await readFile(file, 'utf8'))) continue;
++            offenders.push(path);
++        }
++        expect(offenders).toEqual([]);
++    });
++});
+diff --git a/cli/src/agent/readyPolicy.test.ts b/cli/src/agent/readyPolicy.test.ts
+new file mode 100644
+index 000000000..4090eb013
+--- /dev/null
++++ b/cli/src/agent/readyPolicy.test.ts
+@@ -0,0 +1,14 @@
++import { describe, expect, it, vi } from 'vitest';
++import { emitReadyIfIdle } from './readyPolicy';
++
++describe('emitReadyIfIdle', () => {
++    it('sends ready only when no input is pending', () => {
++        const session = { sendSessionEvent: vi.fn() };
++
++        emitReadyIfIdle(session as never, () => true);
++        expect(session.sendSessionEvent).not.toHaveBeenCalled();
++
++        emitReadyIfIdle(session as never, () => false);
++        expect(session.sendSessionEvent).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++});
+diff --git a/cli/src/agent/readyPolicy.ts b/cli/src/agent/readyPolicy.ts
+new file mode 100644
+index 000000000..aae46e5f5
+--- /dev/null
++++ b/cli/src/agent/readyPolicy.ts
+@@ -0,0 +1,9 @@
++import type { ApiSessionClient } from '@/api/apiSession';
++
++type ReadyEventSender = Pick<ApiSessionClient, 'sendSessionEvent'>;
++
++/** Sends ready only after the caller confirms that no input remains to run. */
++export function emitReadyIfIdle(session: ReadyEventSender, hasPendingInput: () => boolean): void {
++    if (hasPendingInput()) return;
++    session.sendSessionEvent({ type: 'ready' });
++}
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index fd17abf79..e727c963f 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -6,6 +6,7 @@ import { RPC_METHODS, splitAgyModelSelection } from '@hapi/protocol';
+ import type { PermissionMode as ProtocolPermissionMode } from '@hapi/protocol/types';
+ import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { hashObject } from '@/utils/deterministicJson';
+ import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -882,9 +883,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                     this.syncTranscriptCursor();
+                     if (!this.usesLiveWakeupRendering()) await this.advanceBackendCursor();
+                     session.onThinkingChange(false);
+-                    if (session.queue.size() === 0 && !this.shouldExit) {
+-                        session.sendSessionEvent({ type: 'ready' });
+-                    }
++                    emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+                     return;
+                 }
+                 if (session.queue.size() > 0) {
+@@ -959,9 +958,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                         );
+                     }
+                     session.onThinkingChange(false);
+-                    if (session.queue.size() === 0 && !this.shouldExit) {
+-                        session.sendSessionEvent({ type: 'ready' });
+-                    }
++                    emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+                     return;
+                 }
+ 
+@@ -971,9 +968,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                     this.pausedWakeupStepIndex = inspection.latestStepIndex;
+                     if (this.usesLiveWakeupRendering()) await this.backend?.flushPendingMessageBuffers();
+                     session.onThinkingChange(false);
+-                    if (session.queue.size() === 0 && !this.shouldExit) {
+-                        session.sendSessionEvent({ type: 'ready' });
+-                    }
++                    emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+                     return;
+                 }
+ 
+@@ -1565,9 +1560,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+             }
+             session.onThinkingChange(false);
+             await this.permissionHandler?.cancelAll('Prompt finished');
+-            if (session.queue.size() === 0 && !this.shouldExit) {
+-                session.sendSessionEvent({ type: 'ready' });
+-            }
++            emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+         }
+     }
+ 
+diff --git a/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts b/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
+index e0f5c28c2..addf4c5ec 100644
+--- a/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
++++ b/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
+@@ -1,6 +1,7 @@
+ import React from 'react';
+ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay';
+ import { AgyPlannerAccumulator, parseAgyNdjsonLine } from './agyNdjsonParser';
+ import type { AgySession } from '../session';
+@@ -874,9 +875,7 @@ export class AgyHeadlessDriver extends RemoteLauncherBase {
+                         // Turn completed: the user-facing ready signal (waiting
+                         // for input) fires once thinking has stopped and the queue
+                         // is empty — NOT at conversation-id discovery.
+-                        if (accepted && session.queue.size() === 0 && !turnController.signal.aborted) {
+-                            session.client.sendSessionEvent({ type: 'ready' });
+-                        }
++                        emitReadyIfIdle(session.client, () => !accepted || session.queue.size() > 0 || turnController.signal.aborted);
+                     }
+                 } finally {
+                     this.loopAbortController.signal.removeEventListener('abort', onLoopAbort);
+diff --git a/cli/src/claude/claudeRemoteLauncher.ts b/cli/src/claude/claudeRemoteLauncher.ts
+index 33db18491..e28e7136e 100644
+--- a/cli/src/claude/claudeRemoteLauncher.ts
++++ b/cli/src/claude/claudeRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import { Session } from "./session";
+ import { claudeRemote, type ClaudeSteerTarget, type CompactSummaryPayload } from "./claudeRemote";
+ import { convertAgentMessage } from "@/agent/messageConverter";
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { PermissionHandler } from "./utils/permissionHandler";
+ import { Future } from "@/utils/future";
+ import { hashObject } from "@/utils/deterministicJson";
+@@ -872,7 +873,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
+                                 `(hasPending=${Boolean(pending)}, queueSize=${session.queue.size()})`
+                             );
+                             if (!pending && session.queue.size() === 0) {
+-                                session.client.sendSessionEvent({ type: 'ready' });
++                                emitReadyIfIdle(session.client, () => Boolean(pending) || session.queue.size() > 0);
+                                 logger.debug('[claudeRemoteLauncher][async-debug] ready event sent to hub');
+                             } else {
+                                 logger.debug('[claudeRemoteLauncher][async-debug] ready event suppressed (pending input exists)');
+diff --git a/cli/src/codex/shared/projection.test.ts b/cli/src/codex/shared/projection.test.ts
+index 1e1e6c613..6589420f1 100644
+--- a/cli/src/codex/shared/projection.test.ts
++++ b/cli/src/codex/shared/projection.test.ts
+@@ -52,7 +52,7 @@ describe('shared history projection', () => {
+         const projection = new SharedCodexProjection(session, 'thread', committed);
+         await projection.notification('item/completed', { threadId: 'thread', turnId: 'turn',
+             item: { id: 'item', type: 'userMessage', clientId: 'native-batch', content } });
+-        expect(committed).toHaveBeenCalledWith('native-batch', content);
++        expect(committed).toHaveBeenCalledWith('native-batch', content, 'turn');
+         expect(user.mock.calls).toEqual([['A', undefined, 'original-A'], ['B', undefined, 'original-B']]);
+         expect(metadata.conversationHistoryTurns).toEqual({ 'original-A': 'turn', 'original-B': 'turn' });
+         expect(metadata.conversationHistoryPoints).toEqual({ 'original-A': true });
+@@ -115,7 +115,7 @@ describe('shared history projection', () => {
+         const item = { type: 'userMessage', id: 'native-answer', clientId: 'client-answer', content: [{ type: 'text', text }] };
+         await projection.notification('item/completed', { threadId: 'thread', turnId: 'turn', item });
+         expect(observe).toHaveBeenCalledWith('thread', item);
+-        expect(committed).toHaveBeenCalledWith('client-answer', item.content);
++        expect(committed).toHaveBeenCalledWith('client-answer', item.content, 'turn');
+         expect(sendUserMessage).toHaveBeenCalledWith('Which client?\nWeb', undefined, 'client-answer');
+     });
+     it('displays async answers per original batch member and retains the first fork boundary', async () => {
+@@ -133,7 +133,7 @@ describe('shared history projection', () => {
+         const projection = new SharedCodexProjection(session, 'thread', committed, undefined, undefined, observe);
+         const item = { id: 'native-answer', type: 'userMessage', clientId: 'native-batch', content };
+         await projection.notification('item/completed', { threadId: 'thread', turnId: 'turn', item });
+-        expect(committed).toHaveBeenCalledWith('native-batch', content);
++        expect(committed).toHaveBeenCalledWith('native-batch', content, 'turn');
+         expect(user.mock.calls).toEqual([['Which client?\nWeb', undefined, 'answer-original'], ['Ordinary follow-up', undefined, 'followup-original']]);
+         expect(metadata.conversationHistoryTurns).toEqual({ 'answer-original': 'turn', 'followup-original': 'turn' });
+         expect(metadata.conversationHistoryPoints).toEqual({ 'answer-original': true });
+diff --git a/cli/src/codex/shared/projection.ts b/cli/src/codex/shared/projection.ts
+index 6493ff3bf..b17ff4ec7 100644
+--- a/cli/src/codex/shared/projection.ts
++++ b/cli/src/codex/shared/projection.ts
+@@ -67,7 +67,7 @@ export class SharedCodexProjection {
+     private readonly compactionSummaries: CodexCompactionSummaryLookup;
+     private summaryThread: unknown;
+     constructor(private readonly session: ApiSessionClient, readonly threadId: string,
+-        private readonly committed: (id: string, content?: unknown) => Promise<void | Array<{ id: string; input: unknown }>>,
++        private readonly committed: (id: string, content: unknown, turnId: string | undefined) => Promise<void | Array<{ id: string; input: unknown }>>,
+         private readonly parentThreadId?: string, private readonly readSummaryThread?: () => Promise<unknown>,
+         private readonly observeItem?: (threadId: string, item: unknown) => void) {
+         this.compactionSummaries = new CodexCompactionSummaryLookup(threadId);
+@@ -201,7 +201,7 @@ export class SharedCodexProjection {
+         if (!this.parentThreadId && (method === 'item/started' || method === 'item/completed') && item.type === 'userMessage') {
+             const id = string(item.clientId ?? item.clientUserMessageId) ?? (itemId ? `codex:${this.threadId}:user:${itemId}` : undefined);
+             if (id) {
+-                const aliases = await this.committed(id, item.content);
++                const aliases = await this.committed(id, item.content, turnId);
+                 for (const member of aliases ?? [{ id, input: item.content }]) {
+                     const firstInTurn = turnId ? [...this.turns].find(([, value]) => value === turnId)?.[0] : undefined;
+                     if (turnId) this.turns.set(member.id, turnId);
+diff --git a/cli/src/codex/shared/queue.ts b/cli/src/codex/shared/queue.ts
+index b48b7db2d..01f0a807d 100644
+--- a/cli/src/codex/shared/queue.ts
++++ b/cli/src/codex/shared/queue.ts
+@@ -35,6 +35,7 @@ type Removal = z.infer<typeof RemovalSchema>;
+ type Version = z.infer<typeof VersionSchema>;
+ type Batch = z.infer<typeof BatchSchema>;
+ type Submission = z.infer<typeof SubmissionSchema>;
++type EntryTransition = { id: string; state: Entry['state']; confirmed: boolean; live?: boolean; turnId?: string };
+ 
+ const NATIVE_MUTATIONS = new Set([
+     'thread/queue/add', 'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder', 'thread/queue/start'
+@@ -76,11 +77,13 @@ export class SharedCodexQueue {
+     private batches: Record<string, Batch> = {};
+     private operations: Promise<unknown> = Promise.resolve();
+     private writes = Promise.resolve();
++    private confirmedUnknown = new WeakSet<Entry>();
+     constructor(private readonly client: Pick<CodexAppServerClient, 'request'>, readonly threadId: string,
+         private readonly file: string, private readonly consumed: (ids: string[], steered?: boolean) => void,
+         private readonly uncertain: (ids: string[]) => void,
+         private readonly mirror?: (id: string, input: QueueInput | null) => void,
+-        private readonly requeued?: (ids: string[]) => Promise<unknown>) {}
++        private readonly requeued?: (ids: string[]) => Promise<unknown>,
++        private readonly observeTransition?: (transition: EntryTransition) => void) {}
+ 
+     async load(): Promise<void> {
+         let raw: unknown;
+@@ -117,6 +120,37 @@ export class SharedCodexQueue {
+     }
+     owns(id: string): boolean { return id in this.entries; }
+     state(id: string): Entry['state'] | undefined { return this.entries[id]?.state; }
++    hasPendingInput(): boolean {
++        // A queue read can span turns before history identifies the missing entries.
++        return Object.values(this.entries).some(entry => entry.state === 'queued' || this.confirmedUnknown.has(entry));
++    }
++
++    sampleReadinessDrain(): Promise<(() => boolean) | undefined> {
++        const sample: Promise<(() => boolean) | undefined> = this.serial(async () => {
++            const items = await this.list();
++            if (items.length > 0) return;
++            // A read-only sample must not move queued entries to unknown; a live
++            // reconcile records the transition so compaction status stays visible.
++            if (Object.values(this.entries).some(entry => entry.state === 'queued')) return;
++            return () => {
++                // The history read runs outside the queue lock, so intervening work invalidates the sample.
++                if (this.operations !== sample) return false;
++                this.confirmedUnknown = new WeakSet<Entry>();
++                return true;
++            };
++        });
++        return sample;
++    }
++
++    private setEntryState(id: string, entry: Entry, state: Entry['state'], evidence?: { live?: boolean; turnId?: string }): void {
++        if (entry.state === state) return;
++        const confirmed = entry.state === 'queued' || this.confirmedUnknown.has(entry);
++        entry.state = state;
++        // A queue read can lose sight of input before history identifies its destination.
++        if (state === 'unknown' && confirmed) this.confirmedUnknown.add(entry);
++        else this.confirmedUnknown.delete(entry);
++        this.observeTransition?.({ id, state, confirmed, ...evidence });
++    }
+ 
+     private nativeIdFor(entry: Entry): string | undefined {
+         if (entry.detachedSteer) return undefined;
+@@ -175,7 +209,7 @@ export class SharedCodexQueue {
+             if (removal.intent === 'steer') {
+                 entry.detachedSteer = true;
+             } else if (entry.state !== 'consumed' && entry.state !== 'canceled') {
+-                entry.state = 'canceled'; this.mirror?.(removal.id, null);
++                this.setEntryState(removal.id, entry, 'canceled'); this.mirror?.(removal.id, null);
+             }
+         }
+     }
+@@ -203,12 +237,12 @@ export class SharedCodexQueue {
+      * redelivery. For a batch synthetic client ID, only an exact accepted
+      * content match may acknowledge that version's original members. */
+     async committed(id: string): Promise<void>;
+-    async committed(id: string, actualContent: unknown): Promise<Array<{ id: string; input: QueueInput }> | undefined>;
+-    async committed(id: string, actualContent?: unknown): Promise<Array<{ id: string; input: QueueInput }> | undefined | void> {
++    async committed(id: string, actualContent: unknown, turnId?: string): Promise<Array<{ id: string; input: QueueInput }> | undefined>;
++    async committed(id: string, actualContent?: unknown, turnId?: string): Promise<Array<{ id: string; input: QueueInput }> | undefined | void> {
+         const batch = this.batches[id];
+         if (!batch) {
+             const entry = this.entries[id] ??= { state: 'consumed', input: [] };
+-            entry.state = 'consumed';
++            this.setEntryState(id, entry, 'consumed', { turnId });
+             await this.save(); this.consumed([id]);
+             return undefined;
+         }
+@@ -230,7 +264,7 @@ export class SharedCodexQueue {
+                 if (normalizeContent(entry.input) !== normalizeContent(member.input)) {
+                     entry.input = member.input; this.mirror?.(member.id, member.input);
+                 }
+-                entry.state = 'consumed';
++                this.setEntryState(member.id, entry, 'consumed', { turnId });
+             }
+         }
+         this.withdrawRemovals(batch, version);
+@@ -252,18 +286,18 @@ export class SharedCodexQueue {
+         } while (cursor);
+         return items;
+     }
+-    reconcile(): Promise<string[]> { return this.serial(() => this.reconcileLocked()); }
+-    private async reconcileLocked(): Promise<string[]> {
++    reconcile(source: 'live' | 'refresh' = 'live'): Promise<string[]> { return this.serial(() => this.reconcileLocked(source === 'live')); }
++    private async reconcileLocked(live = false, items?: Submission[]): Promise<string[]> {
+         const present = new Set<string>();
+         const presentMembers = new Set<string>();
+-        for (const item of await this.list()) {
++        for (const item of items ?? await this.list()) {
+             const id = item.clientUserMessageId; present.add(id);
+             const batch = this.batches[id];
+             if (batch) { this.reconcileBatch(batch, item, presentMembers); continue; }
+             const entry = this.entries[id] ??= { input: item.input, state: 'queued' };
+             if (entry.state !== 'consumed' && entry.state !== 'canceled') {
+                 const changed = entry.nativeId !== item.id || JSON.stringify(entry.input) !== JSON.stringify(item.input);
+-                entry.nativeId = item.id; entry.input = item.input; entry.state = 'queued';
++                entry.nativeId = item.id; entry.input = item.input; this.setEntryState(id, entry, 'queued');
+                 if (changed) this.mirror?.(id, item.input);
+             }
+         }
+@@ -273,7 +307,7 @@ export class SharedCodexQueue {
+         for (const [id, entry] of Object.entries(this.entries)) {
+             if (entry.state !== 'queued') continue;
+             if (entry.batchId ? !presentMembers.has(id) : !present.has(id)) {
+-                entry.state = 'unknown'; dequeued.push(id);
++                this.setEntryState(id, entry, 'unknown', { live }); dequeued.push(id);
+             }
+         }
+         for (const batch of Object.values(this.batches)) {
+@@ -326,7 +360,7 @@ export class SharedCodexQueue {
+             const entry = this.entries[member.id] ??= { input: member.input, state: 'queued' };
+             if (entry.state === 'consumed' || entry.state === 'canceled') continue;
+             const changed = entry.nativeId !== item.id || JSON.stringify(entry.input) !== JSON.stringify(member.input);
+-            entry.nativeId = item.id; entry.input = member.input; entry.state = 'queued';
++            entry.nativeId = item.id; entry.input = member.input; this.setEntryState(member.id, entry, 'queued');
+             delete entry.detachedSteer;
+             if (changed) this.mirror?.(member.id, member.input);
+         }
+@@ -349,7 +383,7 @@ export class SharedCodexQueue {
+                 // Do not delete and later restore stale contents from the ledger.
+                 const unknown: string[] = [];
+                 for (const [id, entry] of Object.entries(this.entries)) {
+-                    if (entry.state === 'queued') entry.state = 'unknown';
++                    if (entry.state === 'queued') this.setEntryState(id, entry, 'unknown');
+                     if (entry.state === 'unknown') unknown.push(id);
+                 }
+                 await this.save(); if (unknown.length) this.uncertain(unknown);
+@@ -359,7 +393,7 @@ export class SharedCodexQueue {
+             for (const [id, entry] of Object.entries(this.entries)) {
+                 if (!['queued', 'unknown'].includes(entry.state)) continue;
+                 // Persist uncertainty before deletion; a lost ACK cannot authorize replay.
+-                entry.state = 'unknown';
++                this.setEntryState(id, entry, 'unknown');
+                 const nativeId = this.nativeIdFor(entry);
+                 // The whole-submission delete also changes the batch; journal it with the members.
+                 for (const batch of Object.values(this.batches)) {
+@@ -380,7 +414,7 @@ export class SharedCodexQueue {
+             // A whole-submission delete proves every member of that submission gone.
+             for (const [id, entry] of Object.entries(this.entries)) {
+                 const nativeId = this.nativeIdFor(entry);
+-                if (entry.state === 'unknown' && nativeId && deleted.has(nativeId)) entry.state = 'released';
++                if (entry.state === 'unknown' && nativeId && deleted.has(nativeId)) this.setEntryState(id, entry, 'released');
+             }
+             for (const batch of Object.values(this.batches)) {
+                 if (deleted.has(batch.nativeId) && batch.state !== 'consumed') batch.state = 'released';
+@@ -400,7 +434,7 @@ export class SharedCodexQueue {
+     private async deletedLocked(nativeId: string): Promise<void> {
+         for (const [id, entry] of Object.entries(this.entries)) {
+             if (this.nativeIdFor(entry) !== nativeId || entry.state === 'consumed') continue;
+-            entry.state = 'canceled'; this.mirror?.(id, null);
++            this.setEntryState(id, entry, 'canceled'); this.mirror?.(id, null);
+         }
+         for (const batch of Object.values(this.batches)) {
+             if (batch.nativeId === nativeId && batch.state !== 'consumed') batch.state = 'canceled';
+@@ -419,8 +453,8 @@ export class SharedCodexQueue {
+             if (method === 'thread/queue/delete' && nativeId) {
+                 // Journal group/member uncertainty before the RPC so a lost
+                 // response cannot authorize replay.
+-                for (const entry of Object.values(this.entries)) {
+-                    if (this.nativeIdFor(entry) === nativeId && ['queued', 'unknown'].includes(entry.state)) entry.state = 'unknown';
++                for (const [id, entry] of Object.entries(this.entries)) {
++                    if (this.nativeIdFor(entry) === nativeId && entry.state === 'queued') this.setEntryState(id, entry, 'unknown');
+                 }
+                 for (const batch of Object.values(this.batches)) {
+                     if (batch.nativeId === nativeId && ['queued', 'unknown'].includes(batch.state)) batch.state = 'unknown';
+@@ -465,7 +499,7 @@ export class SharedCodexQueue {
+                 const entry = this.entries[first.id];
+                 if (entry && entry.state !== 'consumed') {
+                     if (normalizeContent(entry.input) !== normalizeContent(input)) this.mirror?.(first.id, input);
+-                    entry.input = input; entry.state = 'queued';
++                    entry.input = input; this.setEntryState(first.id, entry, 'queued');
+                 }
+             }
+             if (batch.state !== 'consumed' && batch.state !== 'canceled') batch.state = 'queued';
+@@ -508,7 +542,7 @@ export class SharedCodexQueue {
+             const response = z.object({ queuedSubmission: SubmissionSchema }).parse(await this.client.request('thread/queue/add', {
+                 threadId: this.threadId, input, clientUserMessageId: id
+             }));
+-            if (entry.state !== 'consumed') { entry.state = 'queued'; entry.nativeId = response.queuedSubmission.id; }
++            if (entry.state !== 'consumed') { this.setEntryState(id, entry, 'queued'); entry.nativeId = response.queuedSubmission.id; }
+             await this.save();
+             if (resumeInterrupted) {
+                 // Atomic idle precondition upstream: a competing terminal cannot turn this into steer.
+@@ -516,7 +550,7 @@ export class SharedCodexQueue {
+             }
+         } catch (error) {
+             if (entry.state !== 'consumed') {
+-                entry.state = indeterminate(error) ? 'unknown' : 'rejected';
++                this.setEntryState(id, entry, indeterminate(error) ? 'unknown' : 'rejected');
+                 await this.save();
+                 if (entry.state === 'unknown') this.uncertain([id]);
+             }
+@@ -536,7 +570,7 @@ export class SharedCodexQueue {
+         this.entries[id] = entry; await this.save();
+         const tail = (await this.list()).at(-1);
+         if (entry.state === 'consumed') return;
+-        entry.state = 'unknown';
++        this.setEntryState(id, entry, 'unknown');
+         const batch = tail ? this.batches[tail.clientUserMessageId] : undefined;
+         // Never cross a mode boundary, and never extend a tail whose own append/update outcome is still unknown.
+         const version = batch && batch.state === 'queued' && batch.key === batchKey
+@@ -559,7 +593,7 @@ export class SharedCodexQueue {
+             });
+             this.validateUpdate(response, batch, proposal.input);
+             this.supersedeOlder(batch, proposal);
+-            if (entry.state !== 'consumed') { entry.state = 'queued'; entry.nativeId = batch.nativeId; }
++            if (entry.state !== 'consumed') { this.setEntryState(id, entry, 'queued'); entry.nativeId = batch.nativeId; }
+             if (batch.state !== 'consumed' && batch.state !== 'canceled') batch.state = 'queued';
+             await this.save();
+             if (resumeInterrupted) await this.client.request('thread/queue/start', { threadId: this.threadId }).catch(() => {});
+@@ -573,10 +607,10 @@ export class SharedCodexQueue {
+                 await this.createBatch(entry, id, input, resumeInterrupted, batch.key);
+                 return;
+             }
+-            if (indeterminate(error)) { entry.state = 'unknown'; batch.state = 'unknown'; this.uncertain([id]); }
++            if (indeterminate(error)) { this.setEntryState(id, entry, 'unknown'); batch.state = 'unknown'; this.uncertain([id]); }
+             else {
+                 // Definite rejection: the append was not applied, so the pre-RPC state is accurate again.
+-                entry.state = 'rejected'; proposal.status = 'superseded'; batch.current = previousCurrent;
++                this.setEntryState(id, entry, 'rejected'); proposal.status = 'superseded'; batch.current = previousCurrent;
+                 if (batch.state === 'unknown') batch.state = previousState;
+             }
+             await this.save();
+@@ -596,12 +630,12 @@ export class SharedCodexQueue {
+                 threadId: this.threadId, input, clientUserMessageId: clientId
+             }));
+             batch.nativeId = response.queuedSubmission.id;
+-            if (entry.state !== 'consumed') { entry.state = 'queued'; entry.nativeId = response.queuedSubmission.id; batch.state = 'queued'; }
++            if (entry.state !== 'consumed') { this.setEntryState(id, entry, 'queued'); entry.nativeId = response.queuedSubmission.id; batch.state = 'queued'; }
+             await this.save();
+             if (resumeInterrupted) await this.client.request('thread/queue/start', { threadId: this.threadId }).catch(() => {});
+         } catch (error) {
+             if (entry.state !== 'consumed') {
+-                entry.state = indeterminate(error) ? 'unknown' : 'rejected';
++                this.setEntryState(id, entry, indeterminate(error) ? 'unknown' : 'rejected');
+                 batch.state = entry.state === 'unknown' ? 'unknown' : 'rejected';
+                 await this.save();
+                 if (entry.state === 'unknown') this.uncertain([id]);
+@@ -616,20 +650,20 @@ export class SharedCodexQueue {
+             if (!entry) return 'indeterminate';
+             if (entry.state === 'consumed') return 'consumed';
+             if (entry.state === 'canceled' || entry.state === 'rejected' || entry.state === 'released') {
+-                entry.state = 'canceled'; await this.save(); return true;
++                this.setEntryState(id, entry, 'canceled'); await this.save(); return true;
+             }
+             if (entry.batchId) return this.cancelBatchMember(entry, id);
+             try { await this.reconcileLocked(); }
+             catch { this.uncertain([id]); return 'indeterminate'; }
+             if (this.state(id) === 'consumed') return 'consumed';
+             if (!entry.nativeId) return 'indeterminate';
+-            entry.state = 'unknown'; await this.save();
++            this.setEntryState(id, entry, 'unknown'); await this.save();
+             try {
+                 const result = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
+                     threadId: this.threadId, queuedSubmissionId: entry.nativeId
+                 }));
+                 if (this.state(id) === 'consumed') return 'consumed';
+-                if (result.deleted) { entry.state = 'canceled'; await this.save(); return true; }
++                if (result.deleted) { this.setEntryState(id, entry, 'canceled'); await this.save(); return true; }
+                 this.uncertain([id]); return 'indeterminate';
+             } catch { this.uncertain([id]); return 'indeterminate'; }
+         });
+@@ -648,13 +682,13 @@ export class SharedCodexQueue {
+         const survivors = version.members.filter(candidate => candidate.id !== id);
+         if (survivors.length === 0) {
+             // Delete the native submission only when removing the final member.
+-            entry.state = 'unknown'; batch.state = 'unknown'; await this.save();
++            this.setEntryState(id, entry, 'unknown'); batch.state = 'unknown'; await this.save();
+             try {
+                 const result = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
+                     threadId: this.threadId, queuedSubmissionId: batch.nativeId
+                 }));
+                 if (this.state(id) === 'consumed') return 'consumed';
+-                if (result.deleted) { entry.state = 'canceled'; batch.state = 'canceled'; await this.save(); this.mirror?.(id, null); return true; }
++                if (result.deleted) { this.setEntryState(id, entry, 'canceled'); batch.state = 'canceled'; await this.save(); this.mirror?.(id, null); return true; }
+                 this.uncertain([id]); return 'indeterminate';
+             } catch { if (this.state(id) === 'consumed') return 'consumed'; this.uncertain([id]); return 'indeterminate'; }
+         }
+@@ -664,13 +698,13 @@ export class SharedCodexQueue {
+             [...(version.removed ?? []), { id, input: member.input, intent: 'cancel' }]);
+         batch.versions.push(proposal); batch.current = batch.versions.length - 1;
+         // Write ahead: the batch outcome is unknown until a confirmed response.
+-        entry.state = 'unknown'; batch.state = 'unknown'; await this.save();
++        this.setEntryState(id, entry, 'unknown'); batch.state = 'unknown'; await this.save();
+         try {
+             const response = await this.client.request('thread/queue/update', { threadId: this.threadId, queuedSubmissionId: batch.nativeId, input: proposal.input });
+             this.validateUpdate(response, batch, proposal.input);
+             this.supersedeOlder(batch, proposal);
+             if (this.state(id) === 'consumed') return 'consumed';
+-            entry.state = 'canceled';
++            this.setEntryState(id, entry, 'canceled');
+             // Only this confirmed response may settle the batch back; an event may have consumed it meanwhile.
+             if (batch.state === 'unknown') batch.state = 'queued';
+             await this.save(); this.mirror?.(id, null);
+@@ -682,7 +716,7 @@ export class SharedCodexQueue {
+             }
+             // Definite rejection: the proposal was not applied, so do not ACK it.
+             proposal.status = 'superseded'; batch.current = previousCurrent;
+-            entry.state = 'queued'; batch.state = 'queued'; await this.save();
++            this.setEntryState(id, entry, 'queued'); batch.state = 'queued'; await this.save();
+             this.uncertain([id]); return 'indeterminate';
+         }
+     }
+@@ -697,7 +731,7 @@ export class SharedCodexQueue {
+                 catch { this.uncertain([id]); return { steered: false, indeterminate: true }; }
+                 if (this.state(id) === 'consumed') return { steered: false, error: 'Message already consumed' };
+                 if (!entry.nativeId || entry.state !== 'queued') return { steered: false, indeterminate: true };
+-                entry.state = 'unknown'; await this.save();
++                this.setEntryState(id, entry, 'unknown'); await this.save();
+                 try {
+                     const response = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
+                         threadId: this.threadId, queuedSubmissionId: entry.nativeId
+@@ -709,7 +743,7 @@ export class SharedCodexQueue {
+             } else return { steered: false, error: 'Message not queued' };
+             try {
+                 await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input: entry.input, clientUserMessageId: id });
+-                entry.state = 'consumed'; await this.save(); this.consumed([id], true); return { steered: true };
++                this.setEntryState(id, entry, 'consumed', { turnId: expectedTurnId }); await this.save(); this.consumed([id], true); return { steered: true };
+             } catch (error) {
+                 if (this.state(id) === 'consumed') return { steered: true };
+                 if (isIndeterminateError(error)) { this.uncertain([id]); return { steered: false, indeterminate: true }; }
+@@ -719,9 +753,9 @@ export class SharedCodexQueue {
+                         const response = z.object({ queuedSubmission: SubmissionSchema }).parse(await this.client.request('thread/queue/add', {
+                             threadId: this.threadId, input: entry.input, clientUserMessageId: id
+                         }));
+-                        if (entry.state !== 'consumed') { entry.state = 'queued'; entry.nativeId = response.queuedSubmission.id; }
+-                    } catch { if (this.state(id) !== 'consumed') { entry.state = 'unknown'; this.uncertain([id]); } }
+-                } else entry.state = 'rejected';
++                        if (entry.state !== 'consumed') { this.setEntryState(id, entry, 'queued'); entry.nativeId = response.queuedSubmission.id; }
++                    } catch { if (this.state(id) !== 'consumed') { this.setEntryState(id, entry, 'unknown'); this.uncertain([id]); } }
++                } else this.setEntryState(id, entry, 'rejected');
+                 await this.save(); return { steered: false, error: error instanceof Error ? error.message : String(error) };
+             }
+         });
+@@ -742,7 +776,7 @@ export class SharedCodexQueue {
+         let proposal: Version | undefined;
+         const previousCurrent = batch.current;
+         if (survivors.length === 0) {
+-            entry.state = 'unknown'; batch.state = 'unknown'; await this.save();
++            this.setEntryState(id, entry, 'unknown'); batch.state = 'unknown'; await this.save();
+             try {
+                 const result = z.object({ deleted: z.boolean() }).parse(await this.client.request('thread/queue/delete', {
+                     threadId: this.threadId, queuedSubmissionId: batch.nativeId
+@@ -754,7 +788,7 @@ export class SharedCodexQueue {
+                 [...(version.removed ?? []), { id, input, intent: 'steer' }]);
+             batch.versions.push(proposal); batch.current = batch.versions.length - 1;
+             // Write ahead: the batch outcome is unknown until a confirmed response.
+-            entry.state = 'unknown'; batch.state = 'unknown'; await this.save();
++            this.setEntryState(id, entry, 'unknown'); batch.state = 'unknown'; await this.save();
+             try {
+                 const response = await this.client.request('thread/queue/update', { threadId: this.threadId, queuedSubmissionId: batch.nativeId, input: proposal.input });
+                 this.validateUpdate(response, batch, proposal.input);
+@@ -767,7 +801,7 @@ export class SharedCodexQueue {
+                     batch.state = 'unknown'; this.uncertain([id]); await this.save(); return { steered: false, indeterminate: true };
+                 }
+                 proposal.status = 'superseded'; batch.current = previousCurrent;
+-                entry.state = 'queued'; batch.state = 'queued'; await this.save();
++                this.setEntryState(id, entry, 'queued'); batch.state = 'queued'; await this.save();
+                 return { steered: false, error: error instanceof Error ? error.message : String(error) };
+             }
+         }
+@@ -775,7 +809,7 @@ export class SharedCodexQueue {
+         entry.detachedSteer = true; await this.save();
+         try {
+             await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input, clientUserMessageId: id });
+-            entry.state = 'consumed'; await this.save(); this.consumed([id], true); return { steered: true };
++            this.setEntryState(id, entry, 'consumed', { turnId: expectedTurnId }); await this.save(); this.consumed([id], true); return { steered: true };
+         } catch (error) {
+             if (this.state(id) === 'consumed') return { steered: true };
+             if (isIndeterminateError(error)) { batch.state = 'unknown'; this.uncertain([id]); await this.save(); return { steered: false, indeterminate: true }; }
+@@ -793,14 +827,14 @@ export class SharedCodexQueue {
+                     proposal.status = 'superseded';
+                     this.supersedeOlder(batch, restoration);
+                     if (batch.state === 'unknown') batch.state = 'queued';
+-                    if (this.state(id) !== 'consumed') entry.state = 'queued';
++                    if (this.state(id) !== 'consumed') this.setEntryState(id, entry, 'queued');
+                     delete entry.detachedSteer;
+                 } catch (restoreError) {
+                     if (this.state(id) === 'consumed') return { steered: true };
+                     if (!indeterminate(restoreError) && queuedSubmissionNotFound(restoreError)) {
+                         restoration.status = 'superseded';
+                         await this.restoreDetachedSteer(entry, id, input);
+-                    } else { entry.state = 'unknown'; batch.state = 'unknown'; this.uncertain([id]); }
++                    } else { this.setEntryState(id, entry, 'unknown'); batch.state = 'unknown'; this.uncertain([id]); }
+                 }
+             } else {
+                 await this.restoreDetachedSteer(entry, id, input);
+@@ -814,7 +848,7 @@ export class SharedCodexQueue {
+         // Both the steer rejection and missing/deleted sibling submission are proven.
+         // Persist replay eligibility before the new add journals its own uncertainty.
+         delete entry.batchId; delete entry.nativeId; delete entry.detachedSteer;
+-        entry.input = input; entry.state = 'released'; await this.save();
++        entry.input = input; this.setEntryState(id, entry, 'released'); await this.save();
+         try { await this.enqueueLegacy(id, input, false); }
+         catch { if (this.state(id) === 'unknown') this.uncertain([id]); }
+     }
+diff --git a/cli/src/codex/shared/root.ready.destination.test.ts b/cli/src/codex/shared/root.ready.destination.test.ts
+new file mode 100644
+index 000000000..011aebdf7
+--- /dev/null
++++ b/cli/src/codex/shared/root.ready.destination.test.ts
+@@ -0,0 +1,143 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import { mkdtemp, readFile, rm, rename as actualRename } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import type { ApiSessionClient } from '@/api/apiSession';
++import type { AgentState, Metadata } from '@/api/types';
++import type { SessionBootstrapResult } from '@/agent/sessionFactory';
++import { SharedCodexRoot, type RootHost } from './root';
++import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
++
++type NativeTurn = { id: string; status: string; items: unknown[] };
++
++vi.mock('node:fs/promises', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('node:fs/promises')>();
++    return { ...actual, rename: vi.fn(actual.rename) };
++});
++vi.mock('../codexAppServerClient', () => ({
++    CodexAppServerClient: class {
++        initialized = false;
++        thread = { id: 'thread', turns: [] as NativeTurn[] };
++        settings: Record<string, unknown> = { model: 'mock', collaborationMode: { mode: 'default' } };
++        queue: Array<{ id: string; clientUserMessageId: unknown; input: unknown }> = [];
++        notify?: (method: string, params: unknown) => void;
++        setNotificationHandler(handler: typeof this.notify) { this.notify = handler; }
++        setTransportAbandonedHandler(_handler: (() => void) | null) {}
++        setServerRequestHandler(_handler: (request: { id: string | number; method: string; params: unknown }) => void) {}
++        async connect() {}
++        async initialize() { this.initialized = true; }
++        isInitialized() { return this.initialized; }
++        async disconnect() { this.initialized = false; }
++        async request(method: string, params: Record<string, unknown> = {}) {
++            if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
++            if (method === 'thread/list') return { data: [] };
++            if (method === 'thread/queue/list') return { data: this.queue };
++            if (method === 'thread/queue/update') {
++                const entry = this.queue.find(item => item.id === params.queuedSubmissionId);
++                if (!entry) throw new Error('queued submission not found');
++                entry.input = params.input;
++                return { queuedSubmission: entry };
++            }
++            if (method === 'thread/queue/add') {
++                const entry = { id: `queued-${this.queue.length}`, clientUserMessageId: params.clientUserMessageId, input: params.input };
++                this.queue.push(entry);
++                return { queuedSubmission: entry };
++            }
++            if (method === 'thread/queue/delete') {
++                const index = this.queue.findIndex(item => item.id === params.queuedSubmissionId);
++                if (index >= 0) this.queue.splice(index, 1);
++                return { deleted: index >= 0 };
++            }
++            throw new Error(`Unexpected request: ${method}`);
++        }
++    },
++    isIndeterminateError: () => false
++}));
++vi.mock('../utils/buildHapiMcpBridge', () => ({ buildHapiMcpBridge: vi.fn(async () => ({
++    mcpServers: {}, server: { stop() {} }
++})) }));
++
++afterEach(() => { vi.restoreAllMocks(); });
++
++describe('ready events', () => {
++    it('defers ready while a control refresh saves consumption for the next turn', async () => {
++        const { rename } = await import('node:fs/promises');
++        const renameMock = vi.mocked(rename);
++        const actualRenameImpl = renameMock.getMockImplementation();
++        const directory = await mkdtemp(join(tmpdir(), 'hapi-ready-'));
++        const state: AgentState = { steeringActive: true };
++        let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex' };
++        metadata.codexRuntime = { kind: 'attached', bindingId: '11111111-1111-4111-8111-111111111111', state: 'attached' };
++        let userMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
++        const rpc = new Map<string, (raw: unknown) => Promise<unknown>>();
++        const events = vi.fn();
++        const consumed = vi.fn();
++        const session = {
++            sessionId: 'sid', getMetadata: () => metadata, hubArchived: false,
++            updateMetadata: (fn: (value: Metadata) => Metadata) => { metadata = fn(metadata); },
++            updateAgentState: (fn: (value: AgentState) => AgentState) => { Object.assign(state, fn(state)); },
++            keepAlive() {},
++            onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
++            onCancelQueuedMessage: () => {}, onRetryQueuedMessage: () => {}, onReconnect: () => {}, on() {},
++            rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
++            sendSessionEvent: events, sendAgentMessage: vi.fn(), emitSessionReady: vi.fn(),
++            sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: vi.fn(), syncNativeQueuedMessage() {},
++            sendSessionDeath() {}, async flush() {}, close() {}
++        } as unknown as ApiSessionClient;
++        const root = new SharedCodexRoot({ session, sessionInfo: { agentState: state }, workingDirectory: directory } as SessionBootstrapResult, {
++            directory, generation: 'test', endpoint: 'mock', settingsFor: () => undefined,
++            create: async () => { throw new Error('Unexpected root creation'); },
++            attached: true, end: async () => {}
++        } satisfies RootHost);
++        await root.prepare();
++        await root.bind('thread', { model: 'mock', thread: { turns: [] } }, true);
++        await root.activate();
++        const native = root.client as unknown as {
++            thread: { id: string; turns: NativeTurn[] };
++            queue: Array<{ id: string; clientUserMessageId: string; input: unknown }>;
++            notify(method: string, params: unknown): void;
++        };
++        const drain = () => (root as unknown as { notifications: Promise<void> }).notifications;
++        try {
++            native.notify('turn/started', { threadId: 'thread', turn: { id: 't1', status: 'inProgress' } });
++            await drain();
++            userMessage?.({ role: 'user', content: { type: 'text', text: 'B' } }, 'b-1');
++            await vi.waitFor(async () => expect(JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')).entries['b-1']?.state).toBe('queued'));
++
++            const queued = native.queue[0]!;
++            native.queue = [];
++            native.thread.turns = [
++                { id: 't1', status: 'completed', items: [] },
++                { id: 't2', status: 'inProgress', items: [{ id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input }] }
++            ];
++
++            const writeStarted = Promise.withResolvers<void>();
++            const write = Promise.withResolvers<void>();
++            renameMock.mockImplementationOnce(async (oldPath, newPath) => {
++                writeStarted.resolve();
++                await write.promise;
++                return (actualRenameImpl ?? actualRename)(oldPath, newPath);
++            });
++            const refresh = vi.spyOn(root, 'refresh');
++            const switchResult = expect(rpc.get(RPC_METHODS.Switch)!({})).rejects.toThrow('control_mode_not_applicable');
++            try {
++                await writeStarted.promise;
++                native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++                // Completion has decided readiness by the time it joins the control refresh.
++                await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
++                expect(events).not.toHaveBeenCalledWith({ type: 'ready' });
++                expect(consumed).not.toHaveBeenCalled();
++            } finally {
++                write.resolve();
++                await switchResult;
++                await drain();
++            }
++
++            expect(consumed).toHaveBeenCalledWith(['b-1'], expect.any(Object));
++            native.thread.turns[1].status = 'completed';
++            native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++            await drain();
++            expect(events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        } finally { await root.close(false); await rm(directory, { recursive: true, force: true }); }
++    });
++});
+diff --git a/cli/src/codex/shared/root.test.ts b/cli/src/codex/shared/root.test.ts
+index 6cdcf64e8..dbe9a0d4e 100644
+--- a/cli/src/codex/shared/root.test.ts
++++ b/cli/src/codex/shared/root.test.ts
+@@ -25,6 +25,7 @@ vi.mock('../codexAppServerClient', () => ({
+         abandoned?: () => void;
+         serverRequest?: (request: NativeRequest) => void;
+         responses: Array<{ id: string | number; result: unknown }> = [];
++        gate?: (method: string) => Promise<void> | undefined;
+         setNotificationHandler(handler: typeof this.notify) { this.notify = handler; }
+         setTransportAbandonedHandler(handler: (() => void) | null) { this.abandoned = handler ?? undefined; }
+         setServerRequestHandler(handler: (request: NativeRequest) => void) { this.serverRequest = handler; }
+@@ -34,6 +35,8 @@ vi.mock('../codexAppServerClient', () => ({
+         isInitialized() { return this.initialized; }
+         async disconnect() { this.initialized = false; }
+         async request(method: string, params: Record<string, unknown> = {}) {
++            const gate = this.gate?.(method);
++            if (gate) await gate;
+             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
+             if (method === 'thread/list') return { data: [] };
+             if (method === 'thread/queue/list') return { data: this.queue };
+@@ -53,6 +56,12 @@ vi.mock('../codexAppServerClient', () => ({
+                 this.queue.push(entry);
+                 return { queuedSubmission: entry };
+             }
++            if (method === 'thread/queue/delete') {
++                const index = this.queue.findIndex(item => item.id === params.queuedSubmissionId);
++                if (index >= 0) this.queue.splice(index, 1);
++                return { deleted: index >= 0 };
++            }
++            if (method === 'thread/goal/get') return { goal: { status: 'active' } };
+             throw new Error(`Unexpected request: ${method}`);
+         }
+     },
+@@ -77,6 +86,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+     if (opts?.attached) metadata.codexRuntime = { kind: 'attached', bindingId: '11111111-1111-4111-8111-111111111111', state: 'attached' };
+     let reconnect: (() => void) | null = null;
+     let userMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
++    let cancelMessage: Parameters<ApiSessionClient['onCancelQueuedMessage']>[0] | undefined;
+     let retryMessage: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0] | undefined;
+     const updateState = vi.fn((fn: (value: AgentState) => AgentState) => { state = fn(state); });
+     const rpc = new Map<string, (raw: unknown) => Promise<unknown>>();
+@@ -92,7 +102,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+         updateMetadata: (fn: (value: Metadata) => Metadata) => { metadata = fn(metadata); },
+         updateAgentState: updateState, keepAlive() {},
+         onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
+-        onCancelQueuedMessage() {},
++        onCancelQueuedMessage: (callback: Parameters<ApiSessionClient['onCancelQueuedMessage']>[0]) => { cancelMessage = callback; },
+         onRetryQueuedMessage: (callback: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0]) => { retryMessage = callback; },
+         onReconnect: (fn: (() => void) | null) => { reconnect = fn; },
+         on(event: string, listener: () => void) {
+@@ -122,10 +132,12 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+         abandoned(): void;
+         serverRequest(request: NativeRequest): void;
+         responses: Array<{ id: string | number; result: unknown }>;
++        gate?: (method: string) => Promise<void> | undefined;
+     };
+     return {
+ session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
+         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
++        cancel: (id: string) => cancelMessage?.(id),
+         retry: (id: string) => retryMessage?.(id),
+         submit: (text: string, id: string) => userMessage?.({ role: 'user', content: { type: 'text', text } }, id), metadata: () => metadata, state: () => state, updateState,
+         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
+@@ -136,6 +148,933 @@ session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
+     };
+ }
+ 
++async function loseDeleteResponse(f: Awaited<ReturnType<typeof fixture>>, id: string) {
++    const request = f.root.client.request.bind(f.root.client);
++    const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++        const response = await request(method, params);
++        if (method === 'thread/queue/delete') throw new Error('Delete response lost');
++        return response as never;
++    });
++    try { await expect(f.cancel(id)).resolves.toBe('indeterminate'); }
++    finally { spy.mockRestore(); }
++}
++
++describe('ready events', () => {
++    it('waits for pending native input before announcing the final completed turn', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'first', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        const queued = f.native.queue.pop()!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 'second', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'second', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('announces ready after the last queued prompt is canceled before it starts', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'first', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        await expect(f.cancel('next-turn')).resolves.toBe(true);
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('announces ready on later turns after a lost delete response', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        first.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        await loseDeleteResponse(f, 'b-1');
++        expect(f.native.queue).toHaveLength(0);
++        expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        for (const id of ['t2', 't3']) {
++            const turn = { id, status: 'inProgress', items: [] };
++            f.native.thread.turns.push(turn);
++            f.native.notify('turn/started', { threadId: 'thread', turn });
++            await f.drain();
++            turn.status = 'completed';
++            f.native.notify('turn/completed', { threadId: 'thread', turn });
++            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++            f.events.mockClear();
++        }
++        expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
++        expect(f.consumed).not.toHaveBeenCalled();
++    });
++
++    it('announces ready after desktop deletion of the last queued prompt with no later turn', async () => {
++        const f = await fixture({ attached: true });
++        await f.root.activate();
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        first.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        f.native.queue = [];
++        f.native.notify('thread/queue/changed', { threadId: 'thread' });
++        await f.drain();
++
++        expect(f.native.queue).toHaveLength(0);
++        expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
++        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++        expect(f.consumed).not.toHaveBeenCalled();
++    });
++
++    it('announces ready after reconnect when the last queued prompt was deleted while disconnected', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        first.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        f.native.queue = [];
++
++        await (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
++        await f.drain();
++
++        expect(f.native.queue).toHaveLength(0);
++        expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
++        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++        expect(f.consumed).not.toHaveBeenCalled();
++    });
++
++    it.each([
++        { scenario: 'the next turn finished while offline', status: 'completed' },
++        { scenario: 'the earlier completion was buffered behind the next start', status: 'failed', buffered: true },
++        { scenario: 'the first reconnect still saw the next turn running', status: 'interrupted', running: true },
++        { scenario: 'only the latest offline completion is visible', status: 'completed', lazy: true },
++        { scenario: 'a later input must be canceled after reconnect', status: 'completed', queued: true }
++    ])('settles owed ready when $scenario', async ({ status, buffered, running, lazy, queued }) => {
++        const f = await fixture();
++        await f.root.activate();
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        first.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++        if (!buffered) await f.drain();
++
++        const input = f.native.queue.pop()!;
++        const next = { id: 't2', status: 'inProgress', items: [
++            { id: 'input-b', type: 'userMessage', clientId: input.clientUserMessageId, content: input.input }
++        ] };
++        f.native.thread.turns.push(next);
++        f.native.notify('turn/started', { threadId: 'thread', turn: next });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++        if (queued) {
++            f.submit('C', 'c-1');
++            await vi.waitFor(async () => expect((await f.ledger()).entries['c-1']?.state).toBe('queued'));
++        }
++
++        const request = f.root.client.request.bind(f.root.client);
++        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (lazy && method === 'thread/read') {
++                return { thread: { id: 'thread', historyMode: 'paginated' } } as never;
++            }
++            if (lazy && method === 'thread/turns/list') return { data: [structuredClone(next)], nextCursor: 'older' } as never;
++            return request(method, params) as never;
++        });
++        const disconnect = () => { f.native.initialized = false; };
++        const reconnect = () => (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
++        if (lazy) vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
++        try {
++            disconnect();
++            if (running) {
++                await reconnect();
++                expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++                disconnect();
++            }
++            next.status = status;
++            await reconnect();
++            if (queued) {
++                expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++                await expect(f.cancel('c-1')).resolves.toBe(true);
++            }
++            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++            expect(f.consumed).toHaveBeenCalledWith(['b-1'], { steered: undefined });
++
++            disconnect();
++            await reconnect();
++            f.native.notify('turn/completed', { threadId: 'thread', turn: next });
++            await f.drain();
++            expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        } finally {
++            spy.mockRestore();
++            if (lazy) vi.unstubAllEnvs();
++        }
++    });
++
++    it('settles owed ready when a buffered completion creates the obligation after reconnect', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('Removed', 'removed-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['removed-1']?.state).toBe('queued'));
++        await loseDeleteResponse(f, 'removed-1');
++
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++
++        const buffered = Promise.withResolvers<void>();
++        const root = f.root as unknown as {
++            notification(method: string, params: unknown, model?: string, receivedAt?: number): Promise<void>;
++            reconnect(): Promise<void>;
++        };
++        const notification = root.notification.bind(root);
++        const spy = vi.spyOn(root, 'notification').mockImplementation(async (...args) => {
++            if (args[0] === 'turn/completed') await buffered.promise;
++            await notification(...args);
++        });
++        try {
++            first.status = 'completed';
++            f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++            const input = f.native.queue.pop()!;
++            const next = { id: 't2', status: 'inProgress', items: [
++                { id: 'input-b', type: 'userMessage', clientId: input.clientUserMessageId, content: input.input }
++            ] };
++            f.native.notify('turn/started', { threadId: 'thread', turn: next });
++            f.native.initialized = false;
++            next.status = 'completed';
++            f.native.thread.turns.push(next);
++            await root.reconnect();
++            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++            expect(f.consumed).toHaveBeenCalledWith(['b-1'], { steered: undefined });
++
++            buffered.resolve();
++            await f.drain();
++            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++            expect((await f.ledger()).entries['removed-1'].state).toBe('unknown');
++        } finally {
++            buffered.resolve();
++            await f.drain();
++            spy.mockRestore();
++        }
++    });
++
++    it('announces a buffered interruption after reconnect', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        first.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        const bInput = f.native.queue.pop()!;
++        const second = { id: 't2', status: 'inProgress', items: [
++            { id: 'input-b', type: 'userMessage', clientId: bInput.clientUserMessageId, content: bInput.input }
++        ] };
++        f.native.thread.turns.push(second);
++        f.native.notify('turn/started', { threadId: 'thread', turn: second });
++        await f.drain();
++
++        // C stays in the paused native queue while the interrupted turn is settled.
++        f.submit('C', 'c-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['c-1']?.state).toBe('queued'));
++
++        const buffered = Promise.withResolvers<void>();
++        const root = f.root as unknown as {
++            notification(method: string, params: unknown, model?: string, receivedAt?: number): Promise<void>;
++            reconnect(): Promise<void>;
++        };
++        const notification = root.notification.bind(root);
++        const spy = vi.spyOn(root, 'notification').mockImplementation(async (...args) => {
++            const turn = (args[1] as { turn?: { id?: string } }).turn;
++            if (args[0] === 'turn/completed' && turn?.id === second.id) await buffered.promise;
++            await notification(...args);
++        });
++        try {
++            second.status = 'interrupted';
++            f.native.notify('turn/completed', { threadId: 'thread', turn: second });
++            f.native.initialized = false;
++            await root.reconnect();
++            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++            buffered.resolve();
++            await f.drain();
++            expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        } finally {
++            buffered.resolve();
++            await f.drain();
++            spy.mockRestore();
++        }
++    });
++
++    it('announces ready after reconnect when a refresh started before disconnect read a still-running turn', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        first.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        const input = f.native.queue.pop()!;
++        const next = { id: 't2', status: 'inProgress', items: [
++            { id: 'input-b', type: 'userMessage', clientId: input.clientUserMessageId, content: input.input }
++        ] };
++        f.native.thread.turns.push(next);
++        f.native.notify('turn/started', { threadId: 'thread', turn: next });
++        await f.drain();
++
++        const held = Promise.withResolvers<void>();
++        const request = f.root.client.request.bind(f.root.client);
++        let heldQueueList = false;
++        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/queue/list' && !heldQueueList) {
++                heldQueueList = true;
++                await held.promise;
++            }
++            return request(method, params) as never;
++        });
++        try {
++            const refresh = f.root.refresh();
++            await vi.waitFor(() => expect(heldQueueList).toBe(true));
++
++            f.native.initialized = false;
++            next.status = 'completed';
++
++            const reconnect = (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
++            held.resolve();
++            await refresh;
++            await reconnect;
++            await f.drain();
++
++            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++        } finally {
++            held.resolve();
++            spy.mockRestore();
++        }
++    });
++
++    it('keeps compaction status when the readiness probe sees a dequeue before the live handler runs', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        const first = { id: 't1', status: 'inProgress', items: [] };
++        f.native.thread.turns = [first];
++        f.native.notify('turn/started', { threadId: 'thread', turn: first });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++
++        f.native.queue = [];
++        first.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: first });
++        await f.drain();
++        await new Promise(resolve => setTimeout(resolve, 50));
++
++        f.native.notify('thread/queue/changed', { threadId: 'thread' });
++        await f.drain();
++        const second = { id: 't2', status: 'inProgress', items: [] };
++        f.native.thread.turns.push(second);
++        f.native.notify('turn/started', { threadId: 'thread', turn: second });
++        f.native.notify('item/started', { threadId: 'thread', turnId: 't2', item: { id: 'compact-b', type: 'contextCompaction' } });
++        await f.drain();
++
++        expect(f.state().codexCompactionPendingMessageIds).toEqual(['b-1']);
++    });
++
++    it.each(['request failed', 'history lagged'])('retries the final ready check when %s', async outcome => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        await loseDeleteResponse(f, 'b-1');
++
++        const c = { id: 'c', status: 'completed', items: [] };
++        f.native.thread.turns = [c];
++        const request = f.root.client.request.bind(f.root.client);
++        const history = vi.fn();
++        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
++                history();
++                if (history.mock.calls.length === 1) {
++                    if (outcome === 'request failed') throw new Error('History timed out');
++                    return { thread: { id: 'thread', turns: [] } } as never;
++                }
++            }
++            return request(method, params) as never;
++        });
++        try {
++            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
++            await f.drain();
++            await vi.waitFor(() => expect(history).toHaveBeenCalledTimes(1));
++            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++            if (outcome === 'history lagged') f.native.notify('turn/completed', { threadId: 'thread', turn: c });
++            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++            expect(history).toHaveBeenCalledTimes(2);
++            expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
++        } finally { spy.mockRestore(); }
++    });
++
++    it('resamples the queue when a refresh reconciles during the history retry', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        await loseDeleteResponse(f, 'b-1');
++
++        const c = { id: 'c', status: 'completed', items: [] };
++        f.native.thread.turns = [c];
++        const request = f.root.client.request.bind(f.root.client);
++        const history = vi.fn();
++        const retryRead = Promise.withResolvers<void>();
++        const releaseRetryRead = Promise.withResolvers<void>();
++        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/read' && (params as { includeTurns: boolean }).includeTurns) {
++                history();
++                if (history.mock.calls.length === 1) return { thread: { id: 'thread', turns: [] } } as never;
++                if (history.mock.calls.length === 2) {
++                    retryRead.resolve();
++                    await releaseRetryRead.promise;
++                }
++            }
++            return request(method, params) as never;
++        });
++        try {
++            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
++            await f.drain();
++            await vi.waitFor(() => expect(history).toHaveBeenCalledTimes(1));
++            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++            // The retry's history read is in flight. A hub reconnect reconciles
++            // the still-empty queue before the retry can release its sample.
++            await retryRead.promise;
++            await f.root.refresh();
++            releaseRetryRead.resolve();
++            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++            expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
++        } finally {
++            releaseRetryRead.resolve();
++            await f.drain();
++            spy.mockRestore();
++        }
++    });
++
++    it('rechecks stale holds when a confirmed cancellation empties the queue', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        await loseDeleteResponse(f, 'b-1');
++        const c = { id: 'c', status: 'inProgress', items: [] };
++        f.native.thread.turns = [c];
++        f.native.notify('turn/started', { threadId: 'thread', turn: c });
++        f.submit('D', 'd-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['d-1']?.state).toBe('queued'));
++
++        c.status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: c });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++        await expect(f.cancel('d-1')).resolves.toBe(true);
++        await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++        expect((await f.ledger()).entries['b-1'].state).toBe('unknown');
++        expect(f.native.queue).toHaveLength(0);
++    });
++
++    it('reads the newest turn metadata without delaying queue mutations or a newer failed turn', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        await loseDeleteResponse(f, 'b-1');
++
++        const c = { id: 'c', status: 'completed', items: [] };
++        const pageStarted = vi.fn();
++        const page = Promise.withResolvers<void>();
++        const request = f.root.client.request.bind(f.root.client);
++        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/read') return { thread: { id: 'thread', historyMode: 'paginated' } } as never;
++            if (method === 'thread/turns/list') {
++                pageStarted(params);
++                await page.promise;
++                return { data: [c] } as never;
++            }
++            return request(method, params) as never;
++        });
++        let mutation: Promise<unknown> | undefined;
++        const projected = vi.fn();
++        try {
++            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
++            await vi.waitFor(() => expect(pageStarted).toHaveBeenCalledTimes(1));
++            mutation = f.root.nativeQueueMutation('thread/queue/add', {
++                threadId: 'thread', clientUserMessageId: 'e-1', input: [{ type: 'text', text: 'E' }]
++            });
++            f.native.notify('turn/started', { threadId: 'thread', turn: { id: 'd', status: 'inProgress' } });
++            f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 'd', status: 'failed' } });
++            void f.drain().then(projected);
++            await vi.waitFor(() => {
++                expect(f.native.queue).toHaveLength(1);
++                expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++                expect(projected).toHaveBeenCalledOnce();
++            });
++            expect(pageStarted).toHaveBeenCalledExactlyOnceWith({
++                threadId: 'thread', sortDirection: 'desc', itemsView: 'notLoaded', limit: 1
++            });
++        } finally {
++            page.resolve();
++            await mutation;
++            await f.drain();
++            spy.mockRestore();
++        }
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('announces ready for an id-less completion even while input is queued', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        expect((await f.ledger()).entries['next-turn'].state).toBe('queued');
++    });
++
++    it('retires the active destination on an id-less completion', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++
++        const queued = f.native.queue.pop()!;
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        await f.drain();
++        expect(f.consumed).toHaveBeenCalledWith(['b-1'], { steered: undefined });
++
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { status: 'completed' } });
++        // The next start can reach the transport before the fallback is projected.
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't3', status: 'inProgress' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++
++        f.events.mockClear();
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't3', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('keeps unmatched dequeues when a queue-change read spans two turns', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        const a = { id: 'native-a', clientUserMessageId: 'a-1', input: [{ type: 'text', text: 'A' }] };
++        const b = { id: 'native-b', clientUserMessageId: 'b-1', input: [{ type: 'text', text: 'B' }] };
++        f.native.queue = [a, b];
++        await f.root.refresh();
++
++        const listStarted = Promise.withResolvers<void>();
++        const list = Promise.withResolvers<void>();
++        f.native.gate = method => {
++            if (method !== 'thread/queue/list') return;
++            listStarted.resolve();
++            return list.promise;
++        };
++        try {
++            f.native.queue.shift();
++            f.native.notify('thread/queue/changed', { threadId: 'thread' });
++            await listStarted.promise;
++            f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't1', status: 'inProgress' } });
++            f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++                id: 'input-a', type: 'userMessage', clientId: a.clientUserMessageId, content: a.input
++            } });
++            f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++            f.native.queue.shift();
++            f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        } finally {
++            list.resolve();
++        }
++        await f.drain();
++        expect(f.consumed).toHaveBeenCalledWith(['a-1'], { steered: undefined });
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
++            id: 'input-b', type: 'userMessage', clientId: b.clientUserMessageId, content: b.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('retires a destination during native reconnect only when history confirms its completion', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++
++        const queued = f.native.queue.pop()!;
++        const item = { id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input };
++        const turn = { id: 't2', status: 'inProgress', items: [item] };
++        f.native.thread.turns = [turn];
++        f.native.notify('turn/started', { threadId: 'thread', turn });
++        f.native.notify('item/completed', { threadId: 'thread', turnId: turn.id, item });
++        await f.drain();
++
++        const reconnect = () => (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
++        await reconnect();
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        turn.status = 'completed';
++        await reconnect();
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't3', status: 'inProgress' } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't3', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('announces ready when a newer turn completes after truncated reconnect history', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        const queued = f.native.queue.pop()!;
++        const item = { id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input };
++        const b = { id: 't2', status: 'inProgress', items: [item] };
++        f.native.thread.turns = [b];
++        f.native.notify('turn/started', { threadId: 'thread', turn: b });
++        f.native.notify('item/completed', { threadId: 'thread', turnId: b.id, item });
++        await f.drain();
++        expect(f.consumed).toHaveBeenCalledWith(['b-1'], { steered: undefined });
++
++        f.submit('C', 'c-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['c-1']?.state).toBe('queued'));
++        const next = f.native.queue.pop()!;
++        b.status = 'completed';
++        const c = { id: 't3', status: 'inProgress', items: [
++            { id: 'input-c', type: 'userMessage', clientId: next.clientUserMessageId, content: next.input }
++        ] };
++        f.native.thread.turns.push(c);
++        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
++        const request = f.root.client.request.bind(f.root.client);
++        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/read') return { thread: { id: 'thread', historyMode: 'paginated' } } as never;
++            if (method === 'thread/turns/list') {
++                const page = params as { sortDirection?: string; limit?: number };
++                if (page.sortDirection === 'desc' && page.limit === 1) {
++                    return { data: [structuredClone(c)], nextCursor: 'older' } as never;
++                }
++                return { data: structuredClone(f.native.thread.turns) } as never;
++            }
++            return request(method, params) as never;
++        });
++        try {
++            await (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
++            expect(spy).toHaveBeenCalledWith('thread/turns/list', expect.objectContaining({ limit: 1 }));
++            expect(f.consumed).toHaveBeenCalledWith(['c-1'], { steered: undefined });
++            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++            c.status = 'completed';
++            f.native.notify('turn/completed', { threadId: 'thread', turn: c });
++            await vi.waitFor(() => expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' }));
++        } finally { spy.mockRestore(); vi.unstubAllEnvs(); }
++    });
++
++    it('waits for a dequeued queued prompt to finish instead of announcing ready at the earlier completion', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = structuredClone(f.native.queue[0]!);
++
++        // The engine dequeues the confirmed prompt before the queue-change
++        // reconciliation reads the native queue, so the read only proves the
++        // prompt left the queue.
++        f.native.queue = [];
++        f.native.notify('thread/queue/changed', { threadId: 'thread' });
++        await vi.waitFor(() => expect(f.uncertain).toHaveBeenCalledWith(expect.arrayContaining(['next-turn'])));
++        expect((await f.ledger()).entries['next-turn'].state).toBe('unknown');
++
++        f.native.thread.turns = [
++            { id: 't1', status: 'completed', items: [] },
++            { id: 't2', status: 'inProgress', items: [] }
++        ];
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('keeps the dequeue an attached turn-start refresh observed until the next turn completes', async () => {
++        const f = await fixture({ attached: true });
++        await f.root.activate();
++        f.submit('next turn', 'next-turn');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = structuredClone(f.native.queue[0]!);
++
++        // The attached turn-start handler refreshes while the running turn is
++        // still finishing; delay that refresh's queue read until the engine
++        // has dequeued the confirmed prompt, so the read only proves the
++        // prompt left the queue.
++        let release!: () => void;
++        const queueRead = new Promise<void>(resolve => { release = resolve; });
++        let gateQueueReads = false;
++        const original = f.root.client.request.bind(f.root.client);
++        const request = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/queue/list' && gateQueueReads) await queueRead;
++            return original(method, params);
++        });
++        try {
++            gateQueueReads = true;
++            f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++            f.native.queue = [];
++            gateQueueReads = false;
++            release();
++            await vi.waitFor(() => expect(f.uncertain).toHaveBeenCalledWith(expect.arrayContaining(['next-turn'])));
++            expect((await f.ledger()).entries['next-turn'].state).toBe('unknown');
++
++            f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++            await f.drain();
++            expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++            f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
++                id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++            } });
++            f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++            await f.drain();
++            expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        } finally { request.mockRestore(); }
++    });
++
++    it('does not let a failed slash command hold ready', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('/agent on', 'cmd-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['cmd-1']?.state).toBe('unknown'));
++        f.submit('real turn', 'real-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready while a non-turn command is still in flight', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('first', 'first-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const first = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: first.clientUserMessageId, content: first.input
++        } });
++        let release!: () => void;
++        const gate = new Promise<void>(resolve => { release = resolve; });
++        f.native.gate = method => method === 'thread/goal/get' ? gate : undefined;
++        f.submit('/goal', 'goal-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['goal-1']?.state).toBe('unknown'));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledWith({ type: 'ready' });
++        release();
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready on an interrupted turn although the paused queue holds input', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('A', 'a-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'interrupted' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++        expect((await f.ledger()).entries['b-1'].state).toBe('queued');
++    });
++
++    it('announces ready once for a duplicated completion', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('only', 'only-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready for a completion superseded by a newer started turn', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('only', 'only-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        const queued = f.native.queue[0]!;
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't1', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++    });
++
++    it('announces ready when a turn fails although queued input remains', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('A', 'a-1');
++        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'failed' } });
++        await f.drain();
++        const readyCalls = f.events.mock.calls.filter(([event]) => (event as { type?: string })?.type === 'ready');
++        expect(readyCalls).toHaveLength(1);
++        expect((await f.ledger()).entries['b-1'].state).toBe('queued');
++    });
++
++    it('defers an earlier completion when a turn-start refresh history already includes queued input', async () => {
++        const f = await fixture({ attached: true });
++        await f.root.activate();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        const queued = f.native.queue[0]!;
++
++        const readStarted = Promise.withResolvers<void>();
++        const history = Promise.withResolvers<void>();
++        f.native.gate = method => {
++            if (method !== 'thread/read') return;
++            readStarted.resolve();
++            return history.promise;
++        };
++        try {
++            f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't1', status: 'inProgress' } });
++            await readStarted.promise;
++            // The snapshot can see B running before the turn-start notification arrives.
++            f.native.queue = [];
++            f.native.thread.turns = [
++                { id: 't1', status: 'completed', items: [] },
++                { id: 't2', status: 'inProgress', items: [{ id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input }] }
++            ];
++            f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        } finally {
++            history.resolve();
++        }
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        f.native.thread.turns[1].status = 'completed';
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++
++    it('defers ready when a cancellation preflight sees the drainer take queued input', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't1', status: 'inProgress' } });
++        await f.drain();
++        f.submit('B', 'b-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['b-1']?.state).toBe('queued'));
++        const queued = f.native.queue[0]!;
++
++        const listStarted = Promise.withResolvers<void>();
++        const list = Promise.withResolvers<void>();
++        f.native.gate = method => {
++            if (method !== 'thread/queue/list') return;
++            listStarted.resolve();
++            return list.promise;
++        };
++        const cancel = f.cancel('b-1');
++        try {
++            await listStarted.promise;
++            f.native.queue = [];
++        } finally {
++            list.resolve();
++        }
++        await expect(cancel).resolves.toBe('indeterminate');
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't1', status: 'completed' } });
++        await f.drain();
++        expect(f.events).not.toHaveBeenCalledWith({ type: 'ready' });
++
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't2', status: 'inProgress' } });
++        f.native.notify('item/completed', { threadId: 'thread', turnId: 't2', item: {
++            id: 'input', type: 'userMessage', clientId: queued.clientUserMessageId, content: queued.input
++        } });
++        f.native.notify('turn/completed', { threadId: 'thread', turn: { id: 't2', status: 'completed' } });
++        await f.drain();
++        expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'ready' });
++    });
++});
++
++
+ it.each([['completed'], ['completed', 'failed'], ['failed', 'completed']])(
+     'keeps queued child lifecycle ordered when history already contains terminal turns: %j', async (...statuses) => {
+     const f = await fixture({ attached: true });
+@@ -656,6 +1595,37 @@ describe('compaction delivery confirmation', () => {
+         f.root.stopAccepting();
+         expect(f.state()).toMatchObject({ codexCompactionPendingMessageIds: [] });
+     });
++
++    it('still reports a fresh dequeue as waiting when a lazy reconnect missed the earlier active turn', async () => {
++        const f = await fixture();
++        await f.root.activate();
++        f.submit('A', 'a-1');
++        await vi.waitFor(async () => expect((await f.ledger()).entries['a-1']?.state).toBe('queued'));
++        f.native.queue.pop();
++        f.native.notify('turn/started', { threadId: 'thread', turn: { id: 't1', status: 'inProgress' } });
++        await f.drain();
++
++        // t1 completes offline and t2 runs after it; a lazy snapshot reads only t2.
++        const t2 = { id: 't2', status: 'completed', items: [] };
++        f.native.thread.turns = [{ id: 't1', status: 'completed', items: [] }, t2];
++        vi.stubEnv('HAPI_CODEX_LAZY_HISTORY_IDS', 'thread');
++        const request = f.root.client.request.bind(f.root.client);
++        const spy = vi.spyOn(f.root.client, 'request').mockImplementation(async (method, params) => {
++            if (method === 'thread/read') return { thread: { id: 'thread', historyMode: 'paginated' } } as never;
++            if (method === 'thread/turns/list') {
++                const page = params as { sortDirection?: string; limit?: number };
++                if (page.sortDirection === 'desc' && page.limit === 1) return { data: [structuredClone(t2)], nextCursor: 'older' } as never;
++                return { data: structuredClone(f.native.thread.turns) } as never;
++            }
++            return request(method, params) as never;
++        });
++        try {
++            await (f.root as unknown as { reconnect(): Promise<void> }).reconnect();
++
++            await startCompaction(f, 'c', 't3');
++            await vi.waitFor(() => expect(f.state()).toMatchObject({ codexCompactionPendingMessageIds: ['c'] }));
++        } finally { spy.mockRestore(); vi.unstubAllEnvs(); }
++    });
+ });
+ 
+ async function completePlan(f: Awaited<ReturnType<typeof fixture>>, status = 'completed') {
+diff --git a/cli/src/codex/shared/root.ts b/cli/src/codex/shared/root.ts
+index c28259ed0..1e91cbc61 100644
+--- a/cli/src/codex/shared/root.ts
++++ b/cli/src/codex/shared/root.ts
+@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
+ import { z } from 'zod';
+ import type { SessionBootstrapResult } from '@/agent/sessionFactory';
+ import type { ApiSessionClient } from '@/api/apiSession';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { SESSION_KEEP_ALIVE_INTERVAL_MS } from '@/api/keepAlive';
+ import { logger } from '@/ui/logger';
+ import { withRetry } from '@/utils/time';
+@@ -37,6 +38,18 @@ export type RootHost = {
+     create(method: 'thread/start' | 'thread/fork', params: Record<string, unknown>, parent?: SharedCodexRoot): Promise<SharedCodexRoot>;
+     end(root: SharedCodexRoot, nativeArchive?: boolean, reason?: 'unavailable' | 'history-changed' | 'archived'): Promise<void>;
+ };
++type ReadyCheck = {
++    liveTurnId?: string;
++    revision: number;
++    checking?: boolean;
++    checkAgain?: boolean;
++    retried?: boolean;
++    retryTimer?: ReturnType<typeof setTimeout>;
++};
++const READY_HISTORY_RETRY_MS = 250;
++function isTerminalTurnStatus(status: unknown): boolean {
++    return status === 'completed' || status === 'interrupted' || status === 'failed';
++}
+ const SettingsSchema = z.object({
+     permissionMode: z.enum(['default', 'read-only', 'autoReview', 'yolo']).optional(),
+     model: z.string().min(1).optional(), modelReasoningEffort: z.string().nullable().optional(),
+@@ -61,9 +74,16 @@ export class SharedCodexRoot {
+     private work: Promise<unknown> = Promise.resolve();
+     private notifications = Promise.resolve();
+     private currentTurn: string | undefined;
+-    // Ephemeral observations only: dequeue/compaction never prove acceptance.
+-    private readonly dequeuedInputs = new Set<string>();
+-    private deliveryTurn?: string;
++    // Recently completed root turn ids, bounded: a duplicate or late completion
++    // notification must not announce ready twice.
++    private readonly completedTurns = new Set<string>();
++    private readyOwed = false;
++    private readyCheck?: ReadyCheck;
++    // Only live queue changes place input on the compaction wait list.
++    private readonly liveDequeues = new Set<string>();
++    // History can prove delivery before the destination turn's notifications arrive.
++    private readonly pendingDestinations = new Set<string>();
++    private processedActiveTurn?: string;
+     private compactingTurn?: string;
+     private publishedCompactionIds?: string;
+     private latestTurn?: { id: string; status: string; planId?: string };
+@@ -99,26 +119,32 @@ export class SharedCodexRoot {
+             }
+             if (method === 'thread/settings/updated' && record(params).threadId === this.threadId) this.acceptSettings(record(record(params).threadSettings));
+             if (record(params).threadId === this.threadId) {
++                const p = record(params);
++                const turn = record(p.turn);
++                const id = string(turn.id);
+                 if (method === 'turn/started') {
+-                    this.turnRevision++; this.currentTurn = string(record(record(params).turn).id); this.interrupted = false;
++                    this.turnRevision++; this.currentTurn = id; this.interrupted = false;
++                    // A new turn invalidates the idle proof while the earlier completion still owes ready.
++                    this.resetReadyCheck();
+                     if (this.currentTurn) this.latestTurn = { id: this.currentTurn, status: 'inProgress' };
+                     this.publishSteering();
+                 }
+-                if (method === 'turn/completed' && (!this.currentTurn || record(record(params).turn).id === this.currentTurn)) {
+-                    this.turnRevision++; this.currentTurn = undefined; this.interrupted = record(record(params).turn).status === 'interrupted';
+-                    if (!this.host.attached && record(record(params).turn).status === 'completed') this.session.updateMetadata(metadata => ({ ...metadata,
++                if (method === 'turn/completed' && (!this.currentTurn || id === this.currentTurn)) {
++                    // A duplicate completion carries no new turn boundary for a pending ready check.
++                    if (!id || (!this.completedTurns.has(id) && (this.latestTurn?.id !== id || this.latestTurn.status !== turn.status))) {
++                        this.turnRevision++;
++                    }
++                    this.currentTurn = undefined; this.interrupted = turn.status === 'interrupted';
++                    if (!this.host.attached && turn.status === 'completed') this.session.updateMetadata(metadata => ({ ...metadata,
+                         capabilities: { ...metadata.capabilities, conversationHistory: { ...metadata.capabilities?.conversationHistory,
+                             forkLatestCompleted: true } } }));
+                     this.publishSteering();
+                 }
+-                const p = record(params);
+                 if (method === 'item/completed' && this.latestTurn && this.latestTurn.id === p.turnId) {
+                     const planId = planProposalForItem(this.threadId, this.latestTurn.id, p.item);
+                     if (planId) { this.turnRevision++; this.latestTurn.planId = planId; }
+                 }
+                 if (method === 'turn/completed') {
+-                    const turn = record(p.turn);
+-                    const id = string(turn.id);
+                     if (id && (!this.latestTurn || this.latestTurn.id === id)) {
+                         this.latestTurn = { id, status: string(turn.status) ?? 'unknown',
+                             planId: planProposalForTurn(this.threadId, turn) ?? this.latestTurn?.planId };
+@@ -166,7 +192,13 @@ export class SharedCodexRoot {
+                     text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
+             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
+         });
+-        this.session.onCancelQueuedMessage(async id => { await this.bound; return this.stopping ? 'indeterminate' : this.queue.cancel(id); });
++        this.session.onCancelQueuedMessage(async id => {
++            await this.bound;
++            if (this.stopping) return 'indeterminate';
++            const result = await this.queue.cancel(id);
++            if (result === true) this.checkDeferredCompletion();
++            return result;
++        });
+         // Absence from history is NOT proof an uncertain mutation failed.
+         this.session.onRetryQueuedMessage(async id => {
+             await this.bound;
+@@ -285,13 +317,24 @@ export class SharedCodexRoot {
+         this.queue = new SharedCodexQueue(this.client, threadId, join(this.host.directory, `${this.session.sessionId}.queue.json`),
+             (ids, steered) => {
+                 this.session.emitMessagesConsumed(ids, { steered });
+-                for (const id of ids) this.dequeuedInputs.delete(id);
+                 this.publishCompaction();
++                this.checkDeferredCompletion();
+             }, ids => this.session.emitSteerIndeterminate(ids),
+             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
+-            ids => this.session.setSteerDeliveryState(ids, 'queued'));
++            ids => this.session.setSteerDeliveryState(ids, 'queued'),
++            ({ id, state, confirmed, live, turnId }) => {
++                if (state === 'unknown') {
++                    if (live) this.liveDequeues.add(id);
++                    return;
++                }
++                this.liveDequeues.delete(id);
++                // Bind and native reconnect replay turns that already finished offline.
++                // In-progress input recovered on reconnect can let an earlier completion emit ready early, as on main.
++                if (state === 'consumed' && confirmed && turnId && this.heartbeat && !this.reconnecting
++                    && !this.completedTurns.has(turnId)) this.pendingDestinations.add(turnId);
++            });
+         await this.queue.load();
+-        this.projection = new SharedCodexProjection(this.session, threadId, (id, content) => this.queue.committed(id, content),
++        this.projection = new SharedCodexProjection(this.session, threadId, (id, content, turnId) => this.queue.committed(id, content, turnId),
+             undefined, async () => record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread,
+             (threadId, item) => this.asyncQuestions.observeItem(threadId, item));
+         this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId, capabilities: {
+@@ -357,7 +400,7 @@ export class SharedCodexRoot {
+     private publishCompaction(): void {
+         const active = this.compactingTurn && this.compactingTurn === this.currentTurn
+             && !this.closed && !this.stopping && !this.reconnecting && this.client.isInitialized();
+-        const ids = active ? [...this.dequeuedInputs].filter(id => this.queue?.state(id) === 'unknown').sort() : [];
++        const ids = active ? [...this.liveDequeues].sort() : [];
+         const key = JSON.stringify(ids);
+         if (key === this.publishedCompactionIds) return;
+         this.publishedCompactionIds = key;
+@@ -397,6 +440,109 @@ export class SharedCodexRoot {
+         for (const listener of this.settingsListeners) listener();
+         this.publishPlan();
+     }
++    private hasUnsettledInput(): boolean {
++        return this.queue.hasPendingInput() || this.pendingDestinations.size > 0;
++    }
++
++    private resetReadyCheck(): void {
++        clearTimeout(this.readyCheck?.retryTimer);
++        this.readyCheck = undefined;
++    }
++
++    private rememberCompletedTurn(turnId: string): void {
++        this.completedTurns.add(turnId);
++        if (this.completedTurns.size > 64) this.completedTurns.delete(this.completedTurns.keys().next().value!);
++    }
++
++    private announceReady(): void {
++        this.readyOwed = false;
++        this.resetReadyCheck();
++        emitReadyIfIdle(this.session, () => false);
++    }
++
++    private beginReadyCheck(liveTurnId?: string): void {
++        this.resetReadyCheck();
++        this.readyCheck = { liveTurnId, revision: this.turnRevision };
++        this.checkDeferredCompletion();
++    }
++
++    private isReadyCheckCurrent(check: ReadyCheck): boolean {
++        return this.readyOwed && this.readyCheck === check && this.turnRevision === check.revision
++            && (!this.currentTurn || this.currentTurn === check.liveTurnId)
++            && !this.reconnecting && !this.stopping && !this.closed && this.client.isInitialized();
++    }
++
++    private checkDeferredCompletion(): void {
++        const check = this.readyCheck;
++        if (!check || !this.isReadyCheckCurrent(check)) return;
++        // A live completion supplies its own terminal evidence. Recovery needs a fresh idle proof.
++        if (check.liveTurnId && !this.hasUnsettledInput()) {
++            this.announceReady();
++            return;
++        }
++        if (check.checking) {
++            check.checkAgain = true;
++            return;
++        }
++        clearTimeout(check.retryTimer);
++        check.checking = true;
++        void this.checkReadinessDrain(check).then(inconclusive => {
++            check.checking = false;
++            if (!this.isReadyCheckCurrent(check)) return;
++            if (check.checkAgain) {
++                check.checkAgain = false;
++                this.checkDeferredCompletion();
++            } else if (inconclusive && !check.retried) {
++                // The terminal notification can precede the native history flush.
++                check.retried = true;
++                check.retryTimer = setTimeout(() => this.checkDeferredCompletion(), READY_HISTORY_RETRY_MS);
++                check.retryTimer.unref();
++            }
++        });
++    }
++
++    private async checkReadinessDrain(check: ReadyCheck): Promise<boolean> {
++        try {
++            for (;;) {
++                const releaseQueueHolds = await this.queue.sampleReadinessDrain();
++                if (!releaseQueueHolds || !this.isReadyCheckCurrent(check)) return false;
++                const destinations = new Set(this.pendingDestinations);
++                const settledTurn = await this.readIdleHistoryTurn();
++                if (!settledTurn || (check.liveTurnId && settledTurn !== check.liveTurnId)) return true;
++                if (!this.isReadyCheckCurrent(check)) return false;
++                if ([...this.pendingDestinations].some(id => !destinations.has(id))) return true;
++                // A queue operation after the sample means the queue was never
++                // observed for this history read. Resample rather than spend the
++                // single history-lag retry on a changed queue.
++                if (!releaseQueueHolds()) continue;
++                this.pendingDestinations.clear();
++                this.rememberCompletedTurn(settledTurn);
++                this.announceReady();
++                return false;
++            }
++        } catch (error) {
++            logger.debug('[Codex shared] readiness drain unavailable', error);
++            return true;
++        }
++    }
++
++    private async readIdleHistoryTurn(): Promise<string | undefined> {
++        const threadId = this.threadId;
++        let thread = record(record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread);
++        let latest: Record<string, unknown>;
++        if (thread.historyMode === 'paginated') {
++            const page = record(await this.client.request('thread/turns/list', {
++                threadId, sortDirection: 'desc', itemsView: 'notLoaded', limit: 1
++            }));
++            latest = record(Array.isArray(page.data) ? page.data[0] : undefined);
++        } else {
++            thread = record(record(await this.client.request('thread/read', { threadId, includeTurns: true })).thread);
++            latest = record(Array.isArray(thread.turns) ? thread.turns.at(-1) : undefined);
++        }
++        // An empty queue can include a dequeue into a later turn that is still running.
++        return record(thread.status).type !== 'active' && isTerminalTurnStatus(latest.status) ? string(latest.id) : undefined;
++    }
++
+     private async notification(method: string, params: unknown, modelAtReceipt?: string, receivedAt = Date.now()): Promise<void> {
+         // Native broadcasts can arrive while bind() is loading the local
+         // ledger, before a projection exists. bind's full read reconciles them.
+@@ -425,7 +571,44 @@ export class SharedCodexRoot {
+             }
+             await projection.notification(method, params); return;
+         }
+-        if (method === 'turn/completed') this.session.sendSessionEvent({ type: 'ready' });
++        // Decide once per completed turn: hold ready only when this turn completed
++        // successfully while input may still run next: the native queue holds an
++        // entry, or a reconciliation saw the drainer take a confirmed queued
++        // entry whose outcome is not yet known. Failed and interrupted turns
++        // tell the user now, whether or not the engine pauses its queue, and a
++        // duplicate or late completion never announces twice.
++        if (method === 'turn/completed') {
++            const turn = record(p.turn);
++            const reportedTurnId = string(turn.id);
++            // The transport can already have received a later start.
++            const turnId = reportedTurnId || this.processedActiveTurn;
++            if (turnId) this.pendingDestinations.delete(turnId);
++            // A buffered completion older than the recovered turn, including one
++            // lazy history did not read, can still emit ready once more, as on
++            // main; if it reaches the hub past the ready push cooldown, one batch
++            // pushes twice. Suppressing it would track which completions a
++            // recovered batch covered, and history proves a turn terminal without
++            // proving its notification arrived, so a buffered interrupted turn
++            // would lose its immediate notification.
++            if (!reportedTurnId || !this.completedTurns.has(reportedTurnId)) {
++                if (turnId) this.rememberCompletedTurn(turnId);
++                if (reportedTurnId && turn.status === 'completed' && this.hasUnsettledInput()) {
++                    this.readyOwed = true;
++                    if (this.latestTurn?.id === reportedTurnId) {
++                        this.beginReadyCheck(reportedTurnId);
++                    } else if (!this.currentTurn && (!this.readyCheck || !this.isReadyCheckCurrent(this.readyCheck))) {
++                        // Reconnect may recover a later idle boundary before a buffered completion is projected.
++                        this.beginReadyCheck();
++                    }
++                } else {
++                    // An add whose response has not arrived is not yet counted, so completion can emit early, as on main.
++                    this.announceReady();
++                }
++            }
++            if (turnId === this.processedActiveTurn) {
++                this.liveDequeues.clear(); this.processedActiveTurn = undefined; this.compactingTurn = undefined;
++            }
++        }
+         if (method === 'thread/name/updated' && (typeof p.threadName === 'string' || p.threadName === null)) {
+             const name = p.threadName ?? undefined; this.session.updateMetadata(metadata => ({ ...metadata, name }));
+         }
+@@ -437,19 +620,17 @@ export class SharedCodexRoot {
+         // Older unknown input must not acquire a later turn's compaction status.
+         if (method === 'turn/started') {
+             const id = string(record(p.turn).id);
+-            if (this.deliveryTurn && this.deliveryTurn !== id) this.dequeuedInputs.clear();
+-            this.deliveryTurn = id;
++            if (this.processedActiveTurn && this.processedActiveTurn !== id) this.liveDequeues.clear();
++            this.processedActiveTurn = id;
+             this.compactingTurn = undefined;
+         }
+-        if (method === 'turn/completed' && record(p.turn).id === this.deliveryTurn) {
+-            this.dequeuedInputs.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
+-        }
+         if (p.turnId === this.currentTurn && record(p.item).type === 'contextCompaction') {
+             if (method === 'item/started') this.compactingTurn = string(p.turnId);
+-            if (method === 'item/completed') { this.compactingTurn = undefined; this.dequeuedInputs.clear(); }
++            if (method === 'item/completed') { this.compactingTurn = undefined; this.liveDequeues.clear(); }
+         }
+         if (method === 'thread/queue/changed') {
+-            for (const id of await this.queue.reconcile()) this.dequeuedInputs.add(id);
++            await this.queue.reconcile('live');
++            this.checkDeferredCompletion();
+         }
+         if (this.host.attached && method === 'turn/started' && !this.stopping) await this.refresh();
+         await this.projection.notification(method, params, modelAtReceipt, receivedAt);
+@@ -504,6 +685,16 @@ export class SharedCodexRoot {
+         const revision = this.turnRevision;
+         const thread = await this.readThread();
+         const turns = Array.isArray(thread.turns) ? thread.turns.map(record) : [];
++        if (this.reconnecting) {
++            // A destination may have finished while its notifications were unavailable.
++            for (const turn of turns) {
++                const id = string(turn.id);
++                if (id && isTerminalTurnStatus(turn.status)) {
++                    this.pendingDestinations.delete(id);
++                    if (id === this.processedActiveTurn) this.processedActiveTurn = undefined;
++                }
++            }
++        }
+         if (revision === this.turnRevision) {
+             this.currentTurn = string(turns.find(turn => turn.status === 'inProgress')?.id);
+             this.interrupted = turns.at(-1)?.status === 'interrupted';
+@@ -522,7 +713,9 @@ export class SharedCodexRoot {
+                     conversationHistory: { ...metadata.capabilities?.conversationHistory, forkLatestCompleted: canForkLatest } }
+             }));
+         }
+-        await this.projectHistory(this.projection, thread); await this.queue.reconcile(); this.alive();
++        await this.projectHistory(this.projection, thread);
++        await this.queue.reconcile('refresh');
++        this.alive();
+     }
+     private async discoverChildren(): Promise<void> {
+         let cursor: string | undefined;
+@@ -566,11 +759,16 @@ export class SharedCodexRoot {
+             }
+         }
+     }
+-    nativeQueueDeleted(nativeId: string): Promise<void> { return this.queue.deleted(nativeId); }
++    async nativeQueueDeleted(nativeId: string): Promise<void> {
++        await this.queue.deleted(nativeId);
++        this.checkDeferredCompletion();
++    }
+     async nativeQueueMutation(method: string, params: unknown): Promise<unknown> {
+         await this.bound;
+         if (this.closed || this.stopping) throw new Error('Codex execution is stopping');
+-        return this.queue.nativeMutation(method, record(params));
++        const response = await this.queue.nativeMutation(method, record(params));
++        if (method === 'thread/queue/delete' && record(response).deleted === true) this.checkDeferredCompletion();
++        return response;
+     }
+     replaySettings(): Array<{ method: string; params: unknown }> {
+         return this.settingsNotification ? [{ method: 'thread/settings/updated', params: {
+@@ -580,7 +778,10 @@ export class SharedCodexRoot {
+     private async reconnect(): Promise<void> {
+         if (this.closed || this.stopping || this.reconnecting || !this.threadId) return;
+         this.reconnecting = true;
+-        this.dequeuedInputs.clear(); this.deliveryTurn = undefined; this.compactingTurn = undefined;
++        this.resetReadyCheck();
++        // A lazy snapshot can miss the turn that was active before the drop, so its
++        // id is cleared here, as main cleared its delivery turn.
++        this.liveDequeues.clear(); this.compactingTurn = undefined; this.processedActiveTurn = undefined;
+         this.publishSteering(); this.publishPlan(); this.permissions.close();
+         try {
+             while (!this.closed && !this.stopping) {
+@@ -594,14 +795,18 @@ export class SharedCodexRoot {
+                     const observedSettings = this.settingsRevision !== settingsRevision;
+                     this.acceptSettings(response);
+                     if (!observedSettings) this.acceptSettings(this.host.settingsFor(this.threadId) ?? {});
+-                    this.projection.reset(); await this.refresh(); this.queue.replay(); await this.refreshChildren(true);
+-                    return;
++                    this.projection.reset();
++                    if (this.refreshing) await this.refreshing.catch(() => {});
++                    await this.refresh();
++                    this.queue.replay(); await this.refreshChildren(true);
++                    break;
+                 } catch (error) {
+                     this.permissions.close();
+                     logger.debug('[Codex shared] reconnect', error); await new Promise(resolve => setTimeout(resolve, 1_000));
+                 }
+             }
+         } finally { this.reconnecting = false; this.publishSteering(); this.publishPlan(); }
++        if (this.readyOwed && !this.currentTurn && !this.stopping) this.beginReadyCheck();
+     }
+     async applySettings(raw: unknown): Promise<{ applied: RuntimeSettings }> {
+         const config = SettingsSchema.parse(raw);
+@@ -925,6 +1130,7 @@ export class SharedCodexRoot {
+     }
+     stopAccepting(): void {
+         this.stopping = true; this.ready();
++        this.resetReadyCheck();
+         this.publishSteering();
+         this.publishPlan();
+         this.session.onReconnect(null); this.client.setTransportAbandonedHandler(null);
+diff --git a/cli/src/codex/shared/runtime.ts b/cli/src/codex/shared/runtime.ts
+index b77056ef8..11edc7bbe 100644
+--- a/cli/src/codex/shared/runtime.ts
++++ b/cli/src/codex/shared/runtime.ts
+@@ -272,6 +272,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+         if (queueRoot && ['thread/queue/add', 'thread/queue/update', 'thread/queue/delete',
+             'thread/queue/reorder', 'thread/queue/start'].includes(request.method ?? '')) {
+             if (request.id === undefined) throw new Error('Queue mutations require a JSON-RPC request ID');
++            // A terminal-proxied add is counted once the queue changes, so a completion can emit early, as on main.
+             return { id: request.id, result: await queueRoot.nativeQueueMutation(request.method!, params) };
+         }
+         if (['thread/revert', 'thread/rollback'].includes(request.method ?? '')) {
+diff --git a/cli/src/copilot/copilotRemoteLauncher.ts b/cli/src/copilot/copilotRemoteLauncher.ts
+index a727ebc3f..c9b439895 100644
+--- a/cli/src/copilot/copilotRemoteLauncher.ts
++++ b/cli/src/copilot/copilotRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import React from 'react';
+ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
+ import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -197,9 +198,7 @@ export class CopilotRemoteLauncher extends RemoteLauncherBase {
+         // A rejected cancel must not leave the loop on the aborted signal.
+         () => { if (this.abortController.signal.aborted) this.abortController = new AbortController(); });
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         while (!this.shouldExit) {
+             await this.waitForAbortBarrier();
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index 32214b82e..8faef307b 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -3,6 +3,7 @@ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLaun
+ import { randomUUID } from 'node:crypto';
+ import { basename } from 'node:path';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { AsyncLock } from '@/utils/lock';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -819,7 +820,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 // Don't clear the error state with a 'ready' — banner stays visible.
+                 return;
+             }
+-            session.sendSessionEvent({ type: 'ready' });
++            emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit || this.turnHasModelError);
+         };
+ 
+         try {
+diff --git a/cli/src/cursor/cursorLegacyRemoteLauncher.ts b/cli/src/cursor/cursorLegacyRemoteLauncher.ts
+index 610fda619..76158aa54 100644
+--- a/cli/src/cursor/cursorLegacyRemoteLauncher.ts
++++ b/cli/src/cursor/cursorLegacyRemoteLauncher.ts
+@@ -2,6 +2,7 @@ import React from 'react';
+ import { spawn } from 'node:child_process';
+ import { createInterface } from 'node:readline';
+ import { logger } from '@/ui/logger';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { killProcessByChildProcess } from '@/utils/process';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+ import { OpencodeDisplay } from '@/ui/ink/OpencodeDisplay';
+@@ -160,9 +161,7 @@ class CursorRemoteLauncher extends RemoteLauncherBase {
+             })
+         );
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         let cursorSessionId: string | null = session.sessionId;
+         if (cursorSessionId) {
+diff --git a/cli/src/dsh/dshRemoteLauncher.ts b/cli/src/dsh/dshRemoteLauncher.ts
+index 76abf6e99..d84070aca 100644
+--- a/cli/src/dsh/dshRemoteLauncher.ts
++++ b/cli/src/dsh/dshRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import React from 'react'
+ import { RPC_METHODS } from '@hapi/protocol'
+ import { logger } from '@/ui/logger'
++import { emitReadyIfIdle } from '@/agent/readyPolicy'
+ import { convertAgentMessage } from '@/agent/messageConverter'
+ import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types'
+ import {
+@@ -249,7 +250,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; the queued message will run after the stop settles', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -268,7 +269,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while reconnecting the DSH session; dropping the queued message', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -351,7 +352,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while restarting the DSH session; the queued message will run after the stop settles', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -410,7 +411,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                     // kill() drops are sibling drop branches too: an empty
+                     // queue still owes the idle 'ready' signal.
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -442,7 +443,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                             this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
+                         }
+                         if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                            this.session.sendSessionEvent({ type: 'ready' })
++                            emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                         }
+                         continue
+                     }
+@@ -475,7 +476,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while switching the DSH model; dropping the queued message', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -503,7 +504,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                         this.messageBuffer.addMessage('Aborted while switching the DSH reasoning effort; dropping the queued message', 'status')
+                     }
+                     if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                        this.session.sendSessionEvent({ type: 'ready' })
++                        emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                     }
+                     continue
+                 }
+@@ -546,7 +547,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+                 this.session.onThinkingChange(false)
+                 await this.permissionHandler?.cancelAll('Prompt finished')
+                 if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                    this.session.sendSessionEvent({ type: 'ready' })
++                    emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+                 }
+                 continue
+             }
+@@ -631,7 +632,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+             this.session.onThinkingChange(false)
+             await this.permissionHandler?.cancelAll('Prompt finished')
+             if (this.session.queue.size() === 0 && !this.shouldExit) {
+-                this.session.sendSessionEvent({ type: 'ready' })
++                emitReadyIfIdle(this.session, () => this.session.queue.size() > 0 || this.shouldExit)
+             }
+             } finally {
+                 if (!batchSettled) {
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+index 32f0013fd..e389fa76a 100644
+--- a/cli/src/grok/grokRemoteLauncher.ts
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
+ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown'
+ import React from 'react'
+ import { logger } from '@/ui/logger'
++import { emitReadyIfIdle } from '@/agent/readyPolicy'
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
+ import { convertAgentMessage } from '@/agent/messageConverter'
+ import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types'
+@@ -465,9 +466,7 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+                 this.conversationHistory.setBusy(false)
+                 session.onThinkingChange(false)
+                 await this.permissionHandler?.cancelAll('Prompt finished')
+-                if (session.queue.size() === 0 && !this.shouldExit) {
+-                    session.sendSessionEvent({ type: 'ready' })
+-                }
++                emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit)
+             }
+             } finally {
+                 if (!batchSettled) {
+diff --git a/cli/src/kimi/kimiRemoteLauncher.ts b/cli/src/kimi/kimiRemoteLauncher.ts
+index 1547389f6..b2ea0b649 100644
+--- a/cli/src/kimi/kimiRemoteLauncher.ts
++++ b/cli/src/kimi/kimiRemoteLauncher.ts
+@@ -1,6 +1,7 @@
+ import React from 'react';
+ import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown';
+ import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+@@ -177,9 +178,7 @@ class KimiRemoteLauncher extends RemoteLauncherBase {
+         // A rejected cancel must not leave the loop on the aborted signal.
+         () => { if (this.abortController.signal.aborted) this.abortController = new AbortController(); });
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         while (!this.shouldExit) {
+             await this.waitForAbortBarrier();
+diff --git a/cli/src/opencode/opencodeRemoteLauncher.ts b/cli/src/opencode/opencodeRemoteLauncher.ts
+index f74efc3a8..ba0655980 100644
+--- a/cli/src/opencode/opencodeRemoteLauncher.ts
++++ b/cli/src/opencode/opencodeRemoteLauncher.ts
+@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer';
+ import { once } from 'node:events';
+ import { isObject } from '@hapi/protocol';
+ import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
++import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import type { AcpSdkBackend } from '@/agent/backends/acp';
+@@ -1207,9 +1208,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
+             this.options.onSteerCancelHandlerChange?.(localId => this.v2Steers.get(localId)?.cancel('explicit'));
+         }
+ 
+-        const sendReady = () => {
+-            session.sendSessionEvent({ type: 'ready' });
+-        };
++        const sendReady = () => emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+ 
+         while (!this.shouldExit) {
+             const waitSignal = this.abortController.signal;

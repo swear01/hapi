@@ -1,0 +1,509 @@
+From 2e1556918e40a26d6e33fc4edd898bf1341bb7bd Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:39:30 +0800
+Subject: [PATCH 46/74] Carry upstream PR #2721: fix(agy): run always-proceed
+ in agy's native auto mode
+
+Upstream head: bbfe98a7510e8762f156710656e730de3c560165
+
+Integration: applied the PR diff (launcher, two agy tests, docs/guide/agents.md) onto the release base. Resolved 4 conflicts in agyAcpRemoteLauncher.ts: kept the base's optional killSettleMs (shared ACP shutdown settlement) and dropped the PR's KILL_SETTLE_MS default, added AUTO_RESET_TIMEOUT_MS/autoResetTimeoutMs/cancelAutoReset, and call leaveAutoMode() before the base's emitReadyIfIdle (replacing the PR's inline onThinkingChange/ready emit).
+---
+ cli/src/agy/agyAcpRemoteLauncher.test.ts | 165 ++++++++++++++++++++++-
+ cli/src/agy/agyAcpRemoteLauncher.ts      |  88 ++++++++++--
+ cli/src/agy/agyReactiveWakeup.test.ts    |  51 +++++++
+ docs/guide/agents.md                     |  11 +-
+ 4 files changed, 299 insertions(+), 16 deletions(-)
+
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.test.ts b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+index bbf48d229..c6952678d 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.test.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+@@ -140,8 +140,22 @@ class FakeAgyBackend {
+     getSessionModelsMetadata() {
+         return { availableModels: [], currentModelId: this.currentModelId };
+     }
++    setModeFailures: string[] = [];
++    resetGate: Promise<void> | null = null;
+     async setMode(_sessionId: string, modeId: string): Promise<void> {
+         this.setModeCalls.push(modeId);
++        if (this.resetGate && modeId === 'default' && this.setModeCalls.includes('auto')) await this.resetGate;
++        if (this.setModeHangs.includes(modeId)) await new Promise<never>(() => {});
++        if (this.setModeFailures.includes(modeId)) throw new Error('set_mode timed out');
++    }
++    modeValues = ['default', 'accept-edits', 'auto', 'plan'];
++    getConfigOptionByCategory(_sessionId: string, category: string) {
++        return category === 'mode'
++            ? {
++                id: 'mode', category: 'mode',
++                options: this.modeValues.map((value) => ({ value }))
++            }
++            : undefined;
+     }
+     setModelGate: Promise<void> | null = null;
+     async setModel(_sessionId: string, modelId: string): Promise<void> {
+@@ -154,6 +168,8 @@ class FakeAgyBackend {
+     // it sends, and drains late output after the answer while still counting
+     // as an open request (a steer is accepted then).
+     preSendDelayMs = 0;
++    // setMode to these modes never answers.
++    setModeHangs: string[] = [];
+     postResponseDrainMs = 0;
+     private draining = false;
+     private openSteers = 0;
+@@ -340,13 +356,14 @@ function makeSession(sessionId: string | null = null) {
+ function launch(
+     session: AgySession,
+     backends: FakeAgyBackend[],
+-    opts: { cancelHardStopMs?: number; killSettleMs?: number; brainDir?: string } = {}
++    opts: { cancelHardStopMs?: number; killSettleMs?: number; brainDir?: string; autoResetTimeoutMs?: number } = {}
+ ) {
+     const created: FakeAgyBackend[] = [];
+     const launcher = new AgyAcpRemoteLauncher(session, {
+         steerCancelGraceMs: 50,
+         cancelHardStopMs: opts.cancelHardStopMs ?? 2_000,
+         killSettleMs: opts.killSettleMs,
++        autoResetTimeoutMs: opts.autoResetTimeoutMs,
+         brainDir: opts.brainDir,
+         createBackend: () => {
+             const backend = backends.shift() ?? new FakeAgyBackend();
+@@ -354,7 +371,7 @@ function launch(
+             return backend as unknown as AcpSdkBackend;
+         }
+     });
+-    return { run: launcher.launch(), created };
++    return { run: launcher.launch(), created, launcher };
+ }
+ 
+ function steeringStates(client: ReturnType<typeof makeClient>): boolean[] {
+@@ -1083,10 +1100,148 @@ describe('AgyAcpRemoteLauncher', () => {
+         await launch(session, [backend]).run;
+ 
+         expect(backend.prompts).toHaveLength(5);
+-        expect(backend.setModeCalls).toEqual(['default', 'default', 'default', 'plan', 'accept-edits']);
++        // The always-proceed turn runs in `auto` and leaves it when it ends.
++        expect(backend.setModeCalls).toEqual(['default', 'auto', 'default', 'default', 'plan', 'accept-edits']);
+         expect(backend.setModelCalls).toEqual(['gemini-3.8-flash-low', 'gemini-3.8-flash-high']);
+     });
+ 
++    it('stops agy when it cannot leave auto, and restarts it for the next message', async () => {
++        const { session, queue, client } = makeSession();
++        const first = new FakeAgyBackend();
++        first.setModeFailures = ['default'];
++        const second = new FakeAgyBackend();
++        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
++        const { run, created } = launch(session, [first, second]);
++        await vi.waitFor(() => expect(first.disconnected).toBe(true));
++        expect(sessionEvents(client)).toContainEqual({
++            type: 'error',
++            message: 'Failed to take Antigravity out of auto mode; stopping it: set_mode timed out'
++        });
++
++        queue.push('two', REVIEW, 'b');
++        await vi.waitFor(() => expect(second.prompts).toHaveLength(1));
++        queue.close();
++        await run;
++
++        expect(created).toHaveLength(2);
++        expect(first.setModeCalls).toEqual(['auto', 'default']);
++        expect(second.setModeCalls).toEqual(['default']);
++    });
++
++    it('answers in the session mode once the turn has ended, while agy is still leaving auto', async () => {
++        const { session, queue, client } = makeSession();
++        const backend = new FakeAgyBackend();
++        let release!: () => void;
++        backend.resetGate = new Promise<void>((resolve) => { release = resolve; });
++        const push = (id: string) => backend.permissionHandler!({
++            id, sessionId: 'agy-conv-new', toolCallId: `call_${id}`, title: 'git push', kind: 'execute',
++            rawInput: { CommandLine: 'git push' },
++            options: [{ optionId: 'once', name: 'Allow', kind: 'allow_once' }]
++        });
++        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
++        const { run } = launch(session, [backend]);
++        await vi.waitFor(() => expect(backend.setModeCalls).toEqual(['auto', 'default']));
++
++        // The session is in request-review: a wakeup's request during the reset
++        // waits for the user, and the finished turn's cleanup does not close it.
++        push('during');
++        release();
++        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
++        await new Promise((resolve) => setTimeout(resolve, 20));
++        expect(backend.permissionResponses).toEqual([]);
++        queue.close();
++        await run;
++    });
++
++    it('stops a stalled agy when it does not leave auto in time', async () => {
++        const { session, queue, client } = makeSession();
++        const first = new FakeAgyBackend();
++        first.setModeHangs = ['default'];
++        const second = new FakeAgyBackend();
++        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
++        const { run } = launch(session, [first, second], { autoResetTimeoutMs: 30 });
++        await vi.waitFor(() => expect(first.disconnected).toBe(true));
++        expect(sessionEvents(client)).toContainEqual({
++            type: 'error',
++            message: 'Failed to take Antigravity out of auto mode; stopping it: no answer'
++        });
++
++        queue.push('two', REVIEW, 'b');
++        await vi.waitFor(() => expect(second.prompts).toHaveLength(1));
++        queue.close();
++        await run;
++    });
++
++    it('lets Stop retire an agy whose reset out of auto is pending', async () => {
++        const { session, queue, client } = makeSession();
++        const backend = new FakeAgyBackend();
++        backend.setModeHangs = ['default'];
++        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
++        const { run } = launch(session, [backend], { autoResetTimeoutMs: 60_000 });
++        await vi.waitFor(() => expect(backend.setModeCalls).toEqual(['auto', 'default']));
++        await vi.waitFor(() => expect(client.rpcHandlerManager.handlers.has(RPC_METHODS.Abort)).toBe(true));
++
++        await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
++
++        await vi.waitFor(() => expect(backend.disconnected).toBe(true));
++        queue.close();
++        await run;
++        // The user asked for the stop: it is not reported as a failed reset.
++        expect(sessionEvents(client)).not.toContainEqual(expect.objectContaining({ type: 'error' }));
++    });
++
++    it('forgets the background commands of an agy stopped in auto', async () => {
++        const { session, queue, client } = makeSession();
++        const backend = new FakeAgyBackend();
++        backend.setModeFailures = ['default'];
++        const args = { CommandLine: 'sleep 30', WaitMsBeforeAsync: 5000 };
++        backend.promptScripts.push(async (onUpdate) => {
++            onUpdate({
++                type: 'tool_call', id: 'bg', name: 'sleep 30', input: args, status: 'in_progress',
++                kind: 'execute', nativeName: 'run_command', nativeArgs: args
++            });
++            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
++        });
++        queue.push('start it', { permissionMode: 'always-proceed' }, 'a');
++        const { run, launcher } = launch(session, [backend]);
++        await vi.waitFor(() => expect(backend.disconnected).toBe(true));
++        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
++
++        expect((launcher as unknown as { backgroundCommands: unknown[] }).backgroundCommands).toEqual([]);
++        queue.close();
++        await run;
++    });
++
++    it('stops an agy in auto whose connection was lost, before the next message', async () => {
++        const { session, queue, client } = makeSession();
++        const backend = new FakeAgyBackend();
++        backend.promptScripts.push(async () => {
++            const error = new Error('ACP transport closed');
++            Object.defineProperty(error, ACP_INDETERMINATE_SYMBOL, { value: true });
++            throw error;
++        });
++        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
++        const { run } = launch(session, [backend]);
++        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
++
++        expect(backend.disconnected).toBe(true);
++        expect(backend.setModeCalls).toEqual(['auto']);
++        queue.close();
++        await run;
++    });
++
++    it('keeps always-proceed in default mode on agy without auto', async () => {
++        const { session, queue } = makeSession();
++        const backend = new FakeAgyBackend();
++        backend.modeValues = ['default', 'accept-edits', 'plan'];
++        queue.push('one', { permissionMode: 'always-proceed' }, 'a');
++        queue.close();
++
++        await launch(session, [backend]).run;
++
++        expect(backend.setModeCalls).toEqual(['default']);
++    });
++
+     it('switches back to agy default model when the selection is cleared', async () => {
+         const { session, queue } = makeSession();
+         const backend = new FakeAgyBackend();
+@@ -1415,7 +1570,7 @@ describe('AgyAcpRemoteLauncher', () => {
+ 
+         expect(created).toHaveLength(2);
+         expect(second.resumeCalls).toEqual(['agy-conv-new']);
+-        expect(second.setModeCalls).toEqual(['default']);
++        expect(second.setModeCalls).toEqual(['auto', 'default']);
+         expect(second.prompts).toEqual([[{ type: 'text', text: 'after the crash' }]]);
+         expect(sessionEvents(client)).not.toContainEqual({ type: 'abort-restore', text: 'after the crash' });
+     });
+@@ -2670,6 +2825,8 @@ describe('agy ACP helpers', () => {
+     it('maps HAPI permission modes to agy ACP modes', () => {
+         expect(agyAcpModeForPermission('request-review')).toBe('default');
+         expect(agyAcpModeForPermission('always-proceed')).toBe('default');
++        expect(agyAcpModeForPermission('always-proceed', true)).toBe('auto');
++        expect(agyAcpModeForPermission('request-review', true)).toBe('default');
+         expect(agyAcpModeForPermission('acceptEdits')).toBe('accept-edits');
+         expect(agyAcpModeForPermission('plan')).toBe('plan');
+         expect(agyAcpModeForPermission(undefined)).toBe('default');
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index 2d5a39598..df4032049 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -76,6 +76,8 @@ type UsageMessage = Extract<AgentMessage, { type: 'usage' }>;
+ 
+ const STEER_CANCEL_GRACE_MS = 3_000;
+ const CANCEL_HARD_STOP_MS = 10_000;
++// Bound on how long agy gets to leave `auto` when a turn ends.
++const AUTO_RESET_TIMEOUT_MS = 5_000;
+ const PROMPT_SEND_POLL_MS = 50;
+ const ECHO_BUFFER_LIMIT = 64 * 1024;
+ const REACTIVE_POLL_MS = 350;
+@@ -88,15 +90,20 @@ const REACTIVE_TOOL_PARK_MS = 1_500;
+ const REACTIVE_SLOW_TOOL_PARK_MS = 10_000;
+ const REACTIVE_MAX_IDLE_MS = 10 * 60_000;
+ 
+-/** `always-proceed` stays in agy's default mode; HAPI answers its requests. */
+-export function agyAcpModeForPermission(mode: PermissionMode | undefined): string {
++/**
++ * `always-proceed` runs a turn in agy's native `auto` mode (safe commands skip
++ * the request) when agy offers it; HAPI still answers whatever agy asks. agy
++ * before `auto` stays in `default`.
++ */
++export function agyAcpModeForPermission(mode: PermissionMode | undefined, hasAutoMode = false): string {
+     switch (mode) {
+         case 'acceptEdits':
+             return 'accept-edits';
+         case 'plan':
+             return 'plan';
+-        case 'request-review':
+         case 'always-proceed':
++            return hasAutoMode ? 'auto' : 'default';
++        case 'request-review':
+         case undefined:
+             return 'default';
+     }
+@@ -353,6 +360,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+     private readonly steerCancelGraceMs: number;
+     private readonly cancelHardStopMs: number;
+     private readonly killSettleMs?: number;
++    private readonly autoResetTimeoutMs: number;
++    private cancelAutoReset: (() => void) | null = null;
+     private readonly brainDir: string;
+     private readonly reactivePollMs: number;
+     private readonly reactiveTimings: AgyReactiveTimingConfig;
+@@ -399,6 +408,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+     } | null = null;
+     private reactiveWakeupAbort: AbortController | null = null;
+     private lastTurnMode: AgyMode | null = null;
++    /** The agy process the current turn put in `auto`; it leaves `auto` when the turn ends. */
++    private autoBackend: AcpSdkBackend | null = null;
+     private lastSessionModeSnapshot: {
+         permissionMode: PermissionMode | undefined;
+         model: SessionModel | undefined;
+@@ -436,6 +447,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         steerCancelGraceMs?: number;
+         cancelHardStopMs?: number;
+         killSettleMs?: number;
++        autoResetTimeoutMs?: number;
+         brainDir?: string;
+         reactivePollMs?: number;
+         reactiveSettleMs?: number;
+@@ -450,6 +462,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         this.steerCancelGraceMs = opts.steerCancelGraceMs ?? STEER_CANCEL_GRACE_MS;
+         this.cancelHardStopMs = opts.cancelHardStopMs ?? CANCEL_HARD_STOP_MS;
+         this.killSettleMs = opts.killSettleMs;
++        this.autoResetTimeoutMs = opts.autoResetTimeoutMs ?? AUTO_RESET_TIMEOUT_MS;
+         this.brainDir = opts.brainDir ?? defaultAgyBrainDir();
+         this.reactivePollMs = opts.reactivePollMs ?? REACTIVE_POLL_MS;
+         this.reactiveTimings = {
+@@ -860,9 +873,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         const sessionModel = this.session.getModel();
+         const sessionEffort = this.session.getEffort();
+         const snap = this.lastSessionModeSnapshot;
+-        const permissionMode = snap && sessionPerm !== snap.permissionMode
+-            ? sessionPerm
+-            : (this.lastTurnMode?.permissionMode ?? sessionPerm);
++        // Approval follows the session's current mode: a queued turn's older
++        // always-proceed must not put an internal continuation in `auto`.
++        const permissionMode = sessionPerm;
+         const model = snap && sessionModel !== snap.model
+             ? sessionModel
+             : (this.lastTurnMode?.model ?? sessionModel);
+@@ -1317,11 +1330,66 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         }
+     }
+ 
++    /**
++     * agy keeps its mode between turns and runs wakeups on its own, and HAPI
++     * cannot change an idle agy's mode reliably. So `auto` lasts one turn: an
++     * idle agy waits in `default`, where HAPI answers its requests in the
++     * session's current mode. If agy cannot confirm it left `auto`, it is
++     * stopped; the next message starts it again.
++     *
++     * Until agy answers the reset, work it starts on its own can still run a
++     * command `auto` does not ask about. HAPI cannot close that round trip; it
++     * is bounded, and whatever agy does ask about goes to the user.
++     */
++    private async leaveAutoMode(): Promise<void> {
++        const backend = this.autoBackend;
++        this.autoBackend = null;
++        const acpSessionId = this.acpSessionId;
++        // A replaced process was already stopped.
++        if (!backend || backend !== this.backend) return;
++        const stopped = new Error('stopped');
++        try {
++            // A lost transport may leave agy running in `auto`.
++            if (this.backendLost || !acpSessionId) throw new Error('connection lost');
++            // Bounded, and Stop can cut it short: a stalled agy would otherwise
++            // hold the queue for the transport's 120s timeout.
++            let timer: ReturnType<typeof setTimeout> | undefined;
++            const interrupted = new Promise<never>((_, reject) => {
++                this.cancelAutoReset = () => reject(stopped);
++                timer = setTimeout(() => reject(new Error('no answer')), this.autoResetTimeoutMs);
++            });
++            const reset = backend.setMode(acpSessionId, 'default');
++            void reset.catch(() => {});
++            try {
++                await Promise.race([reset, interrupted]);
++            } finally {
++                clearTimeout(timer);
++                this.cancelAutoReset = null;
++            }
++        } catch (error) {
++            // A Stop that cuts the reset short still retires agy, but is not a failure.
++            if (!this.backendLost && error !== stopped) {
++                this.reportTurnError(`Failed to take Antigravity out of auto mode; stopping it: ${errorMessage(error)}`);
++            }
++            this.backendLost = true;
++            this.reactiveWakeupAbort?.abort();
++            await this.retireBackend(backend);
++            // Its background commands stopped with it: a resumed conversation
++            // must not list them again.
++            this.backgroundCommands.length = 0;
++            this.clearBackgroundTasksSnapshot();
++        }
++    }
++
+     /** Apply the batch's mode and model; false when the turn must not run. */
+     private async applyTurnConfig(backend: AcpSdkBackend, acpSessionId: string, mode: AgyMode): Promise<boolean> {
+         // Sent every turn: agy can change its mode on its own (current_mode_update),
+         // which HAPI does not track.
+-        const acpMode = agyAcpModeForPermission(mode.permissionMode);
++        const hasAutoMode = backend.getConfigOptionByCategory(acpSessionId, 'mode')
++            ?.options.some((option) => option.value === 'auto') ?? false;
++        const acpMode = agyAcpModeForPermission(mode.permissionMode, hasAutoMode);
++        // Set before the request: a failed switch may still have reached agy.
++        if (acpMode === 'auto') this.autoBackend = backend;
+         try {
+             await backend.setMode(acpSessionId, acpMode);
+         } catch (error) {
+@@ -1614,8 +1682,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                         : {})
+                 });
+             }
+-            session.onThinkingChange(false);
+             await this.permissionHandler?.cancelAll('Prompt finished');
++            // After the turn's requests are closed: a wakeup that asks during the
++            // reset is answered in the session's current mode and stays open.
++            await this.leaveAutoMode();
+             emitReadyIfIdle(session, () => session.queue.size() > 0 || this.shouldExit);
+         }
+     }
+@@ -2478,6 +2548,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+     }
+ 
+     private async cancelActiveTurn(): Promise<void> {
++        // A pending reset out of `auto` has no turn: Stop retires the stalled agy.
++        this.cancelAutoReset?.();
+         const turn = this.turn;
+         const wakeupAbort = this.reactiveWakeupAbort;
+         if (wakeupAbort) {
+diff --git a/cli/src/agy/agyReactiveWakeup.test.ts b/cli/src/agy/agyReactiveWakeup.test.ts
+index 027b8f388..dce2f0f65 100644
+--- a/cli/src/agy/agyReactiveWakeup.test.ts
++++ b/cli/src/agy/agyReactiveWakeup.test.ts
+@@ -124,6 +124,11 @@ class WakeupTestBackend {
+     async setMode(_sessionId: string, modeId: string): Promise<void> {
+         this.setModeCalls.push(modeId);
+     }
++    getConfigOptionByCategory(_sessionId: string, category: string) {
++        return category === 'mode'
++            ? { id: 'mode', category: 'mode', options: ['default', 'accept-edits', 'auto', 'plan'].map((value) => ({ value })) }
++            : undefined;
++    }
+     async setModel(_sessionId: string, modelId: string): Promise<void> {
+         this.currentModelId = modelId;
+     }
+@@ -1148,6 +1153,52 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
+         await runPromise;
+     });
+ 
++    it('reattaches a parked wakeup in the session mode, not an older queued mode', async () => {
++        const backend = new WakeupTestBackend();
++        const { session, queue, client } = makeHarness('request-review');
++        backend.promptScripts.push(async (onUpdate) => {
++            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
++            writeTranscript(tempBrainDir, backend.sessionIdToCreate, [
++                { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'audit' }
++            ]);
++        });
++        backend.promptScripts.push(async (onUpdate) => {
++            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
++        });
++        const launcher = new AgyAcpRemoteLauncher(session, {
++            createBackend: () => backend as unknown as AcpSdkBackend,
++            brainDir: tempBrainDir,
++            reactivePollMs: 15,
++            reactiveSettleMs: 25,
++            reactiveToolParkMs: 40
++        });
++        const runPromise = launcher.launch();
++        // Queued under always-proceed; the user has since chosen request-review.
++        queue.push('audit', { permissionMode: 'always-proceed' }, 'msg-1');
++        await vi.waitFor(() => expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
++
++        const { compactPath } = agyTranscriptPaths(tempBrainDir, backend.sessionIdToCreate)!;
++        appendFileSync(compactPath, JSON.stringify({
++            step_index: 1,
++            source: 'SYSTEM',
++            type: 'SYSTEM_MESSAGE',
++            status: 'DONE',
++            content: '<SYSTEM_MESSAGE>Subagent report ready</SYSTEM_MESSAGE>'
++        }) + '\n' + JSON.stringify({
++            step_index: 2,
++            source: 'MODEL',
++            type: 'PLANNER_RESPONSE',
++            status: 'DONE',
++            tool_calls: [{ name: 'run_command', args: { CommandLine: '"rm -rf build"' } }]
++        }) + '\n', 'utf8');
++
++        await vi.waitFor(() => expect(backend.prompts).toHaveLength(2));
++        expect(backend.setModeCalls).toEqual(['auto', 'default', 'default']);
++
++        queue.close();
++        await runPromise;
++    });
++
+     it('yields immediately to a real user message queued while reactive wakeup is settling', async () => {
+         const backend = new WakeupTestBackend();
+         const { session, queue, client } = makeHarness('always-proceed');
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index 8a4db962b..fae978834 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -459,10 +459,13 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
+   HAPI cannot override this per session. `acceptEdits` is agy's
+   `accept-edits` mode, which also runs edits without asking, and `plan` is
+   agy's `plan` mode, which writes a plan instead of running commands or
+-  edits. `always-proceed` approves every request automatically, including
+-  one a PreToolUse hook marks `force_ask` (agy does not tell HAPI a request
+-  came from a hook). On ACP, mode changes apply to the next message without
+-  restarting agy. Conversation titles come from agy when available; otherwise
++  edits. `always-proceed` runs each message in agy's `auto` mode when agy
++  offers it (agy runs safe commands without asking) and approves every
++  remaining request automatically, including one a PreToolUse hook marks
++  `force_ask` (agy does not tell HAPI a request came from a hook). After an
++  `auto` message agy returns to `default`, and HAPI answers requests from
++  work agy starts on its own in the session's current mode. On ACP, mode changes apply to the next message
++  without restarting agy. Conversation titles come from agy when available; otherwise
+   HAPI uses a cleaned first-prompt preview. On ACP each response's
+   details show the turn's token usage.
+ 
