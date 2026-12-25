@@ -82,7 +82,6 @@ const SIMPLE_RESUME_TOKENS: ReadonlyArray<NativeSessionIdField | 'grokCommand'> 
 const HUB_OWNED_METADATA_FIELDS = [
     'codexArchivedFork',
     'codexResumePending',
-    'buildRestart',
     'titleSuggestionAutoAttemptedAt',
     'titleSuggestionTurn',
     'promptTitle',

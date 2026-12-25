@@ -845,6 +845,26 @@ export function createSessionsRoutes(
         })
     })
 
+    app.post('/sessions/:id/restart', async (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        const access = requireSessionFromParam(c, engine, { requireActive: true })
+        if (access instanceof Response) return access
+        const body = await c.req.json().catch(() => null) as { force?: unknown } | null
+        try {
+            const result = await engine.restartSession(access.session, body?.force === true)
+            if (result.type === 'busy') return c.json({ error: 'Session is busy', code: 'session_busy' }, 409)
+            if (result.type !== 'success') {
+                const code = result.type === 'error' ? result.code : undefined
+                return c.json({ error: result.message, ...(code ? { code } : {}) }, code === 'no_machine_online' ? 503 : 409)
+            }
+            return c.json({ ok: true, sessionId: result.sessionId, resumed: result.resumed })
+        } catch (error) {
+            if (error instanceof ArchiveCleanupError) return c.json({ error: error.message, code: error.code }, error.status)
+            throw error
+        }
+    })
+
     app.post('/sessions/:id/upload', async (c) => {
         const engine = requireSyncEngine(c, getSyncEngine)
         if (engine instanceof Response) {
@@ -1252,9 +1272,7 @@ export function createSessionsRoutes(
         // reconciled as keepalive-only must stay archivable once its socket
         // finally drops, exactly like a stale `running` row.
         if (!sessionResult.session.active && !isLiveLifecycleState(lifecycleState)
-            && !(runnerOwned && lifecycleState === 'archived')
-            // Stopped by the hub for a restart, or left down by one that failed.
-            && !sessionResult.session.metadata?.buildRestart) {
+            && !(runnerOwned && lifecycleState === 'archived')) {
             return c.json({ error: 'Session is inactive' }, 409)
         }
 
@@ -1267,24 +1285,6 @@ export function createSessionsRoutes(
             throw error
         }
         return c.json({ ok: true })
-    })
-
-    // Move a session to its runner's build without waiting for it to be idle (tiann/hapi#2057).
-    // Answers once the restart has begun; `session.buildUpdate` reports the rest.
-    app.post('/sessions/:id/restart-on-runner-build', (c) => {
-        const engine = requireSyncEngine(c, getSyncEngine)
-        if (engine instanceof Response) return engine
-        const sessionResult = requireSessionFromParam(c, engine)
-        if (sessionResult instanceof Response) return sessionResult
-        const result = engine.restartSessionOnRunnerBuild(sessionResult.sessionId)
-        if (result === 'started') return c.json({ ok: true })
-        const errors = {
-            'not-outdated': 'Session is not running an older build than its runner',
-            'machine-offline': 'Machine is offline',
-            busy: 'This session, or another on its machine, is being stopped or started; retry later',
-            unsupported: 'This session cannot be restarted by the hub'
-        }
-        return c.json({ error: errors[result], code: `build-restart-${result}` }, 409)
     })
 
     app.post('/sessions/:id/model-error/acknowledge', async (c) => {

@@ -1141,13 +1141,6 @@ export class ApiClient {
         })
     }
 
-    async restartSessionOnRunnerBuild(sessionId: string): Promise<void> {
-        await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/restart-on-runner-build`, {
-            method: 'POST',
-            body: JSON.stringify({})
-        })
-    }
-
     async acknowledgeModelError(sessionId: string, eventId: string): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model-error/acknowledge`, {
             method: 'POST',
@@ -1232,6 +1225,14 @@ export class ApiClient {
         return await this.request<ReopenSessionResponse>(
             `/api/sessions/${encodeURIComponent(sessionId)}/reopen`,
             { method: 'POST', body: JSON.stringify({}) }
+        )
+    }
+
+    /** Throws `session_busy` when a restart would interrupt something and `force` is false. */
+    async restartSession(sessionId: string, force: boolean): Promise<ReopenSessionResponse> {
+        return await this.request<ReopenSessionResponse>(
+            `/api/sessions/${encodeURIComponent(sessionId)}/restart`,
+            { method: 'POST', body: JSON.stringify({ force }) }
         )
     }
 

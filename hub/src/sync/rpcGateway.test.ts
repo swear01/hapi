@@ -228,16 +228,6 @@ describe('RpcGateway no-target diagnostics (tiann/hapi#916)', () => {
         expect(calls).toEqual(['owner'])
     })
 
-    it('finds the connection a spawn on a machine would use', () => {
-        const registry = new RpcRegistry()
-        const method = `machine-1:${RPC_METHODS.SpawnHappySession}`
-        registry.register({ id: 'runner' } as Socket, rpcKey('machine', 'machine-1', method), () => true)
-        const gateway = new RpcGateway({ of: () => ({ sockets: new Map([['runner', {}]]) }) } as unknown as Server, registry)
-
-        expect(gateway.spawnTarget('machine-1')).toBe('runner')
-        expect(gateway.spawnTarget('machine-2')).toBeUndefined()
-    })
-
     it('does not fall back to the newer generic wrapper when an older process alias is unavailable', async () => {
         const registry = new RpcRegistry()
         const newer = { id: 'new' } as Socket

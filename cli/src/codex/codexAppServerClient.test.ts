@@ -178,21 +178,19 @@ describe('CodexAppServerClient process cwd', () => {
         }
     });
 
-    it.each([['thread/resume', 90_000], ['thread/read', 20_000]])('gives %s %i ms', async (method, timeoutMs) => {
+    it.each(['thread/start', 'thread/resume', 'thread/fork'])('waits for a %s that takes a minute', async (method) => {
         vi.useFakeTimers();
         try {
             const child = fakeChild();
             spawnMock.mockReturnValue(child);
             const client = new CodexAppServerClient({ cwd: '/neutral-home' });
-
             await client.connect();
-            let settled = false;
-            const response = client.request(method, {}).finally(() => { settled = true; });
-            const rejected = expect(response).rejects.toThrow(`timed out after ${timeoutMs}ms`);
-            await vi.advanceTimersByTimeAsync(timeoutMs - 1);
-            expect(settled).toBe(false);
-            await vi.advanceTimersByTimeAsync(1);
-            await rejected;
+
+            const opened = client.request(method);
+            await vi.advanceTimersByTimeAsync(60_000);
+            const { id } = JSON.parse(child.stdin.write.mock.calls[0]?.[0] as string);
+            child.stdout.emit('data', Buffer.from(JSON.stringify({ id, result: { thread: { id: 'thread-1' } } }) + '\n'));
+            await expect(opened).resolves.toEqual({ thread: { id: 'thread-1' } });
             await client.disconnect();
         } finally {
             vi.useRealTimers();
