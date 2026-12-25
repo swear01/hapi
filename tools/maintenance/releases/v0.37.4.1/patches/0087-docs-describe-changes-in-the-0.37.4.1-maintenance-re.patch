@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 00:42:40 +0800
+Subject: [PATCH 87/87] docs: describe changes in the 0.37.4.1 maintenance
+ release
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .github/release-notes/v0.37.4.1.md | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.4.1.md
+
+diff --git a/.github/release-notes/v0.37.4.1.md b/.github/release-notes/v0.37.4.1.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbb872d7cfac636a5b471946264780ce5fafc15d
+--- /dev/null
++++ b/.github/release-notes/v0.37.4.1.md
+@@ -0,0 +1,26 @@
++# HAPI v0.37.4.1
++
++## Compared with the previous maintained release
++
++- **Idle sessions move to the new version by themselves** (`#3079`). After an upgrade the hub archives and reopens each session that has been idle for a minute, one at a time per machine. The conversation is kept. A session that is working, has a background task, a running job, an open terminal, a pending request or a queued message, or that another session waits for, is left alone until that is over. If one session does not come back, it stays archived, and the hub restarts no more sessions on that machine until its next upgrade. This is on by default again; v0.37.3.12 and v0.37.3.13 had it off. `HAPI_AUTO_RESTART_SESSIONS=0` on the hub turns it off.
++- **A small Restart button instead of the banner** (`#3080`). A session on an old build shows a Restart button in its header. When something is still running, it asks before it stops it. The banner, the reasons for waiting and the mark in the session list are gone.
++  - The route is now `POST /api/sessions/:id/restart` with an optional `{"force": true}`. `POST /api/sessions/:id/restart-on-runner-build` and the `buildUpdate` field of a session are gone.
++  - A restart is now the same as archiving and reopening. As with any archive, the files that were uploaded to the session are deleted from the machine, sent or not, so the agent cannot open them again.
++  - Background terminals of Codex and timers inside an agent are not visible to the hub. A restart ends them, also an automatic one.
++- **Codex may take 120 seconds to open a conversation** (`#3100`). This replaces the 90 seconds of v0.37.3.13.
++- **Questions from Claude reach you** (`#3103`). When Claude asked a question and left out an optional field, HAPI could not find the matching call, and the question failed before it was shown.
++- Updated heads without a change in this fork: `#2937`.
++- The upstream base is now official `v0.37.4`, which adds only version numbers to the previous base. No carried PR was dropped.
++
++## Compared with the official release
++
++- Builds on official `v0.37.4` (`fe17987665c01da92d3246cdc3ccbb12f1f62485`), with 45 audited open upstream PRs (`#1711`, `#1892`, `#2316`, `#2459`, `#2628`, `#2629`, `#2644`, `#2645`, `#2647`, `#2649`, `#2661`, `#2714`, `#2771`, `#2816`, `#2869`, `#2870`, `#2882`, `#2902`, `#2906`, `#2909`, `#2915`, `#2929`, `#2937`, `#2962`, `#3005`, `#3031`, `#3041`, `#3047`, `#3048`, `#3051`, `#3052`, `#3055`, `#3067`, `#3068`, `#3078`, `#3079`, `#3080`, `#3084`, `#3086`, `#3093`, `#3094`, `#3098`, `#3099`, `#3100`, `#3103`) and reviewed maintenance overlays including manual session groups.
++- Includes every open upstream PR by the fork owner except `#2933` (open review findings) and `#3095` (requires a credential on the loopback MCP endpoint; still has an open finding for Windows). Without `#3095`, another account on the same machine that finds the port can call the HAPI tools of a session, including `spawn_peer`, `answer_peer_permission` and `delete_peer`.
++- Gate exceptions are listed in `tools/maintenance/releases/v0.37.4.1/pr-audit.tsv`. The upstream review bot failed on the current heads of `#3079`, `#3080` and `#3100`, so upstream has not reviewed them; they were reviewed for this release in the fork.
++- Uses four-part version `0.37.4.1` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases stay at schema `42`, unchanged from v0.37.3.13. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- Removed: automatic session restarts off by default, and the 90 seconds for Codex.
++- Unchanged: `hapi group`, skill discovery roots, manual session groups, the offline cache limit for the web entry file, the stored text of an interrupted Codex turn, the iOS chat window cache fix, and the Cursor-replaced-by-Grok `--version` memo.

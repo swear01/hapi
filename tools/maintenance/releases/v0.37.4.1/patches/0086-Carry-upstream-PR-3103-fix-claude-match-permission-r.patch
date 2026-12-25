@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: finleylabs <11718342+finleylabs@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:54:23 +0000
+Subject: [PATCH 86/87] Carry upstream PR #3103: fix(claude): match permission
+ requests by tool_use_id
+
+Upstream-PR: tiann/hapi#3103
+Source-head: 86a701409edab0aec45b26fba04d60c9d14b59b7
+---
+ cli/src/claude/sdk/query.test.ts              | 18 +++++++++
+ cli/src/claude/sdk/query.ts                   |  3 +-
+ cli/src/claude/sdk/types.ts                   |  4 +-
+ .../claude/utils/permissionHandler.test.ts    | 40 +++++++++++++++++--
+ cli/src/claude/utils/permissionHandler.ts     | 10 +++--
+ 5 files changed, 67 insertions(+), 8 deletions(-)
+
+diff --git a/cli/src/claude/sdk/query.test.ts b/cli/src/claude/sdk/query.test.ts
+index 754dcbacfe64a2848f738879eafc53ce98fce87a..01f170bdecedb6aa59e7c1f699fe06867c8112e1 100644
+--- a/cli/src/claude/sdk/query.test.ts
++++ b/cli/src/claude/sdk/query.test.ts
+@@ -114,6 +114,24 @@ describe('Query', () => {
+         await expect(query.next()).resolves.toEqual({ value: undefined, done: true })
+     })
+ 
++    it('passes the tool call id of a permission request to the callback', async () => {
++        const { Query } = await import('./query')
++        const stdin = new PassThrough()
++        const stdout = new PassThrough()
++        const canCallTool = vi.fn(async () => ({ behavior: 'deny' as const, message: 'no' }))
++        new Query(stdin, stdout, Promise.resolve(), canCallTool)
++
++        stdout.end(JSON.stringify({
++            type: 'control_request',
++            request_id: 'request-1',
++            request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_1' }
++        }) + '\n')
++
++        await vi.waitFor(() => expect(canCallTool).toHaveBeenCalledWith(
++            'Bash', { command: 'ls' }, expect.objectContaining({ toolUseId: 'toolu_1' })
++        ))
++    })
++
+     it('preserves externally set errors even if the process exits cleanly', async () => {
+         const { Query } = await import('./query')
+         const stdout = new PassThrough()
+diff --git a/cli/src/claude/sdk/query.ts b/cli/src/claude/sdk/query.ts
+index b95be82055131e443afbf731ea9069befba77c8f..4321e2bd27fca9f0f005dd0f95bfc0a4b9bf3294 100644
+--- a/cli/src/claude/sdk/query.ts
++++ b/cli/src/claude/sdk/query.ts
+@@ -347,7 +347,8 @@ export class Query implements AsyncIterableIterator<SDKMessage> {
+                 throw new Error('canCallTool callback is not provided.')
+             }
+             return this.canCallTool(request.request.tool_name, request.request.input, {
+-                signal
++                signal,
++                toolUseId: request.request.tool_use_id
+             })
+         }
+         
+diff --git a/cli/src/claude/sdk/types.ts b/cli/src/claude/sdk/types.ts
+index f7324c70e10295e587f787955e3d6a5935ade0f0..bc08b7f6f2746674c2ad343bca1898592fb3d25b 100644
+--- a/cli/src/claude/sdk/types.ts
++++ b/cli/src/claude/sdk/types.ts
+@@ -163,6 +163,8 @@ export interface CanUseToolRequest extends ControlRequest {
+     subtype: 'can_use_tool'
+     tool_name: string
+     input: unknown
++    /** Id of the tool_use block this request is for. Absent on older Claude Code builds. */
++    tool_use_id?: string
+ }
+ 
+ export interface CanUseToolControlRequest {
+@@ -207,7 +209,7 @@ export type PermissionResult = {
+  * Callback function for tool permission checks
+  */
+ export interface CanCallToolCallback {
+-    (toolName: string, input: unknown, options: { signal: AbortSignal }): Promise<PermissionResult>
++    (toolName: string, input: unknown, options: { signal: AbortSignal; toolUseId?: string }): Promise<PermissionResult>
+ }
+ 
+ /**
+diff --git a/cli/src/claude/utils/permissionHandler.test.ts b/cli/src/claude/utils/permissionHandler.test.ts
+index c4f87f1097b94edb5e68845e43b9d8c023f4ad0d..a0df98d1db221b45af147cb88a60034ce2e027b1 100644
+--- a/cli/src/claude/utils/permissionHandler.test.ts
++++ b/cli/src/claude/utils/permissionHandler.test.ts
+@@ -36,7 +36,7 @@ function createFakeSession() {
+         session,
+         queueItems,
+         getAgentState: () => agentState,
+-        deliverRpcResponse: (r: { id: string; approved?: boolean; allowTools?: string[] }) => rpcHandler!(r),
++        deliverRpcResponse: (r: { id: string; approved?: boolean; allowTools?: string[]; answers?: Record<string, string[]> }) => rpcHandler!(r),
+     };
+ }
+ 
+@@ -343,8 +343,8 @@ describe('PermissionHandler — tool call tracking', () => {
+     } as any);
+     const trackedIds = (handler: PermissionHandler) =>
+         (handler as unknown as { toolCalls: { id: string }[] }).toolCalls.map((call) => call.id);
+-    const requestPermission = (handler: PermissionHandler, name: string, input: unknown) =>
+-        handler.handleToolCall(name, input, { permissionMode: 'default' } as any, { signal: new AbortController().signal });
++    const requestPermission = (handler: PermissionHandler, name: string, input: unknown, toolUseId?: string) =>
++        handler.handleToolCall(name, input, { permissionMode: 'default' } as any, { signal: new AbortController().signal, toolUseId });
+ 
+     it('stops tracking a tool call once its result arrives', () => {
+         const { session } = createFakeSession();
+@@ -402,6 +402,40 @@ describe('PermissionHandler — tool call tracking', () => {
+         expect(getAgentState().completedRequests?.['tc-edit']).toMatchObject({ inputInTranscript: true });
+     });
+ 
++    it('uses the tool call id from the request when Claude filled in input defaults', async () => {
++        const { session, getAgentState, deliverRpcResponse } = createFakeSession();
++        const handler = new PermissionHandler(session);
++        const question = { question: 'Which?', header: 'Choice', options: [{ label: 'A', description: 'first' }] };
++
++        // The model left multiSelect out; Claude Code adds it before asking.
++        handler.onMessage(toolUse('tc-ask', 'AskUserQuestion', { questions: [question] }));
++        const asked = { questions: [{ ...question, multiSelect: false }] };
++        const result = requestPermission(handler, 'AskUserQuestion', asked, 'tc-ask');
++
++        expect(getAgentState().requests?.['tc-ask']).toMatchObject({ tool: 'AskUserQuestion', arguments: asked });
++
++        await deliverRpcResponse({ id: 'tc-ask', approved: true, answers: { '0': ['A'] } });
++        await expect(result).resolves.toMatchObject({ behavior: 'allow' });
++    });
++
++    it('keeps identical concurrent calls apart by their tool call ids', async () => {
++        const { session, getAgentState, deliverRpcResponse } = createFakeSession();
++        const handler = new PermissionHandler(session);
++        const input = { command: 'npm test' };
++
++        handler.onMessage(toolUse('tc-1', 'Bash', input));
++        handler.onMessage(toolUse('tc-2', 'Bash', input));
++        const first = requestPermission(handler, 'Bash', input, 'tc-1');
++        const second = requestPermission(handler, 'Bash', input, 'tc-2');
++
++        expect(Object.keys(getAgentState().requests ?? {})).toEqual(['tc-1', 'tc-2']);
++
++        await deliverRpcResponse({ id: 'tc-2', approved: false });
++        await deliverRpcResponse({ id: 'tc-1', approved: true });
++        await expect(first).resolves.toMatchObject({ behavior: 'allow' });
++        await expect(second).resolves.toMatchObject({ behavior: 'deny' });
++    });
++
+     it('does not resolve a request to a call that already finished', async () => {
+         vi.useFakeTimers();
+         try {
+diff --git a/cli/src/claude/utils/permissionHandler.ts b/cli/src/claude/utils/permissionHandler.ts
+index f66d953843fd0eebf07ade08269a3e5f1756d4ed..dda9a272fdac7c6b9d2dc0e0f8ae2879e44ebba2 100644
+--- a/cli/src/claude/utils/permissionHandler.ts
++++ b/cli/src/claude/utils/permissionHandler.ts
+@@ -261,7 +261,7 @@ export class PermissionHandler extends BasePermissionHandler<PermissionResponse,
+     /**
+      * Creates the canCallTool callback for the SDK
+      */
+-    handleToolCall = async (toolName: string, input: unknown, mode: EnhancedMode, options: { signal: AbortSignal }): Promise<PermissionResult> => {
++    handleToolCall = async (toolName: string, input: unknown, mode: EnhancedMode, options: { signal: AbortSignal; toolUseId?: string }): Promise<PermissionResult> => {
+         const isQuestionTool = isQuestionToolName(toolName);
+ 
+         // Check if tool is explicitly allowed
+@@ -310,7 +310,11 @@ export class PermissionHandler extends BasePermissionHandler<PermissionResponse,
+         // Approval flow
+         //
+ 
+-        let toolCallId = this.resolveToolCallId(toolName, input);
++        // Prefer the id Claude sends. Matching on the input is only a fallback for
++        // builds that omit it: Claude fills in schema defaults before asking (e.g.
++        // AskUserQuestion's multiSelect), so the input can differ from the
++        // transcript's tool_use block (hapi#1740).
++        let toolCallId = options.toolUseId ?? this.resolveToolCallId(toolName, input);
+         if (!toolCallId) { // What if we got permission before tool call
+             await delay(1000);
+             toolCallId = this.resolveToolCallId(toolName, input);
+@@ -398,7 +402,7 @@ export class PermissionHandler extends BasePermissionHandler<PermissionResponse,
+     }
+ 
+     /**
+-     * Resolves tool call ID based on tool name and input
++     * Resolves tool call ID based on tool name and input, for requests without a tool_use_id
+      */
+     private resolveToolCallId(name: string, args: any): string | null {
+         // Search in reverse (most recent first)
