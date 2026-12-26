@@ -28,9 +28,6 @@ const DEFAULT_INIT_TIMEOUT_MS = 20_000
 const DEFAULT_LOAD_TIMEOUT_MS = 30_000
 const DEFAULT_REPLAY_DRAIN_MS = 1_500
 const DEFAULT_VERIFY_TIMEOUT_MS = 60_000
-const UPGRADE_VERIFY_TIMEOUT_MS = 10_000
-// Below the hub's 15 s wait (CURSOR_UPGRADE_RPC_TIMEOUT_MS), leaving time to copy and reply.
-const UPGRADE_PUBLISH_DEADLINE_MS = 12_000
 const DEFAULT_LIST_LIMIT = 500
 
 export type CursorImportSourceFormat = 'legacy' | 'acp'
@@ -44,7 +41,6 @@ export type CursorImportRefusalReason =
     | 'verify_timeout'
     | 'corrupted_store'
     | 'ambiguous_legacy_store'
-    | 'size_mismatch'
     | 'internal_error'
 
 export interface LegacyStoreCandidate {
@@ -200,19 +196,6 @@ function sanityCheckStore(storeDbPath: string): { ok: true } | { ok: false; mess
         return { ok: true }
     } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
-    } finally {
-        try { db?.close() } catch {}
-    }
-}
-
-function countStoreBlobs(storeDbPath: string): number | null {
-    let db: Database | null = null
-    try {
-        db = new Database(storeDbPath, { readonly: true })
-        const row = db.query('SELECT COUNT(*) AS n FROM blobs').get() as { n?: number } | null
-        return typeof row?.n === 'number' ? row.n : null
-    } catch {
-        return null
     } finally {
         try { db?.close() } catch {}
     }
@@ -525,8 +508,6 @@ export async function prepareCursorImportOnDisk(options: {
     uuid: string
     workspacePath?: string | null
     home: string
-    /** Present on the hub's resume-time upgrade (0 = no history floor). */
-    minBlobCount?: number
     deps?: CursorImportSessionsDeps
 }): Promise<PrepareCursorImportRpcResponse> {
     const deps = options.deps ?? {}
@@ -554,10 +535,6 @@ export async function prepareCursorImportOnDisk(options: {
     let sourceStorePath: string
     let resolvedWorkspacePath: string | null = options.workspacePath ?? null
     if (existsSync(acpStorePath)) {
-        // The hub never adopts an existing copy on resume, so do not make it wait for a probe.
-        if (options.minBlobCount !== undefined) {
-            return failure('target_already_exists', `~/.cursor/acp-sessions/${options.uuid}/ already exists`)
-        }
         sourceFormat = 'acp'
         sourceStorePath = acpStorePath
         if (!resolvedWorkspacePath) {
@@ -600,14 +577,6 @@ export async function prepareCursorImportOnDisk(options: {
         return failure('corrupted_store', `cursor session ${options.uuid}: ${sanity.message}`)
     }
 
-    // A loadable but much shorter sibling store would drop most of the conversation the hub already shows.
-    if (sourceFormat === 'legacy' && options.minBlobCount) {
-        const blobCount = countStoreBlobs(sourceStorePath)
-        if (blobCount === null || blobCount < options.minBlobCount) {
-            return failure('size_mismatch', `cursor session ${options.uuid}: legacy store has ${blobCount ?? 'an uncountable number of'} blob(s), below the expected ${options.minBlobCount}`)
-        }
-    }
-
     if (sourceFormat === 'legacy' && existsSync(acpSessionDir)) {
         return failure('target_already_exists', `~/.cursor/acp-sessions/${options.uuid}/ already exists; refusing to overwrite`)
     }
@@ -634,8 +603,7 @@ export async function prepareCursorImportOnDisk(options: {
         storeDbPath: sourceStorePath,
         cwd: verifyCwd,
         sourceHome: options.home,
-        // A resume is waiting on the upgrade: give up before the hub does, so nothing is published late.
-        deps: options.minBlobCount === undefined ? deps : { verifyTimeoutMs: UPGRADE_VERIFY_TIMEOUT_MS, ...deps }
+        deps
     })
     if (verifyOut.kind === 'spawn_failed') {
         if (/ENOENT|not found|could not be spawned/i.test(verifyOut.message)) {
@@ -651,11 +619,6 @@ export async function prepareCursorImportOnDisk(options: {
     }
     if (verifyOut.kind === 'timeout') {
         return failure('verify_timeout', verifyOut.message)
-    }
-
-    // Stopping the probe is not part of its timeout. A copy the hub stopped waiting for would block later upgrades.
-    if (options.minBlobCount !== undefined && now() - start > UPGRADE_PUBLISH_DEADLINE_MS) {
-        return failure('verify_timeout', 'verification finished too late for the waiting resume')
     }
 
     if (sourceFormat === 'legacy') {
