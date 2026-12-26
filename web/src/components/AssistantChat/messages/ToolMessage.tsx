@@ -192,7 +192,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
 
         void ctx.api.getGeneratedImageBlob(ctx.sessionId, props.block.imageId)
             .then(async (blob) => {
-                const pdfBlob = isFile ? await asPdfBlob(blob) : null
+                const pdfBlob = isFile ? await asPdfBlob(blob, props.block.fileName) : null
                 if (disposed) return
                 const nextObjectUrl = URL.createObjectURL(pdfBlob ?? blob)
                 if (objectUrlRef.current) {
@@ -237,7 +237,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
         return () => {
             disposed = true
         }
-    }, [ctx.api, ctx.sessionId, props.block.imageId, isImage, isFile, shouldFetch, loadRetryCount])
+    }, [ctx.api, ctx.sessionId, props.block.imageId, props.block.fileName, isImage, isFile, shouldFetch, loadRetryCount])
 
     useEffect(() => {
         if (!objectUrl || !restoreFocusRef.current) return
