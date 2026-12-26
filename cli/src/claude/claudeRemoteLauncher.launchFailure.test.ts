@@ -186,7 +186,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         claudeRemoteMock.mockImplementationOnce(async (opts) => {
             delivered.push((await opts.nextMessage())?.message);
             await opts.onReady();
-            queue.pushIsolateAndClear(command, mode, 'command');
+            queue.pushIsolated(command, mode, 'command');
             queue.push('follow-up', mode, 'follow-up');
             const next = await opts.nextMessage(true);
             delivered.push(next?.message);
@@ -227,7 +227,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         claudeRemoteMock.mockImplementationOnce(async (opts) => {
             delivered.push((await opts.nextMessage())?.message);
             await opts.onReady();
-            queue.pushIsolateAndClear(command, mode, 'command');
+            queue.pushIsolated(command, mode, 'command');
             const next = await opts.nextMessage(correlated);
             delivered.push(next?.message);
             if (next) triggerSwitch(client);
@@ -265,7 +265,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
             if (scenario === 'alias') {
                 queue.push(command, mode, 'command');
             } else {
-                queue.pushIsolateAndClear(command, mode, 'command');
+                queue.pushIsolated(command, mode, 'command');
             }
             delivered.push((await opts.nextMessage(true))?.message);
             queue.push('follow-up', mode, 'follow-up');
@@ -305,7 +305,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         claudeRemoteMock.mockImplementationOnce(async (opts) => {
             expect((await opts.nextMessage())?.message).toBe('first');
             await opts.onReady();
-            queue.pushIsolateAndClear('/clear', mode, 'clear-id');
+            queue.pushIsolated('/clear', mode, 'clear-id');
             queue.push('follow-up', mode, 'follow-up-id');
             expect((await opts.nextMessage(true))?.message).toBe('/clear');
             opts.onSessionReset('new-session');
@@ -595,7 +595,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         // this oscillation would reset the streak every other attempt and the
         // cap would never fire.
         const queue = new MessageQueue2<EnhancedMode>((mode) => JSON.stringify(mode));
-        queue.pushIsolateAndClear('/compact', { permissionMode: 'default' });
+        queue.pushIsolated('/compact', { permissionMode: 'default' });
 
         const client = makeClient();
         const session = makeSession(queue, client);
