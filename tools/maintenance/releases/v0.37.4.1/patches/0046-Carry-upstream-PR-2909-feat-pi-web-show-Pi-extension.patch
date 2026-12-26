@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 14:11:18 +0800
+Subject: [PATCH 46/87] Carry upstream PR #2909: feat(pi,web): show Pi
+ extension status line and widgets
+
+Upstream-PR: tiann/hapi#2909
+Source-head: 56eaf1a40d15eb73c717e96ae58dd5599538a30e
+---
+ cli/src/pi/extensionUiHandler.test.ts         | 112 +++++++++++++++++-
+ cli/src/pi/extensionUiHandler.ts              | 102 +++++++++++++++-
+ hub/src/sync/sessionCache.ts                  |   5 +-
+ hub/src/sync/sessionModel.test.ts             |   3 +
+ shared/src/schemas.ts                         |   9 ++
+ .../AssistantChat/HappyComposer.tsx           |   5 +
+ .../AssistantChat/PiExtensionUi.test.tsx      |  29 +++++
+ .../AssistantChat/PiExtensionUi.tsx           |  33 ++++++
+ 8 files changed, 294 insertions(+), 4 deletions(-)
+ create mode 100644 web/src/components/AssistantChat/PiExtensionUi.test.tsx
+ create mode 100644 web/src/components/AssistantChat/PiExtensionUi.tsx
+
+diff --git a/cli/src/pi/extensionUiHandler.test.ts b/cli/src/pi/extensionUiHandler.test.ts
+index a50c1aed2235b0a2f58ec8e81315b6dfcbd7c7f0..a3e564cf8e89a8c7c8c86645950eeb0c6a0f55c4 100644
+--- a/cli/src/pi/extensionUiHandler.test.ts
++++ b/cli/src/pi/extensionUiHandler.test.ts
+@@ -1,4 +1,4 @@
+-import { beforeEach, describe, expect, it, vi } from 'vitest';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ import { getExtensionUiCleanupTimeout, PiExtensionUiHandler } from './extensionUiHandler';
+ 
+ type PermissionHandler = (response: unknown) => Promise<void>;
+@@ -15,6 +15,7 @@ function createHarness() {
+         sendSessionEvent: vi.fn(),
+         getMetadata: vi.fn(() => null),
+         updateMetadata: vi.fn(),
++        getAgentStateSnapshot: vi.fn(() => state),
+     };
+     const sendResponse = vi.fn();
+     const handler = new PiExtensionUiHandler({ session: session as never, sendResponse });
+@@ -212,6 +213,115 @@ describe('PiExtensionUiHandler', () => {
+ });
+ 
+ 
++describe('PiExtensionUiHandler status and widgets', () => {
++    const status = (h: ReturnType<typeof createHarness>, statusKey: string, statusText?: string) =>
++        h.handler.handle({ type: 'extension_ui_request', id: 's', method: 'setStatus', statusKey, statusText });
++    const ui = (h: ReturnType<typeof createHarness>) => { vi.advanceTimersByTime(1100); return h.state().piExtensionUi; };
++    beforeEach(() => vi.useFakeTimers());
++    afterEach(() => vi.useRealTimers());
++
++    it('sets, overwrites and clears status by key; empty state drops the field', () => {
++        const h = createHarness();
++        status(h, 'a', 'one');
++        status(h, 'b', 'two');
++        status(h, 'a', 'uno');
++        expect(ui(h)).toEqual({ status: { a: 'uno', b: 'two' } });
++        status(h, 'a');
++        status(h, 'b', '');
++        ui(h);
++        expect('piExtensionUi' in h.state()).toBe(false);
++    });
++
++    it('strips ANSI/control characters and truncates', () => {
++        const h = createHarness();
++        status(h, 'k', '\u001b[38;5;81mhi\u001b[0m \u001b]8;;http://x\u0007link\u001b]8;;\u0007\nthere\u0000');
++        expect(ui(h)).toEqual({ status: { k: 'hi link there' } });
++        status(h, 'long', 'x'.repeat(500));
++        expect((ui(h) as { status: Record<string, string> }).status.long).toHaveLength(200);
++    });
++
++    it('stores widgets with placement, caps lines and keys, ignores no-ops', () => {
++        const h = createHarness();
++        h.handler.handle({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'w', widgetLines: Array.from({ length: 30 }, (_, i) => `l${i}`), widgetPlacement: 'belowEditor' });
++        const widgets = (ui(h) as { widgets: Record<string, { lines: string[]; placement: string }> }).widgets;
++        expect(widgets.w.lines).toHaveLength(10);
++        expect(widgets.w.placement).toBe('belowEditor');
++        ui(h);
++        const calls = h.session.updateAgentState.mock.calls.length;
++        h.handler.handle({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'w', widgetLines: widgets.w.lines, widgetPlacement: 'belowEditor' });
++        expect(h.session.updateAgentState.mock.calls.length).toBe(calls);
++        h.handler.handle({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'w' });
++        ui(h);
++        expect('piExtensionUi' in h.state()).toBe(false);
++        for (let i = 0; i < 20; i++) status(h, `k${i}`, 'v');
++        expect(Object.keys((ui(h) as { status: object }).status)).toHaveLength(16);
++    });
++
++    it('coalesces rapid updates into one state write', () => {
++        const h = createHarness();
++        for (let i = 0; i < 50; i++) status(h, 'p', `step ${i}`);
++        expect(h.session.updateAgentState).not.toHaveBeenCalled();
++        expect(ui(h)).toEqual({ status: { p: 'step 49' } });
++        expect(h.session.updateAgentState).toHaveBeenCalledTimes(1);
++    });
++
++    it('keeps one write waiting while the hub does not acknowledge, and sends the latest text', () => {
++        const h = createHarness();
++        const waiting: Array<(state: never) => unknown> = [];
++        h.session.updateAgentState.mockImplementation((updater: (state: never) => unknown) => { waiting.push(updater); });
++        for (let i = 0; i < 5; i++) {
++            status(h, 'p', `step ${i}`);
++            vi.advanceTimersByTime(1100);
++        }
++        expect(waiting).toHaveLength(1);
++        expect(waiting[0]({} as never)).toEqual({ piExtensionUi: { status: { p: 'step 4' } } });
++        status(h, 'p', 'step 5');
++        vi.advanceTimersByTime(1100);
++        expect(waiting).toHaveLength(2);
++
++        // The first write is retried after a version mismatch while the second waits.
++        waiting[0]({} as never);
++        status(h, 'p', 'step 6');
++        vi.advanceTimersByTime(1100);
++        expect(waiting).toHaveLength(2);
++    });
++
++    it('keeps long keys distinct instead of truncating, and preserves widget indentation', () => {
++        const h = createHarness();
++        const prefix = 'k'.repeat(64);
++        status(h, prefix + 'a', 'x');
++        status(h, prefix, 'y');
++        status(h, 'build', 'a');
++        status(h, 'build ', 'b');
++        status(h, '__proto__', 'bad');
++        status(h, 'constructor', 'ok');
++        expect(ui(h)).toEqual({ status: { [prefix]: 'y', build: 'a', 'build ': 'b', constructor: 'ok' } });
++        h.handler.handle({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'w', widgetLines: ['head', '  child  '] });
++        expect((ui(h) as { widgets: { w: { lines: string[] } } }).widgets.w.lines).toEqual(['head', '  child']);
++        h.handler.handle({ type: 'extension_ui_request', id: 'c', method: 'setWidget', widgetKey: 'constructor', widgetLines: ['ok'] });
++        expect(Object.keys((ui(h) as { widgets: object }).widgets)).toEqual(['w', 'constructor']);
++    });
++
++    it('does not touch state when no extension publishes anything', () => {
++        const h = createHarness();
++        expect(h.session.updateAgentState).not.toHaveBeenCalled();
++    });
++
++    it('clears stale state left by a previous Pi process', () => {
++        const stale = { piExtensionUi: { status: { old: 'x' } }, requests: {} };
++        let state: Record<string, unknown> = stale;
++        const session = {
++            rpcHandlerManager: { registerHandler: vi.fn() },
++            updateAgentState: vi.fn((u: (c: never) => unknown) => { state = u(state as never) as Record<string, unknown>; }),
++            sendAgentMessage: vi.fn(), sendSessionEvent: vi.fn(), getMetadata: vi.fn(), updateMetadata: vi.fn(),
++            getAgentStateSnapshot: vi.fn(() => state),
++        };
++        new PiExtensionUiHandler({ session: session as never, sendResponse: vi.fn() });
++        vi.advanceTimersByTime(1100);
++        expect(state).toEqual({ requests: {} });
++    });
++});
++
+ describe('PiExtensionUiHandler duplicate ids', () => {
+     it('tombstones a reused id so delayed approval cannot bind a replacement dialog', async () => {
+         const harness = createHarness();
+diff --git a/cli/src/pi/extensionUiHandler.ts b/cli/src/pi/extensionUiHandler.ts
+index 33f827c8070beae9fae147524ce4a7654eaefcc1..37725e69e66870d867f20e31a7bca3ed1bc10500 100644
+--- a/cli/src/pi/extensionUiHandler.ts
++++ b/cli/src/pi/extensionUiHandler.ts
+@@ -29,7 +29,7 @@ type PendingEntry = {
+ };
+ 
+ type PiExtensionUiHandlerOptions = {
+-    session: Pick<ApiSessionClient, 'rpcHandlerManager' | 'updateAgentState' | 'sendAgentMessage' | 'sendSessionEvent' | 'getMetadata' | 'updateMetadata'>;
++    session: Pick<ApiSessionClient, 'rpcHandlerManager' | 'updateAgentState' | 'sendAgentMessage' | 'sendSessionEvent' | 'getMetadata' | 'updateMetadata' | 'getAgentStateSnapshot'>;
+     sendResponse: (response: PiExtensionUiResponse) => void;
+ };
+ 
+@@ -60,6 +60,36 @@ export function getExtensionUiCleanupTimeout(timeout: number | undefined): numbe
+     return timeout - margin;
+ }
+ 
++type PiWidgetPlacement = 'aboveEditor' | 'belowEditor';
++type PiExtensionUiState = NonNullable<AgentState['piExtensionUi']>;
++
++// Caps keep a runaway extension from flooding the session state.
++const EXT_UI_MAX_KEYS = 16;
++const EXT_UI_MAX_KEY = 64;
++const EXT_UI_MAX_LINE = 200;
++const EXT_UI_MAX_WIDGET_LINES = 10;
++
++// OSC/CSI escape sequences, then any remaining control characters. Extensions
++// often pass themed (ANSI-colored) text, which is meaningless in the web UI.
++const ANSI_SEQUENCE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
++const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]+/g;
++
++function sanitizeLine(value: string, max: number, keepIndent = false): string {
++    const clean = value.replace(ANSI_SEQUENCE, '').replace(CONTROL_CHARS, ' ');
++    return (keepIndent ? clean.trimEnd() : clean.trim()).slice(0, max);
++}
++
++// Keys identify entries and are never rendered, so use them verbatim; an
++// over-long key is rejected rather than truncated or normalized (either could
++// merge two different keys).
++function sanitizeKey(value: string): string {
++    return value.length <= EXT_UI_MAX_KEY && value !== '__proto__' ? value : '';
++}
++
++// Display updates can arrive faster than the hub acknowledges writes, and the
++// agent-state lock is shared with dialog requests. Coalesce them.
++const EXT_UI_PUBLISH_DELAY_MS = 1000;
++
+ function requestToolName(request: PendingExtensionRequest): string {
+     return request.method === 'confirm' ? 'PiExtensionConfirm' : 'request_user_input';
+ }
+@@ -136,8 +166,14 @@ function normalizeAnswers(answers: PiPermissionResponse['answers']): Record<stri
+ export class PiExtensionUiHandler {
+     private readonly pending = new Map<string, PendingEntry>();
+     private readonly tombstonedIds = new Set<string>();
++    private ui: PiExtensionUiState = {};
++    private publishTimer: ReturnType<typeof setTimeout> | null = null;
++    private publishQueued = false;
+ 
+     constructor(private readonly options: PiExtensionUiHandlerOptions) {
++        // A new handler means a new Pi process: drop status/widgets the previous
++        // one left in the persisted state. Only touches state when stale data exists.
++        if (options.session.getAgentStateSnapshot?.()?.piExtensionUi) this.publish({});
+         options.session.rpcHandlerManager.registerHandler<unknown, void>(RPC_METHODS.Permission, async (rawResponse) => {
+             const parsed = PiPermissionResponseSchema.safeParse(rawResponse);
+             if (!parsed.success) {
+@@ -164,7 +200,11 @@ export class PiExtensionUiHandler {
+                 applySessionDisplayRename(this.options.session, request.title);
+                 return;
+             case 'setStatus':
++                this.setStatus(request.statusKey, request.statusText);
++                return;
+             case 'setWidget':
++                this.setWidget(request.widgetKey, request.widgetLines, request.widgetPlacement);
++                return;
+             case 'set_editor_text':
+                 logger.debug(`[pi] Extension UI ${request.method} is not exposed by the HAPI transport`);
+                 return;
+@@ -177,6 +217,66 @@ export class PiExtensionUiHandler {
+         }
+     }
+ 
++    private setStatus(rawKey: string, rawText: string | undefined): void {
++        const key = sanitizeKey(rawKey);
++        if (!key) return;
++        const text = rawText === undefined ? '' : sanitizeLine(rawText, EXT_UI_MAX_LINE);
++        const status = { ...this.ui.status };
++        if (!text) {
++            if (!Object.hasOwn(status, key)) return;
++            delete status[key];
++        } else {
++            if (status[key] === text) return;
++            if (!Object.hasOwn(status, key) && Object.keys(status).length >= EXT_UI_MAX_KEYS) return;
++            status[key] = text;
++        }
++        this.publish({ ...this.ui, status });
++    }
++
++    private setWidget(rawKey: string, rawLines: string[] | undefined, placement: PiWidgetPlacement = 'aboveEditor'): void {
++        const key = sanitizeKey(rawKey);
++        if (!key) return;
++        const lines = (rawLines ?? []).slice(0, EXT_UI_MAX_WIDGET_LINES).map((line) => sanitizeLine(line, EXT_UI_MAX_LINE, true));
++        const widgets = { ...this.ui.widgets };
++        const prev = Object.hasOwn(widgets, key) ? widgets[key] : undefined;
++        if (lines.every((line) => !line.trim())) {
++            if (!prev) return;
++            delete widgets[key];
++        } else {
++            if (prev && prev.placement === placement && prev.lines.join('\n') === lines.join('\n')) return;
++            if (!prev && Object.keys(widgets).length >= EXT_UI_MAX_KEYS) return;
++            widgets[key] = { lines, placement };
++        }
++        this.publish({ ...this.ui, widgets });
++    }
++
++    /** Write the full piExtensionUi field; empty removes it from AgentState. */
++    private publish(next: PiExtensionUiState): void {
++        const status = next.status && Object.keys(next.status).length ? next.status : undefined;
++        const widgets = next.widgets && Object.keys(next.widgets).length ? next.widgets : undefined;
++        this.ui = { status, widgets };
++        if (this.publishTimer) return;
++        this.publishTimer = setTimeout(() => {
++            this.publishTimer = null;
++            // The updater runs when the state lock is free and reads the latest
++            // display then, so one waiting write is enough. More would hold up
++            // dialog requests, which share the lock.
++            if (this.publishQueued) return;
++            this.publishQueued = true;
++            let started = false;
++            this.options.session.updateAgentState((currentState) => {
++                // A version mismatch runs this again; by then the flag may
++                // belong to the next write.
++                if (!started) this.publishQueued = false;
++                started = true;
++                const value = this.ui.status || this.ui.widgets ? this.ui : undefined;
++                const { piExtensionUi: _old, ...rest } = currentState;
++                return (value ? { ...rest, piExtensionUi: value } : rest) satisfies AgentState;
++            });
++        }, EXT_UI_PUBLISH_DELAY_MS);
++        this.publishTimer.unref?.();
++    }
++
+     cancelAll(reason: string, options: { sendResponse?: boolean } = {}): void {
+         for (const id of Array.from(this.pending.keys())) {
+             this.cancel(id, reason, options.sendResponse ?? true);
+diff --git a/hub/src/sync/sessionCache.ts b/hub/src/sync/sessionCache.ts
+index 48d16386367cb8a8a6d751b701857131ead22998..ffa3490fec3e08411b531514b2d98a487a7e79dc 100644
+--- a/hub/src/sync/sessionCache.ts
++++ b/hub/src/sync/sessionCache.ts
+@@ -4309,9 +4309,10 @@ export class SessionCache {
+ 
+     private mergeAgentState(oldState: unknown | null, newState: unknown | null): unknown | null {
+         if (oldState === null) return newState
+-        if (newState === null) return oldState
++        // Display output of the old row's Pi process, which is gone.
++        const { piExtensionUi: _stale, ...oldObj } = oldState as Record<string, unknown>
++        if (newState === null) return oldObj
+ 
+-        const oldObj = oldState as Record<string, unknown>
+         const newObj = newState as Record<string, unknown>
+ 
+         const completedRequests = {
+diff --git a/hub/src/sync/sessionModel.test.ts b/hub/src/sync/sessionModel.test.ts
+index 254747829de0aaeeced2f36979e2eb0b6345b331..5ab4ab5ffb3224e6e340ed2d81d1af853d665877 100644
+--- a/hub/src/sync/sessionModel.test.ts
++++ b/hub/src/sync/sessionModel.test.ts
+@@ -4863,6 +4863,7 @@ describe('session model', () => {
+                 'tag-1',
+                 { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
+                 {
++                    piExtensionUi: { status: { old: 'from the stopped process' } },
+                     requests: {
+                         'req-1': { tool: 'Bash', arguments: {} },
+                         'req-2': { tool: 'Bash', arguments: {} }
+@@ -4898,6 +4899,8 @@ describe('session model', () => {
+             expect(state.requests?.['req-3']).toBeDefined()
+             // completedRequests has req-1
+             expect(state.completedRequests?.['req-1']).toBeDefined()
++            // Display output of the stopped row's process is not carried over
++            expect(state.piExtensionUi).toBeUndefined()
+         })
+ 
+         it('merges gemini id duplicates across machines', async () => {
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index b05b5f8a809fcec6ad4d994ce69eb494cf0f17d6..2d1d969ecb605628ddc037fe11d33193b99a4db7 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -531,6 +531,15 @@ export const AgentStateSchema = z.object({
+     // re-spawn in the same mode — notably 'pty', which has no agent terminal
+     // otherwise (a reopened PTY session would silently fall back to 'remote').
+     startingMode: z.enum(['local', 'remote', 'pty']).nullish(),
++    // Pi extension setStatus/setWidget output, keyed by extension key. Absent
++    // unless an extension has published something.
++    piExtensionUi: z.object({
++        status: z.record(z.string(), z.string()).nullish(),
++        widgets: z.record(z.string(), z.object({
++            lines: z.array(z.string()),
++            placement: z.enum(['aboveEditor', 'belowEditor'])
++        })).nullish()
++    }).nullish(),
+     requests: z.record(z.string(), AgentStateRequestSchema).nullish(),
+     completedRequests: z.record(z.string(), AgentStateCompletedRequestSchema).nullish()
+ })
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index c9e3b33dcfd8bfbdde44a713732ceb093fd52470..11c040424cd5b5f1f200edb982b058fef369e151 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -54,6 +54,7 @@ import { persistInactiveComposerAttachments, setComposerDraftSnapshot, updateCom
+ import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
+ import { FloatingOverlay } from '@/components/ChatInput/FloatingOverlay'
+ import { Autocomplete } from '@/components/ChatInput/Autocomplete'
++import { PiExtensionUi } from '@/components/AssistantChat/PiExtensionUi'
+ import { StatusBar, type StatusBarInputTranslation } from '@/components/AssistantChat/StatusBar'
+ import {
+     ComposerButtons,
+@@ -2548,6 +2549,7 @@ export function HappyComposer(props: {
+         t
+     ])
+ 
++    const piExtensionUi = agentFlavor === 'pi' && active !== false ? agentState?.piExtensionUi : null
+     const shellClassName = isExpanded
+         ? `z-[60] flex min-h-0 flex-col bg-[var(--app-bg)] px-3 ${bottomPaddingClass} max-sm:fixed max-sm:inset-x-0 max-sm:top-0 max-sm:h-[var(--tg-viewport-stable-height,var(--app-viewport-height,100dvh))] max-sm:pt-[calc(0.5rem+env(safe-area-inset-top))] sm:absolute sm:inset-0 sm:pt-2`
+         : `bg-[var(--app-bg)] px-3 ${bottomPaddingClass} pt-2`
+@@ -2628,6 +2630,8 @@ export function HappyComposer(props: {
+                         </div>
+                     ) : null}
+ 
++                    <PiExtensionUi state={piExtensionUi} placement="aboveEditor" />
++
+                     <div
+                         className={`flex overflow-hidden rounded-[20px] bg-[var(--app-secondary-bg)] ${
+                             isExpanded ? 'min-h-0 flex-1' : ''
+@@ -2846,6 +2850,7 @@ export function HappyComposer(props: {
+                             />
+                         </div>
+                     </div>
++                    <PiExtensionUi state={piExtensionUi} placement="belowEditor" />
+                 </ComposerPrimitive.Root>
+             </div>
+         </div>
+diff --git a/web/src/components/AssistantChat/PiExtensionUi.test.tsx b/web/src/components/AssistantChat/PiExtensionUi.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..65df627709e686fd2555759d54fc642436a88a55
+--- /dev/null
++++ b/web/src/components/AssistantChat/PiExtensionUi.test.tsx
+@@ -0,0 +1,29 @@
++import { cleanup, render, screen } from '@testing-library/react'
++import { afterEach, describe, expect, it } from 'vitest'
++import { PiExtensionUi } from './PiExtensionUi'
++
++afterEach(cleanup)
++
++describe('PiExtensionUi', () => {
++    it('renders nothing without data', () => {
++        const { container: a } = render(<PiExtensionUi state={null} placement="aboveEditor" />)
++        const { container: b } = render(<PiExtensionUi state={{ status: {}, widgets: {} }} placement="belowEditor" />)
++        expect(a).toBeEmptyDOMElement()
++        expect(b).toBeEmptyDOMElement()
++    })
++
++    it('shows joined status and widgets by placement', () => {
++        const state = {
++            status: { a: 'one', b: 'two' },
++            widgets: {
++                up: { lines: ['u1', 'u2'], placement: 'aboveEditor' as const },
++                down: { lines: ['d1'], placement: 'belowEditor' as const }
++            }
++        }
++        render(<><PiExtensionUi state={state} placement="aboveEditor" /><PiExtensionUi state={state} placement="belowEditor" /></>)
++        expect(screen.getByTestId('pi-extension-ui-aboveEditor').textContent).toContain('one · two')
++        expect(screen.getByTestId('pi-extension-ui-aboveEditor').textContent).toContain('u1')
++        expect(screen.getByTestId('pi-extension-ui-aboveEditor').textContent).not.toContain('d1')
++        expect(screen.getByTestId('pi-extension-ui-belowEditor').textContent).toBe('d1')
++    })
++})
+diff --git a/web/src/components/AssistantChat/PiExtensionUi.tsx b/web/src/components/AssistantChat/PiExtensionUi.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..860be49385cae4e7841613931ca51a01946213c8
+--- /dev/null
++++ b/web/src/components/AssistantChat/PiExtensionUi.tsx
+@@ -0,0 +1,33 @@
++import type { AgentState } from '@/types/api'
++
++type PiExtensionUiState = NonNullable<AgentState['piExtensionUi']>
++type Placement = 'aboveEditor' | 'belowEditor'
++
++/**
++ * Pi extension widgets (by placement) and, above the editor, the one-line
++ * status. Renders nothing unless an extension has published something.
++ */
++export function PiExtensionUi(props: { state?: PiExtensionUiState | null; placement: Placement }) {
++    const widgets = Object.entries(props.state?.widgets ?? {})
++        .filter(([, widget]) => widget.placement === props.placement && widget.lines.length > 0)
++    const status = props.placement === 'aboveEditor'
++        ? Object.values(props.state?.status ?? {}).filter(Boolean).join(' · ')
++        : ''
++    if (widgets.length === 0 && !status) return null
++
++    return (
++        <div data-testid={`pi-extension-ui-${props.placement}`} className={`${props.placement === 'aboveEditor' ? 'mb-2' : 'mt-2'} flex flex-col gap-1 text-xs text-[var(--app-hint)]`}>
++            {widgets.length > 0 ? (
++                // Keep 15rem for the editor and its controls; the regions above and below share half of the rest.
++                <div className="flex max-h-[calc((var(--app-viewport-height,100dvh)-15rem)*0.25)] flex-col gap-1 overflow-y-auto">
++                    {widgets.map(([key, widget]) => (
++                        <div key={key} className="whitespace-pre-wrap break-words rounded-md bg-[var(--app-subtle-bg)] px-3 py-1.5 font-mono">
++                            {widget.lines.join('\n')}
++                        </div>
++                    ))}
++                </div>
++            ) : null}
++            {status ? <div className="shrink-0 truncate" title={status}>{status}</div> : null}
++        </div>
++    )
++}

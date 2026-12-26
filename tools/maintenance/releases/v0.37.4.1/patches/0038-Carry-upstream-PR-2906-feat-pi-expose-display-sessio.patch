@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:35:18 +0800
+Subject: [PATCH 38/87] Carry upstream PR #2906: feat(pi): expose display,
+ session job/waiting and link_pr HAPI tools to Pi
+
+Upstream head: a92f66eafb2cf2a2a131ef6d22e1f3b2f8b2f0b4
+
+Integration: keep #2902's permission-mode file alongside the wider HAPI MCP server.
+Source-head: bfd12b935145f4316d9d39fb15643808476d18a2
+---
+ cli/src/pi/hapiExtension.test.ts | 11 ++++++---
+ cli/src/pi/hapiExtension.ts      | 10 ++++----
+ cli/src/pi/runPi.test.ts         | 24 +++++++++++++-----
+ cli/src/pi/runPi.ts              | 42 +++++++++++++++++---------------
+ docs/guide/agents.md             |  2 +-
+ 5 files changed, 55 insertions(+), 34 deletions(-)
+
+diff --git a/cli/src/pi/hapiExtension.test.ts b/cli/src/pi/hapiExtension.test.ts
+index 520f2334db56e571a1fcf81d7a8cc7b310ce868f..73f9d70286f703f72fd1466c26b1301220a8e930 100644
+--- a/cli/src/pi/hapiExtension.test.ts
++++ b/cli/src/pi/hapiExtension.test.ts
+@@ -101,7 +101,7 @@ describe('pi peer MCP integration', () => {
+         expect(harness.registerMcpServer).toHaveBeenCalledWith('hapi', {
+             url: 'http://127.0.0.1:12345/',
+             exposure: 'direct',
+-            description: 'HAPI peer-session tools for this HAPI session',
++            description: 'HAPI tools for this HAPI session',
+         });
+         expect(harness.prompt()).toContain('read it with mcp__hapi__inspect_peer');
+         expect(harness.prompt()).toContain(PEER_CONTACT_SUMMARY);
+@@ -109,12 +109,17 @@ describe('pi peer MCP integration', () => {
+         expect(harness.prompt()).not.toContain('Peer session tools (inspect_peer / ping_peer / list_peers) are disabled');
+     });
+ 
+-    it('honors HAPI_DISABLE_PEER_TOOLS and injects the disabled steer', () => {
++    it('honors HAPI_DISABLE_PEER_TOOLS and injects the disabled steer', async () => {
+         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+         vi.stubEnv('HAPI_DISABLE_PEER_TOOLS', 'yes');
+         const harness = loadExtension();
++        const toolCall = harness.handlers.get('tool_call')![0];
++        const confirm = vi.fn(async () => true);
+ 
+-        expect(harness.registerMcpServer).not.toHaveBeenCalled();
++        // Non-peer HAPI tools still come from the server; it omits peer tools itself.
++        expect(harness.registerMcpServer).toHaveBeenCalledTimes(1);
++        expect(await toolCall({ toolName: 'mcp__hapi__ping_peer', input: {} }, { ui: { confirm } })).toBeUndefined();
++        expect(confirm).not.toHaveBeenCalled();
+         expect(harness.prompt()).toContain('Peer session tools (inspect_peer / ping_peer / list_peers) are disabled');
+         expect(harness.prompt()).not.toContain('mcp__hapi__inspect_peer');
+     });
+diff --git a/cli/src/pi/hapiExtension.ts b/cli/src/pi/hapiExtension.ts
+index cdf9035ba1afb74012678489f0ebddc43d662059..cffcd787db58ac22a4400fb58aefc4f5dee65ba4 100644
+--- a/cli/src/pi/hapiExtension.ts
++++ b/cli/src/pi/hapiExtension.ts
+@@ -87,21 +87,21 @@ export default function hapiPiExtension(pi) {
+     const mcpUrl = String(process.env.HAPI_PI_MCP_URL || '').trim();
+     let peerToolsAvailable = false;
+ 
+-    if (!peerToolsDisabled && mcpUrl) {
++    if (mcpUrl) {
+         if (typeof pi.registerMcpServer === 'function') {
+             try {
+                 pi.registerMcpServer(MCP_SERVER_NAME, {
+                     url: mcpUrl,
+                     exposure: 'direct',
+-                    description: 'HAPI peer-session tools for this HAPI session'
++                    description: 'HAPI tools for this HAPI session'
+                 });
+-                peerToolsAvailable = true;
++                peerToolsAvailable = !peerToolsDisabled;
+             } catch (error) {
+                 // Fail closed: without a registered server the citation instruction
+                 // below must tell the model that peer tools are unavailable.
+-                process.stderr.write('[hapi] Failed to register peer MCP server: ' + (error && error.message ? error.message : String(error)) + '\\n');
++                process.stderr.write('[hapi] Failed to register HAPI MCP server: ' + (error && error.message ? error.message : String(error)) + '\\n');
+             }
+-        } else if (typeof pi.registerTool === 'function') {
++        } else if (!peerToolsDisabled && typeof pi.registerTool === 'function') {
+             try {
+                 registerDirectPeerTools(pi, mcpUrl);
+                 peerToolsAvailable = true;
+diff --git a/cli/src/pi/runPi.test.ts b/cli/src/pi/runPi.test.ts
+index 309b74a9df02281761694fa7272f320446bb45d5..932312025f5808bf999d914cc7f0e39a658024c4 100644
+--- a/cli/src/pi/runPi.test.ts
++++ b/cli/src/pi/runPi.test.ts
+@@ -258,13 +258,24 @@ describe('runPi startup', () => {
+         ]);
+     });
+ 
+-    it('starts a peer-only HAPI MCP server and passes its URL to Pi', async () => {
++    it('starts the HAPI MCP server and passes its URL to Pi', async () => {
+         await runPi({ workingDirectory: '/work' });
+ 
+         expect(startHappyServer).toHaveBeenCalledWith(harness.session, {
+             enableChangeTitle: false,
+             enableDisplayLinks: false,
+-            enabledTools: ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
++            enabledTools: [
++                'display_media',
++                'display_video',
++                'session_job',
++                'session_waiting',
++                'link_pr',
++                'list_peers',
++                'search_peers',
++                'ping_peer',
++                'inspect_peer',
++                'spawn_peer',
++            ],
+         });
+         expect(harness.transportOptions?.env).toMatchObject({
+             HAPI_PI_MCP_URL: 'http://127.0.0.1:45678/',
+@@ -283,15 +294,16 @@ describe('runPi startup', () => {
+         expect(harness.permissionModeWrites[0]).toEqual([modeFile, expected]);
+     });
+ 
+-    it('uses shell-only loopback and clears HAPI_PI_MCP_URL when peer tools are disabled', async () => {
++    it('still starts the HAPI MCP server when HAPI_DISABLE_PEER_TOOLS is set', async () => {
++        // startHappyServer drops the peer tools itself; the rest stay available.
+         process.env.HAPI_DISABLE_PEER_TOOLS = '1';
+         process.env.HAPI_PI_MCP_URL = 'http://127.0.0.1:1/stale';
+         await runPi({ workingDirectory: '/work' });
+ 
+-        expect(startHappyServer).not.toHaveBeenCalled();
++        expect(startHappyServer).toHaveBeenCalledTimes(1);
+         expect(startDisplayLinksLoopback).toHaveBeenCalledWith(harness.session);
+-        expect(harness.transportOptions?.env?.HAPI_PI_MCP_URL).toBeUndefined();
+-        expect(harness.happyServerStopCount).toBe(0);
++        expect(harness.transportOptions?.env?.HAPI_PI_MCP_URL).toBe('http://127.0.0.1:45678/');
++        expect(harness.happyServerStopCount).toBe(1);
+     });
+ 
+     it('resumes with --session and keeps the session selected by Pi', async () => {
+diff --git a/cli/src/pi/runPi.ts b/cli/src/pi/runPi.ts
+index 23d27c088a5d3542045d773b424effbd850a0283..09b9106605dd309f5c434f7cb842f8dbf7ddc275 100644
+--- a/cli/src/pi/runPi.ts
++++ b/cli/src/pi/runPi.ts
+@@ -22,7 +22,6 @@ import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promp
+ import { PiSteerDispatcher } from './steerDispatcher';
+ import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
+ import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
+-import { isPeerToolsDisabled } from '@/modules/common/peerTools';
+ import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
+ import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+@@ -253,29 +252,34 @@ export async function runPi(opts: {
+     const permissionModeFile = join(dirname(extensionPath), `permission-mode-${process.pid}-${randomUUID()}`);
+     piSession.currentPermissionMode = opts.permissionMode ?? 'default';
+     await writePiPermissionModeFile(permissionModeFile, piSession.currentPermissionMode);
+-    // Always refresh the dedicated shell listener so a prior peer-tools-off URL
+-    // cannot strand shell callers after reopen with peer tools enabled.
+-    // Peer tools off: loopback only (no unauthenticated display_image MCP).
+-    // Peer tools on: loopback + HappyServer for peer MCP.
+-    const peerToolsDisabled = isPeerToolsDisabled();
++    // Always refresh the dedicated shell listener so an earlier URL cannot
++    // strand shell callers after reopen.
+     const displayLinksLoopback = await startDisplayLinksLoopback(apiSession);
+-    const peerMcpServer = peerToolsDisabled
+-        ? null
+-        : await startHappyServer(apiSession, {
+-            enableChangeTitle: false,
+-            enableDisplayLinks: false,
+-            enabledTools: ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
+-        });
++    // change_title, display_image and skill_lookup are covered natively or by
++    // the bundled extension. startHappyServer drops peer tools on its own when
++    // HAPI_DISABLE_PEER_TOOLS is set.
++    const hapiMcpServer = await startHappyServer(apiSession, {
++        enableChangeTitle: false,
++        enableDisplayLinks: false,
++        enabledTools: [
++            'display_media',
++            'display_video',
++            'session_job',
++            'session_waiting',
++            'link_pr',
++            'list_peers',
++            'search_peers',
++            'ping_peer',
++            'inspect_peer',
++            'spawn_peer',
++        ],
++    });
+     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];
+     if (opts.resumeSessionId) {
+         transportArgs.push('--session', opts.resumeSessionId);
+     }
+     const transportEnv: NodeJS.ProcessEnv = { ...process.env, HAPI_PI_PERMISSION_MODE_FILE: permissionModeFile };
+-    if (peerMcpServer) {
+-        transportEnv.HAPI_PI_MCP_URL = peerMcpServer.url;
+-    } else {
+-        delete transportEnv.HAPI_PI_MCP_URL;
+-    }
++    transportEnv.HAPI_PI_MCP_URL = hapiMcpServer.url;
+     const transport = new PiTransport({
+         command: getAgentLaunchCommand('pi'),
+         args: transportArgs,
+@@ -345,7 +349,7 @@ export async function runPi(opts: {
+         steerDispatcher?.stop();
+         piSession.cancelReadyGate();
+         displayLinksLoopback?.stop();
+-        peerMcpServer?.stop();
++        hapiMcpServer.stop();
+         await lifecycle.cleanupAndExit();
+     };
+ 
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index ed4c2097f355615808826606b9851cd8251abe95..81187e2ae26c59c3ca2eb1b5061aab2ee89f0650 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -514,7 +514,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
+ 
+   Pi sessions include a `hapi_display_image` tool for showing local PNG, JPEG, GIF, or WebP images up to 25 MiB in the chat. Images returned by Pi tools render inline even when the selected model has no vision support. The display tool also returns image bytes to Pi's model context.
+ 
+-  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its peer-session tools through Pi: `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides the tools and keeps the disabled citation guidance in the system prompt.
++  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its MCP tools through Pi: `display_media`, `display_video`, `session_job`, `session_waiting`, `link_pr` (when GitHub PR awareness is enabled on the hub), and the peer-session tools `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides only the peer tools and keeps the disabled citation guidance in the system prompt. Pi covers `change_title`, `display_image`, and `skill_lookup` with `hapi_change_title`, `hapi_display_image`, and `$skill-name`.
+ 
+ ## Related
+ 

@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:36:51 +0800
+Subject: [PATCH 61/87] Carry upstream PR #2893: fix(web): always offer
+ OpenAI-compatible dictation provider in Settings
+
+Upstream head: d1e48cf5ef7933d0dab3fa54c2f307fd81af1789
+---
+ docs/guide/voice-assistant.md                 |   2 +-
+ .../TranscriptionProviderOnboard.test.tsx     | 164 ++++++++++++++++++
+ .../settings/TranscriptionProviderOnboard.tsx |  46 ++++-
+ .../settings/transcriptionProviders.test.ts   |  65 +------
+ .../settings/transcriptionProviders.ts        |  28 +--
+ web/src/lib/locales/en.ts                     |   8 +-
+ web/src/lib/locales/ja.ts                     |   8 +-
+ web/src/lib/locales/ru.ts                     |   8 +-
+ web/src/lib/locales/zh-CN.ts                  |   8 +-
+ 9 files changed, 232 insertions(+), 105 deletions(-)
+ create mode 100644 web/src/components/settings/TranscriptionProviderOnboard.test.tsx
+
+diff --git a/docs/guide/voice-assistant.md b/docs/guide/voice-assistant.md
+index 6112adbd7..d2602480b 100644
+--- a/docs/guide/voice-assistant.md
++++ b/docs/guide/voice-assistant.md
+@@ -60,7 +60,7 @@ You need API credentials for at least one assistant backend:
+ - **Gemini Live** - a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey)
+ - **Qwen Realtime** - a DashScope API key from [Alibaba Cloud Model Studio](https://www.alibabacloud.com/help/en/model-studio/get-api-key)
+ 
+-Dictation needs at least one configured transcription provider from the list above, or an OpenAI-compatible local server. In **Settings → Voice → Dictation**, the credential presets are **ElevenLabs**, **OpenAI**, and **Groq**; already-configured Deepgram / OpenAI-compatible credentials stay manageable there too. Saving a key updates the provider list without restarting the hub.
++Dictation needs at least one configured transcription provider from the list above, or an OpenAI-compatible local server. In **Settings → Voice → Dictation**, the credential presets are **ElevenLabs**, **OpenAI**, and **Groq**, plus **OpenAI-compatible / local** for a self-hosted server (base URL and model are required, the API key is optional); an already-configured Deepgram key stays manageable there too. Saving a key updates the provider list without restarting the hub.
+ 
+ ## Setup
+ 
+diff --git a/web/src/components/settings/TranscriptionProviderOnboard.test.tsx b/web/src/components/settings/TranscriptionProviderOnboard.test.tsx
+new file mode 100644
+index 000000000..b80248659
+--- /dev/null
++++ b/web/src/components/settings/TranscriptionProviderOnboard.test.tsx
+@@ -0,0 +1,164 @@
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import type { ApiClient, MaskedCredentialStatus, TranscriptionCredentialStatus } from '@/api/client'
++import { I18nProvider } from '@/lib/i18n-context'
++import { TranscriptionProviderOnboard } from './TranscriptionProviderOnboard'
++
++const none: MaskedCredentialStatus = { configured: false, source: 'none', hint: null, editable: true }
++
++function status(): TranscriptionCredentialStatus {
++    return {
++        openai: none,
++        elevenlabs: none,
++        deepgram: none,
++        groq: none,
++        openaiCompatible: {
++            configured: true,
++            source: 'settings',
++            baseUrl: 'http://127.0.0.1:8000/v1',
++            model: 'whisper-large-v3',
++            baseUrlEditable: true,
++            modelEditable: true,
++            apiKey: none,
++        },
++        voiceBackends: { elevenlabs: none, geminiLive: none, qwenRealtime: none },
++    }
++}
++
++afterEach(() => {
++    cleanup()
++})
++
++describe('TranscriptionProviderOnboard', () => {
++    it('keeps the local endpoint visible but locked until the first credential request settles', async () => {
++        let resolveStatus: (value: TranscriptionCredentialStatus) => void = () => {}
++        const api = {
++            fetchTranscriptionCredentials: vi.fn(() => new Promise<TranscriptionCredentialStatus>((resolve) => {
++                resolveStatus = resolve
++            })),
++            updateTranscriptionCredentials: vi.fn(),
++        } as unknown as ApiClient
++
++        render(
++            <I18nProvider>
++                <TranscriptionProviderOnboard api={api} mode="dictation" onConfigured={() => {}} />
++            </I18nProvider>
++        )
++
++        const select = screen.getByRole('combobox') as HTMLSelectElement
++        expect(Array.from(select.options).map((option) => option.value)).toContain('openai-compatible')
++        fireEvent.change(select, { target: { value: 'openai-compatible' } })
++
++        const baseUrl = screen.getByPlaceholderText('http://127.0.0.1:8000/v1') as HTMLInputElement
++        const model = screen.getByPlaceholderText('whisper-large-v3') as HTMLInputElement
++        const save = screen.getByRole('button', { name: 'Save on hub' }) as HTMLButtonElement
++        expect(baseUrl.disabled).toBe(true)
++        expect(model.disabled).toBe(true)
++        expect(save.disabled).toBe(true)
++
++        resolveStatus(status())
++        await waitFor(() => expect(baseUrl.disabled).toBe(false))
++        expect(model.disabled).toBe(false)
++        expect(save.disabled).toBe(false)
++        expect(baseUrl.value).toBe('http://127.0.0.1:8000/v1')
++        expect(model.value).toBe('whisper-large-v3')
++    })
++
++    function setup(next: TranscriptionCredentialStatus) {
++        const update = vi.fn(async () => next)
++        const api = {
++            fetchTranscriptionCredentials: vi.fn(async () => next),
++            updateTranscriptionCredentials: update,
++        } as unknown as ApiClient
++        render(
++            <I18nProvider>
++                <TranscriptionProviderOnboard api={api} mode="dictation" onConfigured={() => {}} />
++            </I18nProvider>
++        )
++        fireEvent.change(screen.getByRole('combobox'), { target: { value: 'openai-compatible' } })
++        return update
++    }
++
++    function fresh(): TranscriptionCredentialStatus {
++        const base = status()
++        return {
++            ...base,
++            openaiCompatible: { ...base.openaiCompatible, configured: false, source: 'none', baseUrl: null, model: null },
++        }
++    }
++
++    async function clickSave() {
++        const save = screen.getByRole('button', { name: 'Save on hub' }) as HTMLButtonElement
++        await waitFor(() => expect(save.disabled).toBe(false))
++        fireEvent.click(save)
++    }
++
++    it('names the missing model and does not report success when only a base URL is entered', async () => {
++        const update = setup(fresh())
++        const baseUrl = screen.getByPlaceholderText('http://127.0.0.1:8000/v1') as HTMLInputElement
++        await waitFor(() => expect(baseUrl.disabled).toBe(false))
++        fireEvent.change(baseUrl, { target: { value: 'http://127.0.0.1:8000/v1' } })
++        await clickSave()
++        expect(await screen.findByText('Local endpoint is incomplete. Missing: Model.')).toBeTruthy()
++        expect(screen.queryByText('Saved. Provider list updated.')).toBeNull()
++        expect(update).not.toHaveBeenCalled()
++    })
++
++    it('rejects a scheme-less base URL inline and does not call the hub', async () => {
++        const update = setup(fresh())
++        const baseUrl = screen.getByPlaceholderText('http://127.0.0.1:8000/v1') as HTMLInputElement
++        await waitFor(() => expect(baseUrl.disabled).toBe(false))
++        fireEvent.change(baseUrl, { target: { value: '127.0.0.1:8000/v1' } })
++        fireEvent.change(screen.getByPlaceholderText('whisper-large-v3'), { target: { value: 'whisper-large-v3' } })
++        await clickSave()
++        expect(await screen.findByText('Base URL must be an absolute http:// or https:// address without a query string or fragment.')).toBeTruthy()
++        expect(screen.queryByText('Saved. Provider list updated.')).toBeNull()
++        expect(update).not.toHaveBeenCalled()
++    })
++
++    it.each([
++        ['a query string', 'https://stt.example.com/v1?version=1'],
++        ['a fragment', 'https://stt.example.com/v1#frag'],
++        ['a bare trailing ?', 'https://stt.example.com/v1?'],
++        ['a bare trailing #', 'https://stt.example.com/v1#'],
++    ])('rejects a base URL with %s inline and does not call the hub', async (_name, value) => {
++        const update = setup(fresh())
++        const baseUrl = screen.getByPlaceholderText('http://127.0.0.1:8000/v1') as HTMLInputElement
++        await waitFor(() => expect(baseUrl.disabled).toBe(false))
++        fireEvent.change(baseUrl, { target: { value } })
++        fireEvent.change(screen.getByPlaceholderText('whisper-large-v3'), { target: { value: 'whisper-large-v3' } })
++        await clickSave()
++        expect(await screen.findByText('Base URL must be an absolute http:// or https:// address without a query string or fragment.')).toBeTruthy()
++        expect(screen.queryByText('Saved. Provider list updated.')).toBeNull()
++        expect(update).not.toHaveBeenCalled()
++    })
++
++    it('accepts https base URLs and an empty API key', async () => {
++        const update = setup(fresh())
++        const baseUrl = screen.getByPlaceholderText('http://127.0.0.1:8000/v1') as HTMLInputElement
++        await waitFor(() => expect(baseUrl.disabled).toBe(false))
++        fireEvent.change(baseUrl, { target: { value: 'https://stt.example.com/v1' } })
++        fireEvent.change(screen.getByPlaceholderText('whisper-large-v3'), { target: { value: 'whisper-large-v3' } })
++        await clickSave()
++        await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
++    })
++
++    it('names both fields when the endpoint is empty', async () => {
++        const update = setup(fresh())
++        await clickSave()
++        expect(await screen.findByText('Local endpoint is incomplete. Missing: Base URL, Model.')).toBeTruthy()
++        expect(update).not.toHaveBeenCalled()
++    })
++
++    it('counts env-managed values and keeps the API key optional', async () => {
++        const base = status()
++        const next: TranscriptionCredentialStatus = {
++            ...base,
++            openaiCompatible: { ...base.openaiCompatible, source: 'env', baseUrlEditable: false, modelEditable: false },
++        }
++        const update = setup(next)
++        await clickSave()
++        await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
++        expect(await screen.findByText('Saved. Provider list updated.')).toBeTruthy()
++    })
++})
+diff --git a/web/src/components/settings/TranscriptionProviderOnboard.tsx b/web/src/components/settings/TranscriptionProviderOnboard.tsx
+index 97126ac35..d953f0bd5 100644
+--- a/web/src/components/settings/TranscriptionProviderOnboard.tsx
++++ b/web/src/components/settings/TranscriptionProviderOnboard.tsx
+@@ -8,7 +8,7 @@ import {
+     VOICE_MAX_DURATION_MAX_SECONDS,
+     VOICE_MAX_DURATION_MIN_SECONDS
+ } from '@hapi/protocol/voice'
+-import { DICTATION_PROVIDER_PRESETS, dictationOnboardProviders, hasOpenAICompatibleCredentials, type DictationProviderPreset } from './transcriptionProviders'
++import { DICTATION_PROVIDER_PRESETS, dictationOnboardProviders, type DictationProviderPreset } from './transcriptionProviders'
+ 
+ type DictationProvider = DictationProviderPreset | 'deepgram' | 'openai-compatible'
+ type AssistantProvider = 'elevenlabs' | 'gemini-live' | 'qwen-realtime'
+@@ -61,6 +61,17 @@ function statusForProvider(
+     return status[provider]
+ }
+ 
++function isAbsoluteHttpUrl(value: string): boolean {
++    try {
++        const url = new URL(value)
++        // The hub appends /audio/transcriptions to the raw URL, so a query or fragment would absorb it.
++        if (url.search || url.hash || value.includes('?') || value.includes('#')) return false
++        return url.protocol === 'http:' || url.protocol === 'https:'
++    } catch {
++        return false
++    }
++}
++
+ function errorMessage(err: unknown, fallback: string): string {
+     if (err instanceof ApiError && err.body) {
+         try {
+@@ -89,15 +100,14 @@ export function TranscriptionProviderOnboard(props: {
+     const [maxDurationError, setMaxDurationError] = useState<string | null>(null)
+     const [maxDurationMessage, setMaxDurationMessage] = useState<string | null>(null)
+     const [busy, setBusy] = useState(false)
++    // True until the first credential request settles, so seeded endpoint values cannot overwrite edits.
++    const [loading, setLoading] = useState(true)
+     const [error, setError] = useState<string | null>(null)
+     const [message, setMessage] = useState<string | null>(null)
+ 
+     const providers: CloudProvider[] = props.mode === 'assistant'
+         ? ASSISTANT_PROVIDERS
+-        : dictationOnboardProviders(
+-            status?.deepgram.configured ?? false,
+-            hasOpenAICompatibleCredentials(status)
+-        )
++        : dictationOnboardProviders(status?.deepgram.configured ?? false)
+ 
+     useEffect(() => {
+         setProvider(props.mode === 'assistant' ? ASSISTANT_PROVIDERS[0]! : DICTATION_PROVIDER_PRESETS[0]!)
+@@ -128,6 +138,8 @@ export function TranscriptionProviderOnboard(props: {
+             setMaxDurationInput(String(next.elevenLabsMaxDurationSeconds?.value ?? VOICE_MAX_DURATION_DEFAULT_SECONDS))
+         } catch {
+             setStatus(null)
++        } finally {
++            setLoading(false)
+         }
+     }, [props.api])
+ 
+@@ -184,9 +196,25 @@ export function TranscriptionProviderOnboard(props: {
+     }
+ 
+     const save = async () => {
+-        setBusy(true)
+         setError(null)
+         setMessage(null)
++        if (provider === 'openai-compatible') {
++            // Effective value = what the form will send, else what the hub already supplies (settings or env).
++            const effectiveBaseUrl = (baseUrlEditable ? baseUrl.trim() : '') || compatible?.baseUrl || ''
++            const effectiveModel = (modelEditable ? model.trim() : '') || compatible?.model || ''
++            const missing: string[] = []
++            if (!effectiveBaseUrl) missing.push(t('settings.voice.credentials.baseUrl'))
++            if (!effectiveModel) missing.push(t('settings.voice.credentials.model'))
++            if (missing.length > 0) {
++                setError(t('settings.voice.credentials.endpointIncomplete', { fields: missing.join(', ') }))
++                return
++            }
++            if (!isAbsoluteHttpUrl(effectiveBaseUrl)) {
++                setError(t('settings.voice.credentials.baseUrlInvalid'))
++                return
++            }
++        }
++        setBusy(true)
+         try {
+             const next = await props.api.updateTranscriptionCredentials(buildUpdate(false))
+             setStatus(next)
+@@ -310,7 +338,7 @@ export function TranscriptionProviderOnboard(props: {
+                             value={baseUrl}
+                             onChange={(event) => setBaseUrl(event.target.value)}
+                             placeholder="http://127.0.0.1:8000/v1"
+-                            disabled={busy || !baseUrlEditable}
++                            disabled={busy || loading || !baseUrlEditable}
+                             className="w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg)] px-2 py-1.5 text-sm text-[var(--app-fg)]"
+                         />
+                     </label>
+@@ -321,7 +349,7 @@ export function TranscriptionProviderOnboard(props: {
+                             value={model}
+                             onChange={(event) => setModel(event.target.value)}
+                             placeholder="whisper-large-v3"
+-                            disabled={busy || !modelEditable}
++                            disabled={busy || loading || !modelEditable}
+                             className="w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg)] px-2 py-1.5 text-sm text-[var(--app-fg)]"
+                         />
+                     </label>
+@@ -391,7 +419,7 @@ export function TranscriptionProviderOnboard(props: {
+             {message ? <p className="text-xs text-[var(--app-hint)]">{message}</p> : null}
+ 
+             <div className="flex flex-wrap items-center justify-end gap-2">
+-                <Button type="button" size="sm" disabled={busy || selected?.editable === false} onClick={() => void save()}>
++                <Button type="button" size="sm" disabled={busy || loading || selected?.editable === false} onClick={() => void save()}>
+                     {t('settings.voice.credentials.save')}
+                 </Button>
+                 {(() => {
+diff --git a/web/src/components/settings/transcriptionProviders.test.ts b/web/src/components/settings/transcriptionProviders.test.ts
+index cb90b39db..a78a5067c 100644
+--- a/web/src/components/settings/transcriptionProviders.test.ts
++++ b/web/src/components/settings/transcriptionProviders.test.ts
+@@ -1,6 +1,5 @@
+ import { describe, expect, test } from 'vitest'
+-import { DICTATION_PROVIDER_PRESETS, dictationOnboardProviders, hasOpenAICompatibleCredentials } from './transcriptionProviders'
+-import type { TranscriptionCredentialStatus } from '@/api/client'
++import { DICTATION_PROVIDER_PRESETS, dictationOnboardProviders } from './transcriptionProviders'
+ 
+ describe('dictation provider presets', () => {
+     test('offers the supported hosted presets in the intended order', () => {
+@@ -9,71 +8,17 @@ describe('dictation provider presets', () => {
+ })
+ 
+ describe('dictationOnboardProviders', () => {
+-    test('shows only the curated presets when no legacy credentials exist', () => {
+-        expect(dictationOnboardProviders(false, false)).toEqual(['elevenlabs', 'openai', 'groq'])
++    test('always offers OpenAI-compatible so it can be set up from scratch', () => {
++        expect(dictationOnboardProviders(false)).toEqual(['elevenlabs', 'openai', 'groq', 'openai-compatible'])
+     })
+ 
+-    test('keeps legacy providers manageable once their credentials exist', () => {
+-        expect(dictationOnboardProviders(true, true)).toEqual([
++    test('keeps deepgram manageable once its credentials exist', () => {
++        expect(dictationOnboardProviders(true)).toEqual([
+             'elevenlabs',
+             'openai',
+             'groq',
+             'deepgram',
+             'openai-compatible',
+         ])
+-        expect(dictationOnboardProviders(true, false)).toEqual([
+-            'elevenlabs',
+-            'openai',
+-            'groq',
+-            'deepgram',
+-        ])
+-    })
+-})
+-
+-describe('hasOpenAICompatibleCredentials', () => {
+-    const base = {
+-        openai: { configured: false, source: 'none' as const, hint: null, editable: true },
+-        elevenlabs: { configured: false, source: 'none' as const, hint: null, editable: true },
+-        deepgram: { configured: false, source: 'none' as const, hint: null, editable: true },
+-        groq: { configured: false, source: 'none' as const, hint: null, editable: true },
+-        openaiCompatible: {
+-            configured: false,
+-            source: 'none' as const,
+-            baseUrl: null,
+-            model: null,
+-            baseUrlEditable: true,
+-            modelEditable: true,
+-            apiKey: { configured: false, source: 'none' as const, hint: null, editable: true },
+-        },
+-        voiceBackends: {
+-            elevenlabs: { configured: false, source: 'none' as const, hint: null, editable: true },
+-            geminiLive: { configured: false, source: 'none' as const, hint: null, editable: true },
+-            qwenRealtime: { configured: false, source: 'none' as const, hint: null, editable: true },
+-        },
+-    } satisfies TranscriptionCredentialStatus
+-
+-    test('is false when no OpenAI-compatible field is present', () => {
+-        expect(hasOpenAICompatibleCredentials(base)).toBe(false)
+-        expect(hasOpenAICompatibleCredentials(null)).toBe(false)
+-        expect(hasOpenAICompatibleCredentials(undefined)).toBe(false)
+-    })
+-
+-    test('is true for api-key-only, base-url-only, and model-only partial entries', () => {
+-        expect(hasOpenAICompatibleCredentials({
+-            ...base,
+-            openaiCompatible: { ...base.openaiCompatible, apiKey: { ...base.openaiCompatible.apiKey, configured: true } },
+-        })).toBe(true)
+-        expect(hasOpenAICompatibleCredentials({
+-            ...base,
+-            openaiCompatible: { ...base.openaiCompatible, baseUrl: 'http://127.0.0.1:8000/v1' },
+-        })).toBe(true)
+-        expect(hasOpenAICompatibleCredentials({
+-            ...base,
+-            openaiCompatible: { ...base.openaiCompatible, model: 'whisper-large-v3' },
+-        })).toBe(true)
+-        expect(hasOpenAICompatibleCredentials({
+-            ...base,
+-            openaiCompatible: { ...base.openaiCompatible, configured: true, baseUrl: 'http://127.0.0.1:8000/v1', model: 'whisper-large-v3' },
+-        })).toBe(true)
+     })
+ })
+diff --git a/web/src/components/settings/transcriptionProviders.ts b/web/src/components/settings/transcriptionProviders.ts
+index 495fa0d13..f94be8f76 100644
+--- a/web/src/components/settings/transcriptionProviders.ts
++++ b/web/src/components/settings/transcriptionProviders.ts
+@@ -1,5 +1,4 @@
+ import type { TranscriptionProvider } from '@hapi/protocol/voice'
+-import type { TranscriptionCredentialStatus } from '@/api/client'
+ 
+ /** Curated cloud presets shown when onboarding dictation credentials. */
+ export const DICTATION_PROVIDER_PRESETS = [
+@@ -10,35 +9,18 @@ export const DICTATION_PROVIDER_PRESETS = [
+ 
+ export type DictationProviderPreset = typeof DICTATION_PROVIDER_PRESETS[number]
+ 
+-/**
+- * True when any OpenAI-compatible credential field is stored/configured.
+- * Hub status marks `openaiCompatible.configured` only when both base URL and
+- * model exist, but the API stores base URL, model, and API key independently
+- * — partial entries must stay manageable too.
+- */
+-export function hasOpenAICompatibleCredentials(
+-    status: TranscriptionCredentialStatus | null | undefined
+-): boolean {
+-    if (!status) return false
+-    return Boolean(
+-        status.openaiCompatible.baseUrl
+-        || status.openaiCompatible.model
+-        || status.openaiCompatible.apiKey.configured
+-    )
+-}
+-
+ /**
+  * Providers offered in the dictation credential onboard panel: the curated
+- * presets, plus legacy providers that already have hub credentials so
+- * existing keys stay rotatable/clearable from the UI.
++ * presets, the generic OpenAI-compatible / local endpoint (so self-hosted
++ * Whisper can be set up from the UI), plus deepgram when it already has hub
++ * credentials so existing keys stay rotatable/clearable.
+  */
+ export function dictationOnboardProviders(
+-    includeDeepgram: boolean,
+-    includeOpenAICompatible: boolean
++    includeDeepgram: boolean
+ ): Array<DictationProviderPreset | 'deepgram' | 'openai-compatible'> {
+     return [
+         ...DICTATION_PROVIDER_PRESETS,
+         ...(includeDeepgram ? ['deepgram' as const] : []),
+-        ...(includeOpenAICompatible ? ['openai-compatible' as const] : []),
++        'openai-compatible' as const,
+     ]
+ }
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index 24a710e1a..51473dbb6 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -1403,9 +1403,9 @@ export default {
+   'settings.voice.inputMode.dictation': 'Dictation',
+   'settings.voice.inputMode.dictation.hint': 'Speech-to-text input only',
+   'settings.voice.transcriptionProvider': 'Transcription provider',
+-  'settings.voice.noTranscriptionProvider': 'No hub transcription provider yet — add OpenAI, ElevenLabs, or Groq below (or use Browser on-device if available).',
++  'settings.voice.noTranscriptionProvider': 'No hub transcription provider yet — add OpenAI, ElevenLabs, or Groq, or an OpenAI-compatible / local endpoint (base URL and model required, API key optional), below (or use Browser on-device if available).',
+   'settings.voice.noVoiceBackend': 'No voice assistant backend is configured on the hub — add one below.',
+-  'settings.voice.credentials.hint': 'Choose OpenAI, ElevenLabs, or Groq. Keys stay on the hub; the browser never keeps long-lived provider secrets.',
++  'settings.voice.credentials.hint': 'Choose OpenAI, ElevenLabs, or Groq, or OpenAI-compatible / local (base URL and model required, API key optional). Keys stay on the hub; the browser never keeps long-lived provider secrets.',
+   'settings.voice.credentials.assistantHint': 'Add an ElevenLabs, Gemini Live, or Qwen Realtime key. Keys stay on the hub.',
+   'settings.voice.credentials.provider': 'Provider',
+   'settings.voice.credentials.openaiCompatible': 'OpenAI-compatible / local',
+@@ -1421,6 +1421,8 @@ export default {
+   'settings.voice.credentials.saved': 'Saved. Provider list updated.',
+   'settings.voice.credentials.cleared': 'Cleared from hub settings.',
+   'settings.voice.credentials.saveFailed': 'Could not save credentials.',
++  'settings.voice.credentials.endpointIncomplete': 'Local endpoint is incomplete. Missing: {fields}.',
++  'settings.voice.credentials.baseUrlInvalid': 'Base URL must be an absolute http:// or https:// address without a query string or fragment.',
+   'settings.voice.credentials.configuredAs': 'Configured via {source}: {hint}',
+   'settings.voice.credentials.source.env': 'environment',
+   'settings.voice.credentials.source.settings': 'Settings',
+@@ -1432,7 +1434,7 @@ export default {
+   'settings.voice.credentials.maxDuration.reset': 'Reset to default',
+   'settings.voice.credentials.maxDuration.saved': 'Saved. Applies to new and existing hub-managed agents.',
+   'settings.voice.credentials.manage': 'Add or manage providers',
+-  'settings.voice.credentials.manageHint': 'Add OpenAI, ElevenLabs, or Groq to enable dictation on the hub.',
++  'settings.voice.credentials.manageHint': 'Add OpenAI, ElevenLabs, Groq, or an OpenAI-compatible / local endpoint to enable dictation on the hub.',
+   'settings.voice.credentials.manageAssistantHint': 'Paste an API key to enable ElevenLabs, Gemini Live, or Qwen Realtime on the hub.',
+   'settings.voice.transcriptionMode': 'Transcription mode',
+   'settings.voice.transcriptionMode.standard': 'Standard',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index 90d913b47..b4967578b 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -1299,9 +1299,9 @@ export default {
+   'settings.voice.inputMode.dictation': 'ディクテーション',
+   'settings.voice.inputMode.dictation.hint': '音声からテキストへの入力のみ',
+   'settings.voice.transcriptionProvider': '文字起こしプロバイダー',
+-  'settings.voice.noTranscriptionProvider': 'hub の文字起こしプロバイダーがまだありません。下で OpenAI、ElevenLabs、または Groq を追加してください（利用可能であればブラウザのオンデバイスも使用できます）。',
++  'settings.voice.noTranscriptionProvider': 'hub の文字起こしプロバイダーがまだありません。下で OpenAI、ElevenLabs、Groq、または OpenAI 互換 / ローカルのエンドポイント（ベース URL とモデルが必須、API キーは任意）を追加してください（利用可能であればブラウザのオンデバイスも使用できます）。',
+   'settings.voice.noVoiceBackend': 'hub に音声アシスタントのバックエンドが設定されていません。下で追加してください。',
+-  'settings.voice.credentials.hint': 'OpenAI、ElevenLabs、または Groq を選択してください。キーは hub に保持され、ブラウザが長期間有効なプロバイダーのシークレットを保持することはありません。',
++  'settings.voice.credentials.hint': 'OpenAI、ElevenLabs、Groq、または OpenAI 互換 / ローカル（ベース URL とモデルが必須、API キーは任意）を選択してください。キーは hub に保持され、ブラウザが長期間有効なプロバイダーのシークレットを保持することはありません。',
+   'settings.voice.credentials.assistantHint': 'ElevenLabs、Gemini Live、または Qwen Realtime のキーを追加してください。キーは hub に保持されます。',
+   'settings.voice.credentials.provider': 'プロバイダー',
+   'settings.voice.credentials.openaiCompatible': 'OpenAI 互換 / ローカル',
+@@ -1317,6 +1317,8 @@ export default {
+   'settings.voice.credentials.saved': '保存しました。プロバイダー一覧を更新しました。',
+   'settings.voice.credentials.cleared': 'hub の設定から削除しました。',
+   'settings.voice.credentials.saveFailed': '認証情報を保存できませんでした。',
++  'settings.voice.credentials.endpointIncomplete': 'ローカルエンドポイントが不完全です。不足: {fields}。',
++  'settings.voice.credentials.baseUrlInvalid': 'ベース URL は http:// または https:// で始まる絶対 URL にしてください。クエリ文字列（?）やフラグメント（#）は含められません。',
+   'settings.voice.credentials.configuredAs': '{source} 経由で設定済み：{hint}',
+   'settings.voice.credentials.source.env': '環境変数',
+   'settings.voice.credentials.source.settings': '設定',
+@@ -1328,7 +1330,7 @@ export default {
+   'settings.voice.credentials.maxDuration.reset': 'デフォルトに戻す',
+   'settings.voice.credentials.maxDuration.saved': '保存しました。新規および既存の hub 管理エージェントに適用されます。',
+   'settings.voice.credentials.manage': 'プロバイダーを追加または管理',
+-  'settings.voice.credentials.manageHint': 'hub でディクテーションを有効にするには、OpenAI、ElevenLabs、または Groq を追加してください。',
++  'settings.voice.credentials.manageHint': 'hub でディクテーションを有効にするには、OpenAI、ElevenLabs、Groq、または OpenAI 互換 / ローカルのエンドポイントを追加してください。',
+   'settings.voice.credentials.manageAssistantHint': 'hub で ElevenLabs、Gemini Live、または Qwen Realtime を有効にするには、API キーを貼り付けてください。',
+   'settings.voice.transcriptionMode': '文字起こしモード',
+   'settings.voice.transcriptionMode.standard': '標準',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index e024a0080..cbb924717 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -1200,9 +1200,9 @@ export default {
+   'settings.voice.inputMode.dictation': 'Диктовка',
+   'settings.voice.inputMode.dictation.hint': 'Только ввод речи в текст',
+   'settings.voice.transcriptionProvider': 'Провайдер транскрипции',
+-  'settings.voice.noTranscriptionProvider': 'На хабе пока нет провайдера транскрипции — добавьте OpenAI, ElevenLabs или Groq ниже (или используйте встроенный в браузер, если доступен).',
++  'settings.voice.noTranscriptionProvider': 'На хабе пока нет провайдера транскрипции — добавьте OpenAI, ElevenLabs, Groq или OpenAI-совместимый / локальный эндпоинт (нужны базовый URL и модель, ключ API необязателен) ниже (или используйте встроенный в браузер, если доступен).',
+   'settings.voice.noVoiceBackend': 'На хабе не настроен бэкенд голосового ассистента — добавьте его ниже.',
+-  'settings.voice.credentials.hint': 'Выберите OpenAI, ElevenLabs или Groq. Ключи хранятся на хабе; браузер никогда не хранит долгоживущие секреты провайдера.',
++  'settings.voice.credentials.hint': 'Выберите OpenAI, ElevenLabs, Groq или OpenAI-совместимый / локальный (нужны базовый URL и модель, ключ API необязателен). Ключи хранятся на хабе; браузер никогда не хранит долгоживущие секреты провайдера.',
+   'settings.voice.credentials.assistantHint': 'Добавьте ключ ElevenLabs, Gemini Live или Qwen Realtime. Ключи хранятся на хабе.',
+   'settings.voice.credentials.provider': 'Провайдер',
+   'settings.voice.credentials.openaiCompatible': 'OpenAI-совместимый / локальный',
+@@ -1218,6 +1218,8 @@ export default {
+   'settings.voice.credentials.saved': 'Сохранено. Список провайдеров обновлён.',
+   'settings.voice.credentials.cleared': 'Удалено из настроек хаба.',
+   'settings.voice.credentials.saveFailed': 'Не удалось сохранить учётные данные.',
++  'settings.voice.credentials.endpointIncomplete': 'Локальный адрес указан не полностью. Не хватает: {fields}.',
++  'settings.voice.credentials.baseUrlInvalid': 'Базовый URL должен быть полным адресом с http:// или https:// без строки запроса (?) и фрагмента (#).',
+   'settings.voice.credentials.configuredAs': 'Настроено через {source}: {hint}',
+   'settings.voice.credentials.source.env': 'окружение',
+   'settings.voice.credentials.source.settings': 'Настройки',
+@@ -1229,7 +1231,7 @@ export default {
+   'settings.voice.credentials.maxDuration.reset': 'Сбросить по умолчанию',
+   'settings.voice.credentials.maxDuration.saved': 'Сохранено. Применяется к новым и существующим агентам хаба.',
+   'settings.voice.credentials.manage': 'Добавить или управлять провайдерами',
+-  'settings.voice.credentials.manageHint': 'Добавьте OpenAI, ElevenLabs или Groq, чтобы включить диктовку на хабе.',
++  'settings.voice.credentials.manageHint': 'Добавьте OpenAI, ElevenLabs, Groq или OpenAI-совместимый / локальный эндпоинт, чтобы включить диктовку на хабе.',
+   'settings.voice.credentials.manageAssistantHint': 'Вставьте API-ключ, чтобы включить ElevenLabs, Gemini Live или Qwen Realtime на хабе.',
+   'settings.voice.transcriptionMode': 'Режим транскрипции',
+   'settings.voice.transcriptionMode.standard': 'Стандартный',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 43b8dc90b..285c3a4bd 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -1401,9 +1401,9 @@ export default {
+   'settings.voice.inputMode.dictation': '语音输入',
+   'settings.voice.inputMode.dictation.hint': '只做语音转文字',
+   'settings.voice.transcriptionProvider': '转录提供商',
+-  'settings.voice.noTranscriptionProvider': 'Hub 尚未配置转录提供商 — 请在下方添加 OpenAI、ElevenLabs 或 Groq（或在可用时使用浏览器本地识别）。',
++  'settings.voice.noTranscriptionProvider': 'Hub 尚未配置转录提供商 — 请在下方添加 OpenAI、ElevenLabs、Groq 或 OpenAI 兼容 / 本地端点（需填写基础 URL 和模型，API 密钥可选）（或在可用时使用浏览器本地识别）。',
+   'settings.voice.noVoiceBackend': 'Hub 尚未配置语音助手后端 — 请在下方添加。',
+-  'settings.voice.credentials.hint': '可选择 OpenAI、ElevenLabs 或 Groq。密钥保存在 Hub 上，浏览器不会长期保存提供商密钥。',
++  'settings.voice.credentials.hint': '可选择 OpenAI、ElevenLabs、Groq，或 OpenAI 兼容 / 本地（需填写基础 URL 和模型，API 密钥可选）。密钥保存在 Hub 上，浏览器不会长期保存提供商密钥。',
+   'settings.voice.credentials.assistantHint': '添加 ElevenLabs、Gemini Live 或 Qwen Realtime 密钥。密钥保存在 Hub 上。',
+   'settings.voice.credentials.provider': '提供商',
+   'settings.voice.credentials.openaiCompatible': 'OpenAI 兼容 / 本地',
+@@ -1419,6 +1419,8 @@ export default {
+   'settings.voice.credentials.saved': '已保存。提供商列表已更新。',
+   'settings.voice.credentials.cleared': '已从 Hub 设置中清除。',
+   'settings.voice.credentials.saveFailed': '无法保存凭据。',
++  'settings.voice.credentials.endpointIncomplete': '本地端点不完整，缺少：{fields}。',
++  'settings.voice.credentials.baseUrlInvalid': '基础 URL 必须是以 http:// 或 https:// 开头的完整地址，且不能包含查询字符串（?）或片段（#）。',
+   'settings.voice.credentials.configuredAs': '已通过 {source} 配置：{hint}',
+   'settings.voice.credentials.source.env': '环境变量',
+   'settings.voice.credentials.source.settings': '设置',
+@@ -1430,7 +1432,7 @@ export default {
+   'settings.voice.credentials.maxDuration.reset': '恢复默认值',
+   'settings.voice.credentials.maxDuration.saved': '已保存，适用于新建及现有的 Hub 托管智能体。',
+   'settings.voice.credentials.manage': '添加或管理提供商',
+-  'settings.voice.credentials.manageHint': '添加 OpenAI、ElevenLabs 或 Groq，即可在 Hub 上启用语音转文字。',
++  'settings.voice.credentials.manageHint': '添加 OpenAI、ElevenLabs、Groq 或 OpenAI 兼容 / 本地端点，即可在 Hub 上启用语音转文字。',
+   'settings.voice.credentials.manageAssistantHint': '粘贴 API 密钥以在 Hub 上启用 ElevenLabs、Gemini Live 或 Qwen Realtime。',
+   'settings.voice.transcriptionMode': '转录模式',
+   'settings.voice.transcriptionMode.standard': '标准',

@@ -1,0 +1,69 @@
+From f7fbdc5a71775cd2b5fedff4c5009abf53d80940 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 23 Dec 2026 05:40:10 +0800
+Subject: [PATCH 70/72] test(cli): mock live text in the ready-destination test
+ and resolve macOS temp symlinks
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/src/claude/utils/displayLinksAuth.test.ts       | 4 ++--
+ cli/src/codex/shared/root.ready.destination.test.ts | 3 ++-
+ cli/src/cursor/utils/cursorMcpOverlay.test.ts       | 2 +-
+ 3 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/cli/src/claude/utils/displayLinksAuth.test.ts b/cli/src/claude/utils/displayLinksAuth.test.ts
+index eaf35bce2..d43306fc7 100644
+--- a/cli/src/claude/utils/displayLinksAuth.test.ts
++++ b/cli/src/claude/utils/displayLinksAuth.test.ts
+@@ -1,5 +1,5 @@
+ import { afterEach, describe, expect, it } from 'vitest'
+-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
++import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+ import { homedir, tmpdir } from 'node:os'
+ import { join, resolve } from 'node:path'
+ import { spawn } from 'node:child_process'
+@@ -26,7 +26,7 @@ describe('display-links credential home', () => {
+     })
+ 
+     it('resolves a relative HAPI_HOME to an absolute path independent of cwd', () => {
+-        root = mkdtempSync(join(tmpdir(), 'hapi-home-rel-'))
++        root = mkdtempSync(join(realpathSync(tmpdir()), 'hapi-home-rel-'))
+         const homeName = 'rel-hapi-home'
+         mkdirSync(join(root, homeName), { recursive: true })
+         const previousCwd = process.cwd()
+diff --git a/cli/src/codex/shared/root.ready.destination.test.ts b/cli/src/codex/shared/root.ready.destination.test.ts
+index 011aebdf7..7823212d7 100644
+--- a/cli/src/codex/shared/root.ready.destination.test.ts
++++ b/cli/src/codex/shared/root.ready.destination.test.ts
+@@ -6,6 +6,7 @@ import type { ApiSessionClient } from '@/api/apiSession';
+ import type { AgentState, Metadata } from '@/api/types';
+ import type { SessionBootstrapResult } from '@/agent/sessionFactory';
+ import { SharedCodexRoot, type RootHost } from './root';
++import { idleLiveText } from '@/test/idleLiveText'
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ 
+ type NativeTurn = { id: string; status: string; items: unknown[] };
+@@ -80,7 +81,7 @@ describe('ready events', () => {
+             onUserMessage: (callback: Parameters<ApiSessionClient['onUserMessage']>[0]) => { userMessage = callback; },
+             onCancelQueuedMessage: () => {}, onRetryQueuedMessage: () => {}, onReconnect: () => {}, on() {},
+             rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
+-            sendSessionEvent: events, sendAgentMessage: vi.fn(), emitSessionReady: vi.fn(),
++            liveText: idleLiveText(), sendSessionEvent: events, sendAgentMessage: vi.fn(), emitSessionReady: vi.fn(),
+             sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: vi.fn(), syncNativeQueuedMessage() {},
+             sendSessionDeath() {}, async flush() {}, close() {}
+         } as unknown as ApiSessionClient;
+diff --git a/cli/src/cursor/utils/cursorMcpOverlay.test.ts b/cli/src/cursor/utils/cursorMcpOverlay.test.ts
+index cedb21814..0bf5b078d 100644
+--- a/cli/src/cursor/utils/cursorMcpOverlay.test.ts
++++ b/cli/src/cursor/utils/cursorMcpOverlay.test.ts
+@@ -76,7 +76,7 @@ describe('installCursorMcpOverlay', () => {
+     });
+ 
+     it('resolves a relative CURSOR_CONFIG_DIR against the install cwd', () => {
+-        const root = join(tmpdir(), `hapi-cursor-rel-${randomUUID()}`);
++        const root = join(realpathSync(tmpdir()), `hapi-cursor-rel-${randomUUID()}`);
+         const configDir = join(root, 'cursor-home');
+         mkdirSync(configDir, { recursive: true });
+         roots.push(root);

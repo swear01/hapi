@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 18 Dec 2026 23:21:02 +0800
+Subject: [PATCH 57/87] test(grok): mock display-links loopback in runGrok
+ tests
+
+Upstream #2741 makes runGrok start the display-links loopback; the carried
+#2771 test session mock has no updateMetadata, so stub the loopback.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/src/grok/runGrok.test.ts | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/cli/src/grok/runGrok.test.ts b/cli/src/grok/runGrok.test.ts
+index 12506aed49397e7af141f145ad9ca63814df3ec6..ba25265af038187a631849cc54ce1a194e3f1f97 100644
+--- a/cli/src/grok/runGrok.test.ts
++++ b/cli/src/grok/runGrok.test.ts
+@@ -7,6 +7,7 @@ import { runGrok } from './runGrok'
+ vi.mock('@/agent/grokCommand', () => ({ resolveNewGrokCommand: vi.fn(), requireGrokExecutable: vi.fn() }))
+ vi.mock('@/agent/sessionFactory', () => ({ bootstrapExistingSession: vi.fn(), bootstrapSession: vi.fn() }))
+ vi.mock('./loop', () => ({ grokLoop: vi.fn() }))
++vi.mock('@/claude/utils/startHappyServer', () => ({ startDisplayLinksLoopback: vi.fn(async () => null) }))
+ vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }))
+ vi.mock('@/claude/utils/startHappyServer', () => ({ startDisplayLinksLoopback: vi.fn() }))
+ vi.mock('@/agent/localHandoff', () => ({ registerLocalHandoffHandler: vi.fn() }))

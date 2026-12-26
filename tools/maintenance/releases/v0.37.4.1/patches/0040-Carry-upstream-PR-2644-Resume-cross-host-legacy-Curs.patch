@@ -1,0 +1,549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 14:11:12 +0800
+Subject: [PATCH 40/87] Carry upstream PR #2644: Resume cross-host legacy
+ Cursor sessions as ACP via the owning runner
+
+Upstream-PR: tiann/hapi#2644
+Source-head: c9117325297d752b2ab77f6e4520cfce0f3e5acd
+---
+ cli/src/api/apiMachine.ts                     |  3 +-
+ .../common/cursorImportSessions.test.ts       | 54 +++++++++++++++++++
+ .../modules/common/cursorImportSessions.ts    | 39 +++++++++++++-
+ docs/guide/agents.md                          |  4 +-
+ hub/src/cursor/cursorLegacyMigrator.ts        |  9 +++-
+ hub/src/sync/rpcGateway.test.ts               | 22 ++++++++
+ hub/src/sync/rpcGateway.ts                    | 30 ++++++++---
+ hub/src/sync/sessionModel.test.ts             | 30 +++++++++++
+ hub/src/sync/syncEngine.ts                    | 36 ++++++++++++-
+ hub/src/sync/syncEngineAutoMigrate.test.ts    | 50 +++++++++++++++++
+ shared/src/apiTypes.ts                        |  4 +-
+ shared/src/runnerCapabilities.ts              |  3 ++
+ 12 files changed, 270 insertions(+), 14 deletions(-)
+ create mode 100644 cli/src/modules/common/cursorImportSessions.test.ts
+
+diff --git a/cli/src/api/apiMachine.ts b/cli/src/api/apiMachine.ts
+index aa1fc289413c04a7ed24d3e19ca6941493928157..d7736bd152bcd8d4a63e6702364bc6eafbd72cd0 100644
+--- a/cli/src/api/apiMachine.ts
++++ b/cli/src/api/apiMachine.ts
+@@ -604,7 +604,8 @@ export class ApiMachineClient {
+                 const prepared = await prepareCursorImportOnDisk({
+                     uuid: parsed.data.uuid.trim(),
+                     workspacePath: parsed.data.workspacePath ?? null,
+-                    home: homedir()
++                    home: homedir(),
++                    minBlobCount: parsed.data.minBlobCount
+                 })
+                 // Prepare may resolve cwd from ACP meta when the request omitted
+                 // workspacePath — re-gate the final path against spawn roots.
+diff --git a/cli/src/modules/common/cursorImportSessions.test.ts b/cli/src/modules/common/cursorImportSessions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..532dec30a0513cd31579d1c481729ee3feb19594
+--- /dev/null
++++ b/cli/src/modules/common/cursorImportSessions.test.ts
+@@ -0,0 +1,54 @@
++import { describe, expect, it } from 'vitest'
++import { spawnSync } from 'node:child_process'
++
++// bun:sqlite only loads under Bun; run the real module in a bun subprocess
++// (same pattern as opencodeSessions.test.ts).
++const RUNNER = /* ts */ `
++import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { Database } from 'bun:sqlite'
++import { prepareCursorImportOnDisk } from './cursorImportSessions'
++
++const uuid = '11111111-2222-3333-4444-555555555555'
++const home = mkdtempSync(join(tmpdir(), 'cursor-import-floor-'))
++try {
++    const dir = join(home, '.cursor', 'chats', 'abc123', uuid)
++    mkdirSync(dir, { recursive: true })
++    const db = new Database(join(dir, 'store.db'))
++    db.run('CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)')
++    for (let i = 0; i < 19; i++) db.run('INSERT INTO blobs VALUES (?, ?)', ['b' + i, 'x'])
++    db.close()
++    const out = await prepareCursorImportOnDisk({ uuid, workspacePath: '/tmp/proj', home, minBlobCount: 100 })
++    console.log(JSON.stringify({ out, copied: existsSync(join(home, '.cursor', 'acp-sessions', uuid)) }))
++} finally {
++    rmSync(home, { recursive: true, force: true })
++}
++`
++
++describe('prepareCursorImportOnDisk history floor', () => {
++    it('refuses a legacy store below the hub floor without copying it', () => {
++        const result = spawnSync('bun', ['-e', RUNNER], { cwd: import.meta.dirname, encoding: 'utf-8' })
++        if (result.status !== 0) throw new Error(result.stderr)
++        const output = JSON.parse(result.stdout.trim().split('\n').filter(Boolean).pop() ?? '{}')
++        expect(output.out).toMatchObject({ success: false, reason: 'size_mismatch' })
++        expect(output.copied).toBe(false)
++    })
++
++    it('refuses a resume-time upgrade at once when an ACP copy exists', () => {
++        const runner = RUNNER.replace("'.cursor', 'chats', 'abc123', uuid", "'.cursor', 'acp-sessions', uuid").replace('minBlobCount: 100', 'minBlobCount: 0')
++        const result = spawnSync('bun', ['-e', runner], { cwd: import.meta.dirname, encoding: 'utf-8' })
++        if (result.status !== 0) throw new Error(result.stderr)
++        const output = JSON.parse(result.stdout.trim().split('\n').filter(Boolean).pop() ?? '{}')
++        expect(output.out).toMatchObject({ success: false, reason: 'target_already_exists' })
++    })
++
++    it('refuses a legacy store whose blobs cannot be counted', () => {
++        const runner = RUNNER.replace('CREATE TABLE blobs', 'CREATE TABLE other').replace(/^.*INSERT INTO blobs.*$/m, '')
++        const result = spawnSync('bun', ['-e', runner], { cwd: import.meta.dirname, encoding: 'utf-8' })
++        if (result.status !== 0) throw new Error(result.stderr)
++        const output = JSON.parse(result.stdout.trim().split('\n').filter(Boolean).pop() ?? '{}')
++        expect(output.out).toMatchObject({ success: false, reason: 'size_mismatch', message: expect.stringContaining('uncountable') })
++        expect(output.copied).toBe(false)
++    })
++})
+diff --git a/cli/src/modules/common/cursorImportSessions.ts b/cli/src/modules/common/cursorImportSessions.ts
+index 1aa0f4a00dc31608cdf989ab2583ae3a5e636879..46d73ba5bed048e834b81cec1493b1c917d0baef 100644
+--- a/cli/src/modules/common/cursorImportSessions.ts
++++ b/cli/src/modules/common/cursorImportSessions.ts
+@@ -28,6 +28,9 @@ const DEFAULT_INIT_TIMEOUT_MS = 20_000
+ const DEFAULT_LOAD_TIMEOUT_MS = 30_000
+ const DEFAULT_REPLAY_DRAIN_MS = 1_500
+ const DEFAULT_VERIFY_TIMEOUT_MS = 60_000
++const UPGRADE_VERIFY_TIMEOUT_MS = 10_000
++// Below the hub's 15 s wait (CURSOR_UPGRADE_RPC_TIMEOUT_MS), leaving time to copy and reply.
++const UPGRADE_PUBLISH_DEADLINE_MS = 12_000
+ const DEFAULT_LIST_LIMIT = 500
+ 
+ export type CursorImportSourceFormat = 'legacy' | 'acp'
+@@ -41,6 +44,7 @@ export type CursorImportRefusalReason =
+     | 'verify_timeout'
+     | 'corrupted_store'
+     | 'ambiguous_legacy_store'
++    | 'size_mismatch'
+     | 'internal_error'
+ 
+ export interface LegacyStoreCandidate {
+@@ -201,6 +205,19 @@ function sanityCheckStore(storeDbPath: string): { ok: true } | { ok: false; mess
+     }
+ }
+ 
++function countStoreBlobs(storeDbPath: string): number | null {
++    let db: Database | null = null
++    try {
++        db = new Database(storeDbPath, { readonly: true })
++        const row = db.query('SELECT COUNT(*) AS n FROM blobs').get() as { n?: number } | null
++        return typeof row?.n === 'number' ? row.n : null
++    } catch {
++        return null
++    } finally {
++        try { db?.close() } catch {}
++    }
++}
++
+ function readMetaTitleSafe(storeDbPath: string): string | null {
+     const meta = readLegacyMetaLastUsedModel(storeDbPath)
+     return meta?.name?.trim() ? meta.name.trim() : null
+@@ -508,6 +525,8 @@ export async function prepareCursorImportOnDisk(options: {
+     uuid: string
+     workspacePath?: string | null
+     home: string
++    /** Present on the hub's resume-time upgrade (0 = no history floor). */
++    minBlobCount?: number
+     deps?: CursorImportSessionsDeps
+ }): Promise<PrepareCursorImportRpcResponse> {
+     const deps = options.deps ?? {}
+@@ -535,6 +554,10 @@ export async function prepareCursorImportOnDisk(options: {
+     let sourceStorePath: string
+     let resolvedWorkspacePath: string | null = options.workspacePath ?? null
+     if (existsSync(acpStorePath)) {
++        // The hub never adopts an existing copy on resume, so do not make it wait for a probe.
++        if (options.minBlobCount !== undefined) {
++            return failure('target_already_exists', `~/.cursor/acp-sessions/${options.uuid}/ already exists`)
++        }
+         sourceFormat = 'acp'
+         sourceStorePath = acpStorePath
+         if (!resolvedWorkspacePath) {
+@@ -577,6 +600,14 @@ export async function prepareCursorImportOnDisk(options: {
+         return failure('corrupted_store', `cursor session ${options.uuid}: ${sanity.message}`)
+     }
+ 
++    // A loadable but much shorter sibling store would drop most of the conversation the hub already shows.
++    if (sourceFormat === 'legacy' && options.minBlobCount) {
++        const blobCount = countStoreBlobs(sourceStorePath)
++        if (blobCount === null || blobCount < options.minBlobCount) {
++            return failure('size_mismatch', `cursor session ${options.uuid}: legacy store has ${blobCount ?? 'an uncountable number of'} blob(s), below the expected ${options.minBlobCount}`)
++        }
++    }
++
+     if (sourceFormat === 'legacy' && existsSync(acpSessionDir)) {
+         return failure('target_already_exists', `~/.cursor/acp-sessions/${options.uuid}/ already exists; refusing to overwrite`)
+     }
+@@ -603,7 +634,8 @@ export async function prepareCursorImportOnDisk(options: {
+         storeDbPath: sourceStorePath,
+         cwd: verifyCwd,
+         sourceHome: options.home,
+-        deps
++        // A resume is waiting on the upgrade: give up before the hub does, so nothing is published late.
++        deps: options.minBlobCount === undefined ? deps : { verifyTimeoutMs: UPGRADE_VERIFY_TIMEOUT_MS, ...deps }
+     })
+     if (verifyOut.kind === 'spawn_failed') {
+         if (/ENOENT|not found|could not be spawned/i.test(verifyOut.message)) {
+@@ -621,6 +653,11 @@ export async function prepareCursorImportOnDisk(options: {
+         return failure('verify_timeout', verifyOut.message)
+     }
+ 
++    // Stopping the probe is not part of its timeout. A copy the hub stopped waiting for would block later upgrades.
++    if (options.minBlobCount !== undefined && now() - start > UPGRADE_PUBLISH_DEADLINE_MS) {
++        return failure('verify_timeout', 'verification finished too late for the waiting resume')
++    }
++
+     if (sourceFormat === 'legacy') {
+         try {
+             mkdirSync(join(options.home, '.cursor', 'acp-sessions'), { recursive: true })
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index 7e1bdd7f220f85690c3c47c2047a528953b8847a..b5ec67927eb3c73ec3cb20e2f33da258607b423a 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -250,8 +250,8 @@ Cursor sometimes reports a transient model error inside a turn instead of failin
+ ### Limitations
+ 
+ - **Multitask UI** - `/multitask` is slash-driven; HAPI does not yet provide an Agents Window-style fleet pane. Subagent `cursor/task` notifications show as CursorTask cards when the agent emits them.
+-- **Legacy sessions** - Cursor sessions created before the ACP migration can still resume temporarily via stream-json. Start a new Cursor session to get ACP permissions, plans, todos, and question support.
+-- **Session resume** - ACP sessions resume through `session/load`. Old stream-json `session_id` values are not loadable via ACP; those sessions keep using the legacy path until you start fresh.
++- **Legacy sessions** - Resuming an inactive Cursor session created before the ACP migration upgrades it to ACP (permissions, plans, todos, questions). When the session lives on another machine than the hub, that machine's runner (`cursor-legacy-upgrade`) copies and verifies the store; the original is kept. If that fails, or an ACP copy already exists, the session keeps resuming via stream-json.
++- **Session resume** - ACP sessions resume through `session/load`. A stream-json `session_id` loads through ACP only after the upgrade above has copied its store. Without that copy, the session keeps using the legacy path.
+ 
+ #### Legacy stream-json safety: AskQuestion behavior
+ 
+diff --git a/hub/src/cursor/cursorLegacyMigrator.ts b/hub/src/cursor/cursorLegacyMigrator.ts
+index f744ca9792f7515ba2063138edefbc6a97dfd99d..0839cbf67ade5ada2bf25f0a1f471a9a63f40d40 100644
+--- a/hub/src/cursor/cursorLegacyMigrator.ts
++++ b/hub/src/cursor/cursorLegacyMigrator.ts
+@@ -399,6 +399,11 @@ export function readLegacyMetaLastUsedModel(storeDbPath: string): { name?: strin
+     }
+ }
+ 
++/** Fewest store blobs a candidate needs for a session with this many HAPI messages (0 = no floor). */
++export function minLegacyBlobsForMessageCount(messageCount: number): number {
++    return Number.isFinite(messageCount) && messageCount > 100 ? Math.floor(messageCount / 4) : 0
++}
++
+ /**
+  * Read the row count of the `blobs` table from a legacy/ACP cursor store.db.
+  * Returns null when the file cannot be opened, the table is missing, or
+@@ -1063,10 +1068,10 @@ export class CursorLegacyMigrator {
+             })
+             return null
+         }
+-        if (!Number.isFinite(messageCount) || messageCount <= 100) return null
++        const minExpectedBlobs = minLegacyBlobsForMessageCount(messageCount)
++        if (minExpectedBlobs === 0) return null
+         const blobCount = countLegacyStoreBlobs(legacyStoreDbPath)
+         if (blobCount === null) return null
+-        const minExpectedBlobs = Math.floor(messageCount / 4)
+         if (blobCount >= minExpectedBlobs) return null
+         return {
+             message: `legacy store size mismatch: HAPI tracks ${messageCount} message(s) for session ${cursorSessionId} but candidate store has only ${blobCount} blob(s) (< messageCount/4 = ${minExpectedBlobs}). Refusing to transplant likely-alien content; resolve manually.`,
+diff --git a/hub/src/sync/rpcGateway.test.ts b/hub/src/sync/rpcGateway.test.ts
+index add2b10f869465242709f978e6e9c0f41a49d7a1..8c3744b1162f9a75bc843d8cd08cefdb8c51db73 100644
+--- a/hub/src/sync/rpcGateway.test.ts
++++ b/hub/src/sync/rpcGateway.test.ts
+@@ -206,6 +206,28 @@ describe('RpcGateway no-target diagnostics (tiann/hapi#916)', () => {
+         expect(calls).toEqual(['old', 'old'])
+     })
+ 
++    it('asks only a socket authorized for the machine to prepare a Cursor store', async () => {
++        const registry = new RpcRegistry()
++        const calls: string[] = []
++        const fixture = (id: string, rooms: string[]) => ({ id, rooms: new Set(rooms), timeout: () => ({ emitWithAck: async () => {
++            calls.push(id)
++            return JSON.stringify({ success: false, uuid: 'uuid', reason: 'not_found', message: 'none', durationMs: 1 })
++        } }) })
++        const sockets = new Map([
++            ['owner', fixture('owner', ['machine:machine-1'])],
++            ['other-namespace', fixture('other-namespace', [])]
++        ])
++        const gateway = new RpcGateway({ of: () => ({ sockets }) } as unknown as Server, registry)
++        const method = `machine-1:${RPC_METHODS.PrepareCursorImport}`
++
++        registry.register(sockets.get('owner') as unknown as Socket, method)
++        await gateway.prepareCursorImportForMachine('machine-1', 'uuid', '/repo')
++        registry.register(sockets.get('other-namespace') as unknown as Socket, method)
++        await expect(gateway.prepareCursorImportForMachine('machine-1', 'uuid', '/repo'))
++            .rejects.toBeInstanceOf(RpcTargetMissingError)
++        expect(calls).toEqual(['owner'])
++    })
++
+     it('does not fall back to the newer generic wrapper when an older process alias is unavailable', async () => {
+         const registry = new RpcRegistry()
+         const newer = { id: 'new' } as Socket
+diff --git a/hub/src/sync/rpcGateway.ts b/hub/src/sync/rpcGateway.ts
+index 7a73d1d5ef65637b3b774c56a4835b44b92ec67d..f2d3cb6e8e4f88ab56ad5ce0e37fc14aed8c4493 100644
+--- a/hub/src/sync/rpcGateway.ts
++++ b/hub/src/sync/rpcGateway.ts
+@@ -76,6 +76,8 @@ import type { Server } from 'socket.io'
+ import type { RpcRegistry } from '../socket/rpcRegistry'
+ 
+ const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
++// A session resume waits on this one: stay well inside client resume timeouts.
++const CURSOR_UPGRADE_RPC_TIMEOUT_MS = 15_000
+ // Codex can spend 30s awaiting startup after preflight and process creation.
+ const CODEX_SPAWN_RPC_TIMEOUT_MS = 60_000
+ const UPLOAD_CHUNK_RPC_TIMEOUT_MS = 60_000
+@@ -686,14 +688,19 @@ export class RpcGateway {
+     async prepareCursorImportForMachine(
+         machineId: string,
+         uuid: string,
+-        workspacePath?: string | null
++        workspacePath?: string | null,
++        upgrade?: { minBlobCount: number }
+     ): Promise<PrepareCursorImportRpcResponse> {
+         // ACP verify can take tens of seconds; reuse the long list timeout.
+         const result = await this.machineRpc(
+             machineId,
+             RPC_METHODS.PrepareCursorImport,
+-            { uuid, workspacePath: workspacePath ?? null },
+-            MODEL_LIST_RPC_TIMEOUT_MS
++            { uuid, workspacePath: workspacePath ?? null, ...upgrade },
++            upgrade ? CURSOR_UPGRADE_RPC_TIMEOUT_MS : MODEL_LIST_RPC_TIMEOUT_MS,
++            undefined,
++            // The reply decides which store the session uses, so only the machine's
++            // own socket may answer. That room is joined after a namespace check.
++            `machine:${machineId}`
+         )
+         return PrepareCursorImportRpcResponseSchema.parse(result)
+     }
+@@ -897,12 +904,19 @@ export class RpcGateway {
+         method: string,
+         params: unknown,
+         timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
+-        signal?: AbortSignal
++        signal?: AbortSignal,
++        requiredRoom?: string
+     ): Promise<unknown> {
+-        return await this.rpcCall(`${machineId}:${method}`, params, timeoutMs, signal)
++        return await this.rpcCall(`${machineId}:${method}`, params, timeoutMs, signal, requiredRoom)
+     }
+ 
+-    private async rpcCall(method: string, params: unknown, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
++    private async rpcCall(
++        method: string,
++        params: unknown,
++        timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
++        signal?: AbortSignal,
++        requiredRoom?: string
++    ): Promise<unknown> {
+         const socketId = this.rpcRegistry.getSocketIdForMethod(method)
+         if (!socketId) {
+             throw new RpcTargetMissingError(method, 'handler-not-registered')
+@@ -913,6 +927,10 @@ export class RpcGateway {
+             throw new RpcTargetMissingError(method, 'socket-disconnected')
+         }
+ 
++        if (requiredRoom && !socket.rooms.has(requiredRoom)) {
++            throw new RpcTargetMissingError(method, 'handler-not-registered')
++        }
++
+         if (signal?.aborted) {
+             throw createAbortError()
+         }
+diff --git a/hub/src/sync/sessionModel.test.ts b/hub/src/sync/sessionModel.test.ts
+index 20d75c8037e198a1fbd6afe59530a26c9f3078d6..254747829de0aaeeced2f36979e2eb0b6345b331 100644
+--- a/hub/src/sync/sessionModel.test.ts
++++ b/hub/src/sync/sessionModel.test.ts
+@@ -3394,6 +3394,36 @@ describe('session model', () => {
+         }
+     })
+ 
++    it('does not spawn when the session became active during the auto-migrate step', async () => {
++        const store = new Store(':memory:')
++        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
++
++        try {
++            const session = engine.getOrCreateSession(
++                'cursor-legacy-reopened-meanwhile',
++                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'cursor', cursorSessionId: 'legacy-csid', cursorSessionProtocol: 'stream-json' },
++                null,
++                'default'
++            )
++            engine.getOrCreateMachine('machine-1', { host: 'localhost', platform: 'linux', happyCliVersion: '0.1.0' }, null, 'default')
++            engine.handleMachineAlive({ machineId: 'machine-1', time: Date.now() })
++            engine.handleSessionEnd({ sid: session.id, time: Date.now() })
++
++            ;(engine as any).maybeAutoMigrateLegacyCursorSession = async (current: unknown) => {
++                engine.handleSessionAlive({ sid: session.id, time: Date.now() })
++                return current
++            }
++            let spawned = false
++            ;(engine as any).rpcGateway.getCursorChatStoreStatus = async () => ({ onDisk: true, store: 'legacy' })
++            ;(engine as any).rpcGateway.spawnSession = async () => { spawned = true; return { type: 'success', sessionId: session.id } }
++
++            expect(await engine.resumeSession(session.id, 'default')).toEqual({ type: 'success', sessionId: session.id })
++            expect(spawned).toBe(false)
++        } finally {
++            engine.stop()
++        }
++    })
++
+     it('resolves a local resume target for a Codex session', () => {
+         const store = new Store(':memory:')
+         const engine = new SyncEngine(
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index 7758ee87e896b0e27d605ff882568e5e06ce2e06..d4979b4ae0f78c0a39c27c7f9ca632fce267a302 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -35,7 +35,7 @@ import type { HapiSessionExportResult } from '@hapi/protocol/sessionExport'
+ import type { RpcRegistry } from '../socket/rpcRegistry'
+ import { clearAgentTerminalBuffer } from '../socket/agentTerminalBuffer'
+ import type { SSEManager } from '../sse/sseManager'
+-import { CursorLegacyMigrator, type CursorLegacyMigratorOptions } from '../cursor/cursorLegacyMigrator'
++import { CursorLegacyMigrator, minLegacyBlobsForMessageCount, type CursorLegacyMigratorOptions } from '../cursor/cursorLegacyMigrator'
+ import { toAttachedJob } from '../store/sessionJobs'
+ import {
+     buildJobTerminalWakePrompt,
+@@ -6487,6 +6487,10 @@ export class SyncEngine {
+             // meant to clean up — refusing here would defeat the whole
+             // point and silently fall back to the legacy launcher forever.
+             const outcome = await migrator.migrateOne(session, { forceArchiveRunning: true })
++            if (!outcome.ok && outcome.reason === 'cross_host_session' && await this.upgradeCursorStoreOnOwningRunner(session, namespace)) {
++                bannerCleanupNeeded = false
++                return this.sessionCache.getSessionByNamespace(session.id, namespace) ?? session
++            }
+             if (outcome.ok) {
+                 console.info('[auto-migrate] success', {
+                     sessionId: session.id,
+@@ -6561,6 +6565,32 @@ export class SyncEngine {
+         return session
+     }
+ 
++    /**
++     * The legacy store lives on another host: ask the owning runner to copy and
++     * ACP-verify it, then flip. Only a copy made by this call is trusted; an ACP
++     * store that already exists is never replaced and may be stale, so the
++     * session stays on stream-json.
++     */
++    private async upgradeCursorStoreOnOwningRunner(session: Session, namespace: string): Promise<boolean> {
++        const md = session.metadata
++        if (!md?.machineId || !md.cursorSessionId) return false
++        const owner = this.resolveOnlineMachineForSession(session, namespace, { strictMachineId: true })
++        // Older runners ignore the history floor, so they are never asked to copy.
++        if (!owner?.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.CursorLegacyUpgrade)) return false
++        const copy = await this.rpcGateway.prepareCursorImportForMachine(owner.id, md.cursorSessionId, md.path, {
++            minBlobCount: minLegacyBlobsForMessageCount(this.store.messages.countMessages(session.id))
++        })
++        const flip = copy.success && copy.sourceFormat === 'legacy'
++            ? this.flipCursorSessionProtocolToAcp(session.id, namespace, null).result
++            : null
++        console.info('[auto-migrate] owning runner upgrade', {
++            sessionId: session.id, machineId: owner.id, flip,
++            sourceFormat: copy.success ? copy.sourceFormat : undefined,
++            refusal: copy.success ? undefined : copy.reason
++        })
++        return flip === 'success'
++    }
++
+     /**
+      * Replace `cursorMigrationState='in_progress'` with `'ambiguous'` so
+      * the web banner can switch from "Upgrading..." to "Manual resolution
+@@ -6784,6 +6814,10 @@ export class SyncEngine {
+         // synchronously before resuming. The user sees the regular session
+         // loading state for ~3–5s longer; the session opens as ACP.
+         const session = await this.maybeAutoMigrateLegacyCursorSession(initialSession, namespace)
++        // The migrate step can take seconds; a terminal may have reopened the session meanwhile.
++        if (this.sessionCache.getSessionByNamespace(access.sessionId, namespace)?.active) {
++            return { type: 'success', sessionId: access.sessionId }
++        }
+ 
+         const targetResult = this.resolveLocalResumeTarget(access.sessionId, namespace)
+         let flavor: AgentFlavor
+diff --git a/hub/src/sync/syncEngineAutoMigrate.test.ts b/hub/src/sync/syncEngineAutoMigrate.test.ts
+index 84d7abd8335dda832e87909e188123ebbc4db288..dce90de662e2a0dc10400aadf143ea1ccbb4b85c 100644
+--- a/hub/src/sync/syncEngineAutoMigrate.test.ts
++++ b/hub/src/sync/syncEngineAutoMigrate.test.ts
+@@ -339,5 +339,55 @@ describe('SyncEngine.maybeAutoMigrateLegacyCursorSession', () => {
+             expect(after?.cursorSessionProtocol).toBe('acp')
+             expect(after?.cursorMigrationState).toBeUndefined()
+         })
++
++        describe('cross-host session', () => {
++            const prepared = { success: true, uuid: 'cursor-uuid-real', sourceFormat: 'legacy', workspacePath: '/tmp/proj' }
++
++            function setup(sessionId: string, copy: unknown, capabilities = ['cursor-legacy-upgrade']) {
++                const session = insertLegacy(sessionId)
++                session.metadata!.machineId = 'machine-remote'
++                stubMigrator({ ok: false, reason: 'cross_host_session' })
++                const internals = engine as unknown as {
++                    store: Store
++                    machineCache: { getOnlineMachinesByNamespace(ns: string): unknown[] }
++                    rpcGateway: { prepareCursorImportForMachine(...args: unknown[]): Promise<unknown> }
++                }
++                internals.store.messages.countMessages = () => 400
++                internals.machineCache.getOnlineMachinesByNamespace = () => [{ id: 'machine-remote', metadata: { capabilities } }]
++                const calls: unknown[][] = []
++                internals.rpcGateway.prepareCursorImportForMachine = async (...args) => {
++                    calls.push(args)
++                    if (copy instanceof Error) throw copy
++                    return copy
++                }
++                return { session, calls }
++            }
++
++            it('flips to ACP after the owning runner copies the legacy store', async () => {
++                const { session, calls } = setup('session-remote-ok', prepared)
++                const out = await callHelper(session)
++                expect(calls).toEqual([['machine-remote', 'cursor-uuid-real', '/tmp/proj', { minBlobCount: 100 }]])
++                expect(out.metadata?.cursorSessionProtocol).toBe('acp')
++                expect(getStoredMetadata(session.id)?.cursorMigrationState).toBeUndefined()
++            })
++
++            it.each([
++                ['the runner refuses', { success: false, reason: 'size_mismatch' }],
++                ['an ACP copy already existed', { ...prepared, sourceFormat: 'acp' }],
++                ['the RPC times out', new Error('operation has timed out')]
++            ])('stays stream-json when %s', async (_name, copy) => {
++                const { session } = setup('session-remote-skip', copy)
++                await callHelper(session)
++                expect(getStoredMetadata(session.id)?.cursorSessionProtocol).toBe('stream-json')
++                expect(getStoredMetadata(session.id)?.cursorMigrationState).toBeUndefined()
++            })
++
++            it('never asks a runner without the upgrade capability to copy', async () => {
++                const { session, calls } = setup('session-remote-old', prepared, ['local-session-import'])
++                await callHelper(session)
++                expect(calls).toHaveLength(0)
++                expect(getStoredMetadata(session.id)?.cursorSessionProtocol).toBe('stream-json')
++            })
++        })
+     })
+ })
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index 3a5768cce6e8210c5664f3de9c2396c17e31925b..a3f475eb103a1216dea25e4064bc9e41b5f443ee 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -446,7 +446,9 @@ export type ClaudeLocalSessionWithMessages = z.infer<typeof ClaudeLocalSessionWi
+ 
+ export const PrepareCursorImportRpcRequestSchema = z.object({
+     uuid: z.string().min(1),
+-    workspacePath: z.string().nullable().optional()
++    workspacePath: z.string().nullable().optional(),
++    // Set by the hub's resume-time upgrade: refuse a legacy store with fewer blobs.
++    minBlobCount: z.number().int().nonnegative().optional()
+ })
+ 
+ export const PrepareCursorImportRpcResponseSchema = z.union([
+diff --git a/shared/src/runnerCapabilities.ts b/shared/src/runnerCapabilities.ts
+index e864477e26929a16373aff3f156df9bdc0aa333f..e26aa0b6254e37713c7c8d8d49fb38f493bad521 100644
+--- a/shared/src/runnerCapabilities.ts
++++ b/shared/src/runnerCapabilities.ts
+@@ -41,6 +41,8 @@ export const MACHINE_CAPABILITIES = {
+     LocalSessionImport: 'local-session-import',
+     /** Resolves a `latest:<family>` Codex launch model against its own catalog. */
+     CodexModelFamilies: 'codex-model-families',
++    /** PrepareCursorImport honors minBlobCount (hub auto-upgrade of remote legacy Cursor). */
++    CursorLegacyUpgrade: 'cursor-legacy-upgrade',
+ } as const
+ 
+ export type MachineCapability =
+@@ -57,6 +59,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
+     MACHINE_CAPABILITIES.WorkspaceFileAccess,
+     MACHINE_CAPABILITIES.LocalSessionImport,
+     MACHINE_CAPABILITIES.CodexModelFamilies,
++    MACHINE_CAPABILITIES.CursorLegacyUpgrade,
+ ]
+ 
+ /**

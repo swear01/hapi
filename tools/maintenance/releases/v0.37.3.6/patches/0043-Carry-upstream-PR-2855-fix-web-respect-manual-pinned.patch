@@ -1,0 +1,209 @@
+From 120da8fd26b7ed1301ba04e4058f3868059df689 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 05:58:58 +0800
+Subject: [PATCH 43/62] Carry upstream PR #2855: fix(web): respect manual
+ pinned section collapse
+
+Source-PR: tiann/hapi#2855 @ 5d96bd311b59fb86e24029ee6b53b5a60d3bcc47
+---
+ .../SessionList.directory-action.test.tsx     | 137 ++++++++++++++++++
+ web/src/components/SessionList.tsx            |   7 +-
+ 2 files changed, 141 insertions(+), 3 deletions(-)
+
+diff --git a/web/src/components/SessionList.directory-action.test.tsx b/web/src/components/SessionList.directory-action.test.tsx
+index a93f34648..36bbf8cdd 100644
+--- a/web/src/components/SessionList.directory-action.test.tsx
++++ b/web/src/components/SessionList.directory-action.test.tsx
+@@ -19,6 +19,7 @@ afterEach(() => {
+     // Explicit off — unset now defaults to `jobs` (session-attached jobs stand).
+     localStorage.setItem('hapi-pin-in-progress-sessions', 'off')
+     localStorage.removeItem('hapi-session-list-machine-filter')
++    localStorage.removeItem('hapi-session-list-unread-only')
+ })
+ 
+ function makeSession(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
+@@ -1603,6 +1604,142 @@ describe('SessionList collapse behavior', () => {
+         expect(screen.getByTitle('In progress').getAttribute('aria-expanded')).toBe('true')
+     })
+ 
++    it('lets a global pinned section stay collapsed while searching', () => {
++        const sessions = [
++            makeSession({
++                id: 'global-pin-match',
++                globalPinned: true,
++                updatedAt: 100,
++                metadata: { path: '/work/hapi', name: 'Matching pinned task', flavor: 'unknown' },
++            }),
++        ]
++        renderWithProviders(
++            <SessionList
++                sessions={sessions}
++                selectedSessionId={null}
++                onSelect={vi.fn()}
++                onNewSession={vi.fn()}
++                onRefresh={vi.fn()}
++                isLoading={false}
++                api={null}
++            />
++        )
++
++        const header = screen.getByTitle('Pinned sessions')
++        const panel = header.nextElementSibling
++        expect(panel?.getAttribute('data-open')).toBe('true')
++
++        fireEvent.click(screen.getByRole('button', { name: SEARCH_LABEL }))
++        fireEvent.change(screen.getByPlaceholderText(SEARCH_PLACEHOLDER), {
++            target: { value: 'Matching' },
++        })
++        expect(panel?.getAttribute('data-open')).toBe('true')
++        expect(screen.getByRole('button', { name: /Matching pinned task/ })).toBeInTheDocument()
++
++        fireEvent.click(header)
++        expect(panel?.getAttribute('data-open')).toBeNull()
++        expect(header.getAttribute('aria-expanded')).toBe('false')
++        fireEvent.transitionEnd(panel!)
++        expect(screen.queryByRole('button', { name: /Matching pinned task/ })).toBeNull()
++
++        fireEvent.change(screen.getByPlaceholderText(SEARCH_PLACEHOLDER), {
++            target: { value: '' },
++        })
++        expect(panel?.getAttribute('data-open')).toBeNull()
++        expect(header.getAttribute('aria-expanded')).toBe('false')
++        expect(screen.queryByRole('button', { name: /Matching pinned task/ })).toBeNull()
++    })
++
++    it('reveals collapsed global pins in Unread only while preserving search collapse', () => {
++        const sessions = [makeSession({
++            id: 'unread-global-pin',
++            globalPinned: true,
++            updatedAt: 100,
++            contentRevision: 1,
++            readState: { readRevision: 0, manualUnread: false, version: 0 },
++            metadata: { path: '/work/project', name: 'Unread pinned task', flavor: 'unknown' },
++        })]
++        renderWithProviders(
++            <SessionList
++                sessions={sessions}
++                selectedSessionId={null}
++                onSelect={vi.fn()}
++                onNewSession={vi.fn()}
++                onRefresh={vi.fn()}
++                isLoading={false}
++                api={null}
++            />
++        )
++
++        const header = screen.getByTitle('Pinned sessions')
++        const panel = header.nextElementSibling!
++        fireEvent.click(header)
++        fireEvent.transitionEnd(panel)
++        expect(header).toHaveAttribute('aria-expanded', 'false')
++        expect(screen.queryByRole('button', { name: /Unread pinned task/ })).toBeNull()
++
++        fireEvent.click(screen.getByRole('button', { name: 'Sort and filter' }))
++        fireEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Unread only' }))
++        fireEvent.click(screen.getByRole('button', { name: 'Sort and filter' }))
++        expect(panel).toHaveAttribute('data-open', 'true')
++        expect(header).toHaveAttribute('aria-expanded', 'true')
++        expect(screen.getByRole('button', { name: /Unread pinned task/ })).toBeInTheDocument()
++
++        fireEvent.click(screen.getByRole('button', { name: SEARCH_LABEL }))
++        fireEvent.change(screen.getByPlaceholderText(SEARCH_PLACEHOLDER), {
++            target: { value: 'Unread' },
++        })
++        fireEvent.transitionEnd(panel)
++        expect(panel).not.toHaveAttribute('data-open')
++        expect(header).toHaveAttribute('aria-expanded', 'false')
++        expect(screen.queryByRole('button', { name: /Unread pinned task/ })).toBeNull()
++        fireEvent.click(header)
++        expect(panel).toHaveAttribute('data-open', 'true')
++        fireEvent.click(header)
++        fireEvent.transitionEnd(panel)
++        expect(panel).not.toHaveAttribute('data-open')
++
++        fireEvent.change(screen.getByPlaceholderText(SEARCH_PLACEHOLDER), {
++            target: { value: '' },
++        })
++        expect(panel).toHaveAttribute('data-open', 'true')
++        expect(header).toHaveAttribute('aria-expanded', 'true')
++        expect(screen.getByRole('button', { name: /Unread pinned task/ })).toBeInTheDocument()
++    })
++
++    it('reveals collapsed global pins when Working only is enabled', () => {
++        const sessions = [makeSession({
++            id: 'working-global-pin',
++            globalPinned: true,
++            active: true,
++            thinking: true,
++            metadata: { path: '/work/project', name: 'Working pinned task', flavor: 'unknown' },
++        })]
++        renderWithProviders(
++            <SessionList
++                sessions={sessions}
++                selectedSessionId={null}
++                onSelect={vi.fn()}
++                onNewSession={vi.fn()}
++                onRefresh={vi.fn()}
++                isLoading={false}
++                api={null}
++            />
++        )
++        const header = screen.getByTitle('Pinned sessions')
++        const panel = header.nextElementSibling!
++        fireEvent.click(header)
++        fireEvent.transitionEnd(panel)
++        expect(header).toHaveAttribute('aria-expanded', 'false')
++
++        fireEvent.click(screen.getByRole('button', { name: 'Sort and filter' }))
++        fireEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Working only' }))
++        fireEvent.click(screen.getByRole('button', { name: 'Sort and filter' }))
++        expect(panel).toHaveAttribute('data-open', 'true')
++        expect(header).toHaveAttribute('aria-expanded', 'true')
++        expect(screen.getByRole('button', { name: /Working pinned task/ })).toBeInTheDocument()
++    })
++
+     it('allows a directory group to collapse while searching', () => {
+         const sessions = [
+             makeSession({
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index ea36d898a..3f36a719d 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -3660,6 +3660,7 @@ export function SessionList(props: {
+     )
+     const [runningSectionCollapsed, setRunningSectionCollapsed] = useState(false)
+     const [pinnedSectionCollapsed, setPinnedSectionCollapsed] = useState(false)
++    const pinnedSectionOpen = !pinnedSectionCollapsed || (isFiltering && normalizedQuery.length === 0)
+     const autoExpandedSelectedSessionKeyRef = useRef<string | null>(null)
+     const previousSelection = useRef(selectedSessionId)
+     const groupOverrides = ephemeralFilter ? filterCollapseOverrides : collapseOverrides
+@@ -5297,7 +5298,7 @@ export function SessionList(props: {
+                             className="group/pinned flex min-w-0 w-full select-none cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-[var(--app-secondary-bg)]"
+                             role="button"
+                             tabIndex={0}
+-                            aria-expanded={!pinnedSectionCollapsed || isFiltering}
++                            aria-expanded={pinnedSectionOpen}
+                             onClick={() => setPinnedSectionCollapsed((value) => !value)}
+                             onKeyDown={(event) => {
+                                 if (event.key === 'Enter' || event.key === ' ') {
+@@ -5307,7 +5308,7 @@ export function SessionList(props: {
+                             }}
+                             title={t('sessions.pinnedSection')}
+                         >
+-                            <ChevronIcon className="h-3 w-3 shrink-0 text-[var(--app-hint)]/70" collapsed={pinnedSectionCollapsed && !isFiltering} />
++                            <ChevronIcon className="h-3 w-3 shrink-0 text-[var(--app-hint)]/70" collapsed={!pinnedSectionOpen} />
+                             <PinnedSectionIcon className="h-3.5 w-3.5 shrink-0 text-[var(--app-hint)]" />
+                             <span className="min-w-0 flex-1 truncate text-xs font-semibold text-[var(--app-fg)]">
+                                 {t('sessions.pinnedSection')}
+@@ -5316,7 +5317,7 @@ export function SessionList(props: {
+                                 {globalPinnedSessions.length}
+                             </span>
+                         </div>
+-                        <CollapsiblePanel open={!pinnedSectionCollapsed || isFiltering}>
++                        <CollapsiblePanel open={pinnedSectionOpen}>
+                                 <div className="flex flex-col gap-0.5 py-1">
+                                     {globalPinnedSessions.map((s) => (
+                                         <Fragment key={s.id}>
+-- 
+2.54.0 (Apple Git-157)
+

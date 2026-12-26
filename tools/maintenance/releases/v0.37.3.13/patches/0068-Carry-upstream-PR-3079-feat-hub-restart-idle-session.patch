@@ -1,0 +1,3047 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:29:20 +0800
+Subject: [PATCH 68/86] Carry upstream PR #3079: feat(hub): restart idle
+ sessions on their runner's build after an upgrade
+
+Upstream-PR: tiann/hapi#3079
+Source-head: 4aa593c4294697c172e2c6a66fda3d673da2172d
+---
+ cli/src/agent/acpRunnerShutdown.test.ts       |   4 +-
+ cli/src/agent/runnerLifecycle.test.ts         |  14 +-
+ cli/src/agent/runnerLifecycle.ts              |  15 +-
+ cli/src/api/apiSession.test.ts                |  23 +-
+ cli/src/api/apiSession.ts                     |   8 +-
+ .../modules/common/handlers/uploads.test.ts   |  38 +-
+ cli/src/modules/common/handlers/uploads.ts    |  48 +-
+ cli/src/runner/run.recoveredStop.test.ts      |  18 +
+ cli/src/runner/run.ts                         |   6 +
+ docs/api/client-contract/errors.md            |   1 +
+ docs/api/client-contract/pagination.md        |   2 +-
+ docs/api/client-contract/rest.md              |   1 +
+ docs/guide/configuration.md                   |   1 +
+ .../socket/handlers/cli/sessionHandlers.ts    |   1 +
+ hub/src/socket/handlers/terminal.test.ts      |  14 +-
+ hub/src/socket/handlers/terminal.ts           |  10 +-
+ hub/src/socket/server.ts                      |   5 +-
+ hub/src/startHub.ts                           |   1 +
+ hub/src/store/sessions.ts                     |   1 +
+ hub/src/sync/messageService.ts                |  18 +-
+ hub/src/sync/rpcGateway.ts                    |   6 +
+ hub/src/sync/sessionBuildRestart.test.ts      | 830 ++++++++++++++++++
+ hub/src/sync/sessionBuildRestart.ts           | 417 +++++++++
+ hub/src/sync/sessionCache.ts                  |  17 +-
+ hub/src/sync/sessionIdle.ts                   |  16 +-
+ hub/src/sync/syncEngine.receipts.test.ts      |   4 +
+ hub/src/sync/syncEngine.ts                    | 265 +++++-
+ hub/src/web/routes/cli.test.ts                |   4 +-
+ hub/src/web/routes/cli.ts                     |   1 +
+ hub/src/web/routes/guards.ts                  |  12 +-
+ hub/src/web/routes/messages.test.ts           |   1 +
+ hub/src/web/routes/messages.ts                |  13 +-
+ hub/src/web/routes/sessions.ts                |  22 +-
+ shared/package.json                           |   1 +
+ shared/src/index.ts                           |   1 +
+ shared/src/schemas.ts                         |  38 +-
+ shared/src/sessionBuild.test.ts               |  20 +
+ shared/src/sessionBuild.ts                    |  60 ++
+ shared/src/sessionSummary.ts                  |   5 +-
+ shared/src/types.ts                           |   2 +
+ 40 files changed, 1894 insertions(+), 70 deletions(-)
+ create mode 100644 hub/src/sync/sessionBuildRestart.test.ts
+ create mode 100644 hub/src/sync/sessionBuildRestart.ts
+ create mode 100644 shared/src/sessionBuild.test.ts
+ create mode 100644 shared/src/sessionBuild.ts
+
+diff --git a/cli/src/agent/acpRunnerShutdown.test.ts b/cli/src/agent/acpRunnerShutdown.test.ts
+index d084bcd56394f67583ed4662187997dfcdfcb959..4d77736b11c30918298a2c6659f48350d68de51a 100644
+--- a/cli/src/agent/acpRunnerShutdown.test.ts
++++ b/cli/src/agent/acpRunnerShutdown.test.ts
+@@ -74,7 +74,7 @@ describe('ACP runner shutdown wiring', () => {
+             await expect(lifecycle.cleanupAndExit()).resolves.toBeUndefined()
+             expect(harness.kill).toHaveBeenCalledOnce()
+             expect(harness.session.updateMetadata).toHaveBeenCalledWith(expect.any(Function))
+-            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated')
++            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated', { preserveUploads: true })
+             expect(harness.session.close).toHaveBeenCalledOnce()
+         } finally {
+             remoteLoop.resolve()
+@@ -106,7 +106,7 @@ describe('ACP runner shutdown wiring', () => {
+             disconnect.resolve()
+             await cleaning
+             await running
+-            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated')
++            expect(harness.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith('terminated', { preserveUploads: true })
+             expect(harness.session.close).toHaveBeenCalledOnce()
+         } finally {
+             remoteLoop.resolve()
+diff --git a/cli/src/agent/runnerLifecycle.test.ts b/cli/src/agent/runnerLifecycle.test.ts
+index e6f82f5e04300990ed415a89112ed77f1221c4b1..ac14040f6e9eacbe1f255dea176c99720d9943e2 100644
+--- a/cli/src/agent/runnerLifecycle.test.ts
++++ b/cli/src/agent/runnerLifecycle.test.ts
+@@ -85,7 +85,7 @@ describe('createRunnerLifecycle', () => {
+ 
+             // cleanup triggers sendSessionDeath — verify 'error' reason
+             await lc.cleanup();
+-            expect(session.sendSessionDeath).toHaveBeenCalledWith('error');
++            expect(session.sendSessionDeath).toHaveBeenCalledWith('error', { preserveUploads: true });
+         });
+     });
+ 
+@@ -101,6 +101,18 @@ describe('createRunnerLifecycle', () => {
+             expect(session.sendSessionDeath).toHaveBeenCalledWith('completed');
+         });
+ 
++        it('keeps uploads for the next process unless someone ended the session', async () => {
++            const session = createMockApiSession();
++            const signalled = createRunnerLifecycle({ session, logTag: 'test' });
++            await signalled.cleanup();
++            expect(session.sendSessionDeath).toHaveBeenLastCalledWith('terminated', { preserveUploads: true });
++
++            const archived = createRunnerLifecycle({ session, logTag: 'test' });
++            archived.setArchiveReason('User terminated');
++            await archived.cleanup();
++            expect(session.sendSessionDeath).toHaveBeenLastCalledWith('terminated');
++        });
++
+         it('limits the final connected flush budget to one second', async () => {
+             const session = createMockApiSession();
+             const lc = createRunnerLifecycle({ session, logTag: 'test' });
+diff --git a/cli/src/agent/runnerLifecycle.ts b/cli/src/agent/runnerLifecycle.ts
+index f35a782ed6610e13d4955882f50229b6c8de7f56..48da6b119e5d88189fa499f872fc0ec55d2efdb9 100644
+--- a/cli/src/agent/runnerLifecycle.ts
++++ b/cli/src/agent/runnerLifecycle.ts
+@@ -3,6 +3,9 @@ import type { SessionEndReason } from '@hapi/protocol'
+ import { logger } from '@/ui/logger'
+ import { restoreTerminalState } from '@/ui/terminalState'
+ 
++/** Nobody asked for the end, and nothing finished: the process was told to stop by a signal. */
++const DEFAULT_ARCHIVE_REASON = 'Hub restart'
++
+ type RunnerLifecycleOptions = {
+     session: ApiSessionClient
+     logTag: string
+@@ -45,7 +48,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+     // the runner can stamp `setArchiveReason` before SIGTERMing; tracked as
+     // a follow-up to keep this PR focussed on the user-action lie that
+     // motivated #914.
+-    let archiveReason = 'Hub restart'
++    let archiveReason = DEFAULT_ARCHIVE_REASON
+     let sessionEndReason: SessionEndReason = 'terminated'
+     let sessionEndReasonExplicit = false
+     let cleanupStarted = false
+@@ -74,6 +77,10 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+             // Ignore log filesystem failures during shutdown.
+         }
+     }
++    /** After a mere signal or a failure the session is likely to be resumed, and its next process takes the uploads over. */
++    const sendSessionDeath = () => archiveReason === DEFAULT_ARCHIVE_REASON || sessionEndReason === 'error'
++        ? options.session.sendSessionDeath(sessionEndReason, { preserveUploads: true })
++        : options.session.sendSessionDeath(sessionEndReason)
+ 
+     const archiveAndClose = async () => {
+         options.session.updateMetadata((currentMetadata) => ({
+@@ -84,7 +91,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+             archiveReason
+         }))
+ 
+-        options.session.sendSessionDeath(sessionEndReason)
++        sendSessionDeath()
+         await options.session.flush({ timeoutMs: 1_000 })
+         await options.session.close()
+     }
+@@ -133,7 +140,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+                 archivedBy: 'cli',
+                 archiveReason
+             }))
+-            options.session.sendSessionDeath(sessionEndReason)
++            sendSessionDeath()
+             confirmedCleanupPrepared = true
+         }
+ 
+@@ -215,7 +222,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+         // cascades. Flip the default to 'Session completed' when the end
+         // reason transitions to 'completed' AND no caller has already
+         // overridden the archive reason.
+-        if (reason === 'completed' && archiveReason === 'Hub restart') {
++        if (reason === 'completed' && archiveReason === DEFAULT_ARCHIVE_REASON) {
+             archiveReason = 'Session completed'
+         }
+     }
+diff --git a/cli/src/api/apiSession.test.ts b/cli/src/api/apiSession.test.ts
+index 086940544d731a2e0c5030485eec6887d235c453..4d03658fc16540139b69b0884c186ba038bd4c09 100644
+--- a/cli/src/api/apiSession.test.ts
++++ b/cli/src/api/apiSession.test.ts
+@@ -1,6 +1,7 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ import type { Session } from './types'
+-import { mkdtempSync, readFileSync } from 'node:fs'
++import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
++import { mkdir, mkdtemp } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import { spawnSync } from 'node:child_process'
+@@ -9,6 +10,7 @@ import type { OpenCodeRewindReport } from '@hapi/protocol/apiTypes'
+ import { OpenCodeRewind, OpenCodeRuntimeGate } from '../opencode/rewind'
+ import { MessageQueue2 } from '../utils/MessageQueue2'
+ import { getProcessStartMarker } from '../utils/process'
++import { getHapiBlobsDir } from '../constants/uploadPaths'
+ 
+ const socketHarness = vi.hoisted(() => ({
+     sockets: [] as Array<{
+@@ -2696,3 +2698,22 @@ describe('ApiSessionClient peer reply waits', () => {
+         }
+     })
+ })
++
++describe('ApiSessionClient uploads during a build restart', () => {
++    it('leaves the files to the next process, which removes them when it ends', async () => {
++        const session = { ...createSession(), id: `restart-${Date.now()}` }
++        const restarting = (state: string) => ({ ...session, metadata: { ...session.metadata!, buildRestart: { state, startedAt: 1 } } }) as Session
++        await mkdir(getHapiBlobsDir(), { recursive: true })
++        const dir = await mkdtemp(join(getHapiBlobsDir(), `${session.id}-`))
++        const old = new ApiSessionClient('token', restarting('stopping'))
++        old.sendSessionDeath()
++        await new Promise((resolve) => setTimeout(resolve, 20))
++        expect(existsSync(dir)).toBe(true)
++
++        const next = new ApiSessionClient('token', restarting('starting'))
++        next.sendSessionDeath()
++        await vi.waitFor(() => expect(existsSync(dir)).toBe(false))
++        old.close()
++        next.close()
++    })
++})
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index 4a1a1f0b0c172e1e4fadc1db6276da1495ac49a3..486b359a31e13628166b4f2ef374690ae902adcf 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -14,6 +14,7 @@ import { configuration } from '@/configuration'
+ import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject } from "@hapi/protocol"
+ import { getCompletedLiveStreamIds } from '@hapi/protocol/liveText'
+ import { getLiveReasoningStreamId, getTextLiveStreamId } from '@hapi/protocol/messages'
++import { holdsPromptsForBuildRestart } from '@hapi/protocol/sessionBuild'
+ import type { SessionEndReason } from '@hapi/protocol'
+ import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
+ import {
+@@ -39,7 +40,7 @@ import type {
+ import { AgentStateSchema, CliMessagesResponseSchema, MetadataSchema, UserMessageSchema } from './types'
+ import { RpcHandlerManager } from './rpc/RpcHandlerManager'
+ import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
+-import { cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
++import { adoptUploadDir, cleanupUploadDir, preserveUploadDirOnExit } from '../modules/common/handlers/uploads'
+ import { TerminalManager } from '@/terminal/TerminalManager'
+ import { applyVersionedAck } from './versionedUpdate'
+ import { buildHubRequestHeaders, buildSocketIoExtraHeaderOptions } from './hubExtraHeaders'
+@@ -313,6 +314,7 @@ export class ApiSessionClient extends EventEmitter {
+         if (this.metadata?.path) {
+             registerCommonHandlers(this.rpcHandlerManager, this.metadata.path)
+         }
++        adoptUploadDir(this.sessionId)
+ 
+         this.socket = io(`${configuration.apiUrl}/cli`, {
+             auth: {
+@@ -1592,7 +1594,9 @@ if (isReconnect) {
+ 
+     sendSessionDeath(reason?: SessionEndReason, options?: { preserveUploads?: boolean }): void {
+         if (this.state === 'active') {
+-            if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
++            // The hub is replacing this process, and the next one takes the files over.
++            // That one never sees the stop itself, so an ordinary end still removes them.
++            if (options?.preserveUploads || holdsPromptsForBuildRestart(this.metadata)) preserveUploadDirOnExit(this.sessionId)
+             else void cleanupUploadDir(this.sessionId)
+         }
+         this.storeOpenSnapshots()
+diff --git a/cli/src/modules/common/handlers/uploads.test.ts b/cli/src/modules/common/handlers/uploads.test.ts
+index c209b888caf52eb3945ea6202a2b2d23a266a2c5..9d9c1febe3b5b290410ea552444ecaaae5cb7e4c 100644
+--- a/cli/src/modules/common/handlers/uploads.test.ts
++++ b/cli/src/modules/common/handlers/uploads.test.ts
+@@ -1,10 +1,10 @@
+ import { basename, dirname, join } from 'node:path';
+-import { readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
++import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+ import { describe, expect, it, vi } from 'vitest';
+ import { getHapiBlobsDir } from '@/constants/uploadPaths';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ import { readBoundedAttachmentFile } from '../attachmentFile';
+-import { cleanupUploadDir, isAuthorizedUploadFile, isPathWithinUploadDir, registerUploadHandlers } from './uploads';
++import { adoptUploadDir, cleanupUploadDir, isAuthorizedUploadFile, isPathWithinUploadDir, registerUploadHandlers } from './uploads';
+ 
+ describe('isPathWithinUploadDir', () => {
+     it('accepts only paths under the matching session upload directory', () => {
+@@ -17,6 +17,32 @@ describe('isPathWithinUploadDir', () => {
+         expect(isPathWithinUploadDir('/etc/hosts', sessionId)).toBe(false);
+     });
+ 
++    it('takes over the files the previous process of the session kept, and removes them in the end', async () => {
++        const sessionId = `session-adopt-${Date.now()}`;
++        await mkdir(getHapiBlobsDir(), { recursive: true });
++        const other = await mkdtemp(join(getHapiBlobsDir(), `${sessionId}-2-`));
++        const dir = await mkdtemp(join(getHapiBlobsDir(), `${sessionId}-`));
++        try {
++            const kept = join(dir, '1-report.part');
++            await writeFile(kept, 'x');
++            await writeFile(join(dir, 'part-1-half.png'), 'x');
++            await writeFile(join(other, 'image.png'), 'x');
++            expect(isAuthorizedUploadFile(kept, sessionId, await stat(kept))).toBe(false);
++
++            adoptUploadDir(sessionId);
++            expect(isAuthorizedUploadFile(kept, sessionId, await stat(kept))).toBe(true);
++            expect(isPathWithinUploadDir(kept, sessionId)).toBe(true);
++            expect(await readdir(dir)).toEqual(['1-report.part']);
++
++            await cleanupUploadDir(sessionId);
++            await expect(stat(dir)).rejects.toThrow();
++            await expect(stat(other)).resolves.toBeTruthy();
++        } finally {
++            await rm(dir, { recursive: true, force: true });
++            await rm(other, { recursive: true, force: true });
++        }
++    });
++
+     it('binds authorization to the uploaded file identity, not only its path', async () => {
+         const handlers = new Map<string, (payload: any) => Promise<any>>();
+         registerUploadHandlers({
+@@ -156,7 +182,7 @@ describe('chunked upload handlers', () => {
+         };
+     }
+ 
+-    it('streams chunks to a .part file, authorizes only after finalize, and deletes cleanly', async () => {
++    it('streams chunks to a partial file, authorizes only after finalize, and deletes cleanly', async () => {
+         const { init, chunk, finalize, remove } = setupHandlers();
+         const sessionId = `session-chunked-${Date.now()}`;
+         const parts = [
+@@ -360,7 +386,7 @@ describe('chunked upload handlers', () => {
+         }
+     });
+ 
+-    it('fits long filenames within 255 bytes even with the .part suffix', async () => {
++    it('fits long filenames within 255 bytes even with the partial suffix', async () => {
+         const { init, finalize } = setupHandlers();
+         const sessionId = `session-long-chunked-${Date.now()}`;
+         try {
+@@ -374,7 +400,7 @@ describe('chunked upload handlers', () => {
+             const finalRes = await finalize({ sessionId, uploadId: initRes.uploadId });
+             expect(finalRes.success).toBe(true);
+             expect(basename(finalRes.path)).toMatch(/\.mp4$/);
+-            expect(Buffer.byteLength(`${basename(finalRes.path)}.part`)).toBeLessThanOrEqual(255);
++            expect(Buffer.byteLength(`part-${basename(finalRes.path)}`)).toBeLessThanOrEqual(255);
+         } finally {
+             await cleanupUploadDir(sessionId);
+         }
+@@ -427,7 +453,7 @@ describe('chunked upload handlers', () => {
+         }
+     });
+ 
+-    it('rejects finalizing before receiving all bytes on long files and removes .part when cleanupUploadDir runs', async () => {
++    it('rejects finalizing before receiving all bytes on long files and removes the partial file when cleanupUploadDir runs', async () => {
+         const { init, finalize } = setupHandlers();
+         const sessionId = `session-cleanup-${Date.now()}`;
+         try {
+diff --git a/cli/src/modules/common/handlers/uploads.ts b/cli/src/modules/common/handlers/uploads.ts
+index 1ca8ffd3dc47dbf115c07072fff55511fd985289..987c7105a3d03d15145a0cef2617d658ddf83df4 100644
+--- a/cli/src/modules/common/handlers/uploads.ts
++++ b/cli/src/modules/common/handlers/uploads.ts
+@@ -2,7 +2,7 @@ import { logger } from '@/ui/logger'
+ import { randomUUID } from 'node:crypto'
+ import { lstat, mkdir, mkdtemp, open, rename, rm, type FileHandle } from 'fs/promises'
+ import { extname, join, resolve, sep } from 'path'
+-import { rmSync } from 'node:fs'
++import { lstatSync, readdirSync, rmSync } from 'node:fs'
+ import type {
+     AbortChunkedUploadResponse,
+     DeleteUploadResponse,
+@@ -82,6 +82,8 @@ const activeChunkedUploads = new Map<string, ActiveChunkedUpload>()
+ let pendingChunkedUploadInits = 0
+ let cleanupRegistered = false
+ const MAX_FILENAME_COMPONENT_BYTES = 255
++/** Of an unfinished transfer. A finished file starts with its timestamp, whatever the user called it. */
++const PARTIAL_PREFIX = 'part-'
+ const ACTIVE_UPLOAD_TTL_MS = 15 * 60 * 1000
+ const MAX_ACTIVE_CHUNKED_UPLOADS = 16
+ 
+@@ -251,6 +253,42 @@ export function preserveUploadDirOnExit(sessionId: string): void {
+     retainedUploadDirs.add(getSessionKey(sessionId))
+ }
+ 
++/**
++ * Take over what the previous process of this session kept for this one, so that
++ * drafts and queued prompts can still use their files and cleanup removes them.
++ */
++export function adoptUploadDir(sessionId: string): void {
++    const sessionKey = getSessionKey(sessionId)
++    if (uploadDirs.has(sessionKey) || uploadDirPromises.has(sessionKey)) return
++    const prefix = `${fitFilenameToBytes(sanitizeFilename(sessionKey), 120)}-`
++    try {
++        const blobsDir = getHapiBlobsDir()
++        for (const name of readdirSync(blobsDir)) {
++            // mkdtemp adds six characters; anything else is another session's.
++            if (!name.startsWith(prefix) || name.length !== prefix.length + 6) continue
++            const dir = join(blobsDir, name)
++            const info = lstatSync(dir)
++            if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) continue
++            const files = new Map<string, string>()
++            for (const entry of readdirSync(dir)) {
++                const path = join(dir, entry)
++                // An unfinished transfer ended with the process that received it.
++                if (entry.startsWith(PARTIAL_PREFIX)) {
++                    rmSync(path, { force: true })
++                    continue
++                }
++                const file = lstatSync(path)
++                if (file.isFile()) files.set(resolve(path), uploadIdentityKey(file))
++            }
++            uploadDirs.set(sessionKey, dir)
++            uploadFileIdentities.set(sessionKey, files)
++            return
++        }
++    } catch (error) {
++        logger.debug('Could not take over the upload directory:', error)
++    }
++}
++
+ function cleanupUploadDirsSync(): void {
+     const dirs = Array.from(uploadDirs.entries()).filter(([key]) => !retainedUploadDirs.has(key)).map(([, dir]) => dir)
+     pendingChunkedUploadInits = 0
+@@ -292,13 +330,13 @@ export function isPathWithinUploadDir(path: string, sessionId?: string): boolean
+     return resolvedPath.startsWith(resolvedPrefix)
+ }
+ 
+-function buildUniqueUploadFilename(filename: string, reserveSuffixBytes: number = 0): string {
++function buildUniqueUploadFilename(filename: string, reserveBytes: number = 0): string {
+     const sanitizedFilename = sanitizeFilename(filename)
+     const timestamp = Date.now()
+     const prefix = `${timestamp}-${randomUUID()}-`
+     const boundedFilename = fitFilenameToBytes(
+         sanitizedFilename,
+-        MAX_FILENAME_COMPONENT_BYTES - Buffer.byteLength(prefix) - reserveSuffixBytes,
++        MAX_FILENAME_COMPONENT_BYTES - Buffer.byteLength(prefix) - reserveBytes,
+     )
+     return `${prefix}${boundedFilename}`
+ }
+@@ -414,9 +452,9 @@ export function registerUploadHandlers(
+         pendingChunkedUploadInits += 1
+         try {
+             const dir = await getOrCreateUploadDir(data.sessionId)
+-            const uniqueFilename = buildUniqueUploadFilename(data.filename, Buffer.byteLength('.part'))
++            const uniqueFilename = buildUniqueUploadFilename(data.filename, Buffer.byteLength(PARTIAL_PREFIX))
+             const finalPath = join(dir, uniqueFilename)
+-            const tempPath = `${finalPath}.part`
++            const tempPath = join(dir, `${PARTIAL_PREFIX}${uniqueFilename}`)
+             const handle = await open(tempPath, 'wx', 0o600)
+ 
+             if (uploadDirCleanupRequested.has(sessionKey)) {
+diff --git a/cli/src/runner/run.recoveredStop.test.ts b/cli/src/runner/run.recoveredStop.test.ts
+index bdd066eeef4bfd87d6af7cc07debf8002ba0c977..76b5f5e7df999bc59d30ab3dc3342c63a0bd4d67 100644
+--- a/cli/src/runner/run.recoveredStop.test.ts
++++ b/cli/src/runner/run.recoveredStop.test.ts
+@@ -55,6 +55,7 @@ import { startRunner } from './run'
+ 
+ describe('runner stop of recovered persisted sessions while the Hub is unavailable', () => {
+     let stopSession: Parameters<typeof startRunnerControlServer>[0]['stopSession']
++    let spawnSession: Parameters<typeof startRunnerControlServer>[0]['spawnSession']
+     let home: string
+ 
+     const startWith = async (records: unknown[]) => {
+@@ -63,6 +64,7 @@ describe('runner stop of recovered persisted sessions while the Hub is unavailab
+         const captured = new Error('control handlers captured before runner networking')
+         mocks.controlServer.mockImplementation(async handlers => {
+             stopSession = handlers.stopSession
++            spawnSession = handlers.spawnSession
+             throw captured
+         })
+         vi.spyOn(process, 'on').mockReturnValue(process)
+@@ -103,6 +105,22 @@ describe('runner stop of recovered persisted sessions while the Hub is unavailab
+         expect(mocks.kill).toHaveBeenCalled()
+     })
+ 
++    it.each(['claude-session', 'PID-4242'])('starts the session again right after a stop of %s finds its process gone', async (target) => {
++        await startWith([{
++            requestedSessionId: 'claude-session', confirmedSessionId: 'claude-session',
++            pid: 4242, processStartMarker: 'generation', flavor: 'claude',
++        }])
++        // A path below a file cannot become a working directory, so a real start fails.
++        const blocker = join(home, 'file')
++        writeFileSync(blocker, '')
++        const start = () => spawnSession({ directory: join(blocker, 'dir'), existingSessionId: 'claude-session' })
++        await expect(start()).resolves.toEqual({ type: 'success', sessionId: 'claude-session' })
++
++        mocks.alive.mockReturnValue(false)
++        await expect(stopSession(target)).resolves.toBe('already_gone')
++        await expect(start()).resolves.toMatchObject({ type: 'error' })
++    })
++
+     it('keeps the mandatory Hub preparation for a recovered OpenCode process', async () => {
+         await startWith([{
+             requestedSessionId: 'opencode-session', confirmedSessionId: 'opencode-session',
+diff --git a/cli/src/runner/run.ts b/cli/src/runner/run.ts
+index 33df0ee34ce7d843ef9c7a2e173375c1faad8b4c..3579d78a45411bf75879196a3e60b61a6f89009f 100644
+--- a/cli/src/runner/run.ts
++++ b/cli/src/runner/run.ts
+@@ -1787,6 +1787,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}):
+       } finally {
+         for (const pid of intentional.marked) {
+           if (!(intentional.withExitListener.has(pid) && terminated.has(pid))) intentionallyStoppedPids.delete(pid);
++          // An inherited child has no exit event, and it can exit by itself in the
++          // middle of a stop. Left until the next heartbeat, its remembered spawn
++          // result would answer the restart that follows without starting anything.
++          if (existingSessionIdByChildPid.has(pid) && (terminated.has(pid) || !isProcessAlive(pid))) {
++            releaseRecoveredSpawnDedupe(pid, existingSessionIdByChildPid, spawnSession);
++          }
+         }
+       }
+     });
+diff --git a/docs/api/client-contract/errors.md b/docs/api/client-contract/errors.md
+index 19909cc99093313740ad55bda454cad01221142e..e963ba44213d8f96e8297d6a5fb2f6e92aa3c50d 100644
+--- a/docs/api/client-contract/errors.md
++++ b/docs/api/client-contract/errors.md
+@@ -34,6 +34,7 @@ When no `code` is present, branch on status alone and treat the failure generica
+ | 404 | — | `guards.ts` (`Session not found`, `Machine not found`); `permissions.ts` (`Request not found`); scratchlist entry/attachment; `events.ts` visibility (`Subscription not found`) | Stale reference — refresh the parent list |
+ | 404 | `session_not_found`, `machine_not_found` | Coded variants from resume/reopen/restart-runner result mapping | Same |
+ | 409 | `session_inactive` | `guards.ts` `requireSession(requireActive)` — send/steer/abort/approve/deny/config on an inactive session | Offer **Reopen** (the web router does exactly this on this code) |
++| 409 | `session_restarting` | send with attachments while the hub restarts the session on its runner's build (`session.buildUpdate.state` = `restarting`) | Keep the draft, upload the files again once the session is back |
+ | 409 | `scratchlist_at_cap` | `sessions.ts` scratchlist create (200-entry cap) | Show cap notice; do not retry |
+ | 409 | `scratchlist_attachment_in_use` | `sessions.ts` attachment delete while still referenced | Detach from entry first |
+ | 409 | `resume_unavailable` | `sessions.ts` resume/reopen result mapping | Session can't be resumed (e.g. unsupported state) |
+diff --git a/docs/api/client-contract/pagination.md b/docs/api/client-contract/pagination.md
+index e7bec83c1eb8e482b759305077384c2b04e0aec4..fb7f0069d349acec67b6b4b1bf8f0bbfd03aa254 100644
+--- a/docs/api/client-contract/pagination.md
++++ b/docs/api/client-contract/pagination.md
+@@ -180,7 +180,7 @@ After a reconnect whose handshake said `resume: 'gap'` (an `ok` resume replayed
+ | `scheduledAt` | epoch ms | Optional. Must be ≤ now + **7 days**; requires `localId`; no attachments; never `steer`. |
+ | `deliveryMode` | `'queue'` \| `'steer'` | Optional, default `queue`. `steer` is honored only for **Pi-flavor** sessions and never for scheduled sends — the hub silently normalizes everything else to `queue`, and deferred/replayed delivery (reconnect backfill, retries, scheduled release) always degrades `steer` to `queue`. |
+ 
+-Response `{"ok": true}`. Sending to an inactive session returns `409 {"error":"Session is inactive","code":"session_inactive"}` — resume/reopen first, and note the resumed session **may have a different id** (migrate drafts and re-target, see [rest](./rest.md)).
++Response `{"ok": true}`. Sending to an inactive session returns `409 {"error":"Session is inactive","code":"session_inactive"}` — resume/reopen first, and note the resumed session **may have a different id** (migrate drafts and re-target, see [rest](./rest.md)). The exception is a session the hub is restarting itself (`session.buildUpdate.state` = `restarting`): text is accepted and delivered to the new process, attachments get 409 `session_restarting`.
+ 
+ ---
+ 
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 6c044d74448f1a8e681efb477e8634b6888cb159..91dca22f4bb95e7cb0d371dd1ab844a9d5695f40 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -80,6 +80,7 @@ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiType
+ | `POST /api/sessions/:id/reopen` | `{}` | `{ok: true, sessionId, resumed: boolean, cursorSessionProtocol?}` (`ReopenSessionResponseSchema`); `422 {error, missing[]}` if metadata is incomplete |
+ | `POST /api/sessions/:id/abort` | `{}` | `{ok: true}` (active sessions only) |
+ | `POST /api/sessions/:id/archive` | `{}` | `{ok: true}` or `{ok: true, alreadyArchived: true}`; 409 for a plain inactive session; unconfirmed Runner cleanup returns 409 `archive-cleanup-unconfirmed` or 503 `archive-cleanup-unavailable` / `archive-cleanup-timeout` |
++| `POST /api/sessions/:id/restart-on-runner-build` | — | `{ok: true}` once the restart has begun; progress is `session.buildUpdate`. Stops work running in the session. 409 with `build-restart-not-outdated` / `-machine-offline` / `-busy` / `-unsupported` |
+ | `DELETE /api/sessions/:id` | — | `{ok: true}`; 409 while active (archive first) |
+ | `PATCH /api/sessions/:id` | `{name?, titleLocked?}` (at least one; name: 1–255 chars; lock: boolean) | `{ok: true}` (rename) |
+ | `PATCH /api/sessions/:id/summary` | `{text, titleLocked?}` (text: 1–255 chars; lock: boolean) | `{ok: true}` |
+diff --git a/docs/guide/configuration.md b/docs/guide/configuration.md
+index 38afb4c3d97b4aa571696c0daff8f0a4495c4cc9..1e2734565fd8c7c6b5e40f66a421955c59aaac11 100644
+--- a/docs/guide/configuration.md
++++ b/docs/guide/configuration.md
+@@ -195,6 +195,7 @@ are unset, the hub uses the `HAPI_TITLE_PROVIDER_*` connection.
+ | Variable | Default | Description |
+ |----------|---------|-------------|
+ | `HAPI_SESSION_IDLE_TIMEOUT_MS` | `43200000` (12 h) | A session that sends only keep-alives for this long, with no visible work or pending request, is shown as idle. `0` disables. |
++| `HAPI_AUTO_RESTART_SESSIONS` | `1` | `0` stops the hub from restarting idle sessions on a new build after a runner upgrade; they can still be restarted by hand. |
+ | `HAPI_MAX_UPLOAD_BYTES` | `536870912` (512 MiB) | Maximum size of one uploaded file; capped at 10 GiB. The machine that receives the file checks the same variable, so set it on the hub and the CLI/runner. |
+ | `HAPI_SCRATCHLIST_MAX_ATTACHMENT_BYTES_PER_FILE` | `10485760` (10 MiB) | Scratchlist attachment limit per file. |
+ | `HAPI_SCRATCHLIST_MAX_ATTACHMENTS_PER_ENTRY` | `4` | Attachments per scratchlist entry. |
+diff --git a/hub/src/socket/handlers/cli/sessionHandlers.ts b/hub/src/socket/handlers/cli/sessionHandlers.ts
+index a6a9581edf790c4181e7f6526ab23da21e0781ab..ccdfc8b3737813fe83736d650ffaf53622e5e36e 100644
+--- a/hub/src/socket/handlers/cli/sessionHandlers.ts
++++ b/hub/src/socket/handlers/cli/sessionHandlers.ts
+@@ -91,6 +91,7 @@ const updateStateSchema = z.object({
+ const HUB_OWNED_METADATA_KEYS = [
+     'codexImportedAt',
+     'opencodeRewind',
++    'buildRestart',
+     'supersededBySessionId',
+     'opencodeClearOperation',
+     'opencodeForkPending',
+diff --git a/hub/src/socket/handlers/terminal.test.ts b/hub/src/socket/handlers/terminal.test.ts
+index 3c57dd24c1f29ac86a2705ce73236bfb6b4b4f5b..251b87ec5c13e9df8319193589d4257fdf7cd77a 100644
+--- a/hub/src/socket/handlers/terminal.test.ts
++++ b/hub/src/socket/handlers/terminal.test.ts
+@@ -76,6 +76,7 @@ type Harness = {
+ 
+ function createHarness(options?: {
+     sessionActive?: boolean
++    sessionMetadata?: unknown
+     sessionNamespace?: string
+     maxTerminalsPerSocket?: number
+     maxTerminalsPerSession?: number
+@@ -90,7 +91,8 @@ function createHarness(options?: {
+         io: io as unknown as SocketServer,
+         getSession: () => ({
+             active: options?.sessionActive ?? true,
+-            namespace: options?.sessionNamespace ?? 'default'
++            namespace: options?.sessionNamespace ?? 'default',
++            metadata: options?.sessionMetadata
+         }),
+         terminalRegistry,
+         maxTerminalsPerSocket: options?.maxTerminalsPerSocket ?? 4,
+@@ -133,6 +135,16 @@ describe('terminal socket handlers', () => {
+         expect(terminalRegistry.get('terminal-1')).toBeNull()
+     })
+ 
++    it('opens no terminal in a session that is being restarted', () => {
++        const { terminalSocket, cliNamespace, terminalRegistry } = createHarness({
++            sessionMetadata: { buildRestart: { state: 'stopping', startedAt: 1 } }
++        })
++        connectCliSocket(cliNamespace, new FakeSocket('cli-socket-1'), 'session-1')
++        terminalSocket.trigger('terminal:create', { sessionId: 'session-1', terminalId: 'terminal-1', cols: 80, rows: 24 })
++        expect(lastEmit(terminalSocket, 'terminal:error')).toBeDefined()
++        expect(terminalRegistry.get('terminal-1')).toBeNull()
++    })
++
+     it('opens a terminal and forwards write/resize/close to the CLI socket', () => {
+         const { terminalSocket, cliNamespace, terminalRegistry } = createHarness()
+         const cliSocket = new FakeSocket('cli-socket-1')
+diff --git a/hub/src/socket/handlers/terminal.ts b/hub/src/socket/handlers/terminal.ts
+index 49921d1b1a0209eb3b7b30a81ebccfcf5a8020ca..a6ca7968d6491314d30f132469325bf0375e9543 100644
+--- a/hub/src/socket/handlers/terminal.ts
++++ b/hub/src/socket/handlers/terminal.ts
+@@ -1,4 +1,5 @@
+-import { TerminalOpenPayloadSchema } from '@hapi/protocol'
++import { isBuildRestartInProgress, TerminalOpenPayloadSchema } from '@hapi/protocol'
++import type { Metadata } from '@hapi/protocol/types'
+ import { z } from 'zod'
+ import type { TerminalRegistry, TerminalRegistryEntry } from '../terminalRegistry'
+ import type { SocketServer, SocketWithData } from '../socketTypes'
+@@ -24,7 +25,7 @@ const terminalCloseSchema = z.object({
+ 
+ export type TerminalHandlersDeps = {
+     io: SocketServer
+-    getSession: (sessionId: string) => { active: boolean; namespace: string } | null
++    getSession: (sessionId: string) => { active: boolean; namespace: string; metadata?: unknown } | null
+     terminalRegistry: TerminalRegistry
+     maxTerminalsPerSocket: number
+     maxTerminalsPerSession: number
+@@ -97,6 +98,11 @@ export function registerTerminalHandlers(socket: SocketWithData, deps: TerminalH
+             return
+         }
+ 
++        if (isBuildRestartInProgress(session.metadata as Pick<Metadata, 'buildRestart'> | null | undefined)) {
++            emitTerminalError(terminalId, 'Session is restarting. Open the terminal again once it is back.')
++            return
++        }
++
+         const existingEntry = terminalRegistry.get(terminalId)
+         const isReconnect = existingEntry?.sessionId === sessionId
+         const shouldReplayBuffer = existingEntry?.socketId !== socket.id
+diff --git a/hub/src/socket/server.ts b/hub/src/socket/server.ts
+index 6f690b699c47ae85fda4dd2e53b0db296561f8f6..1db61c65e2b46c99af569178440b5f84e394c0cc 100644
+--- a/hub/src/socket/server.ts
++++ b/hub/src/socket/server.ts
+@@ -39,7 +39,7 @@ export type SocketServerDeps = {
+     liveText?: LiveTextRelay
+     jwtSecret: Uint8Array
+     corsOrigins?: string[]
+-    getSession?: (sessionId: string) => { active: boolean; namespace: string } | null
++    getSession?: (sessionId: string) => { active: boolean; namespace: string; metadata?: unknown } | null
+     onWebappEvent?: (event: SyncEvent) => void
+     onSessionAlive?: (payload: { sid: string; time: number; thinking?: boolean; mode?: 'local' | 'remote' }) => void
+     onSessionReady?: (payload: { sid: string; time: number }) => void
+@@ -59,6 +59,7 @@ export function createSocketServer(deps: SocketServerDeps): {
+     io: SocketServer
+     engine: Engine
+     rpcRegistry: RpcRegistry
++    terminalRegistry: TerminalRegistry
+ } {
+     const configuration = getConfiguration()
+     const corsOrigins = deps.corsOrigins ?? configuration.corsOrigins
+@@ -179,5 +180,5 @@ export function createSocketServer(deps: SocketServerDeps): {
+         maxTerminalsPerSession
+     }))
+ 
+-    return { io, engine, rpcRegistry }
++    return { io, engine, rpcRegistry, terminalRegistry }
+ }
+diff --git a/hub/src/startHub.ts b/hub/src/startHub.ts
+index 5919a7c79eee875941358638049175bc29460b73..1d8aa96dca41f2a78e8dc6231108e4a662961784 100644
+--- a/hub/src/startHub.ts
++++ b/hub/src/startHub.ts
+@@ -237,6 +237,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
+     syncEngine.subscribe((event) => {
+         if (event.type === 'session-ended' || event.type === 'session-removed') liveText.clear(event.sessionId)
+     })
++    syncEngine.setOpenTerminalCounter((sessionId) => socketServer.terminalRegistry.countForSession(sessionId))
+     // Accountable principal for A2A work-graph notify ingest (P3).
+     syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
+     // #1717: hubs upgraded mid-flight would otherwise show no blocked chrome
+diff --git a/hub/src/store/sessions.ts b/hub/src/store/sessions.ts
+index 7ac33c0fbdf55709f595c1c9c05564b7b42c20d5..329c40232434e14837b1769db5b4af70ae5bf532 100644
+--- a/hub/src/store/sessions.ts
++++ b/hub/src/store/sessions.ts
+@@ -82,6 +82,7 @@ const SIMPLE_RESUME_TOKENS: ReadonlyArray<NativeSessionIdField | 'grokCommand'>
+ const HUB_OWNED_METADATA_FIELDS = [
+     'codexArchivedFork',
+     'codexResumePending',
++    'buildRestart',
+     'titleSuggestionAutoAttemptedAt',
+     'titleSuggestionTurn',
+     'promptTitle',
+diff --git a/hub/src/sync/messageService.ts b/hub/src/sync/messageService.ts
+index 11f5c7c4ecbde0bac98bd46a21055f5220886395..484617377617b2e8fc5d25c54d8f8029ec499112 100644
+--- a/hub/src/sync/messageService.ts
++++ b/hub/src/sync/messageService.ts
+@@ -231,10 +231,16 @@ export class MessageService {
+         private readonly onSessionActivity?: (sessionId: string, updatedAt: number) => void,
+         private readonly inputTranslation?: InputTranslationService,
+         /** Hub-wide `translateInputByDefault`, used when a session has no explicit choice. */
+-        private readonly readTranslateInputDefault?: () => Promise<boolean>
++        private readonly readTranslateInputDefault?: () => Promise<boolean>,
++        /** Prompts for this session are stored but not handed to its process, which is about to be replaced. */
++        private readonly isDeliveryHeld?: (sessionId: string) => boolean
+     ) {
+     }
+ 
++    private isDeliveryGated(sessionId: string): boolean {
++        return this.isDeliveryHeld?.(sessionId) === true || this.store.isOpenCodeClearDeliveryGated(sessionId)
++    }
++
+     private forgetScheduledMatureNotified(localIds: Iterable<string>): void {
+         for (const localId of localIds) {
+             this.scheduledMatureNotifiedLocalIds.delete(localId)
+@@ -821,7 +827,7 @@ export class MessageService {
+         try {
+         const roomName = `session:${sessionId}`
+         const cliCount = this.io.of('/cli').adapter.rooms.get(roomName)?.size ?? 0
+-        if (this.store.isOpenCodeClearDeliveryGated(sessionId) || cliCount !== 1) {
++        if (this.isDeliveryGated(sessionId) || cliCount !== 1) {
+             return { status: 'retry-unavailable', localId: lookup.localId }
+         }
+ 
+@@ -1103,7 +1109,7 @@ export class MessageService {
+         // the pre-insert `now` capture could misclassify a borderline scheduledAt
+         // as future when it has already become past by the time we check.
+         const isFutureScheduled = msg.scheduledAt !== null && msg.scheduledAt > Date.now()
+-        if (shouldEmitToCli && !isFutureScheduled && !this.store.isOpenCodeClearDeliveryGated(actualSessionId)) {
++        if (shouldEmitToCli && !isFutureScheduled && !this.isDeliveryGated(actualSessionId)) {
+             const update = {
+                 id: msg.id,
+                 seq: msg.seq,
+@@ -1200,7 +1206,7 @@ export class MessageService {
+     /** Replay durable immediate prompts whenever their CLI session attaches. */
+     replayImmediateQueuedMessages(sessionId: string): number {
+         const queued = this.store.messages.getImmediateQueuedLocalMessages(sessionId)
+-        if (queued.length === 0 || this.store.isOpenCodeClearDeliveryGated(sessionId)) return 0
++        if (queued.length === 0 || this.isDeliveryGated(sessionId)) return 0
+         for (const msg of queued) {
+             const update = {
+                 id: msg.id,
+@@ -1225,7 +1231,7 @@ export class MessageService {
+ 
+     /** Release a completed clear handoff in finalized seq order. */
+     releaseDeliverableQueuedMessages(sessionId: string, now: number = Date.now()): number {
+-        if (this.store.isOpenCodeClearDeliveryGated(sessionId)) return 0
++        if (this.isDeliveryGated(sessionId)) return 0
+         const queued = this.store.messages.getUninvokedLocalMessages(sessionId, { deliverableOnly: true })
+             .filter((msg) => msg.scheduledAt === null || msg.scheduledAt <= now)
+         for (const msg of queued) {
+@@ -1270,7 +1276,7 @@ export class MessageService {
+         for (const msg of mature) {
+             let deliveryGated = deliveryGateBySession.get(msg.sessionId)
+             if (deliveryGated === undefined) {
+-                deliveryGated = this.store.isOpenCodeClearDeliveryGated(msg.sessionId)
++                deliveryGated = this.isDeliveryGated(msg.sessionId)
+                 deliveryGateBySession.set(msg.sessionId, deliveryGated)
+             }
+             if (skipSessionIds?.has(msg.sessionId) || deliveryGated) {
+diff --git a/hub/src/sync/rpcGateway.ts b/hub/src/sync/rpcGateway.ts
+index f2d3cb6e8e4f88ab56ad5ce0e37fc14aed8c4493..32bc96413a44a882ecab7da30ffd7fb757a84b19 100644
+--- a/hub/src/sync/rpcGateway.ts
++++ b/hub/src/sync/rpcGateway.ts
+@@ -428,6 +428,12 @@ export class RpcGateway {
+         }
+     }
+ 
++    /** The connection a spawn on this machine would go through; undefined when its runner is not connected. */
++    spawnTarget(machineId: string): string | undefined {
++        const socketId = this.rpcRegistry.getSocketIdForMethod(`${machineId}:${RPC_METHODS.SpawnHappySession}`)
++        return socketId && this.io.of('/cli').sockets.has(socketId) ? socketId : undefined
++    }
++
+     async listMachineDirectory(machineId: string, path: string, includeHidden?: boolean): Promise<RpcListDirectoryResponse> {
+         const result = await this.machineRpc(machineId, RPC_METHODS.ListMachineDirectory, { path, includeHidden }) as RpcListDirectoryResponse | unknown
+         if (!result || typeof result !== 'object') {
+diff --git a/hub/src/sync/sessionBuildRestart.test.ts b/hub/src/sync/sessionBuildRestart.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d71209f3b283a0e6898b11ffb11015988b41e63
+--- /dev/null
++++ b/hub/src/sync/sessionBuildRestart.test.ts
+@@ -0,0 +1,830 @@
++import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test'
++import { MACHINE_CAPABILITIES } from '@hapi/protocol'
++import { Store } from '../store'
++import { RpcRegistry } from '../socket/rpcRegistry'
++import { RpcTargetMissingError } from './rpcGateway'
++import { SyncEngine } from './syncEngine'
++
++const NS = 'default'
++const OLD = 1_000
++const NEW = 2_000
++
++/**
++ * The real engine, cache and store around a fake machine: `processes` is what
++ * runs there, and time only moves when the restarter sleeps or a test says so.
++ */
++class World {
++    engine!: SyncEngine
++    /** Session id → the build its live process runs. */
++    readonly processes = new Map<string, number | undefined>()
++    readonly calls: string[] = []
++    /** Prompts that reached a process, as `localId@build`. */
++    readonly delivered: string[] = []
++    /** How many times a stop is answered "still alive" first. */
++    exitDelay = 0
++    spawnError: string | null = null
++    /** Build a spawned process reports, when not its runner's. */
++    spawnBuild: number | null = null
++    runnerConnected = true
++    cursorChatOnDisk = true
++    onStep: (() => void) | null = null
++    private pid = 100
++
++    constructor(readonly store: Store) { this.boot() }
++
++    /** A hub process over the same database. */
++    boot(): void {
++        const io = {
++            of: () => ({
++                to: (room: string) => ({
++                    emit: (_event: string, update: { body?: { t: string; message?: { localId?: string } } }) => {
++                        const id = room.replace('session:', '')
++                        if (update.body?.t !== 'new-message' || !this.processes.has(id)) return
++                        const entry = `${update.body.message?.localId}@${this.processes.get(id)}`
++                        // The CLI drops what it already has.
++                        if (!this.delivered.includes(entry)) this.delivered.push(entry)
++                    }
++                }),
++                adapter: { rooms: new Map() }
++            })
++        }
++        this.engine = new SyncEngine(this.store, io as never, new RpcRegistry(), { broadcast() {} } as never)
++        const internals = this.engine as unknown as {
++            inactivityTimer: ReturnType<typeof setInterval>
++            rpcGateway: Record<string, unknown>
++            buildRestarts: { deps: { sleep: (ms: number) => Promise<void>; log?: unknown } }
++        }
++        clearInterval(internals.inactivityTimer)
++        internals.buildRestarts.deps.log = undefined
++        internals.buildRestarts.deps.sleep = async (ms) => {
++            this.advance(ms)
++            this.onStep?.()
++            await new Promise((resolve) => setImmediate(resolve))
++        }
++        Object.assign(internals.rpcGateway, {
++            spawnTarget: () => this.runnerConnected ? 'socket' : undefined,
++            getCursorChatStoreStatus: async () => ({ onDisk: this.cursorChatOnDisk }),
++            uploadFile: async (_id: string, filename: string) => ({ success: true, path: `/up/${filename}` }),
++            initChunkedUpload: async () => ({ success: true, uploadId: 'upload-1' }),
++            finalizeChunkedUpload: async () => ({ success: true, path: '/up/big' }),
++            killSession: async (id: string) => {
++                this.calls.push(`kill:${id}`)
++                if (!this.processes.has(id)) throw new RpcTargetMissingError('KillSession', 'handler-not-registered')
++                this.processes.delete(id)
++                // What the CLI does on its way out.
++                this.engine.sweepImmediateQueuedOnSessionEnd(id, Date.now())
++                this.engine.handleSessionEnd({ sid: id, time: Date.now(), reason: 'terminated' })
++                return {}
++            },
++            stopRunnerSession: async (_machine: string, id: string) => {
++                if (this.exitDelay > 0) { this.exitDelay -= 1; return 'still_alive' }
++                if (!this.runnerConnected) throw new RpcTargetMissingError('StopSession', 'socket-disconnected')
++                return this.processes.has(id) ? 'stopped' : 'already_gone'
++            },
++            spawnSession: async (machineId: string, ...args: unknown[]) => {
++                const id = args.find((arg) => typeof arg === 'string' && this.store.sessions.getSession(arg)) as string
++                this.calls.push(`spawn:${id}:${machineId}`)
++                if (!this.runnerConnected) return { type: 'error', message: 'RPC socket disconnected' }
++                if (this.spawnError) return { type: 'error', message: this.spawnError }
++                this.run(id, machineId, this.spawnBuild ?? this.build(machineId))
++                return { type: 'success', sessionId: id }
++            }
++        })
++    }
++
++    private build(machineId: string): number {
++        return this.engine.getMachine(machineId)!.metadata!.startedCliMtimeMs!
++    }
++
++    machine(id: string, build: number, extra: Record<string, unknown> = {}): void {
++        this.engine.getOrCreateMachine(id, {
++            host: 'shared-host', platform: 'linux', happyCliVersion: '1', capabilities: [MACHINE_CAPABILITIES.SessionBuildReport],
++            startedCliMtimeMs: build, installedCliMtimeMs: build, ...extra
++        }, { status: 'running' }, NS)
++        this.engine.handleMachineAlive({ machineId: id, time: Date.now() })
++    }
++
++    session(id: string, machineId = 'm1', metadata: Record<string, unknown> = {}): void {
++        this.engine.getOrCreateSession(id, {
++            path: '/work', host: 'shared-host', flavor: 'claude', claudeSessionId: `native-${id}`, startedBy: 'runner', machineId, ...metadata
++        }, null, NS, undefined, undefined, undefined, id)
++        this.run(id, machineId, OLD)
++    }
++
++    /** A process comes up for the session and reports itself. */
++    run(id: string, machineId: string, build: number | undefined): void {
++        this.processes.set(id, build)
++        const row = this.store.sessions.getSession(id)!
++        this.store.sessions.updateSessionMetadata(id, {
++            ...row.metadata as object, machineId, hostPid: this.pid++, lifecycleState: 'running', startedCliMtimeMs: build
++        }, row.metadataVersion, NS, { touchUpdatedAt: false, allowUnarchive: true })
++        this.engine.getSessions()
++        ;(this.engine as unknown as { sessionCache: { refreshSession(id: string): void } }).sessionCache.refreshSession(id)
++        this.heartbeat(id)
++    }
++
++    heartbeat(id: string, thinking = false): void {
++        this.engine.handleSessionAlive({ sid: id, time: Date.now(), thinking, permissionMode: 'acceptEdits' })
++    }
++
++    advance(ms: number): void {
++        setSystemTime(new Date(Date.now() + ms))
++        for (const id of this.processes.keys()) this.heartbeat(id, this.engine.getSession(id)?.thinking)
++        for (const machine of this.engine.getMachines()) this.engine.handleMachineAlive({ machineId: machine.id, time: Date.now() })
++    }
++
++    /** Ticks until nothing is being restarted. */
++    async settle(ticks = 4): Promise<void> {
++        for (let i = 0; i < ticks; i += 1) {
++            this.advance(5_000)
++            const restarts = (this.engine as unknown as { buildRestarts: { tick(): void; running: Map<string, { done: Promise<unknown> }> } }).buildRestarts
++            restarts.tick()
++            while (restarts.running.size > 0) await Promise.all([...restarts.running.values()].map((entry) => entry.done))
++        }
++    }
++
++    state(id: string) { return this.engine.getSession(id)?.buildUpdate ?? null }
++    record(id: string) { return this.engine.getSession(id)?.metadata?.buildRestart }
++}
++
++describe('restarting sessions on their runner\'s build (tiann/hapi#2057)', () => {
++    let store: Store
++    let world: World
++
++    beforeEach(() => {
++        setSystemTime(new Date('2026-01-01T00:00:00Z'))
++        store = new Store(':memory:')
++        world = new World(store)
++        world.machine('m1', NEW)
++    })
++
++    afterEach(() => {
++        world.engine.stop()
++        store.close()
++        setSystemTime()
++    })
++
++    const pastBoot = () => world.advance(61_000)
++
++    it('restarts an idle session under the same id and settings, and leaves a current one alone', async () => {
++        world.session('a')
++        world.session('b')
++        world.run('b', 'm1', NEW)
++        pastBoot()
++        await world.settle()
++
++        expect(world.calls).toEqual(['kill:a', 'spawn:a:m1'])
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.engine.getSession('a')).toMatchObject({ active: true, permissionMode: 'acceptEdits' })
++        expect(world.record('a')).toBeUndefined()
++        expect(world.state('a')).toBeNull()
++    })
++
++    it('does nothing while the runner itself is out of date or says nothing about builds', async () => {
++        world.machine('m1', NEW, { installedCliMtimeMs: 3_000 })
++        world.machine('m2', NEW, { capabilities: [] })
++        world.session('a')
++        world.session('b', 'm2')
++        pastBoot()
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.state('a')).toBeNull()
++        expect(world.state('b')).toBeNull()
++    })
++
++    it.each([
++        ['thinking', () => world.heartbeat('a', true)],
++        ['background-tasks', () => world.engine.handleBackgroundTasks('a', [{ id: 't', type: 'local_bash', description: 'build' }])],
++        ['waiting', () => world.session('a', 'm1', { waiting: { since: 1 } })],
++        ['peer-reply', () => world.session('a', 'm1', { peerReplyWaits: 1 })],
++        ['job', () => store.sessionJobs.upsert('a', 'import', { label: 'Import', status: 'running' } as never)],
++        ['terminal', () => world.engine.setOpenTerminalCounter(() => 1)]
++    ] as const)('waits while a session is in use: %s', async (reason, occupy) => {
++        if (reason !== 'waiting' && reason !== 'peer-reply') world.session('a')
++        occupy()
++        pastBoot()
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.state('a')).toMatchObject({ state: 'pending', waitingFor: expect.arrayContaining([reason]) })
++    })
++
++    it('leaves a runner that just took over alone until the old one is gone', async () => {
++        world.machine('m1', OLD)
++        world.session('a')
++        pastBoot()
++        await world.settle()
++        world.engine.getMachine('m1')!.metadata!.startedCliMtimeMs = NEW
++        world.engine.getMachine('m1')!.metadata!.installedCliMtimeMs = NEW
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('busy')
++        await world.settle(1)
++        expect(world.calls).toEqual([])
++        expect(world.state('a')).toEqual({ state: 'pending', waitingFor: ['settling'] })
++        await world.settle(3)
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it.each(['claude', 'codex'])('leaves an older %s process, which cannot say what it would lose, to the operator', async (flavor) => {
++        world.session('a', 'm1', { flavor, codexSessionId: 'native' })
++        world.run('a', 'm1', undefined)
++        pastBoot()
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.state('a')?.waitingFor).toEqual(['older-version'])
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('started')
++        await world.settle()
++        expect(world.calls).toContain('spawn:a:m1')
++    })
++
++    it('retries an unconfirmed stop instead of leaving the session down', async () => {
++        world.session('a')
++        world.exitDelay = 3
++        pastBoot()
++        await world.settle()
++        expect(world.calls.filter((call) => call.startsWith('spawn'))).toEqual(['spawn:a:m1'])
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it('stops at a session that does not come back, until the operator retries it', async () => {
++        world.session('a')
++        world.session('b')
++        world.spawnError = 'spawn failed'
++        pastBoot()
++        await world.settle()
++
++        expect(world.calls.filter((call) => call.startsWith('spawn'))).toHaveLength(1)
++        const down = world.processes.has('a') ? 'b' : 'a'
++        const other = down === 'a' ? 'b' : 'a'
++        expect(world.state(down)).toEqual({ state: 'failed', waitingFor: [], error: 'spawn failed' })
++        expect(world.state(other)).toEqual({ state: 'pending', waitingFor: ['other-failed'] })
++        world.machine('gone', NEW)
++        world.engine.getMachine('gone')!.active = false
++        world.session('c', 'gone')
++        expect(world.engine.restartSessionOnRunnerBuild('c')).toBe('machine-offline')
++        world.processes.delete('c')
++
++        world.spawnError = null
++        expect(world.engine.restartSessionOnRunnerBuild(down)).toBe('started')
++        await world.settle()
++        expect([...world.processes.values()]).toEqual([NEW, NEW])
++    })
++
++    it('holds prompts sent during the restart and hands them over once, to the new process', async () => {
++        world.session('a')
++        pastBoot()
++        world.exitDelay = 2
++        let sent = false
++        let steer: unknown
++        world.onStep = () => {
++            // The old process is stopped but not yet confirmed gone.
++            if (sent || world.processes.has('a')) return
++            sent = true
++            void world.engine.sendMessage('a', { text: 'hello', localId: 'l1' }).then(async () => {
++                steer = await world.engine.steerQueuedMessage('a', store.messages.getUninvokedLocalMessages('a')[0]!.id)
++            })
++        }
++        await world.settle()
++        world.heartbeat('a')
++        expect(sent).toBe(true)
++        expect(steer).toMatchObject({ status: 'failed', error: 'Session is restarting; the message is delivered when it is back' })
++        expect(world.delivered).toEqual(['l1@2000'])
++        expect(store.messages.lookupQueuedMessage('a', 'l1').status).toBe('queued')
++    })
++
++    it('lets the old process go on when a turn starts just after the hold', async () => {
++        world.session('a')
++        pastBoot()
++        let once = true
++        world.onStep = () => {
++            if (once) world.heartbeat('a', true)
++            once = false
++        }
++        await world.settle(1)
++        expect(world.calls).toEqual([])
++        expect(world.record('a')).toBeUndefined()
++        expect(world.state('a')).toMatchObject({ state: 'pending', waitingFor: ['thinking'] })
++    })
++
++    it('brings a stopped session back after the hub restarts halfway', async () => {
++        world.session('a')
++        pastBoot()
++        world.exitDelay = 1_000
++        const restarts = (world.engine as unknown as { buildRestarts: { tick(): void } }).buildRestarts
++        world.onStep = () => { if (!world.processes.has('a')) world.engine.stop() }
++        world.advance(5_000)
++        restarts.tick()
++        for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve))
++        expect(world.processes.has('a')).toBe(false)
++
++        world.onStep = null
++        world.exitDelay = 0
++        world.boot()
++        expect(world.record('a')?.state).toBe('stopping')
++        world.machine('m1', NEW)
++        pastBoot()
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.record('a')).toBeUndefined()
++
++        // The hub went down after the return and before it removed the record.
++        const row = store.sessions.getSession('a')!
++        store.sessions.updateSessionMetadata('a', { ...row.metadata as object, buildRestart: { state: 'starting', startedAt: 1 } }, row.metadataVersion, NS)
++        world.engine.stop()
++        world.boot()
++        world.machine('m1', NEW)
++        world.calls.length = 0
++        pastBoot()
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.record('a')).toBeUndefined()
++    })
++
++    it('leaves a session alone whose connection drops during the last idle check', async () => {
++        world.session('a')
++        pastBoot()
++        world.onStep = () => { world.engine.getSession('a')!.active = false }
++        world.advance(5_000)
++        const heartbeat = world.heartbeat
++        world.heartbeat = () => {}
++        await world.settle(1)
++        world.heartbeat = heartbeat
++        expect(world.calls).toEqual([])
++        expect(world.record('a')).toBeUndefined()
++
++        world.onStep = null
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it('does not let an ordinary resume take over a restart the last hub left behind', async () => {
++        world.session('a')
++        world.processes.delete('a')
++        const row = store.sessions.getSession('a')!
++        store.sessions.updateSessionMetadata('a', { ...row.metadata as object, buildRestart: { state: 'starting', startedAt: 1 } }, row.metadataVersion, NS)
++        world.engine.stop()
++        world.boot()
++        world.machine('m1', NEW)
++        world.engine.getSession('a')!.active = false
++        expect(await world.engine.resumeSession('a', NS)).toMatchObject({ type: 'error', code: 'no_machine_online' })
++        expect(await world.engine.reopenSession('a', NS)).toMatchObject({ type: 'error', code: 'no_machine_online' })
++        expect(world.calls).toEqual([])
++        pastBoot()
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it('goes on when a runner that disconnected after the stop is back', async () => {
++        world.session('a')
++        pastBoot()
++        world.onStep = () => { if (world.exitDelay > 0 && !world.processes.has('a')) world.exitDelay = 0 }
++        const stop = (world.engine as unknown as { rpcGateway: { spawnSession: (...args: unknown[]) => Promise<unknown> } }).rpcGateway
++        const spawn = stop.spawnSession
++        stop.spawnSession = async (...args) => {
++            world.runnerConnected = false
++            stop.spawnSession = spawn
++            return spawn(...args)
++        }
++        await world.settle(1)
++        expect(world.state('a')).toMatchObject({ state: 'restarting' })
++        expect(world.record('a')?.state).toBe('starting')
++        world.runnerConnected = true
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.record('a')).toBeUndefined()
++    })
++
++    it('does not count a return on a third build as done', async () => {
++        world.session('a')
++        pastBoot()
++        world.spawnBuild = 3_000
++        await world.settle(1)
++        expect(world.engine.getSession('a')?.active).toBe(true)
++        expect(world.record('a')).toBeUndefined()
++        expect(world.state('a')).toMatchObject({ state: 'pending' })
++        world.spawnBuild = null
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it('hands a prompt that arrives during the last idle check to the old process', async () => {
++        world.session('a')
++        pastBoot()
++        let sent = false
++        world.onStep = () => {
++            if (sent) return
++            sent = true
++            setImmediate(() => void world.engine.sendMessage('a', { text: 'hello', localId: 'l1' }))
++        }
++        await world.settle(1)
++        world.heartbeat('a')
++        expect(world.calls).toEqual([])
++        expect(world.delivered).toEqual(['l1@1000'])
++    })
++
++    it('does not stop a session while its runner is not connected', async () => {
++        world.session('a')
++        pastBoot()
++        world.runnerConnected = false
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('machine-offline')
++
++        // Lost during the last idle check.
++        world.runnerConnected = true
++        world.onStep = () => { world.runnerConnected = false }
++        await world.settle(1)
++        expect(world.calls).toEqual([])
++        expect(world.record('a')).toBeUndefined()
++        world.onStep = null
++        world.runnerConnected = true
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it('finishes a stop the last hub had asked for even when a prompt arrives meanwhile', async () => {
++        world.session('a')
++        const row = store.sessions.getSession('a')!
++        store.sessions.updateSessionMetadata('a', { ...row.metadata as object, buildRestart: { state: 'stopping', startedAt: 1, stopRequested: true, fromCliMtimeMs: OLD } }, row.metadataVersion, NS)
++        world.engine.stop()
++        world.boot()
++        world.machine('m1', NEW)
++        world.heartbeat('a')
++        await world.engine.sendMessage('a', { text: 'hello', localId: 'l1' })
++        pastBoot()
++        await world.settle()
++        world.heartbeat('a')
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.record('a')).toBeUndefined()
++        expect(world.delivered).toEqual(['l1@2000'])
++    })
++
++    it('starts a session that never ran again when its first prompt arrives during the restart', async () => {
++        world.session('a', 'm1', { claudeSessionId: undefined })
++        pastBoot()
++        world.spawnError = 'spawn failed'
++        world.exitDelay = 2
++        let sent = false
++        world.onStep = () => {
++            if (sent || world.processes.has('a')) return
++            sent = true
++            void world.engine.sendMessage('a', { text: 'first', localId: 'l1' })
++        }
++        await world.settle()
++        world.heartbeat('a')
++        expect(sent).toBe(true)
++        // The operator can still retry once the spawn problem is solved.
++        expect(world.state('a')).toMatchObject({ state: 'failed', error: 'spawn failed' })
++        world.spawnError = null
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('started')
++        await world.settle()
++        world.heartbeat('a')
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.delivered).toEqual(['l1@2000'])
++    })
++
++    it('does not let a terminal take the session over while it is being restarted', async () => {
++        world.session('a')
++        pastBoot()
++        world.exitDelay = 2
++        const answers: Array<Promise<unknown>> = []
++        world.onStep = () => {
++            if (!world.processes.has('a')) answers.push(world.engine.prepareLocalResume('a', NS))
++            else answers.push(world.engine.handoffSessionToLocal('a', NS))
++        }
++        await world.settle()
++        const codes = (await Promise.all(answers) as Array<{ type: string; code?: string }>).map((answer) => answer.code)
++        expect(new Set(codes)).toEqual(new Set(['handoff_failed', 'session_restarting']))
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it('ignores a session that names a runner of another namespace', async () => {
++        world.session('a')
++        world.engine.getOrCreateSession('foreign', {
++            path: '/work', host: 'h', flavor: 'claude', claudeSessionId: 'n', startedBy: 'runner', machineId: 'm1', buildRestart: { state: 'failed', startedAt: 1 }
++        }, null, 'other', undefined, undefined, undefined, 'foreign')
++        pastBoot()
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.engine.restartSessionOnRunnerBuild('foreign')).toBe('unsupported')
++    })
++
++    it('waits for an upload to finish, however slow it is', async () => {
++        world.session('a')
++        pastBoot()
++        await world.engine.uploadFile('a', 'small', '', 'text/plain')
++        await world.engine.initChunkedUpload('a', { filename: 'big', size: 2, mimeType: 'text/plain' })
++        world.advance(10 * 60_000)
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.state('a')?.waitingFor).toEqual(['upload'])
++        await world.engine.finalizeChunkedUpload('a', 'upload-1')
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it('keeps a prompt when the old process ends only after the stop timed out', async () => {
++        world.session('a')
++        pastBoot()
++        world.exitDelay = 1_000
++        let sent = false
++        world.onStep = () => {
++            if (sent || world.processes.has('a')) return
++            sent = true
++            setImmediate(() => void world.engine.sendMessage('a', { text: 'hello', localId: 'l1' }))
++        }
++        await world.settle()
++        expect(world.state('a')?.state).toBe('failed')
++        // The runner goes back to the old build while the old process still looks alive.
++        world.engine.getSession('a')!.active = true
++        world.engine.getMachine('m1')!.metadata!.startedCliMtimeMs = OLD
++        world.engine.getMachine('m1')!.metadata!.installedCliMtimeMs = OLD
++        world.onStep = null
++        await world.settle(1)
++        expect(world.record('a')?.state).toBe('failed')
++        world.engine.getMachine('m1')!.metadata!.startedCliMtimeMs = NEW
++        world.engine.getMachine('m1')!.metadata!.installedCliMtimeMs = NEW
++        world.engine.sweepImmediateQueuedOnSessionEnd('a', Date.now())
++        world.engine.handleSessionEnd({ sid: 'a', time: Date.now() })
++        expect(store.messages.lookupQueuedMessage('a', 'l1').status).toBe('queued')
++        // Nobody knows yet that the old process is gone, so only the restart may start another one.
++        expect((await world.engine.resumeSession('a', NS)).type).toBe('error')
++        expect((await world.engine.prepareLocalResume('a', NS)).type).toBe('error')
++
++        world.exitDelay = 0
++        await world.settle()
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('started')
++        await world.settle()
++        world.heartbeat('a')
++        expect(world.delivered).toEqual(['l1@2000'])
++    })
++
++    it('can be retried by hand when the runner went back to the build of the process that did not stop', async () => {
++        world.session('a')
++        pastBoot()
++        world.exitDelay = 1_000
++        await world.settle()
++        expect(world.state('a')?.state).toBe('failed')
++        world.run('a', 'm1', OLD)
++        world.engine.getMachine('m1')!.metadata!.startedCliMtimeMs = OLD
++        world.engine.getMachine('m1')!.metadata!.installedCliMtimeMs = OLD
++        const store = world.engine as unknown as { writeHubMetadata: (id: string, fields: unknown) => void }
++        store.writeHubMetadata('a', { buildRestart: { ...world.record('a'), fromPid: world.engine.getSession('a')?.metadata?.hostPid } })
++        world.exitDelay = 0
++        world.advance(20_000)
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('busy')
++        await world.settle()
++        expect(world.record('a')?.state).toBe('failed')
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('started')
++        await world.settle()
++        expect(world.record('a')).toBeUndefined()
++        expect(world.calls.filter((call) => call.startsWith('spawn'))).toHaveLength(1)
++    })
++
++    it('leaves the session up when its runner is replaced during the last idle check', async () => {
++        world.session('a')
++        pastBoot()
++        world.onStep = () => { world.engine.getMachine('m1')!.metadata!.installedCliMtimeMs = 3_000 }
++        await world.settle(1)
++        expect(world.calls).toEqual([])
++        expect(world.record('a')).toBeUndefined()
++        expect(world.processes.get('a')).toBe(OLD)
++    })
++
++    it('uses the session\'s own runner when two share a host', async () => {
++        world.machine('m2', OLD)
++        world.session('a', 'm1')
++        world.session('b', 'm2')
++        pastBoot()
++        await world.settle()
++        expect(world.calls).toEqual(['kill:a', 'spawn:a:m1'])
++        expect(world.processes.get('b')).toBe(OLD)
++    })
++
++    it('never starts a session the operator archived, before or during a restart', async () => {
++        world.session('before')
++        await world.engine.archiveSession('before')
++        world.session('during')
++        pastBoot()
++        world.exitDelay = 5
++        let archived: Promise<void> | null = null
++        world.onStep = () => {
++            if (world.processes.has('during') || archived) return
++            world.exitDelay = 0
++            archived = world.engine.archiveSession('during')
++        }
++        await world.settle()
++        await archived
++        await world.settle()
++        expect(archived).not.toBeNull()
++        expect(world.calls.some((call) => call.startsWith('spawn'))).toBe(false)
++        expect(world.processes.size).toBe(0)
++        expect(world.record('during')).toBeUndefined()
++        expect(world.engine.getSession('during')?.metadata?.lifecycleState).toBe('archived')
++    })
++
++    it('allows no second process and no deletion while an archive cannot confirm that the old one is gone', async () => {
++        world.session('a')
++        pastBoot()
++        world.exitDelay = 1_000
++        await world.settle()
++        expect(world.state('a')?.state).toBe('failed')
++        await expect(world.engine.archiveSession('a')).rejects.toThrow()
++        expect((await world.engine.prepareLocalResume('a', NS)).type).toBe('error')
++        await expect(world.engine.deleteSession('a')).rejects.toThrow()
++        expect(world.engine.getSession('a')).toBeDefined()
++
++        world.exitDelay = 0
++        await world.engine.archiveSession('a')
++        expect(world.record('a')).toBeUndefined()
++        await world.settle()
++        expect(world.processes.size).toBe(0)
++        await world.engine.deleteSession('a')
++        expect(world.engine.getSession('a')).toBeUndefined()
++    })
++
++    it('does not bring back a session that ends while its chat data is looked for', async () => {
++        world.session('a', 'm1', { flavor: 'cursor', claudeSessionId: undefined, cursorSessionId: 'chat' })
++        pastBoot()
++        ;(world.engine as unknown as { rpcGateway: Record<string, unknown> }).rpcGateway.getCursorChatStoreStatus = async () => {
++            world.processes.delete('a')
++            world.engine.handleSessionEnd({ sid: 'a', time: Date.now(), reason: 'completed' })
++            return { onDisk: true }
++        }
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.record('a')).toBeUndefined()
++    })
++
++    it('counts a Cursor session as back only once its conversation is loaded, and keeps a held prompt otherwise', async () => {
++        world.session('a', 'm1', { flavor: 'cursor', claudeSessionId: undefined, cursorSessionId: 'chat', cursorSessionProtocol: 'acp' })
++        pastBoot()
++        const engine = world.engine as unknown as { waitForSessionReady: () => Promise<string> }
++        engine.waitForSessionReady = async () => {
++            await world.engine.sendMessage('a', { text: 'held', localId: 'l1' })
++            world.processes.delete('a')
++            world.engine.sweepImmediateQueuedOnSessionEnd('a', Date.now())
++            world.engine.handleSessionEnd({ sid: 'a', time: Date.now(), reason: 'error' })
++            return 'ended'
++        }
++        await world.settle()
++        expect(world.state('a')?.state).toBe('failed')
++        expect(store.messages.lookupQueuedMessage('a', 'l1').status).toBe('queued')
++
++        // An archive drops it like any other prompt of an ended session.
++        await world.engine.archiveSession('a')
++        expect(store.messages.lookupQueuedMessage('a', 'l1').status).not.toBe('queued')
++    })
++
++    it.each(['acp', 'migrated'])('keeps the failure while a Cursor session is up but still loading its conversation (%s)', async (kind) => {
++        const acp = { cursorSessionProtocol: 'acp' }
++        world.session('a', 'm1', { flavor: 'cursor', claudeSessionId: undefined, cursorSessionId: 'chat', ...(kind === 'acp' ? acp : {}) })
++        pastBoot()
++        const internals = world.engine as unknown as {
++            maybeAutoMigrateLegacyCursorSession: () => Promise<unknown>
++            writeHubMetadata: (id: string, fields: unknown) => void
++        }
++        internals.maybeAutoMigrateLegacyCursorSession = async () => {
++            internals.writeHubMetadata('a', acp)
++            return world.engine.getSession('a')
++        }
++        ;(world.engine as unknown as { waitForSessionReady: () => Promise<string> }).waitForSessionReady = async () => 'timeout'
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.state('a')?.state).toBe('failed')
++        world.engine.handleSessionReady({ sid: 'a', time: Date.now() })
++        await world.settle(1)
++        expect(world.record('a')).toBeUndefined()
++    })
++
++    it('leaves prompts of a shared Codex session queued when it is archived during a restart', async () => {
++        world.session('a', 'm1', { capabilities: { concurrentClients: true } })
++        pastBoot()
++        world.exitDelay = 1_000
++        await world.settle()
++        await world.engine.sendMessage('a', { text: 'held', localId: 'l1' })
++        world.exitDelay = 0
++        await world.engine.archiveSession('a')
++        expect(store.messages.lookupQueuedMessage('a', 'l1').status).toBe('queued')
++    })
++
++    it('lets an archive win while chat data is looked for', async () => {
++        world.session('a', 'm1', { flavor: 'cursor', claudeSessionId: undefined, cursorSessionId: 'chat' })
++        pastBoot()
++        let archived: Promise<void> | null = null
++        ;(world.engine as unknown as { rpcGateway: Record<string, unknown> }).rpcGateway.getCursorChatStoreStatus = async () => {
++            await Promise.resolve()
++            archived ??= world.engine.archiveSession('a')
++            return { onDisk: true }
++        }
++        await world.settle()
++        await archived
++        expect(archived).not.toBeNull()
++        expect(world.processes.size).toBe(0)
++        expect(world.engine.getSession('a')?.metadata?.lifecycleState).toBe('archived')
++    })
++
++    it.each(['pi', 'codex'])('starts a session again whose %s resume the last hub left unconfirmed', async (agent) => {
++        world.session('a')
++        world.run('a', 'm1', NEW)
++        const internals = world.engine as unknown as {
++            piResumeQuarantinedIds: Set<string>
++            writeHubMetadata: (id: string, fields: unknown) => void
++        }
++        const pending = { machineId: 'm1', nativeSessionId: 'n' }
++        internals.writeHubMetadata('a', {
++            buildRestart: { state: 'starting', startedAt: 1, fromCliMtimeMs: OLD },
++            ...(agent === 'codex' ? { codexResumePending: pending } : {})
++        })
++        if (agent === 'pi') internals.piResumeQuarantinedIds.add('a')
++        pastBoot()
++        const settled = world.settle()
++        await new Promise((resolve) => setImmediate(resolve))
++        internals.piResumeQuarantinedIds.delete('a')
++        await settled
++        expect(world.calls).toEqual(['kill:a', 'spawn:a:m1'])
++        expect(world.record('a')).toBeUndefined()
++    })
++
++    it('keeps the failure on record while a failed start has left an unconfirmed process', async () => {
++        world.session('a')
++        pastBoot()
++        world.spawnError = 'No answer in time'
++        await world.settle()
++        expect(world.state('a')?.state).toBe('failed')
++        const quarantined = (world.engine as unknown as { piResumeQuarantinedIds: Set<string> }).piResumeQuarantinedIds
++        quarantined.add('a')
++        world.run('a', 'm1', NEW)
++        await world.settle(1)
++        expect(world.state('a')?.state).toBe('failed')
++        quarantined.delete('a')
++        await world.settle(1)
++        expect(world.record('a')).toBeUndefined()
++    })
++
++    it('leaves a Cursor session running whose chat data is gone', async () => {
++        world.session('a', 'm1', { flavor: 'cursor', claudeSessionId: undefined, cursorSessionId: 'chat' })
++        world.cursorChatOnDisk = false
++        pastBoot()
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.record('a')).toBeUndefined()
++        expect(world.state('a')?.waitingFor).toEqual(['not-resumable'])
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('unsupported')
++        // Looked for again after a while.
++        world.cursorChatOnDisk = true
++        world.advance(5 * 60_000)
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++    })
++
++    it.each(['starting', 'failed'])('stops a replacement whose start was never confirmed before it deletes the session (%s)', async (state) => {
++        world.session('a')
++        pastBoot()
++        const gateway = (world.engine as unknown as { rpcGateway: Record<string, unknown> }).rpcGateway
++        let started = false
++        gateway.spawnSession = async () => {
++            // The child is there, but neither the answer nor a heartbeat arrives.
++            started = true
++            if (state === 'starting') world.runnerConnected = false
++            return { type: 'error', message: 'No answer in time' }
++        }
++        gateway.stopRunnerSession = async () => {
++            if (!world.runnerConnected) throw new RpcTargetMissingError('StopSession', 'socket-disconnected')
++            const status = started ? 'stopped' : 'already_gone'
++            started = false
++            return status
++        }
++        await world.settle(1)
++        expect(world.record('a')?.state).toBe(state)
++        world.runnerConnected = false
++        await expect(world.engine.deleteSession('a')).rejects.toThrow()
++        expect(world.engine.getSession('a')).toBeDefined()
++        world.runnerConnected = true
++        await world.engine.deleteSession('a')
++        expect(started).toBe(false)
++        expect(world.engine.getSession('a')).toBeUndefined()
++    })
++
++    it('keeps a reply another session waits for', async () => {
++        world.session('parent')
++        world.run('parent', 'm1', NEW)
++        world.session('a')
++        await world.engine.sendMessage('a', { text: 'later', localId: 'task', scheduledAt: Date.now() + 3_600_000 })
++        const receipt = world.engine.sessionReceipts.register('a', { parentSessionId: 'parent', taskLocalId: 'task', kind: 'turn_end' } as never)
++        pastBoot()
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(store.sessionReceipts.get((receipt as { id: string }).id)?.state).toBe('pending')
++    })
++
++    it('stops running work only when the operator asks', async () => {
++        world.session('a')
++        world.heartbeat('a', true)
++        pastBoot()
++        await world.settle()
++        expect(world.calls).toEqual([])
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('started')
++        await world.settle()
++        expect(world.processes.get('a')).toBe(NEW)
++        expect(world.engine.restartSessionOnRunnerBuild('a')).toBe('not-outdated')
++    })
++})
+diff --git a/hub/src/sync/sessionBuildRestart.ts b/hub/src/sync/sessionBuildRestart.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f820ca8dbfe36d6a6597451bc5c161aeeaf40cf
+--- /dev/null
++++ b/hub/src/sync/sessionBuildRestart.ts
+@@ -0,0 +1,417 @@
++import { HARD_BUILD_WAIT_REASONS, isBuildRestartInProgress, isSessionBuildOutdated, type SessionBuildWaitReason } from '@hapi/protocol'
++import type { Session, SessionBuildRestart, SessionBuildUpdate } from '@hapi/protocol/types'
++import type { Machine } from './machineCache'
++
++/**
++ * Moves sessions onto their runner's build after an upgrade (tiann/hapi#2057).
++ *
++ * A restarted runner leaves the sessions it already started on the old binary.
++ * Each of those is stopped and resumed under the same id once it has nothing
++ * running, one at a time per machine id. `metadata.buildRestart` is written
++ * before the stop and removed after the return, so a hub restart in between
++ * still brings the session back, and a session the operator archived (which
++ * never has it) is never started.
++ */
++
++/** A session has to be quiet this long; a turn often starts right after another ends. */
++export const BUILD_RESTART_SETTLE_MS = 15_000
++/** After a hub start, sessions get this long to reconnect and report what they are doing. */
++const BOOT_GRACE_MS = 60_000
++/** Sessions send one every ten seconds. */
++const HEARTBEAT_WAIT_MS = 25_000
++const STOP_RETRY_MS = 3_000
++/** An old process usually needs about ten seconds to exit. */
++const STOP_DEADLINE_MS = 3 * 60_000
++const RETURN_WAIT_MS = 30_000
++const POLL_MS = 250
++/** While a runner is being replaced, a stop can still reach the old one, and the new one then refuses the start. */
++const RUNNER_HANDOFF_MS = 10_000
++
++export type SessionBuildRestartDeps = {
++    getSessions: () => Session[]
++    getSession: (sessionId: string) => Session | undefined
++    getMachine: (machineId: string) => Machine | undefined
++    /** Whether the machine's runner can be reached right now; `active` lags behind by up to 45 s. */
++    runnerConnected: (machineId: string) => boolean
++    /** Persist the record; null removes it. */
++    writeRecord: (session: Session, record: SessionBuildRestart | null) => void
++    /** There is no conversation to resume: it has to be started fresh. */
++    neverStarted: (session: Session) => boolean
++    publish: (sessionId: string, update: SessionBuildUpdate | null) => void
++    /** Everything that says the session is in use, or could not be brought back. */
++    waitReasons: (session: Session) => SessionBuildWaitReason[]
++    /** False when the runner says that what the session would resume from is gone; `waitReasons` names it from then on. */
++    canReturn: (session: Session) => Promise<boolean>
++    /** False while a start that failed has left a process whose conversation is not confirmed. */
++    resumeSettled: (session: Session) => boolean
++    /** Run with every other lifecycle action on the session shut out; null when one is already running. */
++    exclusive: (sessionId: string, run: () => Promise<RestartOutcome>) => Promise<RestartOutcome> | null
++    /** Stop the session and return only once its process is confirmed gone. */
++    stop: (sessionId: string) => Promise<void>
++    start: (session: Session) => Promise<{ type: 'success'; sessionId: string } | { type: 'error'; message: string; code: string }>
++    automatic: boolean
++    now?: () => number
++    sleep?: (ms: number) => Promise<void>
++    log?: (message: string, detail: Record<string, unknown>) => void
++}
++
++/** `deferred`: the session was in use after all. `waiting`: its machine went away; the record stays. */
++export type RestartOutcome =
++    | { type: 'restarted'; sessionId: string }
++    | { type: 'deferred' | 'waiting' | 'canceled' }
++    | { type: 'failed'; error: string }
++
++export type RequestRestartResult = 'started' | 'not-outdated' | 'machine-offline' | 'busy' | 'unsupported'
++
++export class SessionBuildRestarter {
++    /** By machine id: one session at a time. */
++    private readonly running = new Map<string, { sessionId: string; done: Promise<RestartOutcome> }>()
++    private readonly canceled = new Set<string>()
++    private readonly heartbeatAt = new Map<string, number>()
++    private readonly runners = new Map<string, { identity: string; since: number }>()
++    private readonly startedAt: number
++    private disposed = false
++
++    constructor(private readonly deps: SessionBuildRestartDeps) {
++        this.startedAt = this.now()
++    }
++
++    private now(): number {
++        return this.deps.now?.() ?? Date.now()
++    }
++
++    private sleep(ms: number): Promise<void> {
++        return this.deps.sleep?.(ms) ?? new Promise((resolve) => setTimeout(resolve, ms))
++    }
++
++    /** Leaves the records alone: the next hub process picks them up. */
++    dispose(): void {
++        this.disposed = true
++    }
++
++    noteHeartbeat(sessionId: string): void {
++        this.heartbeatAt.set(sessionId, this.now())
++    }
++
++    forgetSession(sessionId: string): void {
++        this.heartbeatAt.delete(sessionId)
++    }
++
++    isRunning(sessionId: string): boolean {
++        return [...this.running.values()].some((entry) => entry.sessionId === sessionId)
++    }
++
++    /**
++     * The operator took the session over (archive, delete): it must not come
++     * back. Resolves once a restart already under way has stopped touching it.
++     * A stop that is not confirmed yet stays on record, so that nothing starts a
++     * second process next to that one; `clear` it once the process is gone.
++     */
++    async cancel(sessionId: string): Promise<void> {
++        const entry = [...this.running.values()].find((candidate) => candidate.sessionId === sessionId)
++        if (entry) this.canceled.add(sessionId)
++        try {
++            await entry?.done
++            const session = this.deps.getSession(sessionId)
++            const record = session?.metadata?.buildRestart
++            if (!session || !record) return
++            this.deps.writeRecord(session, this.mayHaveProcess(record)
++                ? { ...record, state: 'failed', stopRequested: true, error: record.error ?? 'Canceled before its process was confirmed gone' }
++                : null)
++        } finally {
++            this.canceled.delete(sessionId)
++        }
++    }
++
++    /** The operator's own stop confirmed that the process is gone. */
++    clear(sessionId: string): void {
++        const session = this.deps.getSession(sessionId)
++        if (session?.metadata?.buildRestart) this.save(session, null)
++    }
++
++    /** One pass over all sessions: publish what each waits for, and start what can be started. */
++    tick(): void {
++        if (this.disposed) return
++        const sessions = this.deps.getSessions()
++        const failedMachines = new Set<string>()
++        for (const session of sessions) {
++            const machineId = this.machineIdOf(session)
++            if (session.metadata?.buildRestart?.state !== 'failed' || !machineId) continue
++            // Brought back by hand since.
++            if (session.active && this.outdated(session) === false && !this.maybeEnding(session) && this.deps.resumeSettled(session)) this.save(session, null)
++            else failedMachines.add(machineId)
++        }
++
++        const settledMachines = new Set(sessions.flatMap((session) => session.metadata?.machineId ?? [])
++            .filter((machineId) => this.runnerSettled(machineId)))
++        const booting = this.now() - this.startedAt < BOOT_GRACE_MS
++        // A session that is already down comes before one that still works.
++        const ordered = [...sessions].sort((a, b) =>
++            Number(isBuildRestartInProgress(b.metadata)) - Number(isBuildRestartInProgress(a.metadata)))
++        for (const session of ordered) {
++            const metadata = this.deps.getSession(session.id)?.metadata
++            const machineId = this.machineIdOf(session)
++            const record = metadata?.buildRestart
++            if (!machineId) {
++                this.deps.publish(session.id, null)
++                continue
++            }
++            if (isBuildRestartInProgress(metadata)) {
++                this.deps.publish(session.id, { state: 'restarting', waitingFor: [] })
++                if (!booting && settledMachines.has(machineId) && !this.running.has(machineId) && this.deps.getMachine(machineId)?.active) {
++                    this.launch(session, machineId, record?.force === true)
++                }
++                continue
++            }
++            if (record?.state === 'failed') {
++                this.deps.publish(session.id, { state: 'failed', waitingFor: [], ...(record.error ? { error: record.error } : {}) })
++                continue
++            }
++            if (!session.active || !this.eligible(session) || !this.outdated(session)) {
++                this.deps.publish(session.id, null)
++                continue
++            }
++            const waitingFor = this.deps.waitReasons(session)
++            if (booting || !settledMachines.has(machineId) || waitingFor.length > 0) {
++                this.deps.publish(session.id, { state: 'pending', waitingFor: waitingFor.length > 0 ? waitingFor : ['settling'] })
++                continue
++            }
++            const blocked: SessionBuildWaitReason | null = !this.deps.automatic ? 'automatic-off'
++                : failedMachines.has(machineId) ? 'other-failed'
++                    : this.running.has(machineId) ? 'other-restarting'
++                        : null
++            if (blocked || !this.launch(session, machineId, false)) {
++                this.deps.publish(session.id, { state: 'pending', waitingFor: [blocked ?? 'settling'] })
++            }
++        }
++    }
++
++    /** The operator asked for it now: running work in the session is stopped. */
++    request(sessionId: string): RequestRestartResult {
++        const session = this.deps.getSession(sessionId)
++        const machineId = session && this.machineIdOf(session)
++        if (!session || !machineId || !this.eligible(session)) return 'unsupported'
++        if (!this.deps.getMachine(machineId)?.active || !this.deps.runnerConnected(machineId)) return 'machine-offline'
++        if (this.isRunning(sessionId) || isBuildRestartInProgress(session.metadata)) return 'busy'
++        if (session.metadata?.buildRestart?.state !== 'failed' && (!session.active || !this.outdated(session))) return 'not-outdated'
++        if (this.deps.waitReasons(session).some((reason) => HARD_BUILD_WAIT_REASONS.includes(reason))) return 'unsupported'
++        if (this.running.has(machineId) || !this.runnerSettled(machineId)) return 'busy'
++        return this.launch(session, machineId, true) ? 'started' : 'busy'
++    }
++
++    /** Outside a restart nobody is there to catch a failed write; the next tick meets the old record again. */
++    private save(session: Session, record: SessionBuildRestart | null): void {
++        try {
++            this.deps.writeRecord(session, record)
++        } catch (error) {
++            this.deps.log?.('[build-restart] could not save', { sessionId: session.id, error: String(error) })
++        }
++    }
++
++    /** Undefined for a machine of another namespace: that runner is not this session's. */
++    private machineIdOf(session: Session): string | undefined {
++        const machineId = session.metadata?.machineId
++        const machine = machineId ? this.deps.getMachine(machineId) : undefined
++        return machine && machine.namespace !== session.namespace ? undefined : machineId
++    }
++
++    /**
++     * Whether an ended restart may have left a process, old or new: a stop that was
++     * asked for, or a start that failed, since that can also mean a late answer.
++     */
++    private mayHaveProcess(record: SessionBuildRestart | undefined): boolean {
++        return record?.stopRequested === true || record?.state === 'starting'
++    }
++
++    /** Still the process that was told to stop, whatever build its runner has by now. */
++    private maybeEnding(session: Session): boolean {
++        const record = session.metadata?.buildRestart
++        return record?.stopRequested === true && record.fromPid === session.metadata?.hostPid
++    }
++
++    private outdated(session: Session): boolean | null {
++        const machineId = session.metadata?.machineId
++        const machine = machineId ? this.deps.getMachine(machineId) : undefined
++        return machine?.active ? isSessionBuildOutdated(session.metadata, machine.metadata) : null
++    }
++
++    /** False without a connected runner, and for a while after another runner process took over the machine. */
++    private runnerSettled(machineId: string): boolean {
++        const machine = this.deps.getMachine(machineId)
++        if (!machine?.active || !this.deps.runnerConnected(machineId)) return false
++        const runner = machine.runnerState as { pid?: number } | null
++        const identity = `${machine.metadata?.startedCliMtimeMs}:${runner?.pid}`
++        const seen = this.runners.get(machineId)
++        if (seen?.identity !== identity) this.runners.set(machineId, { identity, since: seen ? this.now() : 0 })
++        return this.now() - this.runners.get(machineId)!.since >= RUNNER_HANDOFF_MS
++    }
++
++    /** Terminal-started and PTY sessions belong to a person at a terminal. */
++    private eligible(session: Session): boolean {
++        const metadata = session.metadata
++        return (metadata?.startedBy === 'runner' || metadata?.startedFromRunner === true)
++            && (session.agentState as { startingMode?: string } | null)?.startingMode !== 'pty'
++            && session.agentState?.controlledByUser !== true
++    }
++
++    private launch(session: Session, machineId: string, force: boolean): boolean {
++        const done = this.deps.exclusive(session.id, () => this.restart(session.id, machineId, force))
++        if (!done) return false
++        const settled = done.catch((error): RestartOutcome => ({ type: 'failed', error: error instanceof Error ? error.message : String(error) }))
++            .then((outcome) => {
++                this.running.delete(machineId)
++                if (this.disposed) return outcome
++                if (outcome.type === 'failed') {
++                    const current = this.deps.getSession(session.id)
++                    if (current && !this.canceled.has(session.id)) {
++                        const record = current.metadata?.buildRestart
++                        const fromPid = record?.fromPid
++                        this.save(current, {
++                            ...this.record(current, false), state: 'failed', error: outcome.error,
++                            ...(this.mayHaveProcess(record) ? { stopRequested: true as const, ...(fromPid !== undefined ? { fromPid } : {}) } : {})
++                        })
++                    }
++                }
++                this.deps.log?.('[build-restart] finished', { sessionId: session.id, machineId, ...outcome })
++                if (outcome.type === 'restarted' || outcome.type === 'failed') this.tick()
++                const current = this.deps.getSession(session.id)
++                // The next tick tries again; until then say what it turned out to be doing.
++                if (outcome.type === 'deferred' && current?.active) {
++                    const waitingFor = this.deps.waitReasons(current)
++                    this.deps.publish(session.id, { state: 'pending', waitingFor: waitingFor.length > 0 ? waitingFor : ['settling'] })
++                } else if (outcome.type === 'deferred' || outcome.type === 'canceled') {
++                    this.deps.publish(session.id, null)
++                }
++                return outcome
++            })
++        this.running.set(machineId, { sessionId: session.id, done: settled })
++        this.deps.publish(session.id, { state: 'restarting', waitingFor: [] })
++        return true
++    }
++
++    private record(session: Session, force: boolean): SessionBuildRestart {
++        const existing = session.metadata?.buildRestart
++        const fromCliMtimeMs = existing ? existing.fromCliMtimeMs : session.metadata?.startedCliMtimeMs
++        return {
++            state: 'stopping',
++            startedAt: this.now(),
++            ...(fromCliMtimeMs !== undefined ? { fromCliMtimeMs } : {}),
++            ...(session.collaborationMode ?? existing?.collaborationMode
++                ? { collaborationMode: session.collaborationMode ?? existing?.collaborationMode } : {}),
++            ...((existing ? existing.neverStarted : this.deps.neverStarted(session)) ? { neverStarted: true as const } : {}),
++            ...(force ? { force: true as const } : {})
++        }
++    }
++
++    private async restart(sessionId: string, machineId: string, force: boolean): Promise<RestartOutcome> {
++        const interrupted = () => this.disposed || this.canceled.has(sessionId)
++        let session = this.deps.getSession(sessionId)
++        if (!session) return { type: 'canceled' }
++        if (session.active && !isBuildRestartInProgress(session.metadata)) {
++            const canReturn = await this.deps.canReturn(session)
++            if (interrupted()) return { type: 'canceled' }
++            // After a failure the old process has to go even when its runner is back on the same build.
++            const retry = session.metadata?.buildRestart?.state === 'failed'
++            if (!canReturn || !this.runnerSettled(machineId) || (!retry && !this.outdated(session))) return { type: 'deferred' }
++            // It may have ended meanwhile.
++            session = this.deps.getSession(sessionId)
++            if (!session) return { type: 'canceled' }
++        }
++        // Left by a hub that stopped halfway: the stop may already be under way.
++        const recovering = isBuildRestartInProgress(session.metadata)
++        const starting = recovering && session.metadata?.buildRestart?.state === 'starting'
++        // One whose conversation nobody confirmed is stopped and started again below.
++        if (recovering && session.active && this.deps.resumeSettled(session) && (starting || (this.outdated(session) === false && !this.maybeEnding(session)))) {
++            // It had already returned; only the record was left.
++            this.deps.writeRecord(session, null)
++            return this.outdated(session) === false ? { type: 'restarted', sessionId } : { type: 'deferred' }
++        }
++        const stopRequested = starting || (recovering && session.metadata?.buildRestart?.stopRequested === true)
++        if (!session.active && !stopRequested && !force) {
++            // The last hub had not stopped anything yet, so it went away by itself.
++            this.deps.writeRecord(session, null)
++            return { type: 'canceled' }
++        }
++
++        // From here new prompts are stored and not handed to the old process.
++        const record = this.record(session, force)
++        this.deps.writeRecord(session, { ...record, ...(stopRequested ? { stopRequested: true as const } : {}) })
++
++        // A turn can have begun just before the hold took effect. Only a
++        // heartbeat sent after it says that none did. A stop already asked for
++        // may be under way, so that one is only finished.
++        if (session.active && !force && !stopRequested) {
++            const heldAt = this.now()
++            const heard = await this.until(() => interrupted()
++                || (this.heartbeatAt.get(sessionId) ?? 0) > heldAt
++                || this.deps.getSession(sessionId)?.active !== true, HEARTBEAT_WAIT_MS)
++            if (interrupted()) return { type: 'canceled' }
++            session = this.deps.getSession(sessionId)
++            if (!session) return { type: 'canceled' }
++            // Gone quiet does not mean gone: it may be working without its connection.
++            // The runner is checked again too: it may have been upgraded or replaced meanwhile.
++            if (!session.active || !heard || this.deps.waitReasons(session).length > 0
++                || !this.runnerSettled(machineId) || !this.outdated(session)) {
++                this.deps.writeRecord(session, null)
++                return { type: 'deferred' }
++            }
++        }
++
++        const { hostPid } = session.metadata ?? {}
++        this.deps.writeRecord(session, { ...record, stopRequested: true, ...(hostPid !== undefined ? { fromPid: hostPid } : {}) })
++        const deadline = this.now() + STOP_DEADLINE_MS
++        for (;;) {
++            try {
++                await this.deps.stop(sessionId)
++                break
++            } catch (error) {
++                // Usually the old process is still exiting. Never go on, and
++                // never leave it stopped, on an unconfirmed stop.
++                if (interrupted()) return { type: 'canceled' }
++                if (!this.deps.getMachine(machineId)?.active) return { type: 'waiting' }
++                if (this.now() >= deadline) return { type: 'failed', error: error instanceof Error ? error.message : String(error) }
++                await this.sleep(STOP_RETRY_MS)
++                if (interrupted()) return { type: 'canceled' }
++            }
++        }
++        if (interrupted()) return { type: 'canceled' }
++        session = this.deps.getSession(sessionId)
++        if (!session) return { type: 'canceled' }
++        this.deps.writeRecord(session, { ...record, state: 'starting' })
++
++        const started = await this.deps.start(this.deps.getSession(sessionId) ?? session)
++        if (interrupted()) return { type: 'canceled' }
++        if (started.type === 'error') {
++            return started.code === 'no_machine_online' ? { type: 'waiting' } : { type: 'failed', error: started.message }
++        }
++
++        // Coming back is not enough: it has to run its runner's build.
++        const returned = await this.until(() => {
++            if (interrupted()) return true
++            const current = this.deps.getSession(started.sessionId)
++            return current?.active === true && this.outdated(current) === false
++        }, RETURN_WAIT_MS)
++        if (interrupted()) return { type: 'canceled' }
++        // Up, but on a third build: the binary was replaced again meanwhile. Nothing
++        // is left to bring back, and the next tick compares it like any other session.
++        const back = this.deps.getSession(started.sessionId)
++        const build = back?.metadata?.startedCliMtimeMs
++        const replaced = !returned && back?.active === true && build !== undefined && build !== record.fromCliMtimeMs
++        if (!returned && !replaced) return { type: 'failed', error: 'The session did not come back on the new build in time' }
++        // Resume can merge the row into another one.
++        for (const id of new Set([sessionId, started.sessionId])) {
++            const current = this.deps.getSession(id)
++            if (current?.metadata?.buildRestart) this.deps.writeRecord(current, null)
++        }
++        return replaced ? { type: 'deferred' } : { type: 'restarted', sessionId: started.sessionId }
++    }
++
++    private async until(condition: () => boolean, timeoutMs: number): Promise<boolean> {
++        const deadline = this.now() + timeoutMs
++        while (!condition()) {
++            if (this.now() >= deadline) return false
++            await this.sleep(POLL_MS)
++        }
++        return true
++    }
++}
+diff --git a/hub/src/sync/sessionCache.ts b/hub/src/sync/sessionCache.ts
+index 039211d82d94ddec677c3ecfc310607b5fe7a9a6..08afb0af7c7b5dfbf7b6affc6deb83639c50f04f 100644
+--- a/hub/src/sync/sessionCache.ts
++++ b/hub/src/sync/sessionCache.ts
+@@ -3,7 +3,7 @@ import { getFlavorForNativeIdField, getNativeIdDedupPolicy, getNativeIdentityBin
+ import { SESSION_LIFECYCLE_IDLE, SESSION_LIFECYCLE_RUNNING } from '@hapi/protocol'
+ import type { ScratchlistAttachmentMetadata } from '@hapi/protocol'
+ import { AgentStateSchema, ExternalRefsSchema, MetadataSchema, SessionPatchSchema, TeamStateSchema } from '@hapi/protocol/schemas'
+-import type { BackgroundTask, CodexCollaborationMode, CopilotAgentMode, ExternalRef, PermissionMode, Session, SessionPatch } from '@hapi/protocol/types'
++import type { BackgroundTask, CodexCollaborationMode, CopilotAgentMode, ExternalRef, PermissionMode, Session, SessionBuildUpdate, SessionPatch } from '@hapi/protocol/types'
+ import type { UpdateSessionGroupRequest } from '@hapi/protocol'
+ import type { SessionTurnEndReason, SessionTurnTrigger, Store, StoredMessage, StoredSession } from '../store'
+ import type { TransferSessionJobsResult } from '../store/sessionJobs'
+@@ -604,6 +604,7 @@ export class SessionCache {
+             backgroundTasks: existing?.backgroundTasks ?? [],
+             // Transient derived flag: survive a cache refresh, never persist.
+             derivedToolWork: existing?.derivedToolWork ?? false,
++            buildUpdate: existing?.buildUpdate ?? null,
+             todos,
+             teamState,
+             todosUpdatedAt: stored.todosUpdatedAt ?? 0,
+@@ -1643,6 +1644,18 @@ export class SessionCache {
+         })
+     }
+ 
++    /** Record whether this session waits to move to its runner's build. Transient, like the flag above. */
++    noteBuildUpdate(sessionId: string, update: SessionBuildUpdate | null): void {
++        const session = this.sessions.get(sessionId)
++        if (!session || JSON.stringify(session.buildUpdate ?? null) === JSON.stringify(update)) return
++        session.buildUpdate = update
++        this.publisher.emit({
++            type: 'session-updated',
++            sessionId,
++            data: { buildUpdate: update } satisfies SessionPatch
++        })
++    }
++
+     refreshLastUserMessageAt(sessionId: string): void {
+         const stored = this.store.sessions.getSession(sessionId)
+         if (stored?.lastUserMessageAt === undefined) return
+@@ -1739,7 +1752,7 @@ export class SessionCache {
+      * / agentState writes bump it without routing through
+      * `recordAgentProgress`.
+      */
+-    private getAgentProgressAt(session: Session): number {
++    getAgentProgressAt(session: Session): number {
+         let observed = this.agentProgressAtBySessionId.get(session.id)
+         if (observed === undefined) {
+             observed = this.store.messages.getNewestMessagePosition(session.id)?.at ?? 0
+diff --git a/hub/src/sync/sessionIdle.ts b/hub/src/sync/sessionIdle.ts
+index 25378299434d1afdba4d76a1e99b15ee2a73fb21..3fa6afb1724e6a525a8f45ae736be47d1a37eca6 100644
+--- a/hub/src/sync/sessionIdle.ts
++++ b/hub/src/sync/sessionIdle.ts
+@@ -50,16 +50,22 @@ export function resolveSessionIdleTimeoutMs(
+  * irreversible.
+  */
+ export function hasLiveWork(session: Session): boolean {
+-    if (session.thinking) return true
+-    if ((session.backgroundTaskCount ?? 0) > 0) return true
++    return liveWorkReasons(session).length > 0
++}
++
++/** Which of the signals behind `hasLiveWork` are set. */
++export function liveWorkReasons(session: Session): Array<'thinking' | 'background-tasks' | 'request' | 'waiting'> {
++    const reasons: ReturnType<typeof liveWorkReasons> = []
++    if (session.thinking) reasons.push('thinking')
++    if ((session.backgroundTaskCount ?? 0) > 0) reasons.push('background-tasks')
+     // A permission / input request waiting on the operator is real state the
+     // agent is blocked on, not an abandoned socket.
+     const requests = session.agentState?.requests
+-    if (requests && Object.keys(requests).length > 0) return true
++    if (requests && Object.keys(requests).length > 0) reasons.push('request')
+     // Externally blocked work distinct from turn-scoped thinking (#2020).
+     const waiting = session.metadata?.waiting
+-    if (waiting && typeof waiting === 'object') return true
+-    return false
++    if (waiting && typeof waiting === 'object') reasons.push('waiting')
++    return reasons
+ }
+ 
+ /**
+diff --git a/hub/src/sync/syncEngine.receipts.test.ts b/hub/src/sync/syncEngine.receipts.test.ts
+index 4245f4234b240ca2e3913f1075715a10870c36c0..1de4744a9d42c047ab38b14b82fd0046960eab16 100644
+--- a/hub/src/sync/syncEngine.receipts.test.ts
++++ b/hub/src/sync/syncEngine.receipts.test.ts
+@@ -30,6 +30,8 @@ function harness() {
+     const engine = Object.create(SyncEngine.prototype) as SyncEngine
+     const internals = engine as unknown as Record<string, unknown>
+     internals.historyActionsInFlight = new Set<string>()
++    internals.uploads = new Map()
++    internals.buildRestarts = { isRunning: () => false, noteHeartbeat() {}, forgetSession() {} }
+ 
+     const addSession = (id: string, view: Partial<FakeSession> = {}): FakeSession => {
+         store.sessions.getOrCreateSession(id, { path: '/tmp', flavor: 'claude', name: id }, null, 'default', undefined, undefined, undefined, id)
+@@ -322,6 +324,8 @@ function realCacheHarness() {
+     const internals = engine as unknown as Record<string, unknown>
+     internals.historyActionsInFlight = new Set<string>()
+     internals.store = store
++    internals.uploads = new Map()
++    internals.buildRestarts = { isRunning: () => false, noteHeartbeat() {}, forgetSession() {} }
+     const publisher = {
+         emit: (event: SyncEvent) => { events.push(event) },
+         subscribe: () => () => undefined
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index 05aa4dc915fa7a052fe0c935da65f2c38b273e6a..b223236bba79142afa38761079b38c5645da5ae1 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -7,7 +7,7 @@
+  * - No E2E encryption; data is stored as JSON in SQLite
+  */
+ 
+-import { BLOCKED_NOTIFY_STALE_MS, getArchivedFork, getFlavorLabel, getForkChild, getForkPreviewCut, getForkWhileRunning, getNativeChatStore, getNativeIdDedupPolicy, getNativeIdRecoverySource, getNativeSessionId, getNativeSessionIdField, getRewindHistoryRestore, getRewindProtocol, getRewindStopPreparation, NativeIdRecovery, type NativeIdRecoverySource, notifyBlockerKey, isBlockedNotifyStatus, type SessionReadStateRequest, isKnownFlavor, isSameNativeIdDedupIdentity, matchesClaudeSessionId, resolveNativeIdDedupIdentity, isLiveLifecycleState, isSteeringSupportedForSession, hasActiveSteeringTurn, MACHINE_CAPABILITIES, type LocalResumeTarget, type NativeSessionIdField, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
++import { BLOCKED_NOTIFY_STALE_MS, getArchivedFork, getFlavorLabel, getForkChild, getForkPreviewCut, getForkWhileRunning, getNativeChatStore, getNativeIdDedupPolicy, getNativeIdRecoverySource, getNativeSessionId, getNativeSessionIdField, getRewindHistoryRestore, getRewindProtocol, getRewindStopPreparation, NativeIdRecovery, type NativeIdRecoverySource, notifyBlockerKey, isBlockedNotifyStatus, type SessionReadStateRequest, isKnownFlavor, isSameNativeIdDedupIdentity, matchesClaudeSessionId, resolveNativeIdDedupIdentity, holdsPromptsForBuildRestart, isBuildRestartInProgress, isLiveLifecycleState, isSteeringSupportedForSession, hasActiveSteeringTurn, MACHINE_CAPABILITIES, type LocalResumeTarget, type NativeSessionIdField, type ResumableSession, type SessionBuildWaitReason, type SessionEndReason } from '@hapi/protocol'
+ import {
+     cliBinaryUpdatedOnDisk,
+     isMachineCapabilitySkewed,
+@@ -19,7 +19,7 @@ import type { SteerQueuedMessageResponse } from '@hapi/protocol/schemas'
+ import type { SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
+ import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
+ import type { CopilotReasoningEffortResponse, ImplementCodexPlanResult, KimiReasoningEffortResponse } from '@hapi/protocol/apiTypes'
+-import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SyncEvent } from '@hapi/protocol/types'
++import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SessionBuildRestart, SyncEvent } from '@hapi/protocol/types'
+ import { hasConversationMessageContent, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
+ import type { Server } from 'socket.io'
+ import { createHash, randomUUID } from 'node:crypto'
+@@ -93,6 +93,8 @@ import {
+ import { resolveConfirmedDshIdentity, SessionCache } from './sessionCache'
+ import { ArchiveCleanupError } from './archiveCleanupError'
+ import { AutomaticTitleSuggestionService } from './automaticTitleSuggestion'
++import { BUILD_RESTART_SETTLE_MS, SessionBuildRestarter, type RequestRestartResult } from './sessionBuildRestart'
++import { liveWorkReasons } from './sessionIdle'
+ import { extractMessageEventType } from '../notifications/eventParsing'
+ import { SessionEnumerationCache } from './sessionEnumerationCache'
+ import { buildOperatorUnblockEvent, deliveredOperatorReplyAt, extractSessionNotifySignal, messageReceivedAt, notifySignalIdentity, operatorReplyDeliveredAt, ingestNotifySummaryFromMessage, isDeliveredOperatorReply, isOperatorReplyMessage } from './workGraphNotifyIngest'
+@@ -181,7 +183,7 @@ export type LocalResumeTargetByAgentResult =
+ 
+ export type LocalResumePrepareResult =
+     | { type: 'success'; revived: boolean }
+-    | { type: 'error'; message: string; code: 'session_not_found' | 'access_denied' | 'session_active' }
++    | { type: 'error'; message: string; code: 'session_not_found' | 'access_denied' | 'session_active' | 'session_restarting' }
+ 
+ export type LocalHandoffResult =
+     | { type: 'success' }
+@@ -356,6 +358,11 @@ function ownsSingleWorkerSteerDelivery(flavor: string | null | undefined): boole
+     return flavor === 'opencode' || flavor === 'claude' || flavor === 'grok'
+ }
+ 
++/** The CLI drops an unfinished upload after this long without a new part. */
++const UPLOAD_TTL_MS = 15 * 60_000
++/** The process that would receive it is being replaced. */
++const UPLOAD_REFUSED = { success: false as const, error: 'Session is restarting; upload again when it is back' }
++
+ export class SyncEngine {
+     private readonly archiveRequests = new Map<string, Promise<void>>()
+     // KillSession's beforeKill drain completes before the CLI's async cleanup
+@@ -373,6 +380,10 @@ export class SyncEngine {
+     /** Completed turns whose final chat message may still be in transit. */
+     private readonly titleTurnCompletedIds = new Set<string>()
+     private readonly rpcGateway: RpcGateway
++    private readonly buildRestarts: SessionBuildRestarter
++    /** Session id → uploads in progress, and when each counts as given up. */
++    private readonly uploads = new Map<string, Map<string, number>>()
++    private countOpenTerminals: (sessionId: string) => number = () => 0
+     private inactivityTimer: NodeJS.Timeout | null = null
+     /** Sessions that emitted `session-ready` (Cursor ACP or validated Pi get_state). */
+     private readonly sessionReadyIds = new Set<string>()
+@@ -526,7 +537,9 @@ export class SyncEngine {
+                 if (!dataDir) return false
+                 const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
+                 return settings.translateInputByDefault === true
+-            }
++            },
++            // Until the old process is confirmed gone, a prompt handed to it could be lost.
++            (sessionId) => holdsPromptsForBuildRestart(this.sessionCache.getSession(sessionId)?.metadata)
+         )
+         this.titleSuggestionService = createTitleSuggestionService(store)
+         this.automaticTitleSuggestionService = new AutomaticTitleSuggestionService(
+@@ -534,6 +547,7 @@ export class SyncEngine {
+             this.titleSuggestionService
+         )
+         this.rpcGateway = new RpcGateway(io, rpcRegistry)
++        this.buildRestarts = this.createBuildRestarter()
+         this.sessionCache.closeTurnsLeftOpen()
+         this.reloadAll()
+         this.inactivityTimer = setInterval(() => this.expireInactive(), 5_000)
+@@ -550,6 +564,7 @@ export class SyncEngine {
+     }
+ 
+     stop(): void {
++        this.buildRestarts.dispose()
+         this.receiptService?.dispose()
+         this.automaticTitleSuggestionService.stop()
+         this.titleTurnCompletedIds.clear()
+@@ -568,6 +583,143 @@ export class SyncEngine {
+         this.jobTerminalWakeRetryAttempts.clear()
+     }
+ 
++    // ---- Restarting sessions on their runner's build (tiann/hapi#2057) ------
++    /** Running Cursor sessions whose chat store is gone, until when: once stopped they could not come back. */
++    private readonly missingChatStores = new Map<string, number>()
++    /** Restarted Cursor sessions that have not said yet that their conversation is loaded. */
++    private readonly loadingCursorSessions = new Set<string>()
++
++    private createBuildRestarter(): SessionBuildRestarter {
++        return new SessionBuildRestarter({
++            getSessions: () => this.sessionCache.getSessions(),
++            getSession: (sessionId) => this.sessionCache.getSession(sessionId),
++            getMachine: (machineId) => this.machineCache.getMachine(machineId),
++            runnerConnected: (machineId) => this.rpcGateway.spawnTarget(machineId) !== undefined,
++            writeRecord: (session, record) => this.writeHubMetadata(session.id, { buildRestart: record }),
++            neverStarted: (session) => this.resolveLocalResumeTarget(session.id, session.namespace).type === 'error'
++                && this.canFreshSpawnNeverStartedSession(session, session.id, session.namespace),
++            publish: (sessionId, update) => this.sessionCache.noteBuildUpdate(sessionId, update),
++            waitReasons: (session) => this.buildRestartWaitReasons(session),
++            resumeSettled: (session) => !this.isPiResumeBlocked(session.id) && !session.metadata?.codexResumePending
++                && !this.loadingCursorSessions.has(session.id),
++            canReturn: async (session) => {
++                const { flavor, machineId, path, homeDir } = session.metadata ?? {}
++                const nativeId = getNativeSessionId(session.metadata, flavor)
++                if (getNativeChatStore(flavor) !== 'cursor' || !nativeId || !machineId || !path) return true
++                // The resume checks the same, but only after the stop. A failed probe does not block it there either.
++                const chat = await this.rpcGateway.getCursorChatStoreStatus(machineId, path, nativeId, homeDir).catch(() => null)
++                if (chat?.onDisk !== false) return true
++                this.missingChatStores.set(session.id, Date.now() + 5 * 60_000)
++                return false
++            },
++            exclusive: (sessionId, run) => {
++                if (this.historyActionsInFlight.has(sessionId) || this.archiveRequests.has(sessionId)
++                    || this.archivedForkPending(sessionId) || this.openCodeRewindPending(sessionId)) return null
++                this.historyActionsInFlight.add(sessionId)
++                const done = run().finally(() => {
++                    this.historyActionsInFlight.delete(sessionId)
++                    this.archiveDrainedGenerations.delete(sessionId)
++                    this.resumeTails.delete(sessionId)
++                })
++                // Whoever wants the session up meanwhile (a client, a job wake, a reply) waits for this start.
++                const resumed = done.then((outcome): ResumeSessionResult => outcome.type === 'restarted'
++                    ? { type: 'success', sessionId: outcome.sessionId }
++                    : outcome.type !== 'failed' && this.sessionCache.getSession(sessionId)?.active
++                        ? { type: 'success', sessionId }
++                        : { type: 'error', message: outcome.type === 'failed' ? outcome.error : 'Session is not running', code: 'resume_failed' },
++                (error): ResumeSessionResult => ({ type: 'error', message: error instanceof Error ? error.message : String(error), code: 'resume_failed' }))
++                this.resumeTails.set(sessionId, resumed)
++                return done
++            },
++            stop: async (sessionId) => {
++                // Tells the process why it ends, so that it leaves its uploaded files to the next one.
++                // The kill call that follows takes the same connection; a process that gets neither
++                // is ended by its runner's signal, which leaves the files too.
++                this.emitCliSessionMetadataUpdate(sessionId)
++                await this.archiveSessionUnlocked(sessionId, { restarting: true })
++            },
++            // Another runner on this host may be a different user or build (tiann/hapi#2064).
++            start: async (session) => {
++                const target = () => this.rpcGateway.spawnTarget(session.metadata?.machineId ?? '')
++                const before = target()
++                this.sessionReadyIds.delete(session.id)
++                const result = await this.resumeSessionUnlocked(session.id, session.namespace, { strictMachineId: true, awaitReady: true })
++                // The runner went away before or during the call. Tried again once it is back; that
++                // attempt first makes sure that no process is left from this one.
++                return result.type === 'error' && (!before || target() !== before) ? { ...result, code: 'no_machine_online' } : result
++            },
++            automatic: process.env.HAPI_AUTO_RESTART_SESSIONS !== '0',
++            log: (message, detail) => console.log(message, detail)
++        })
++    }
++
++    /** Null removes a field. */
++    private writeHubMetadata(
++        sessionId: string,
++        fields: { buildRestart: SessionBuildRestart | null }
++    ): void {
++        for (let attempt = 0; attempt < 5; attempt += 1) {
++            const current = this.sessionCache.refreshSession(sessionId)
++            if (!current?.metadata) return
++            const result = this.store.sessions.updateSessionMetadata(sessionId, { ...current.metadata, ...fields },
++                current.metadataVersion, current.namespace, { touchUpdatedAt: false })
++            if (result.result === 'success') {
++                this.sessionCache.refreshSession(sessionId)
++                return
++            }
++            if (result.result === 'error') break
++        }
++        throw new Error('Failed to persist session metadata')
++    }
++
++    private buildRestartWaitReasons(session: Session): SessionBuildWaitReason[] {
++        const { id, metadata, namespace } = session
++        const reasons: SessionBuildWaitReason[] = [...liveWorkReasons(session)]
++        const now = Date.now()
++        if (this.store.sessionJobs.getPrimaryRunning(id)) reasons.push('job')
++        if (session.derivedToolWork) reasons.push('tool-work')
++        if ((metadata?.peerReplyWaits ?? 0) > 0) reasons.push('peer-reply')
++        if (this.countOpenTerminals(id) > 0) reasons.push('terminal')
++        if ([...this.uploads.get(id)?.values() ?? []].some((until) => now < until)) reasons.push('upload')
++        // Already handed to the process, which has not said it took it.
++        if (this.store.messages.getUninvokedLocalMessages(id).some((message) =>
++            unwrapRoleWrappedRecordEnvelope(message.content)?.role === 'user'
++            && message.deliveryState !== 'indeterminate'
++            && (message.scheduledAt == null || message.scheduledAt <= now))) reasons.push('queued-message')
++        // It neither repeats its background tasks to a new hub nor leaves its uploaded files to the next process.
++        if (metadata?.startedCliMtimeMs === undefined) reasons.push('older-version')
++        if (metadata?.hostPid !== undefined && this.sessionCache.getSessions().some((other) => other.id !== id && other.active
++            && other.metadata?.machineId === metadata.machineId && other.metadata?.hostPid === metadata.hostPid)) reasons.push('shared-process')
++        if ((this.missingChatStores.get(id) ?? 0) > now || this.isOpenCodeClearSource(session) || (this.resolveLocalResumeTarget(id, namespace).type === 'error'
++            && !this.canFreshSpawnNeverStartedSession(session, id, namespace))) reasons.push('not-resumable')
++        if (reasons.length === 0 && now - this.sessionCache.getAgentProgressAt(session) < BUILD_RESTART_SETTLE_MS) reasons.push('settling')
++        return reasons
++    }
++
++    /**
++     * The hub stopped this session and starts it itself, once its runner is there
++     * and the old process is confirmed gone. An ordinary resume knows neither.
++     */
++    private buildRestartPending(sessionId: string, namespace: string): { type: 'error'; message: string; code: 'no_machine_online' } | null {
++        const session = this.sessionCache.getSessionByNamespace(sessionId, namespace)
++        if (!session || session.active) return null
++        if (isBuildRestartInProgress(session.metadata)) {
++            return { type: 'error', message: 'Session is restarting and comes back by itself once its runner is ready', code: 'no_machine_online' }
++        }
++        return holdsPromptsForBuildRestart(session.metadata)
++            ? { type: 'error', message: 'A process of this session may still be running. Use "Restart now", which makes sure that it is gone', code: 'no_machine_online' }
++            : null
++    }
++
++    /** Move a session to its runner's build now, stopping what it is doing. */
++    restartSessionOnRunnerBuild(sessionId: string): RequestRestartResult {
++        return this.buildRestarts.request(sessionId)
++    }
++
++    setOpenTerminalCounter(count: (sessionId: string) => number): void {
++        this.countOpenTerminals = count
++    }
++
+     // ---- Receipts ------------------------------------------------------------
+     private receiptService: SessionReceiptService | null = null
+ 
+@@ -1820,7 +1972,8 @@ export class SyncEngine {
+     }
+ 
+     getDeliverableMessagesAfter(sessionId: string, options: { afterSeq: number; limit: number; now: number }): DecryptedMessage[] {
+-        if (this.openCodeRewindPending(sessionId)) return []
++        if (this.openCodeRewindPending(sessionId)
++            || holdsPromptsForBuildRestart(this.sessionCache.getSession(sessionId)?.metadata)) return []
+         return this.messageService.getDeliverableMessagesAfter(sessionId, options)
+     }
+ 
+@@ -1997,6 +2150,7 @@ export class SyncEngine {
+             this.automaticTitleSuggestionService.onTurnStarted(payload.sid)
+         }
+         this.sessionCache.handleSessionAlive(payload)
++        this.buildRestarts.noteHeartbeat(payload.sid)
+         // Every heartbeat is the session reporting itself; receipts may only conclude from these. The thinking
+         // flag is the one the session sent: the cache keeps its own true for 15 s after a message is queued, for
+         // the spinner, and a turn end read from that would come 15 s after every ping.
+@@ -2033,6 +2187,7 @@ export class SyncEngine {
+             }
+         }
+         this.sessionReadyIds.add(payload.sid)
++        this.loadingCursorSessions.delete(payload.sid)
+         if (session?.active && session.metadata?.codexResumePending
+             && session.metadata.codexResumePending.nativeSessionId === session.metadata.codexSessionId) {
+             this.writeCodexResumePending(session.id, session.namespace, undefined)
+@@ -2211,7 +2366,10 @@ export class SyncEngine {
+ 
+         this.sessionCache.handleSessionEnd(payload)
+         // Ending the session is the last turn boundary: settle what waits on this one.
+-        this.receiptService?.onSessionEnded(payload.sid)
++        // One that is only being restarted comes back and may still answer.
++        if (!isBuildRestartInProgress(before?.metadata) && !holdsPromptsForBuildRestart(before?.metadata)) this.receiptService?.onSessionEnded(payload.sid)
++        this.uploads.delete(payload.sid)
++        this.buildRestarts.forgetSession(payload.sid)
+         this.markSteerDispatchesUncertain(this.sessionCache.getSession(payload.sid))
+         // ACP flavors (dsh, kimi, cursor, copilot, agy) emit no claude-style
+         // ready event, so a turn whose thinking transition was never observed
+@@ -3056,6 +3214,7 @@ export class SyncEngine {
+         // expiry does not pass through handleRealtimeEvent, so say it here.
+         for (const id of expired) {
+             this.receiptService?.onExpired(id)
++            this.buildRestarts.forgetSession(id)
+         }
+         // Sort by most recent first so dedup keeps the newest session when multiple
+         // duplicates for the same agent thread expire in the same sweep.
+@@ -3079,6 +3238,7 @@ export class SyncEngine {
+         this.messageService.releaseMatureScheduledMessages(Date.now(), held)
+         void this.reconcileOpenCodeClears()
+         this.reconcileDerivedToolWork()
++        this.buildRestarts.tick()
+     }
+ 
+     /**
+@@ -3238,7 +3398,10 @@ export class SyncEngine {
+             deliveryMode?: MessageDeliveryMode | 'default'
+         }
+     ): Promise<void> {
+-        if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)) {
++        // During a restart the prompt is stored and waits for the new process. One with
++        // attachments cannot: its files are deleted together with the old one.
++        const heldForRestart = this.buildRestarts.isRunning(sessionId) && !payload.attachments?.length
++        if ((this.historyActionsInFlight.has(sessionId) && !heldForRestart) || this.openCodeRewindPending(sessionId)) {
+             throw new Error('Conversation history action already in progress')
+         }
+         if (!this.sessionCache.getSession(sessionId)?.thinking) {
+@@ -3292,6 +3455,7 @@ export class SyncEngine {
+         // Pi keeps its direct steer for an explicit request (attachments included).
+         if (payload.deliveryMode === 'steer' && session?.metadata?.flavor === 'pi') return false
+         if (!payload.localId || payload.scheduledAt != null || payload.attachments?.length) return false
++        if (this.buildRestarts.isRunning(sessionId)) return false
+         // Slash commands run between turns.
+         if (payload.text.trimStart().startsWith('/')) return false
+         if (!this.canSteerFollowUp(sessionId)) return false
+@@ -3370,6 +3534,10 @@ export class SyncEngine {
+         if (!session) {
+             return { status: 'failed', error: 'Session not found', localId: null }
+         }
++        // The process that would take it is about to be stopped.
++        if (this.buildRestarts.isRunning(sessionId) || isBuildRestartInProgress(session.metadata)) {
++            return { status: 'failed', error: 'Session is restarting; the message is delivered when it is back', localId: null }
++        }
+         if (!isSteeringSupportedForSession(session.metadata)) {
+             // An agy session gets its ACP marker only once its CLI has picked
+             // the transport, a few seconds after spawn.
+@@ -3439,6 +3607,9 @@ export class SyncEngine {
+     }
+ 
+     sweepImmediateQueuedOnSessionEnd(sessionId: string, invokedAt: number): void {
++        // Its process is being replaced, and the next one takes these.
++        const metadata = this.sessionCache.getSession(sessionId)?.metadata
++        if (isBuildRestartInProgress(metadata) || holdsPromptsForBuildRestart(metadata)) return
+         this.messageService.sweepImmediateQueuedOnSessionEnd(sessionId, invokedAt)
+     }
+ 
+@@ -5123,7 +5294,16 @@ export class SyncEngine {
+         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
+         const existing = this.archiveRequests.get(sessionId)
+         if (existing) return existing
+-        const operation = this.archiveSessionOnce(sessionId)
++        // An operator's archive wins over a restart: the session must not come back.
++        const operation = this.buildRestarts.isRunning(sessionId) || this.sessionCache.getSession(sessionId)?.metadata?.buildRestart
++            ? this.buildRestarts.cancel(sessionId)
++                .then(() => this.archiveSessionOnce(sessionId))
++                .then(() => {
++                    this.buildRestarts.clear(sessionId)
++                    // Held for a next process that will not come. Shared Codex keeps its own, as on any end.
++                    if (!this.sessionCache.getSession(sessionId)?.metadata?.capabilities?.concurrentClients) this.sweepImmediateQueuedOnSessionEnd(sessionId, Date.now())
++                })
++            : this.archiveSessionOnce(sessionId)
+         this.archiveRequests.set(sessionId, operation)
+         try { await operation } finally {
+             if (this.archiveRequests.get(sessionId) === operation) this.archiveRequests.delete(sessionId)
+@@ -5141,7 +5321,7 @@ export class SyncEngine {
+         } finally { this.historyActionsInFlight.delete(sessionId) }
+     }
+ 
+-    private async archiveSessionUnlocked(sessionId: string): Promise<void> {
++    private async archiveSessionUnlocked(sessionId: string, options?: { restarting?: boolean }): Promise<void> {
+         // Windows may need longer than the ordinary 30s RPC timeout to prove a
+         // complete tree exited. All PID fallbacks share this bounded operation
+         // budget; an acknowledgement timeout must never become archive success.
+@@ -5261,7 +5441,7 @@ export class SyncEngine {
+         this.releaseSessionEnumerations(sessionId)
+         this.handleSessionEnd({ sid: sessionId, time: Date.now() })
+         // An archived session never runs again: for receipts this is the same as deleted.
+-        this.receiptService?.forgetSession(sessionId)
++        if (!options?.restarting) this.receiptService?.forgetSession(sessionId)
+         const archivedSession = this.sessionCache.getSession(sessionId)
+         if (archivedSession?.metadata?.codexResumePending) this.writeCodexResumePending(sessionId, archivedSession.namespace, undefined)
+     }
+@@ -5608,8 +5788,14 @@ export class SyncEngine {
+     }
+ 
+     async deleteSession(sessionId: string): Promise<void> {
++        // Its old or its new process may be there; without the row nothing would stop it any more.
++        const metadata = this.sessionCache.getSession(sessionId)?.metadata
++        if (isBuildRestartInProgress(metadata) || holdsPromptsForBuildRestart(metadata)) await this.archiveSession(sessionId)
+         this.assertSessionDeletable(sessionId)
+         await this.sessionCache.deleteSession(sessionId)
++        this.buildRestarts.forgetSession(sessionId)
++        this.missingChatStores.delete(sessionId)
++        this.loadingCursorSessions.delete(sessionId)
+         this.titleTurnCompletedIds.delete(sessionId)
+         this.automaticTitleSuggestionService.forgetSession(sessionId)
+         this.releaseSessionEnumerations(sessionId)
+@@ -6368,6 +6554,8 @@ export class SyncEngine {
+         if (access.session.active) {
+             return { type: 'error', message: 'Session is active; hand it off before reopening locally', code: 'session_active' }
+         }
++        const restarting = this.buildRestartPending(sessionId, namespace)
++        if (restarting) return { type: 'error', message: restarting.message, code: 'session_restarting' }
+         const metadata = access.session.metadata
+         if (metadata?.lifecycleState !== 'archived' || metadata.archivedBy !== 'hub') {
+             return { type: 'success', revived: false }
+@@ -6711,7 +6899,10 @@ export class SyncEngine {
+         if (this.resolveAgentResumeId(session, namespace)) {
+             return false
+         }
+-        return this.store.messages.getFirstMessages(sessionId, 1).length === 0
++        // The first prompt can arrive while the hub restarts the empty session, or after that failed; no process has seen it.
++        const messages = this.store.messages.getFirstMessages(sessionId, 50)
++        return messages.length === 0
++            || (metadata.buildRestart?.neverStarted === true && messages.every((message) => message.localId !== null && message.invokedAt === null))
+     }
+ 
+     private isOpenCodeClearSource(session: Session): boolean {
+@@ -6746,6 +6937,8 @@ export class SyncEngine {
+             const existing = this.resumeTails.get(sessionId)
+             if (existing) return await existing
+         }
++        const restarting = this.buildRestartPending(sessionId, namespace)
++        if (restarting) return restarting
+ 
+         if (this.historyActionsInFlight.has(sessionId)) {
+             return { type: 'error', message: 'Archived fork is in progress; retry the fork before reopening', code: 'resume_failed' }
+@@ -6765,7 +6958,7 @@ export class SyncEngine {
+         return await promise
+     }
+ 
+-    private async resumeSessionUnlocked(sessionId: string, namespace: string, opts?: { permissionMode?: PermissionMode }): Promise<ResumeSessionResult> {
++    private async resumeSessionUnlocked(sessionId: string, namespace: string, opts?: { permissionMode?: PermissionMode; strictMachineId?: boolean; awaitReady?: boolean }): Promise<ResumeSessionResult> {
+         const access = this.sessionCache.resolveSessionAccess(sessionId, namespace)
+         if (!access.ok) {
+             return {
+@@ -6853,12 +7046,15 @@ export class SyncEngine {
+         }
+ 
+         const metadata = session.metadata!
++        // After the migration above, which can just have made it an ACP session.
++        if (opts?.awaitReady && flavor === 'cursor' && metadata.cursorSessionProtocol === 'acp') this.loadingCursorSessions.add(access.sessionId)
+ 
+         const targetMachine = this.resolveOnlineMachineForSession(
+             session,
+             namespace,
+             {
+-                strictMachineId: flavor === 'cursor'
++                strictMachineId: opts?.strictMachineId === true
++                    || flavor === 'cursor'
+                     || ((flavor === 'pi' || flavor === 'opencode' || flavor === 'dsh') && resumeToken !== undefined)
+             }
+         )
+@@ -7001,7 +7197,7 @@ export class SyncEngine {
+                 preferredPermissionMode,
+                 session.serviceTier ?? undefined,
+                 access.sessionId,
+-                session.collaborationMode ?? undefined,
++                session.collaborationMode ?? metadata.buildRestart?.collaborationMode,
+                 session.copilotAgentMode ?? undefined,
+                 resumedStartingMode
+             )
+@@ -7080,7 +7276,7 @@ export class SyncEngine {
+             const needsReadyBeforeSuccess = resumedStartingMode === 'pty'
+                 || requiresPiNativeReady
+                 || (
+-                    spawnResult.sessionId !== access.sessionId
++                    (spawnResult.sessionId !== access.sessionId || opts?.awaitReady === true)
+                     && flavor === 'cursor'
+                     && metadata.cursorSessionProtocol === 'acp'
+                 )
+@@ -7269,6 +7465,8 @@ export class SyncEngine {
+                     : { type: 'success', sessionId: result.sessionId, resumed: true }
+             }
+         }
++        const restarting = this.buildRestartPending(sessionId, namespace)
++        if (restarting) return restarting
+ 
+         if (this.historyActionsInFlight.has(sessionId)) {
+             return { type: 'error', message: 'Archived fork is in progress; retry the fork before reopening', code: 'resume_failed' }
+@@ -7441,6 +7639,9 @@ export class SyncEngine {
+         if (access.session.metadata?.capabilities?.concurrentClients) {
+             return { type: 'error', message: 'Shared sessions attach without handoff', code: 'control_mode_not_applicable' }
+         }
++        if (isBuildRestartInProgress(access.session.metadata)) {
++            return { type: 'error', message: 'Session is restarting; retry when it is back', code: 'handoff_failed' }
++        }
+         if (!access.session.active) {
+             return { type: 'success' }
+         }
+@@ -8074,23 +8275,51 @@ export class SyncEngine {
+         }
+     }
+ 
++    private noteUpload(sessionId: string, key: string): void {
++        const uploads = this.uploads.get(sessionId) ?? new Map<string, number>()
++        for (const [old, until] of uploads) if (until <= Date.now()) uploads.delete(old)
++        this.uploads.set(sessionId, uploads.set(key, Date.now() + UPLOAD_TTL_MS))
++    }
++
+     async uploadFile(sessionId: string, filename: string, content: string, mimeType: string): Promise<RpcUploadFileResponse> {
+-        return await this.rpcGateway.uploadFile(sessionId, filename, content, mimeType)
++        if (this.buildRestarts.isRunning(sessionId)) return UPLOAD_REFUSED
++        const key = randomUUID()
++        this.noteUpload(sessionId, key)
++        try {
++            return await this.rpcGateway.uploadFile(sessionId, filename, content, mimeType)
++        } finally {
++            this.uploads.get(sessionId)?.delete(key)
++        }
+     }
+ 
+     async initChunkedUpload(sessionId: string, request: InitChunkedUploadRequest): Promise<InitChunkedUploadResponse> {
+-        return await this.rpcGateway.initChunkedUpload(sessionId, request)
++        if (this.buildRestarts.isRunning(sessionId)) return UPLOAD_REFUSED
++        const key = randomUUID()
++        this.noteUpload(sessionId, key)
++        try {
++            const result = await this.rpcGateway.initChunkedUpload(sessionId, request)
++            if (result.success && result.uploadId) this.noteUpload(sessionId, result.uploadId)
++            return result
++        } finally {
++            this.uploads.get(sessionId)?.delete(key)
++        }
+     }
+ 
+     async uploadFileChunk(sessionId: string, uploadId: string, index: number, content: string): Promise<UploadChunkResponse> {
++        this.noteUpload(sessionId, uploadId)
+         return await this.rpcGateway.uploadFileChunk(sessionId, uploadId, index, content)
+     }
+ 
+     async finalizeChunkedUpload(sessionId: string, uploadId: string): Promise<RpcUploadFileResponse> {
+-        return await this.rpcGateway.finalizeChunkedUpload(sessionId, uploadId)
++        if (this.buildRestarts.isRunning(sessionId)) return UPLOAD_REFUSED
++        this.noteUpload(sessionId, uploadId)
++        const result = await this.rpcGateway.finalizeChunkedUpload(sessionId, uploadId)
++        if (result.success) this.uploads.get(sessionId)?.delete(uploadId)
++        return result
+     }
+ 
+     async abortChunkedUpload(sessionId: string, uploadId: string): Promise<AbortChunkedUploadResponse> {
++        this.uploads.get(sessionId)?.delete(uploadId)
+         return await this.rpcGateway.abortChunkedUpload(sessionId, uploadId)
+     }
+ 
+diff --git a/hub/src/web/routes/cli.test.ts b/hub/src/web/routes/cli.test.ts
+index 6258ed4362dbe6ae72935ed57fa72bbaac77882a..08a2a5aced46afba0daf6a99e6552141530b98dd 100644
+--- a/hub/src/web/routes/cli.test.ts
++++ b/hub/src/web/routes/cli.test.ts
+@@ -582,7 +582,7 @@ describe('cli lazy session creation', () => {
+     it.each([
+         ['create', false],
+         ['adopt', true],
+-    ] as const)('drops a CLI-supplied group leader on session %s', async (_name, adopt) => {
++    ] as const)('drops CLI-supplied hub-owned metadata on session %s', async (_name, adopt) => {
+         const received: unknown[] = []
+         const capture = mock((...args: unknown[]) => {
+             received.push(args.find(arg => arg && typeof arg === 'object' && 'path' in arg))
+@@ -600,7 +600,7 @@ describe('cli lazy session creation', () => {
+                 id: sessionId,
+                 ...(adopt ? { adopt: true } : {}),
+                 tag: 'group-tag',
+-                metadata: { path: '/tmp/project', host: 'h', groupLeaderId: 'forged-leader' }
++                metadata: { path: '/tmp/project', host: 'h', groupLeaderId: 'forged-leader', buildRestart: { state: 'failed', startedAt: 1 } }
+             })
+         })
+ 
+diff --git a/hub/src/web/routes/cli.ts b/hub/src/web/routes/cli.ts
+index da360555430b82f4326a000e0e8bb0045a4ed0e5..bbe99756fc339d666bbd4423a188474fe1de97f9 100644
+--- a/hub/src/web/routes/cli.ts
++++ b/hub/src/web/routes/cli.ts
+@@ -169,6 +169,7 @@ export function createCliRoutes(
+             if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+                 const record = { ...(metadata as Record<string, unknown>) }
+                 delete record.groupLeaderId
++                delete record.buildRestart
+                 const isAdopt = parsed.data.adopt === true && Boolean(parsed.data.id)
+                 metadata = !isAdopt && record.lifecycleState === 'archived'
+                     ? withoutArchivedLifecycleFields(record)
+diff --git a/hub/src/web/routes/guards.ts b/hub/src/web/routes/guards.ts
+index 27455b1dbf413e9eeb4d659986459d3f125d7262..ec43de019016a0212a1312d519df2fa5c8ad7882 100644
+--- a/hub/src/web/routes/guards.ts
++++ b/hub/src/web/routes/guards.ts
+@@ -1,5 +1,5 @@
+ import type { Context } from 'hono'
+-import { FOLLOW_SESSION_REDIRECTS_HEADER } from '@hapi/protocol'
++import { FOLLOW_SESSION_REDIRECTS_HEADER, isBuildRestartInProgress } from '@hapi/protocol'
+ import type { Machine, Session, SyncEngine } from '../../sync/syncEngine'
+ import type { WebAppEnv } from '../middleware/auth'
+ 
+@@ -18,7 +18,7 @@ export function requireSession(
+     c: Context<WebAppEnv>,
+     engine: SyncEngine,
+     sessionId: string,
+-    options?: { requireActive?: boolean }
++    options?: { requireActive?: boolean; allowRestarting?: boolean }
+ ): { sessionId: string; session: Session } | Response {
+     const namespace = c.get('namespace')
+     // Only clients that rebind to the returned id opt into merged-id redirects.
+@@ -29,7 +29,9 @@ export function requireSession(
+         const error = access.reason === 'access-denied' ? 'Session access denied' : 'Session not found'
+         return c.json({ error }, status)
+     }
+-    if (options?.requireActive && !access.session.active) {
++    // A session the hub is restarting comes back by itself.
++    const restarting = options?.allowRestarting === true && isBuildRestartInProgress(access.session.metadata)
++    if (options?.requireActive && !access.session.active && !restarting) {
+         // `code` lets the web client discriminate the inactive-session 409 from
+         // other 4xx without string-matching the human message (which is i18n'd
+         // by the consumer and may change).  See web onError handler in
+@@ -42,11 +44,11 @@ export function requireSession(
+ export function requireSessionFromParam(
+     c: Context<WebAppEnv>,
+     engine: SyncEngine,
+-    options?: { paramName?: string; requireActive?: boolean }
++    options?: { paramName?: string; requireActive?: boolean; allowRestarting?: boolean }
+ ): { sessionId: string; session: Session } | Response {
+     const paramName = options?.paramName ?? 'id'
+     const sessionId = c.req.param(paramName) ?? ''
+-    const result = requireSession(c, engine, sessionId, { requireActive: options?.requireActive })
++    const result = requireSession(c, engine, sessionId, { requireActive: options?.requireActive, allowRestarting: options?.allowRestarting })
+     if (result instanceof Response) {
+         return result
+     }
+diff --git a/hub/src/web/routes/messages.test.ts b/hub/src/web/routes/messages.test.ts
+index 9982c1b142f2b29dc8b45206024b0f58cdbcd323..9ebdc47cc698da4771558bfadff67be520f2a2ca 100644
+--- a/hub/src/web/routes/messages.test.ts
++++ b/hub/src/web/routes/messages.test.ts
+@@ -72,6 +72,7 @@ function createApp(opts: {
+             sessionId: 'session-1',
+             session: { id: 'session-1', active: opts.active !== false }
+         }),
++        getSession: () => undefined,
+         sendMessage,
+         getQueuedState,
+         cancelQueuedMessage: async () => ({ status: 'cancelled' }),
+diff --git a/hub/src/web/routes/messages.ts b/hub/src/web/routes/messages.ts
+index 9bb801f5ac29d8d825de2dfb1cc6704862ec0352..e7fb2344393a79676b4d641f846408fe11de7bf0 100644
+--- a/hub/src/web/routes/messages.ts
++++ b/hub/src/web/routes/messages.ts
+@@ -1,5 +1,5 @@
+ import { Hono } from 'hono'
+-import { MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema } from '@hapi/protocol'
++import { isBuildRestartInProgress, MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema } from '@hapi/protocol'
+ import type { SyncEngine } from '../../sync/syncEngine'
+ import type { WebAppEnv } from '../middleware/auth'
+ import { requireSessionFromParam, requireSyncEngine } from './guards'
+@@ -138,7 +138,7 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
+             return engine
+         }
+ 
+-        const sessionResult = requireSessionFromParam(c, engine, { requireActive: true })
++        const sessionResult = requireSessionFromParam(c, engine, { requireActive: true, allowRestarting: true })
+         if (sessionResult instanceof Response) {
+             return sessionResult
+         }
+@@ -155,6 +155,15 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
+             return c.json({ error: 'Message requires text or attachments' }, 400)
+         }
+ 
++        // It may have ended, or its restart failed, while the body arrived.
++        const still = requireSessionFromParam(c, engine, { requireActive: true, allowRestarting: true })
++        if (still instanceof Response) return still
++
++        // Its files would be deleted together with the old process.
++        if (parsed.data.attachments?.length && isBuildRestartInProgress(engine.getSession(sessionId)?.metadata)) {
++            return c.json({ error: 'Session is restarting; send attachments when it is back', code: 'session_restarting' }, 409)
++        }
++
+         await engine.sendMessage(sessionId, {
+             text: parsed.data.text,
+             localId: parsed.data.localId,
+diff --git a/hub/src/web/routes/sessions.ts b/hub/src/web/routes/sessions.ts
+index 6722c90c006c4c7e5214b537a3ed9763a02c704b..5c6df927ba7b7191d677679cdc395b6495ea6261 100644
+--- a/hub/src/web/routes/sessions.ts
++++ b/hub/src/web/routes/sessions.ts
+@@ -1252,7 +1252,9 @@ export function createSessionsRoutes(
+         // reconciled as keepalive-only must stay archivable once its socket
+         // finally drops, exactly like a stale `running` row.
+         if (!sessionResult.session.active && !isLiveLifecycleState(lifecycleState)
+-            && !(runnerOwned && lifecycleState === 'archived')) {
++            && !(runnerOwned && lifecycleState === 'archived')
++            // Stopped by the hub for a restart, or left down by one that failed.
++            && !sessionResult.session.metadata?.buildRestart) {
+             return c.json({ error: 'Session is inactive' }, 409)
+         }
+ 
+@@ -1267,6 +1269,24 @@ export function createSessionsRoutes(
+         return c.json({ ok: true })
+     })
+ 
++    // Move a session to its runner's build without waiting for it to be idle (tiann/hapi#2057).
++    // Answers once the restart has begun; `session.buildUpdate` reports the rest.
++    app.post('/sessions/:id/restart-on-runner-build', (c) => {
++        const engine = requireSyncEngine(c, getSyncEngine)
++        if (engine instanceof Response) return engine
++        const sessionResult = requireSessionFromParam(c, engine)
++        if (sessionResult instanceof Response) return sessionResult
++        const result = engine.restartSessionOnRunnerBuild(sessionResult.sessionId)
++        if (result === 'started') return c.json({ ok: true })
++        const errors = {
++            'not-outdated': 'Session is not running an older build than its runner',
++            'machine-offline': 'Machine is offline',
++            busy: 'This session, or another on its machine, is being stopped or started; retry later',
++            unsupported: 'This session cannot be restarted by the hub'
++        }
++        return c.json({ error: errors[result], code: `build-restart-${result}` }, 409)
++    })
++
+     app.post('/sessions/:id/model-error/acknowledge', async (c) => {
+         const engine = requireSyncEngine(c, getSyncEngine)
+         if (engine instanceof Response) {
+diff --git a/shared/package.json b/shared/package.json
+index a8b6aafe3d9761cd01957aee20a6fbdb30527c60..51e1451f3a78c73b0890e924d60d4b9ab09e2900 100644
+--- a/shared/package.json
++++ b/shared/package.json
+@@ -21,6 +21,7 @@
+         "./peerSpawnDefaults": "./src/peerSpawnDefaults.ts",
+         "./rpcMethods": "./src/rpcMethods.ts",
+         "./runnerCapabilities": "./src/runnerCapabilities.ts",
++        "./sessionBuild": "./src/sessionBuild.ts",
+         "./schemas": "./src/schemas.ts",
+         "./sessionCitation": "./src/sessionCitation.ts",
+         "./peerParentStamp": "./src/peerParentStamp.ts",
+diff --git a/shared/src/index.ts b/shared/src/index.ts
+index 9eaed4587f44d359e4b5487c18edfa61cd93e503..5925022be3abb6e9f1e8c26e8f432cab45944771 100644
+--- a/shared/src/index.ts
++++ b/shared/src/index.ts
+@@ -25,6 +25,7 @@ export * from './claudeSessionIdHistory'
+ export * from './sessionRedirect'
+ export * from './rpcMethods'
+ export * from './runnerCapabilities'
++export * from './sessionBuild'
+ export * from './search'
+ export * from './socket'
+ export * from './sessionReadState'
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index ed58cc9384d1bc48392670116b648f728f6728bb..aa60f0e0fb320ddad9f1543e00dc06eeab6f502e 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -185,6 +185,36 @@ export const ExternalRefsSchema = z.array(ExternalRefSchema)
+ })
+ export type ExternalRefs = z.infer<typeof ExternalRefsSchema>
+ 
++export const SessionBuildRestartSchema = z.object({
++    /** `stopping` holds new prompts; `starting` means the old process is confirmed gone. */
++    state: z.enum(['stopping', 'starting', 'failed']),
++    startedAt: z.number(),
++    /** No turn had run when the restart began, so there is no conversation to resume. */
++    neverStarted: z.literal(true).optional(),
++    /** The old process was told to stop; without it nothing has been done yet. On a failed restart: a process, old or new, may still be there. */
++    stopRequested: z.literal(true).optional(),
++    /** That process, so that a later one can be told apart from it. */
++    fromPid: z.number().optional(),
++    /** Build the session ran when the restart began; absent when it never reported one. */
++    fromCliMtimeMs: z.number().optional(),
++    /** Known only to the hub process otherwise, so it would not survive a hub restart. */
++    collaborationMode: CodexCollaborationModeSchema.optional(),
++    /** The operator asked for it now, accepting that running work stops. */
++    force: z.literal(true).optional(),
++    error: z.string().optional()
++})
++
++export type SessionBuildRestart = z.infer<typeof SessionBuildRestartSchema>
++
++/** `waitingFor` holds `SessionBuildWaitReason` values; a client shows one it does not know as busy. */
++export const SessionBuildUpdateSchema = z.object({
++    state: z.enum(['pending', 'restarting', 'failed']),
++    waitingFor: z.array(z.string()),
++    error: z.string().optional()
++})
++
++export type SessionBuildUpdate = z.infer<typeof SessionBuildUpdateSchema>
++
+ export const MetadataSchema = z.object({
+     path: z.string(),
+     host: z.string(),
+@@ -441,10 +471,13 @@ export const MetadataSchema = z.object({
+         boundaryLocalId: z.string().optional(), boundaryTurnId: z.string().optional(),
+         nativeSessionId: z.string().optional(), spawnAttempted: z.boolean().optional()
+     }).optional(),
+-    /** CLI binary/package mtime this process started from; compare with its runner's (tiann/hapi#2057). */
++    /** CLI binary/package mtime this process started from; compared with its runner's (tiann/hapi#2057). */
+     startedCliMtimeMs: z.number().optional(),
+     /** Replies this process itself is watching for (`replyVia: caller`); the watch dies with it. */
+     peerReplyWaits: z.number().optional(),
++    // Hub-owned: this session is being moved to its runner's build. Survives a
++    // hub restart so a stopped session is still brought back.
++    buildRestart: SessionBuildRestartSchema.optional(),
+     // A timed-out resume can still activate later; retain until native ready or proven stopped.
+     codexResumePending: z.object({ machineId: z.string(), nativeSessionId: z.string() }).optional(),
+     worktree: WorktreeMetadataSchema.optional(),
+@@ -745,6 +778,8 @@ export const SessionSchema = z.object({
+     // hub's inactivity tick; covers autonomous rounds the CLI's turn-scoped
+     // `thinking` flag misses.
+     derivedToolWork: z.boolean().optional(),
++    // Hub-derived, never persisted: this session runs another build than its runner.
++    buildUpdate: SessionBuildUpdateSchema.nullable().optional(),
+     todos: TodosSchema.optional(),
+     teamState: TeamStateSchema.optional(),
+     // Watermarks for structured SSE patches (PR #897). Dual EventSource
+@@ -935,6 +970,7 @@ export const SessionPatchSchema = z.object({
+     // hub's derived-work sweep so list rows can render a working state for
+     // autonomous rounds that carry no `thinking` flag.
+     derivedToolWork: z.boolean().optional(),
++    buildUpdate: SessionBuildUpdateSchema.nullable().optional(),
+     // tiann/hapi#893 (scratchlist v2). Bumped whenever any entry on the
+     // session_scratchlist table mutates. Web client uses the change as a
+     // trigger to refetch the entries query - the timestamp itself is the
+diff --git a/shared/src/sessionBuild.test.ts b/shared/src/sessionBuild.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..318887da859fcd9a2ba190ed75e3c8ca5fd5761b
+--- /dev/null
++++ b/shared/src/sessionBuild.test.ts
+@@ -0,0 +1,20 @@
++import { describe, expect, it } from 'bun:test'
++import { isSessionBuildOutdated } from './sessionBuild'
++import type { MachineMetadata } from './schemas'
++
++const runner = (extra: Partial<MachineMetadata> = {}): MachineMetadata => ({
++    host: 'host', platform: 'linux', happyCliVersion: '1',
++    capabilities: ['session-build-report'], startedCliMtimeMs: 200, installedCliMtimeMs: 200, ...extra
++} as MachineMetadata)
++
++describe('isSessionBuildOutdated', () => {
++    it('compares builds only under a current runner that reports them', () => {
++        expect(isSessionBuildOutdated({ startedCliMtimeMs: 200 }, runner())).toBe(false)
++        expect(isSessionBuildOutdated({ startedCliMtimeMs: 100 }, runner())).toBe(true)
++        // Rolled back runner, and a session from before builds were reported.
++        expect(isSessionBuildOutdated({ startedCliMtimeMs: 300 }, runner())).toBe(true)
++        expect(isSessionBuildOutdated({}, runner())).toBe(true)
++        expect(isSessionBuildOutdated({ startedCliMtimeMs: 100 }, runner({ capabilities: [] }))).toBeNull()
++        expect(isSessionBuildOutdated({ startedCliMtimeMs: 100 }, runner({ installedCliMtimeMs: 300 }))).toBeNull()
++    })
++})
+diff --git a/shared/src/sessionBuild.ts b/shared/src/sessionBuild.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5547be5ce9b33448a0f2ad203fb93765be86e2f9
+--- /dev/null
++++ b/shared/src/sessionBuild.ts
+@@ -0,0 +1,60 @@
++import { MACHINE_CAPABILITIES, cliBinaryUpdatedOnDisk } from './runnerCapabilities'
++import type { MachineMetadata, Metadata } from './schemas'
++
++/** Why a session on another build than its runner has not been restarted yet. */
++export type SessionBuildWaitReason =
++    | 'thinking'
++    | 'background-tasks'
++    /** From before builds were reported: it cannot say what a restart would lose. */
++    | 'older-version'
++    | 'request'
++    | 'waiting'
++    | 'job'
++    | 'tool-work'
++    | 'queued-message'
++    | 'peer-reply'
++    | 'terminal'
++    | 'upload'
++    | 'settling'
++    /** Its process hosts other live sessions too. */
++    | 'shared-process'
++    /** The hub could not bring it back after stopping it. */
++    | 'not-resumable'
++    /** Another session on this machine is restarting, or failed to come back. */
++    | 'other-restarting'
++    | 'other-failed'
++    | 'automatic-off'
++
++/** Reasons a manual restart cannot override. */
++export const HARD_BUILD_WAIT_REASONS: readonly string[] = ['shared-process', 'not-resumable'] satisfies SessionBuildWaitReason[]
++
++/**
++ * Whether a session process runs another build than its runner. Null when that
++ * cannot be told: an older runner, or one about to be replaced itself, whose
++ * children already come from the newer binary.
++ *
++ * Mtimes rather than versions, because a rebuild can keep the version. Any
++ * difference counts, so a rollback is followed as well. A session that never
++ * reported one is from before builds were reported, and so outdated.
++ */
++export function isSessionBuildOutdated(
++    session: Pick<Metadata, 'startedCliMtimeMs'> | null | undefined,
++    runner: MachineMetadata | null | undefined
++): boolean | null {
++    if (!session || !runner?.capabilities?.includes(MACHINE_CAPABILITIES.SessionBuildReport)) return null
++    if (typeof runner.startedCliMtimeMs !== 'number' || cliBinaryUpdatedOnDisk(runner)) return null
++    return session.startedCliMtimeMs !== runner.startedCliMtimeMs
++}
++
++/** Prompts are stored but not handed out, because the process that would take them may be going away. */
++export function holdsPromptsForBuildRestart(metadata: Pick<Metadata, 'buildRestart'> | null | undefined): boolean {
++    const record = metadata?.buildRestart
++    // Also after a restart that failed once it had stopped something: a process may still be there.
++    return record?.state === 'stopping' || (record?.state === 'failed' && record.stopRequested === true)
++}
++
++/** The hub stopped, or is about to stop, this session and will start it again. */
++export function isBuildRestartInProgress(metadata: Pick<Metadata, 'buildRestart'> | null | undefined): boolean {
++    const state = metadata?.buildRestart?.state
++    return state === 'stopping' || state === 'starting'
++}
+diff --git a/shared/src/sessionSummary.ts b/shared/src/sessionSummary.ts
+index bfd386de0c53dd271dbcda9dae3d4e91d9089a34..08d5f3c405c0915847ff2d13c2b0ae5f90476e3c 100644
+--- a/shared/src/sessionSummary.ts
++++ b/shared/src/sessionSummary.ts
+@@ -1,4 +1,4 @@
+-import type { AgentState, AttachedJob, ExternalRef, Metadata, Session, TodoItem, WorktreeMetadata } from './schemas'
++import type { AgentState, AttachedJob, ExternalRef, Metadata, Session, SessionBuildUpdate, TodoItem, WorktreeMetadata } from './schemas'
+ import type { SessionReadState } from './sessionReadState'
+ import type { ConversationHistoryCapabilities } from './conversationHistory'
+ import { getLegacyNativeIdFieldsInDisplayOrder, getNativeSessionId, isKnownFlavor, resolveNativeIdDedupIdentity, type NativeIdDedupIdentity } from './flavors'
+@@ -238,6 +238,8 @@ export type SessionSummary = {
+      * Optional because older hubs never send it.
+      */
+     derivedToolWork?: boolean
++    /** This session runs another build than its runner and will be restarted when idle. */
++    buildUpdate?: SessionBuildUpdate | null
+     /** Last `AGENT_NOTIFY_SUMMARY` footer. Orthogonal to `pendingRequestKinds`:
+      *  pending requests mean "live, waiting on a click", this means "the turn
+      *  ended and the agent said it is stuck". See `./notifyAttention`. */
+@@ -537,6 +539,7 @@ export function toSessionSummary(
+         ),
+         backgroundTaskCount: session.backgroundTaskCount ?? 0,
+         derivedToolWork: session.derivedToolWork === true,
++        buildUpdate: session.buildUpdate ?? null,
+         lastNotify: session.lastNotify ?? null,
+         blockedAck: session.blockedAck ?? null,
+         notifyUpdatedAt: session.notifyUpdatedAt ?? 0,
+diff --git a/shared/src/types.ts b/shared/src/types.ts
+index 1b896ad8593808fc9d2ef5b333c467c3f46af9bf..1a82c70442ccab743b41be09e2ecd4286317fd65 100644
+--- a/shared/src/types.ts
++++ b/shared/src/types.ts
+@@ -22,6 +22,8 @@ export type {
+     MachineUpdatedData,
+     RunnerState,
+     Session,
++    SessionBuildRestart,
++    SessionBuildUpdate,
+     SessionPatch,
+     SessionUpdatedData,
+     SyncEvent,

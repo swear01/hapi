@@ -1,0 +1,2191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 06:16:40 +0000
+Subject: [PATCH 81/85] feat: let agents answer peer permissions and delete
+ sessions, with user approval
+
+Adds the MCP tools answer_peer_permission and delete_peer and the commands
+hapi approve, hapi deny and hapi delete. In YOLO modes an agent may use them
+on its own. In every other mode HAPI shows a permission card in the calling
+session and waits for the user, also where the agent's own auto mode would
+have decided.
+
+A silent MCP call was dropped after 5 minutes, so the server now keeps the
+stream alive and Claude gets a longer timeout for it.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/README.md                                 |   1 +
+ cli/src/agent/sessionBase.ts                  |   1 +
+ cli/src/agy/agyAcpRemoteLauncher.test.ts      |   7 +-
+ cli/src/agy/agyAcpRemoteLauncher.ts           |  11 +-
+ cli/src/agy/session.test.ts                   |  19 +++
+ cli/src/agy/utils/systemPrompt.test.ts        |   2 +
+ cli/src/agy/utils/systemPrompt.ts             |  11 +-
+ cli/src/api/apiSession.ts                     |   8 ++
+ cli/src/api/rpc/RpcHandlerManager.test.ts     |  16 ++-
+ cli/src/api/rpc/RpcHandlerManager.ts          |  24 ++++
+ cli/src/claude/runClaude.ts                   |   3 +
+ cli/src/claude/utils/startHappyServer.test.ts |  20 ++-
+ cli/src/claude/utils/startHappyServer.ts      |  33 ++++-
+ cli/src/codex/happyMcpStdioBridge.test.ts     |  26 +++-
+ cli/src/codex/happyMcpStdioBridge.ts          |  22 +++
+ cli/src/codex/shared/root.ts                  |   1 +
+ .../codex/utils/buildHapiMcpBridge.test.ts    |  12 +-
+ cli/src/codex/utils/buildHapiMcpBridge.ts     |  13 ++
+ cli/src/commands/help.ts                      |   3 +
+ cli/src/commands/registry.ts                  |   3 +
+ cli/src/commands/sessionControl.ts            |  62 +++++++-
+ cli/src/modules/common/peerTools.ts           |  13 +-
+ .../common/permission/settleStaleRequests.ts  |   2 +-
+ cli/src/modules/pingPeer/inspectPeer.test.ts  |   2 +
+ cli/src/modules/pingPeer/pingPeer.ts          |  31 +++-
+ .../modules/sessionControl/humanApproval.ts   | 115 +++++++++++++++
+ .../sessionControl/peerActionMcp.test.ts      | 135 ++++++++++++++++++
+ .../modules/sessionControl/peerActionMcp.ts   |  81 +++++++++++
+ .../sessionControl/sessionControl.test.ts     |  73 +++++++++-
+ .../modules/sessionControl/sessionControl.ts  | 121 +++++++++++++++-
+ .../claude/agent-crash-respawn/golden.ts.json |   8 +-
+ .../claude/ask-user-question/golden.ts.json   |   4 +-
+ .../corpus/claude/attachment/golden.ts.json   |   4 +-
+ .../cas-version-mismatch/golden.ts.json       |   4 +-
+ .../corpus/claude/compact/golden.ts.json      |   4 +-
+ .../golden.ts.json                            |   4 +-
+ .../parity/corpus/claude/fork/golden.ts.json  |   4 +-
+ .../corpus/claude/interrupt/golden.ts.json    |   4 +-
+ .../claude/model-effort-switch/golden.ts.json |   4 +-
+ .../corpus/claude/plain-turn/golden.ts.json   |   4 +-
+ .../claude/plan-mode-approve/golden.ts.json   |   8 +-
+ .../corpus/claude/queue-cancel/golden.ts.json |   4 +-
+ .../parity/corpus/claude/steer/golden.ts.json |   4 +-
+ .../corpus/claude/tool-approve/golden.ts.json |   4 +-
+ .../corpus/claude/tool-deny/golden.ts.json    |   4 +-
+ cli/src/pi/hapiExtension.test.ts              |   4 +
+ cli/src/pi/hapiExtension.ts                   |  37 ++++-
+ cli/src/pi/runPi.test.ts                      |   2 +
+ cli/src/pi/runPi.ts                           |   7 +-
+ docs/guide/agents.md                          |   3 +-
+ docs/guide/cli-reference.md                   |  20 +++
+ 51 files changed, 935 insertions(+), 77 deletions(-)
+ create mode 100644 cli/src/modules/sessionControl/humanApproval.ts
+ create mode 100644 cli/src/modules/sessionControl/peerActionMcp.test.ts
+ create mode 100644 cli/src/modules/sessionControl/peerActionMcp.ts
+
+diff --git a/cli/README.md b/cli/README.md
+index fe4bfca4b2134a6f8ef21f7ebd6955d9bcd2e6a2..11fd71896924663e097174493d3d4fdef8a84375 100644
+--- a/cli/README.md
++++ b/cli/README.md
+@@ -52,6 +52,7 @@ Choose a supported coding agent from your terminal and control its sessions remo
+ - `hapi inspect-peer <session-id-or-prefix>` - Read-only peer metadata + recent message text (no resume). Prefer this or MCP `inspect_peer` when a user cites `[title](/sessions/<id>)` or Copy-reference `See session "…" (/sessions/<id>) for context`. `/sessions/<id>` is a hub path, not a local file. Optional `--limit`.
+ - `hapi set-mode <session-id-or-prefix> <mode>` - Change the permission mode of an existing session, like the web permission picker. Active sessions switch immediately; inactive ones use it on next resume. An invalid mode prints the modes allowed for that agent.
+ - `hapi set-model <session> <model>`, `hapi set-effort <session> <effort>`, `hapi rename <session> <title>`, `hapi archive <session> [--force]` and `hapi group [join|leave|promote] <session> …` - The matching web session actions. See `docs/guide/cli-reference.md`.
++- `hapi approve|deny <session> [request-id]`, `hapi delete <full-session-id>` - Answer a session's permission request, or delete an inactive session. Inside an agent session only YOLO mode may; otherwise MCP `answer_peer_permission` / `delete_peer` ask the user.
+ - `hapi job set|update|clear|list|run` - Attach long-running outliving work to a session so the list UI shows progress while the agent is idle (`tiann/hapi#1404`). Prefer `"$HAPI_SESSION_ID"`. Heartbeat via `update` (or `run`); honest `--remaining` or `--done`/`--total` (omit counts if unknown — never invent a percent). Late-attach clock fix: `set --started-at <epoch-ms>` or clear+set. See `docs/guide/session-jobs.md` and `hapi job --help`.
+ 
+ Peer messages default to `auto`: use the target's live capabilities and turn
+diff --git a/cli/src/agent/sessionBase.ts b/cli/src/agent/sessionBase.ts
+index cdce03a6978f27e32d4fe48c9a51c7fb15cd6a5e..31073b4f37b628d561c906cd67c60b12d3c88525 100644
+--- a/cli/src/agent/sessionBase.ts
++++ b/cli/src/agent/sessionBase.ts
+@@ -69,6 +69,7 @@ export class AgentSessionBase<Mode> {
+         this.sessionIdLabel = opts.sessionIdLabel;
+         this.mode = opts.mode ?? 'local';
+         this.permissionMode = opts.permissionMode;
++        this.client.permissionModeSource = () => this.permissionMode;
+         this.model = opts.model;
+         this.modelReasoningEffort = opts.modelReasoningEffort;
+         this.effort = opts.effort;
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.test.ts b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+index 30a94fbd626efbcc3797b45dd874014716390a85..6b533ea814beafdc0be6f66f990ce163fb7cec45 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.test.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+@@ -3594,7 +3594,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+         expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
+             workingDirectory: '/tmp/agy-project',
+             skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' },
+-            enabledTools: ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer']
++            enabledTools: ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer', 'answer_peer_permission', 'delete_peer']
+         });
+ 
+         const expectedMcpServers = [{
+@@ -3662,7 +3662,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+         await vi.waitFor(() => expect(backend2.resumeSessionConfigs).toHaveLength(1));
+ 
+         expect(mcpBridgeHarness.calls.map((call) => (call.options as { enabledTools: string[] }).enabledTools)).toEqual([
+-            ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
++            ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer', 'answer_peer_permission', 'delete_peer'],
+             ['change_title', 'session_job', 'skill_lookup']
+         ]);
+         // The peer-enabled bridge is gone before the older runtime starts.
+@@ -3784,6 +3784,9 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('5', 'hapi', 'ping_peer'), 'request-review')).toBeNull();
+         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('6', 'hapi', 'inspect_peer'), 'request-review')).toBeNull();
+         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('7', 'hapi', 'spawn_peer'), 'request-review')).toBeNull();
++        // Asks the user in its own handler.
++        expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('8', 'hapi', 'delete_peer'), 'request-review')).toBe('approved');
++        expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('9', 'other', 'delete_peer'), 'request-review')).toBeNull();
+         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('8', 'hapi', 'link_pr'), 'request-review')).toBeNull();
+         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('9', 'hapi', 'display_image'), 'request-review')).toBeNull();
+         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('10', 'other', 'change_title'), 'request-review')).toBeNull();
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index 521a5213a2485882f4e0f0f0c7274a60eff5a67a..1371683c345a210fdb1a99322fac94efd44ba4f6 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -15,6 +15,7 @@ import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSession
+ import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
+ import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
+ import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
++import { PEER_ACTION_TOOLS } from '@/modules/sessionControl/peerActionMcp';
+ import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
+ import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
+@@ -228,7 +229,11 @@ export function isAgyQuestionRequest(request: PermissionRequest): boolean {
+     return Array.isArray(input?.questions) || /\bask_question\b/.test(request.title ?? '');
+ }
+ 
+-const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>(AGY_SAFE_HAPI_MCP_TOOLS);
++const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>([
++    ...AGY_SAFE_HAPI_MCP_TOOLS,
++    // Their handler asks the user itself; approving here avoids a second question.
++    ...PEER_ACTION_TOOLS.map((tool) => tool.name)
++]);
+ 
+ const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
+     [...AGY_SAFE_HAPI_MCP_TOOL_NAMES].map((tool) => `mcp__hapi__${tool}`)
+@@ -237,7 +242,9 @@ const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
+ /**
+  * Auto-approves only verified safe HAPI MCP tools on the `hapi` server while
+  * never matching free-text `run_command` titles or mutating/peer tools
+- * (`ping_peer`, `inspect_peer`, `spawn_peer`, `link_pr`, `display_*`).
++ * (`ping_peer`, `inspect_peer`, `spawn_peer`, `link_pr`, `display_*`). The
++ * `PEER_ACTION_TOOLS` do match: their handler asks the user itself. Do not add
++ * a tool here that relies on agy to ask.
+  */
+ export function resolveAgyHapiMcpAutoApproval(
+     request: PermissionRequest,
+diff --git a/cli/src/agy/session.test.ts b/cli/src/agy/session.test.ts
+index 7b4f67507f858a4681656a19211f30e69d359254..8c9542b5345feb762fb5626d1730b029afc9e96d 100644
+--- a/cli/src/agy/session.test.ts
++++ b/cli/src/agy/session.test.ts
+@@ -4,6 +4,25 @@ import { AgySession } from './session'
+ import type { AgyMode } from './types'
+ 
+ describe('AgySession message acknowledgement', () => {
++    it('tells the client a mode change at once, not at the next heartbeat', () => {
++        const client: { keepAlive: () => void; permissionModeSource?: () => unknown } = { keepAlive: vi.fn() }
++        const session = new AgySession({
++            api: {} as never,
++            client: client as never,
++            path: '/tmp',
++            logPath: '/tmp/agy.log',
++            sessionId: 'agy-session',
++            messageQueue: new MessageQueue2<AgyMode>(() => 'default'),
++            onModeChange: () => {},
++            startedBy: 'runner',
++            permissionMode: 'always-proceed',
++        })
++        expect(client.permissionModeSource?.()).toBe('always-proceed')
++        session.setPermissionMode('request-review')
++        expect(client.permissionModeSource?.()).toBe('request-review')
++        session.stopKeepAlive()
++    })
++
+     it('does not acknowledge a web message merely because the queue dequeued it', async () => {
+         const emitMessagesConsumed = vi.fn()
+         const client = {
+diff --git a/cli/src/agy/utils/systemPrompt.test.ts b/cli/src/agy/utils/systemPrompt.test.ts
+index 640689ecb338732c5f5f9f70a418df2d7229b170..906daacbe6d3a574d10481333518666bae56aad8 100644
+--- a/cli/src/agy/utils/systemPrompt.test.ts
++++ b/cli/src/agy/utils/systemPrompt.test.ts
+@@ -75,7 +75,9 @@ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary',
+         const toolsArgIdx = bridge.mcpServers.hapi.args.indexOf('--tools');
+         expect(toolsArgIdx).toBeGreaterThanOrEqual(0);
+         expect(bridge.mcpServers.hapi.args[toolsArgIdx + 1]?.split(',').sort()).toEqual([
++            'answer_peer_permission',
+             'change_title',
++            'delete_peer',
+             'inspect_peer',
+             'list_peers',
+             'ping_peer',
+diff --git a/cli/src/agy/utils/systemPrompt.ts b/cli/src/agy/utils/systemPrompt.ts
+index 62fcf926c2e8893f732bd3ff93f5b3ff2c258392..03ed9b7cfa8354932f19254a470f5d0276780fda 100644
+--- a/cli/src/agy/utils/systemPrompt.ts
++++ b/cli/src/agy/utils/systemPrompt.ts
+@@ -1,6 +1,6 @@
+ import { buildSessionCitationSteerInstruction, SESSION_CITATION_DISABLED_STEER } from '@hapi/protocol/sessionCitation';
+ import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
+-import { isPeerToolsDisabled } from '@/modules/common/peerTools';
++import { ANSWER_PEER_PERMISSION_TOOL_NAME, DELETE_PEER_TOOL_NAME, isPeerToolsDisabled } from '@/modules/common/peerTools';
+ import { SKILL_LOOKUP_INSTRUCTION } from '@/modules/common/skillLookupInstruction';
+ import { withSessionJobInstruction } from '@/modules/common/sessionJobInstruction';
+ import { withSessionSummaryInstruction } from '@/modules/common/sessionSummaryInstruction';
+@@ -18,15 +18,18 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+ 
+ /**
+  * HAPI MCP tools exposed on an agy ACP runtime that asks before ACP-supplied
+- * MCP calls. Peer tools are not auto-approved, so they follow the session's
+- * permission mode like any other agy tool.
++ * MCP calls. Peer tools follow the session's permission mode like any other
++ * agy tool, except `answer_peer_permission` and `delete_peer`: those are
++ * approved here because their handler asks the user itself.
+  */
+ export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+     ...AGY_SAFE_HAPI_MCP_TOOLS,
+     'list_peers',
+     'ping_peer',
+     'inspect_peer',
+-    'spawn_peer'
++    'spawn_peer',
++    ANSWER_PEER_PERMISSION_TOOL_NAME,
++    DELETE_PEER_TOOL_NAME
+ ] as const;
+ 
+ /**
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index c69f066330606b2059320d3abb5f71a093a92498..a3983c1c25171416d80879235906bd059498c316 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -586,6 +586,14 @@ if (isReconnect) {
+         return this.agentState
+     }
+ 
++    /** Set by the owner of the mode: a mode change reaches the keep-alive only at the next heartbeat. */
++    permissionModeSource: (() => SessionPermissionMode | undefined) | null = null
++
++    /** The current permission mode of the agent; undefined until it is known. */
++    getPermissionMode(): SessionPermissionMode | undefined {
++        return this.permissionModeSource ? this.permissionModeSource() : this.latestKeepAlive?.permissionMode
++    }
++
+     isPending(): boolean {
+         return this.state === 'pending' || this.state === 'materializing'
+     }
+diff --git a/cli/src/api/rpc/RpcHandlerManager.test.ts b/cli/src/api/rpc/RpcHandlerManager.test.ts
+index 45629c89e85db62aff83f93d64f5a1c5593bc7c4..2c12531b6166138b62fc2953a0c835f4ad36731b 100644
+--- a/cli/src/api/rpc/RpcHandlerManager.test.ts
++++ b/cli/src/api/rpc/RpcHandlerManager.test.ts
+@@ -1,4 +1,4 @@
+-import { describe, expect, it } from 'vitest'
++import { describe, expect, it, vi } from 'vitest'
+ import { RpcHandlerManager } from './RpcHandlerManager'
+ 
+ describe('RpcHandlerManager cancellation', () => {
+@@ -66,3 +66,17 @@ describe('RpcHandlerManager cancellation', () => {
+         expect(logs).toEqual([])
+     })
+ })
++
++describe('RpcHandlerManager interceptors', () => {
++    it('unregisters a method without a handler once its last interceptor is gone', () => {
++        const manager = new RpcHandlerManager({ scopePrefix: 'session-1' })
++        const emit = vi.fn()
++        manager.onSocketConnect({ emit } as never)
++        const removeFirst = manager.intercept('permission', () => false)
++        const removeSecond = manager.intercept('permission', () => false)
++        removeFirst()
++        expect(emit.mock.calls).toEqual([['rpc-register', { method: 'session-1:permission' }]])
++        removeSecond()
++        expect(emit).toHaveBeenLastCalledWith('rpc-unregister', { method: 'session-1:permission' })
++    })
++})
+diff --git a/cli/src/api/rpc/RpcHandlerManager.ts b/cli/src/api/rpc/RpcHandlerManager.ts
+index 39ed88791c054ae29d0742b5325e729774b87c9f..9bd12593f65cb61df76d7fa151ed08d725daf1bc 100644
+--- a/cli/src/api/rpc/RpcHandlerManager.ts
++++ b/cli/src/api/rpc/RpcHandlerManager.ts
+@@ -19,12 +19,16 @@ function isAbortError(error: unknown): boolean {
+     return Boolean(error && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError')
+ }
+ 
++/** Stands in for a missing handler while a method has interceptors; the hub only sends registered methods. */
++const interceptOnly: RpcHandler = () => ({ error: 'Method not found' })
++
+ export class RpcHandlerManager {
+     private handlers: RpcHandlerMap = new Map()
+     private readonly scopePrefix: string
+     private readonly logger: (message: string, data?: any) => void
+     private socket: Socket | null = null
+     private readonly inFlightRequests = new Map<string, AbortController>()
++    private readonly interceptors = new Map<string, Set<(params: unknown) => boolean>>()
+ 
+     constructor(config: RpcHandlerConfig) {
+         this.scopePrefix = config.scopePrefix
+@@ -44,6 +48,23 @@ export class RpcHandlerManager {
+         }
+     }
+ 
++    /**
++     * See requests before the method's handler, including one registered later.
++     * An interceptor that returns true has answered the request. Returns the remover.
++     */
++    intercept(method: string, interceptor: (params: unknown) => boolean): () => void {
++        const prefixedMethod = this.getPrefixedMethod(method)
++        if (!this.handlers.has(prefixedMethod)) this.registerHandler(method, interceptOnly)
++        const interceptors = this.interceptors.get(prefixedMethod) ?? new Set()
++        this.interceptors.set(prefixedMethod, interceptors.add(interceptor))
++        return () => {
++            interceptors.delete(interceptor)
++            if (interceptors.size > 0 || this.handlers.get(prefixedMethod) !== interceptOnly) return
++            this.handlers.delete(prefixedMethod)
++            this.socket?.emit('rpc-unregister', { method: prefixedMethod })
++        }
++    }
++
+     async handleRequest(request: RpcRequest): Promise<string> {
+         const requestId = request.requestId
+         const abortController = requestId ? new AbortController() : null
+@@ -60,6 +81,9 @@ export class RpcHandlerManager {
+             }
+ 
+             const params = safeJsonParse(request.params)
++            for (const interceptor of this.interceptors.get(request.method) ?? []) {
++                if (interceptor(params)) return JSON.stringify(null)
++            }
+             const result = await handler(params as any, abortController?.signal)
+             return JSON.stringify(result)
+         } catch (error) {
+diff --git a/cli/src/claude/runClaude.ts b/cli/src/claude/runClaude.ts
+index 5afdcf53b90a3fb5bc439975d505b5e66acb5bbc..0c4352729d0857426f6ca3c53b73c8159f223bc7 100644
+--- a/cli/src/claude/runClaude.ts
++++ b/cli/src/claude/runClaude.ts
+@@ -1,3 +1,4 @@
++import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
+ import { logger } from '@/ui/logger';
+ import { loop } from '@/claude/loop';
+ import { AgentState, SessionEffort, SessionModel } from '@/api/types';
+@@ -1259,6 +1260,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
+                 'hapi': {
+                     type: 'http' as const,
+                     url: happyServer.url,
++                    // Claude aborts a silent tool call after 5 minutes; an approval may take longer.
++                    timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS,
+                 }
+             },
+             session,
+diff --git a/cli/src/claude/utils/startHappyServer.test.ts b/cli/src/claude/utils/startHappyServer.test.ts
+index 4add7d653273cc83e14f5f8d70720f37acd3cba1..22d3c274ff02b1cb5b3c443d57091ddccce0f99a 100644
+--- a/cli/src/claude/utils/startHappyServer.test.ts
++++ b/cli/src/claude/utils/startHappyServer.test.ts
+@@ -144,7 +144,9 @@ describe('startHappyServer skill_lookup', () => {
+             'session_job',
+             'session_waiting',
+             'spawn_peer',
+-        ])
++            'answer_peer_permission',
++            'delete_peer',
++        ].sort())
+     })
+ 
+     it('invokes onChangeTitle when change_title succeeds', async () => {
+@@ -501,6 +503,8 @@ describe('startHappyServer skill_lookup', () => {
+             'ping_peer',
+             'inspect_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'session_job',
+             'session_waiting',
+         ])
+@@ -515,7 +519,9 @@ describe('startHappyServer skill_lookup', () => {
+             'session_job',
+             'session_waiting',
+             'spawn_peer',
+-        ])
++            'answer_peer_permission',
++            'delete_peer',
++        ].sort())
+     })
+ 
+ })
+@@ -1186,6 +1192,8 @@ describe('toClaudeAllowedHapiMcpTools', () => {
+             'ping_peer',
+             'inspect_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'session_job',
+             'session_waiting',
+             'skill_lookup'
+@@ -1194,6 +1202,9 @@ describe('toClaudeAllowedHapiMcpTools', () => {
+             'mcp__hapi__display_image',
+             'mcp__hapi__list_peers',
+             'mcp__hapi__search_peers',
++            // Their handler asks the user itself.
++            'mcp__hapi__answer_peer_permission',
++            'mcp__hapi__delete_peer',
+             'mcp__hapi__session_job',
+             'mcp__hapi__session_waiting',
+             'mcp__hapi__skill_lookup'
+@@ -1735,7 +1746,9 @@ describe('startHappyServer default tool budget', () => {
+         const tools = await client.listTools()
+         const names = tools.tools.map((tool) => tool.name).sort()
+         expect(names).toEqual([
++            'answer_peer_permission',
+             'change_title',
++            'delete_peer',
+             'display_image',
+             'display_media',
+             'display_video',
+@@ -1756,6 +1769,7 @@ describe('startHappyServer default tool budget', () => {
+         // longer description or a genuine new default tool should raise this
+         // number deliberately — bump the constant in the same commit, with a
+         // comment saying why — rather than let it drift unnoticed.
+-        expect(totalDescriptionChars).toBeLessThanOrEqual(8200)
++        // 8200 + 600 for answer_peer_permission and delete_peer.
++        expect(totalDescriptionChars).toBeLessThanOrEqual(8800)
+     })
+ })
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index e4ea62833ba2e337de755790f8f56ac723dd6347..1599b2554c15955fb62c78133a40798745d0013b 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -34,7 +34,7 @@ import {
+     parseDisplayLinksToolInput,
+     toSessionSummaryMetadata,
+ } from '@hapi/protocol'
+-import { isPeerToolsDisabled } from "@/modules/common/peerTools";
++import { isPeerToolsDisabled, PEER_TOOL_NAMES } from "@/modules/common/peerTools";
+ import {
+     DISPLAY_LINKS_MCP_AUTH_ARG,
+     DisplayLinksUnauthorizedError,
+@@ -103,6 +103,8 @@ import {
+     sessionWaitingInputSchema,
+     type SessionWaitingToolArgs,
+ } from "@/modules/sessionWaiting/sessionWaitingMcp";
++import { clearStaleApprovals } from "@/modules/sessionControl/humanApproval";
++import { PEER_ACTION_TOOLS } from "@/modules/sessionControl/peerActionMcp";
+ import { SpawnPeerError, spawnPeer } from "@/modules/spawnPeer/spawnPeer";
+ 
+ export type HapiMcpToolName =
+@@ -117,6 +119,8 @@ export type HapiMcpToolName =
+     | 'ping_peer'
+     | 'inspect_peer'
+     | 'spawn_peer'
++    | 'answer_peer_permission'
++    | 'delete_peer'
+     | 'session_job'
+     | 'session_waiting'
+     | 'skill_lookup';
+@@ -371,6 +375,8 @@ const CLAUDE_MANUAL_APPROVAL_HAPI_TOOLS = new Set([
+  * Map HAPI MCP tool names to Claude `--allowedTools` entries.
+  * Keeps `display_media` / `display_video` (arbitrary local-path readers), `ping_peer`,
+  * `inspect_peer`, and `spawn_peer` off the auto-allow list so they still prompt.
++ * `answer_peer_permission` / `delete_peer` are allowed here because their handler asks the
++ * user itself outside YOLO modes, also where Claude's auto mode would not.
+  * `list_peers` / `search_peers` stay allowed (discovery shortlist / keyword inventory).
+  */
+ export function toClaudeAllowedHapiMcpTools(toolNames: string[]): string[] {
+@@ -379,6 +385,8 @@ export function toClaudeAllowedHapiMcpTools(toolNames: string[]): string[] {
+         .map((toolName) => `mcp__hapi__${toolName}`);
+ }
+ 
++const STREAM_KEEP_ALIVE_MS = 60_000;
++
+ type LinkPrMode = boolean | 'dynamic'
+ 
+ function createHapiMcpServer(
+@@ -932,6 +940,13 @@ function createHapiMcpServer(
+     });
+ 
+     if (!peerToolsDisabled) {
++        for (const tool of PEER_ACTION_TOOLS) {
++            registerTool(tool.name, tool.config, (args: unknown, extra?: { signal?: AbortSignal }) => {
++                logger.debug(`[hapiMCP] ${tool.name}`);
++                return tool.run(client, args, extra?.signal);
++            });
++        }
++
+         registerTool('ping_peer', {
+             description: PING_PEER_TOOL_DESCRIPTION,
+             title: 'Ping Peer Session',
+@@ -1254,6 +1269,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+     const linkPrMode: LinkPrMode = options.enableLinkPr === undefined
+         ? 'dynamic'
+         : options.enableLinkPr;
++    clearStaleApprovals(client);
+     const requestedTools = options.enabledTools ? new Set(options.enabledTools) : null;
+     const includeTool = (name: HapiMcpToolName): boolean =>
+         requestedTools === null || requestedTools.has(name);
+@@ -1269,7 +1285,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+         toolNames.push(buildDisplayLinksToolName(client.sessionId));
+     }
+     if (!peerToolsDisabled) {
+-        for (const name of ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'] as const) {
++        for (const name of PEER_TOOL_NAMES) {
+             if (includeTool(name)) toolNames.push(name);
+         }
+     }
+@@ -1388,12 +1404,19 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+                 return;
+             }
+ 
++            // Clients drop a stream that is silent for 5 minutes, but a call may wait
++            // longer for the user. Only an event stream is still open by then, and
++            // its readers ignore comment lines.
++            const keepAlive = setInterval(() => {
++                if (res.headersSent && !res.writableEnded && !res.destroyed) res.write(': keep-alive\n\n');
++            }, STREAM_KEEP_ALIVE_MS);
++            res.once('close', () => clearInterval(keepAlive));
+             await transport.handleRequest(req, res);
+         } catch (error) {
+             logger.debug("Error handling request:", error);
+-            if (!res.headersSent) {
+-                res.writeHead(500).end();
+-            }
++            // Ending an open stream also stops its keep-alive.
++            if (!res.headersSent) res.writeHead(500);
++            res.end();
+         }
+     });
+ 
+diff --git a/cli/src/codex/happyMcpStdioBridge.test.ts b/cli/src/codex/happyMcpStdioBridge.test.ts
+index 4a0b0a5ac3810938486a5d8ee5c0d4d49f2ca791..cfab4bbd96fe2829103845546fb0529a3cf5b9b9 100644
+--- a/cli/src/codex/happyMcpStdioBridge.test.ts
++++ b/cli/src/codex/happyMcpStdioBridge.test.ts
+@@ -6,13 +6,14 @@ import { createServer } from 'node:http'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import { readProcessStartTime } from '@/cursor/utils/cursorOverlayOwner'
++import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval'
+ 
+ type ToolHandler = (args: Record<string, unknown>) => Promise<unknown>
+ 
+ const harness = vi.hoisted(() => ({
+     tools: new Map<string, ToolHandler>(),
+     configs: new Map<string, Record<string, unknown>>(),
+-    callTool: vi.fn(async (_request: unknown) => ({
++    callTool: vi.fn(async (_request: unknown, _schema?: unknown, _options?: unknown) => ({
+         content: [{ type: 'text', text: 'forwarded' }],
+         isError: false
+     }))
+@@ -37,8 +38,8 @@ vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
+     Client: class {
+         async connect(): Promise<void> {}
+ 
+-        async callTool(request: unknown): Promise<unknown> {
+-            return harness.callTool(request)
++        async callTool(...args: [unknown, unknown?, unknown?]): Promise<unknown> {
++            return harness.callTool(...args)
+         }
+     }
+ }))
+@@ -739,6 +740,8 @@ setInterval(() => {}, 1000)
+             'session_job',
+             'session_waiting',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+         ].sort())
+         expect(harness.tools.has('link_pr')).toBe(false)
+     })
+@@ -827,6 +830,21 @@ setInterval(() => {}, 1000)
+         ])
+     })
+ 
++    it('lets delete_peer wait for the user, passes on a cancel and reports a failure', async () => {
++        await runHappyMcpStdioBridge(['--url', 'http://127.0.0.1:43006', '--tools', 'delete_peer'])
++        const handler = harness.tools.get('delete_peer') as unknown as
++            (args: unknown, extra: { signal: AbortSignal }) => Promise<{ isError?: boolean }>
++        const { signal } = new AbortController()
++        await handler({ sessionId: 's1' }, { signal })
++        expect(harness.callTool).toHaveBeenCalledWith(
++            { name: 'delete_peer', arguments: { sessionId: 's1' } },
++            undefined,
++            { signal, timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS }
++        )
++        harness.callTool.mockRejectedValueOnce(new Error('gone'))
++        expect(await handler({ sessionId: 's1' }, { signal })).toMatchObject({ isError: true })
++    })
++
+     it('registers list_peers when included in --tools', async () => {
+         await runHappyMcpStdioBridge([
+             '--url',
+@@ -892,6 +910,8 @@ setInterval(() => {}, 1000)
+             'session_waiting',
+             'ping_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'inspect_peer',
+             'list_peers',
+             'search_peers',
+diff --git a/cli/src/codex/happyMcpStdioBridge.ts b/cli/src/codex/happyMcpStdioBridge.ts
+index 3bcfa2b7a3ae1d8f95e72169d51ecdd0a893c621..4367018356a97c8e96ae18c26a4abc86ee42245e 100644
+--- a/cli/src/codex/happyMcpStdioBridge.ts
++++ b/cli/src/codex/happyMcpStdioBridge.ts
+@@ -40,6 +40,8 @@ import {
+ } from '@hapi/protocol';
+ import { CREATABLE_AGENT_FLAVORS } from '@hapi/protocol/modes';
+ import { PermissionModeSchema } from '@hapi/protocol/schemas';
++import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
++import { PEER_ACTION_TOOLS } from '@/modules/sessionControl/peerActionMcp';
+ import { isPeerToolsDisabled, PEER_TOOL_NAMES } from '@/modules/common/peerTools';
+ import {
+   overlayOwnerAllowsDisplayLinks,
+@@ -73,6 +75,7 @@ const DEFAULT_TOOL_NAMES = [
+   'ping_peer',
+   'inspect_peer',
+   'spawn_peer',
++  ...PEER_ACTION_TOOLS.map((tool) => tool.name),
+   SESSION_JOB_TOOL_NAME,
+   SESSION_WAITING_TOOL_NAME,
+ ];
+@@ -687,6 +690,25 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
+       );
+     }
+ 
++    for (const { name, config } of PEER_ACTION_TOOLS) {
++      if (!toolNames.has(name)) continue;
++      server.registerTool<any, any>(name, config, async (args: Record<string, unknown>, extra: { signal?: AbortSignal }) => {
++        try {
++          const client = await ensureHttpClient();
++          // The call waits for the user; canceling it here withdraws the question.
++          return await client.callTool({ name, arguments: args }, undefined, {
++            signal: extra.signal,
++            timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS,
++          }) as any;
++        } catch (error) {
++          return {
++            content: [{ type: 'text' as const, text: `Failed: ${error instanceof Error ? error.message : String(error)}` }],
++            isError: true,
++          };
++        }
++      });
++    }
++
+     const inspectPeerInputSchema: z.ZodTypeAny = z.object({
+       sessionIdPrefix: z.string().trim().min(1).describe(SESSION_ID_PREFIX_PARAM_DESCRIPTION),
+       messageLimit: z.number().int().min(1).max(100).optional().describe(
+diff --git a/cli/src/codex/shared/root.ts b/cli/src/codex/shared/root.ts
+index 489c945ef8f7315810be4e95ea6a4bca41909084..7b13e32cc1dbc0d3840d723b215d432c5fb3615f 100644
+--- a/cli/src/codex/shared/root.ts
++++ b/cli/src/codex/shared/root.ts
+@@ -116,6 +116,7 @@ export class SharedCodexRoot {
+ 
+     constructor(readonly bootstrap: SessionBootstrapResult, private readonly host: RootHost) {
+         this.session = bootstrap.session;
++        this.session.permissionModeSource = () => this.settings.permissionMode;
+         this.client = new CodexAppServerClient({ endpoint: host.endpoint, token: host.token, cwd: bootstrap.workingDirectory });
+         // The Hub can cache the first picker request before activate() registers controls.
+         this.session.rpcHandlerManager.registerHandler(RPC_METHODS.ListSkills, () => this.listSessionSkills());
+diff --git a/cli/src/codex/utils/buildHapiMcpBridge.test.ts b/cli/src/codex/utils/buildHapiMcpBridge.test.ts
+index 9b18c7c62d4f0f46441758a06b41b4b608f1c596..36a17348aac1b57b74b0ea4324fe02a4ae25915a 100644
+--- a/cli/src/codex/utils/buildHapiMcpBridge.test.ts
++++ b/cli/src/codex/utils/buildHapiMcpBridge.test.ts
+@@ -33,6 +33,8 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
+             'ping_peer',
+             'inspect_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'session_job',
+             'session_waiting',
+             ...(options.skillLookup ? ['skill_lookup'] as const : []),
+@@ -103,7 +105,7 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             '--url',
+             'http://127.0.0.1:43006/',
+             '--tools',
+-            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,session_job,session_waiting,skill_lookup',
++            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting,skill_lookup',
+             '--hapi-session-id',
+             'hub-session-1',
+         ])
+@@ -115,6 +117,9 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             change_title: { approval_mode: 'approve' },
+             list_peers: { approval_mode: 'approve' },
+             search_peers: { approval_mode: 'approve' },
++            // Their handler asks the user, so Codex's Auto Review must not decide.
++            answer_peer_permission: { approval_mode: 'approve' },
++            delete_peer: { approval_mode: 'approve' },
+             session_job: { approval_mode: 'approve' },
+             session_waiting: { approval_mode: 'approve' },
+             skill_lookup: { approval_mode: 'approve' }
+@@ -140,7 +145,7 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             '--url',
+             'http://127.0.0.1:43006/',
+             '--tools',
+-            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,session_job,session_waiting',
++            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting',
+             '--hapi-session-id',
+             'hub-session-1',
+         ])
+@@ -152,6 +157,9 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             change_title: { approval_mode: 'approve' },
+             list_peers: { approval_mode: 'approve' },
+             search_peers: { approval_mode: 'approve' },
++            // Their handler asks the user, so Codex's Auto Review must not decide.
++            answer_peer_permission: { approval_mode: 'approve' },
++            delete_peer: { approval_mode: 'approve' },
+             session_job: { approval_mode: 'approve' },
+             session_waiting: { approval_mode: 'approve' }
+         })
+diff --git a/cli/src/codex/utils/buildHapiMcpBridge.ts b/cli/src/codex/utils/buildHapiMcpBridge.ts
+index 5648c97dc897ffd76c764b211797ba8bc754685f..8a26d75498f5e7562ed4a9a0cce345ba16b12ac2 100644
+--- a/cli/src/codex/utils/buildHapiMcpBridge.ts
++++ b/cli/src/codex/utils/buildHapiMcpBridge.ts
+@@ -9,6 +9,8 @@ import { startHappyServer, type HapiMcpToolName } from '@/claude/utils/startHapp
+ import { getHappyCliCommand } from '@/utils/spawnHappyCLI';
+ import type { ApiSessionClient } from '@/api/apiSession';
+ import { exportHapiSessionEnv } from '@/agent/hapiSessionEnv';
++import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
++import { PEER_ACTION_TOOLS } from '@/modules/sessionControl/peerActionMcp';
+ import { isPeerToolsDisabled } from '@/modules/common/peerTools';
+ import { isDisplayLinksToolName } from '@hapi/protocol';
+ import type { CodexMcpServerConfig } from './codexMcpServers';
+@@ -166,6 +168,15 @@ export async function buildHapiMcpBridge(
+             approval_mode: 'approve'
+         };
+     }
++    // Their handler asks the user itself outside YOLO modes. A native prompt could
++    // be answered by Codex's Auto Review instead.
++    for (const { name } of PEER_ACTION_TOOLS) {
++        if (!isPeerToolsDisabled() && enabledTools.has(name)) {
++            tools[name] = {
++                approval_mode: 'approve'
++            };
++        }
++    }
+     // ping_peer / inspect_peer / spawn_peer are registered on the HTTP MCP
+     // server / stdio bridge, but are not auto-approved: they target another
+     // session (resume + inject, read peer histories, or create + inject).
+@@ -184,6 +195,8 @@ export async function buildHapiMcpBridge(
+             hapi: {
+                 command: bridgeCommand.command,
+                 args: bridgeCommand.args,
++                // Codex setting: leaves the user time to answer an approval card.
++                tool_timeout_sec: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000,
+                 tools
+             }
+         }
+diff --git a/cli/src/commands/help.ts b/cli/src/commands/help.ts
+index 8960fbcc92dd4a6d49fe7d120afdfc67cd969f8b..e090d641ce3365a7c3157e645b6a7f9d0d08c940 100644
+--- a/cli/src/commands/help.ts
++++ b/cli/src/commands/help.ts
+@@ -34,6 +34,9 @@ Commands:
+   hapi group <id>            Show or change a session's group
+   hapi rename <id> <title>   Change a session's title
+   hapi archive <id>          Stop a session and keep its history
++  hapi delete <id>           Permanently delete an inactive session
++  hapi approve <id> …        List or approve a session's permission requests
++  hapi deny <id> …           List or deny a session's permission requests
+   hapi usage [--json]        When agents were working, across machines
+   hapi mcp                   Start the MCP stdio bridge
+ 
+diff --git a/cli/src/commands/registry.ts b/cli/src/commands/registry.ts
+index 15f2b568f3b83936a51836864dd605f9122555ac..1ea9e360b01314c38ef5c83c7e4c43af64a1f7c2 100644
+--- a/cli/src/commands/registry.ts
++++ b/cli/src/commands/registry.ts
+@@ -61,6 +61,9 @@ const commandMap = new Map<string, () => Promise<CommandDefinition>>([
+     ['rename', sessionControl('rename')],
+     ['set-model', sessionControl('set-model')],
+     ['set-effort', sessionControl('set-effort')],
++    ['approve', sessionControl('approve')],
++    ['deny', sessionControl('deny')],
++    ['delete', sessionControl('delete')],
+     ['job', async () => (await import('./job')).jobCommand],
+     ['usage', async () => (await import('./usage')).usageCommand]
+ ])
+diff --git a/cli/src/commands/sessionControl.ts b/cli/src/commands/sessionControl.ts
+index d6ff0fa730fef3beafed27ed82634d4437b04bcc..ade669bbc0df61a4039b2a32c8a1d11ea176a8c8 100644
+--- a/cli/src/commands/sessionControl.ts
++++ b/cli/src/commands/sessionControl.ts
+@@ -1,11 +1,16 @@
+ import chalk from 'chalk'
+ import { stripTerminalControls } from '@hapi/protocol/peerDisplayTitle'
+ import { initializeToken } from '@/ui/tokenInit'
+-import { PingPeerError, exitCodeForPingPeerError } from '@/modules/pingPeer/pingPeer'
++import { HAPI_SESSION_ID_ENV } from '@/agent/hapiSessionEnv'
++import { PingPeerError, exitCodeForPingPeerError, formatRequestArguments } from '@/modules/pingPeer/pingPeer'
+ import {
+     archiveSession,
++    assertShellMayDecide,
+     changeSessionGroup,
+     getSessionGroup,
++    listPeerRequests,
++    preparePermissionAnswer,
++    prepareSessionDelete,
+     renameSession,
+     setSessionEffort,
+     setSessionModel,
+@@ -19,6 +24,7 @@ type Spec = {
+     usage: string[]
+     notes: string[]
+     flags?: string[]
++    fullId?: boolean
+     /** Returns the action, which returns the lines to print, or null when the arguments do not fit. */
+     parse: (args: string[], flags: Set<string>) => (() => Promise<string[]>) | null
+ }
+@@ -28,6 +34,39 @@ const label = (session: SessionRef): string => `${session.id} (${session.name})`
+ /** Output can quote arguments and hub data. Line breaks stay. */
+ const printable = (text: string): string => text.split('\n').map((line) => stripTerminalControls(line)).join('\n')
+ 
++const callerSessionId = (): string | undefined => process.env[HAPI_SESSION_ID_ENV]?.trim() || undefined
++const YOLO_NOTE = 'A shell inside an agent session may do this only in YOLO mode.'
++
++function permissionSpec(name: 'approve' | 'deny'): Spec {
++    return {
++        name,
++        summary: `${name === 'approve' ? 'Approve' : 'Deny'} a permission request of a session`,
++        usage: [
++            `hapi ${name} <session>               List its pending requests`,
++            `hapi ${name} <session> <request-id>  ${name === 'approve' ? 'Approve' : 'Deny'} one request`
++        ],
++        notes: ['Listing works everywhere. Answering in a shell inside an agent session needs YOLO mode.'],
++        parse: ([target, requestId, ...rest]) => {
++            if (!target || rest.length > 0) return null
++            if (!requestId) {
++                return async () => {
++                    const { session, requests } = await listPeerRequests(target)
++                    if (requests.length === 0) return [`${label(session)} has no pending requests`]
++                    return requests.map((request) =>
++                        `${request.id}  ${JSON.stringify(request.tool)} ${formatRequestArguments(request.arguments)}`)
++                }
++            }
++            return async () => {
++                const options = { callerSessionId: callerSessionId() }
++                await assertShellMayDecide('answer_peer_permission', options)
++                const action = await preparePermissionAnswer(target, requestId, name === 'approve', options)
++                await action.run()
++                return [`${name === 'approve' ? 'approved' : 'denied'} ${requestId} in ${label(action.session)}`]
++            }
++        }
++    }
++}
++
+ const SPECS: Spec[] = [
+     {
+         name: 'group',
+@@ -110,6 +149,25 @@ const SPECS: Spec[] = [
+             if (!session || !effort || rest.length > 0) return null
+             return async () => [`${label(await setSessionEffort(session, effort))} now uses effort ${effort}`]
+         }
++    },
++    permissionSpec('approve'),
++    permissionSpec('deny'),
++    {
++        name: 'delete',
++        summary: 'Permanently delete an inactive session',
++        usage: ['hapi delete <full-session-id>'],
++        fullId: true,
++        notes: ['This cannot be undone. Needs the full id. Archive a running session first.', YOLO_NOTE],
++        parse: ([session, ...rest]) => {
++            if (!session || rest.length > 0) return null
++            return async () => {
++                const options = { callerSessionId: callerSessionId() }
++                await assertShellMayDecide('delete_peer', options)
++                const action = await prepareSessionDelete(session, options)
++                await action.run()
++                return [`${label(action.session)} deleted`]
++            }
++        }
+     }
+ ]
+ 
+@@ -121,7 +179,7 @@ ${chalk.bold('Usage:')}
+ ${spec.usage.map((line) => `  ${line}`).join('\n')}
+ 
+ ${chalk.bold('Notes:')}
+-${[...spec.notes, '<session> is an id or a unique id prefix.'].map((line) => `  ${line}`).join('\n')}
++${[...spec.notes, ...(spec.fullId ? [] : ['<session> is an id or a unique id prefix.'])].map((line) => `  ${line}`).join('\n')}
+ `
+ }
+ 
+diff --git a/cli/src/modules/common/peerTools.ts b/cli/src/modules/common/peerTools.ts
+index 62487976f4a259c7105efb4d9bf7e7ab2f9d04ac..7cd8a36bd1b168aa887634963da10d6c143e7eca 100644
+--- a/cli/src/modules/common/peerTools.ts
++++ b/cli/src/modules/common/peerTools.ts
+@@ -1,18 +1,25 @@
+ /**
+  * Kill switch for the peer-session MCP tools (`list_peers` / `search_peers` /
+- * `inspect_peer` / `ping_peer` / `spawn_peer`).
++ * `inspect_peer` / `ping_peer` / `spawn_peer` / `answer_peer_permission` / `delete_peer`).
+  *
+  * Set `HAPI_DISABLE_PEER_TOOLS=1` in the runner environment to stop wrapped
+  * agents from browsing, messaging, or spawning other HAPI sessions:
+  * the tools are not registered on the session MCP server, not advertised via
+  * `--allowedTools` / `--tools`, and the peer steer block is dropped from
+  * flavor system prompts. The core module refuses as defense in depth, so
+- * `hapi ping-peer` / `inspect-peer` / `search-peers` / `spawn-peer` from inside a wrapped agent shell fails
++ * `hapi ping-peer` / `inspect-peer` / `search-peers` / `spawn-peer` / `approve` / `deny` / `delete`
++ * from inside a wrapped agent shell fails
+  * loudly instead of silently bypassing the switch. Operators who keep the
+  * variable unset in their interactive shell keep full CLI access.
+  */
+ 
+-export const PEER_TOOL_NAMES = ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'] as const;
++export const ANSWER_PEER_PERMISSION_TOOL_NAME = 'answer_peer_permission';
++export const DELETE_PEER_TOOL_NAME = 'delete_peer';
++
++export const PEER_TOOL_NAMES = [
++    'list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer',
++    ANSWER_PEER_PERMISSION_TOOL_NAME, DELETE_PEER_TOOL_NAME
++] as const;
+ 
+ export function isPeerToolsDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+     return ['true', '1', 'yes'].includes((env.HAPI_DISABLE_PEER_TOOLS ?? '').toLowerCase());
+diff --git a/cli/src/modules/common/permission/settleStaleRequests.ts b/cli/src/modules/common/permission/settleStaleRequests.ts
+index 6194d0039fe29904ade6aca288041b41c3365f63..9d31ad31b6f536f7a59c3bc86abaa0f6661f0acf 100644
+--- a/cli/src/modules/common/permission/settleStaleRequests.ts
++++ b/cli/src/modules/common/permission/settleStaleRequests.ts
+@@ -18,7 +18,7 @@ export const STALE_REQUEST_REASON = 'The agent process that asked this has stopp
+  * approve/deny buttons that do nothing. If the new process asks again, the
+  * request gets its own id on the same call card (see allocateRequestId).
+  */
+-export function settleRequestsOfPreviousAgentProcess(backend: AgentBackend, session: SessionWithAgentState): void {
++export function settleRequestsOfPreviousAgentProcess(backend: Pick<AgentBackend, 'hasLiveRequest'>, session: SessionWithAgentState): void {
+     const hasLiveRequest = backend.hasLiveRequest?.bind(backend);
+     if (!hasLiveRequest) return;
+     const stored = session.getAgentStateSnapshot?.()?.requests;
+diff --git a/cli/src/modules/pingPeer/inspectPeer.test.ts b/cli/src/modules/pingPeer/inspectPeer.test.ts
+index 5f1f4a1dcb36a643e9fd8839a967946e762bc473..751a071d29e258fcfd23c4a4ce94581d7be3f30f 100644
+--- a/cli/src/modules/pingPeer/inspectPeer.test.ts
++++ b/cli/src/modules/pingPeer/inspectPeer.test.ts
+@@ -324,6 +324,7 @@ describe('formatInspectPeerReport', () => {
+             lifecycleState: null,
+             groupLeader: { id: 'lead-1', name: 'Lead' },
+             groupMemberCount: 0,
++            pendingRequests: [{ id: 'r1', tool: 'Bash', arguments: '{"command":"ls"}' }],
+             updatedAt: 1_700_000_000_000,
+             messages: [
+                 { id: '1', role: 'user', text: 'hello', createdAt: 1 },
+@@ -333,6 +334,7 @@ describe('formatInspectPeerReport', () => {
+         expect(report).toContain('7d55ed21-8a9f-4309-b4f8-30069df36b4b')
+         expect(report).toContain('hub runner version governance')
+         expect(report).toContain('group: member of lead-1 (Lead)')
++        expect(report).toContain('pending request "r1": "Bash" {"command":"ls"}')
+         expect(report).toContain('[user] hello')
+         expect(report).toContain('[agent] world')
+         expect(report).toContain('/sessions/7d55ed21-8a9f-4309-b4f8-30069df36b4b')
+diff --git a/cli/src/modules/pingPeer/pingPeer.ts b/cli/src/modules/pingPeer/pingPeer.ts
+index ed7049da5f7cfc0b80db3722d3a65c98b1aa8540..4016657c213379a08284e26a669715e5e155f479 100644
+--- a/cli/src/modules/pingPeer/pingPeer.ts
++++ b/cli/src/modules/pingPeer/pingPeer.ts
+@@ -20,6 +20,7 @@ import {
+     hasActiveSteeringTurn,
+     type MessageDeliveryMode,
+ } from '@hapi/protocol'
++import type { PermissionMode } from '@hapi/protocol/types'
+ import { extractSessionCitationIds, normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
+ import { configuration } from '@/configuration'
+ import { isPeerToolsDisabled } from '@/modules/common/peerTools'
+@@ -56,7 +57,7 @@ export class PingPeerError extends Error {
+  * surface refuse earlier, but any other caller (stale --tools bridge, shell
+  * `hapi ping-peer` from a wrapped agent) lands here and fails loudly.
+  */
+-function assertPeerToolsEnabled(): void {
++export function assertPeerToolsEnabled(): void {
+     if (isPeerToolsDisabled()) {
+         throw new PingPeerError(
+             'disabled',
+@@ -71,7 +72,9 @@ export type PingPeerSessionSummary = {
+     thinking?: boolean
+     backgroundTaskCount?: number
+     derivedToolWork?: boolean
+-    agentState?: { steeringActive?: boolean; controlledByUser?: boolean; requests?: Record<string, unknown> | null } | null
++    agentState?: { steeringActive?: boolean; controlledByUser?: boolean; requests?: Record<string, { tool: string; arguments?: unknown }> | null } | null
++    permissionMode?: PermissionMode
++    attachedJob?: unknown
+     updatedAt?: number
+     metadata?: {
+         name?: string
+@@ -1114,6 +1117,7 @@ export type InspectPeerResult = {
+     groupLeader: { id: string; name: string } | null
+     /** Members this session leads; 0 for a session that is a member itself. */
+     groupMemberCount: number
++    pendingRequests: Array<{ id: string; tool: string; arguments: string }>
+     updatedAt: number | null
+     messages: InspectPeerMessage[]
+ }
+@@ -1263,6 +1267,10 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
+         lifecycleState: typeof meta?.lifecycleState === 'string' ? meta.lifecycleState : null,
+         groupLeader: groupLeader ? { id: groupLeader.id, name: resolvePeerSessionLabel(groupLeader) } : null,
+         groupMemberCount: groupMembersOf(sessions, matched.id).length,
++        pendingRequests: pendingPeerRequests(live).map((request) => ({
++            ...request,
++            arguments: formatRequestArguments(request.arguments)
++        })),
+         updatedAt: typeof live.updatedAt === 'number'
+             ? live.updatedAt
+             : typeof matched.updatedAt === 'number'
+@@ -1272,6 +1280,23 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
+     }
+ }
+ 
++export type PeerRequest = { id: string; tool: string; arguments: unknown }
++
++export function pendingPeerRequests(session: PingPeerSessionSummary): PeerRequest[] {
++    return Object.entries(session.agentState?.requests ?? {})
++        .map(([id, request]) => ({ id, tool: request.tool, arguments: request.arguments }))
++}
++
++const MAX_REQUEST_ARGUMENTS_CHARS = 4_000
++
++export function formatRequestArguments(value: unknown): string {
++    const text = JSON.stringify(value) ?? ''
++    // Whoever answers must know that part of the request is missing here.
++    return text.length > MAX_REQUEST_ARGUMENTS_CHARS
++        ? `${text.slice(0, MAX_REQUEST_ARGUMENTS_CHARS)} [cut: ${text.length} characters in total]`
++        : text
++}
++
+ function formatGroupLines(result: InspectPeerResult): string[] {
+     if (result.groupLeader) return [`group: member of ${result.groupLeader.id} (${result.groupLeader.name})`]
+     if (result.groupMemberCount > 0) return [`group: leader, members: ${result.groupMemberCount}`]
+@@ -1292,6 +1317,8 @@ export function formatInspectPeerReport(result: InspectPeerResult): string {
+         `cwd: ${result.path ?? '(unknown)'}`,
+         ...formatGroupLines(result),
+         `updatedAt: ${result.updatedAt ?? '(unknown)'}`,
++        ...result.pendingRequests.map((request) =>
++            `pending request ${JSON.stringify(request.id)}: ${JSON.stringify(request.tool)} ${request.arguments}`),
+         `messages (text snippets, newest page): ${result.messages.length}`
+     ]
+     if (result.messages.length === 0) {
+diff --git a/cli/src/modules/sessionControl/humanApproval.ts b/cli/src/modules/sessionControl/humanApproval.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..29f1c100d259cce1584fb13c9b67374382751123
+--- /dev/null
++++ b/cli/src/modules/sessionControl/humanApproval.ts
+@@ -0,0 +1,115 @@
++import { randomUUID } from 'node:crypto'
++import type { PermissionMode } from '@hapi/protocol/types'
++import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
++import type { ApiSessionClient } from '@/api/apiSession'
++import { settleRequestsOfPreviousAgentProcess } from '@/modules/common/permission/settleStaleRequests'
++
++/** How long a call waits for the user. MCP clients of these tools must allow more. */
++export const HUMAN_APPROVAL_TIMEOUT_MS = 10 * 60_000
++export const HUMAN_APPROVAL_CLIENT_TIMEOUT_MS = HUMAN_APPROVAL_TIMEOUT_MS + 60_000
++
++const REQUEST_PREFIX = 'hapi-approval:'
++const WITHDRAWN_CHECK_MS = 1_000
++
++/** A request that only a person may answer. */
++export const isHumanApprovalId = (id: string): boolean => id.startsWith(REQUEST_PREFIX)
++
++/** Requests this process is waiting on. Any other one is left over from a dead process. */
++const waiting = new Set<string>()
++
++/** Settle cards of an earlier process of this session; nothing can answer them any more. */
++export function clearStaleApprovals(client: Pick<ApiSessionClient, 'updateAgentState'> & Partial<Pick<ApiSessionClient, 'getAgentStateSnapshot'>>): void {
++    const isStale = (id: string) => isHumanApprovalId(id) && !waiting.has(id)
++    if (!Object.keys(client.getAgentStateSnapshot?.()?.requests ?? {}).some(isStale)) return
++    settleRequestsOfPreviousAgentProcess({ hasLiveRequest: (id) => !isStale(id) }, client)
++}
++
++/**
++ * Modes in which the user handed every decision to the agent. Auto, Auto
++ * Review and Safe Yolo are not among them: there a model or a rule decides.
++ */
++export function isYoloMode(mode: PermissionMode | null | undefined): boolean {
++    return mode === 'yolo' || mode === 'bypassPermissions' || mode === 'always-proceed'
++}
++
++type ApprovalClient = Pick<ApiSessionClient, 'updateAgentState' | 'getAgentStateSnapshot' | 'getPermissionMode'> & {
++    rpcHandlerManager: Pick<ApiSessionClient['rpcHandlerManager'], 'intercept'>
++}
++
++export type HumanApproval = { approved: true } | { approved: false; declined?: true; reason: string }
++
++function completionOf(result: HumanApproval) {
++    if (result.approved) return { status: 'approved', decision: 'approved' } as const
++    if (result.declined) return { status: 'denied', decision: 'denied', reason: result.reason } as const
++    return { status: 'canceled', decision: 'abort', reason: result.reason } as const
++}
++
++/**
++ * Asks the user on this session's HAPI permission card, whatever the agent's
++ * own permission system would decide. Skipped in YOLO modes.
++ */
++export async function requireHumanApproval(
++    client: ApprovalClient,
++    request: { tool: string; arguments: unknown; signal?: AbortSignal; timeoutMs?: number }
++): Promise<HumanApproval> {
++    if (request.signal?.aborted) return { approved: false, reason: 'The call was canceled.' }
++    if (isYoloMode(client.getPermissionMode())) return { approved: true }
++
++    const id = REQUEST_PREFIX + randomUUID()
++    const entry = { tool: request.tool, arguments: request.arguments, createdAt: Date.now() }
++    let shown = false
++    let settle!: (result: HumanApproval) => void
++    const answer = new Promise<HumanApproval>((resolve) => { settle = resolve })
++
++    const removeInterceptor = client.rpcHandlerManager.intercept(RPC_METHODS.Permission, (raw) => {
++        const response = raw as { id?: unknown; approved?: unknown; decision?: unknown } | null
++        if (response?.id !== id) return false
++        if (response.approved === true) settle({ approved: true })
++        else if (response.decision === 'abort') settle({ approved: false, reason: 'The user stopped the call.' })
++        else settle({ approved: false, declined: true, reason: 'The user declined.' })
++        return true
++    })
++    const onAbort = () => settle({ approved: false, reason: 'The call was canceled.' })
++    request.signal?.addEventListener('abort', onAbort, { once: true })
++    const timeout = setTimeout(
++        () => settle({ approved: false, reason: 'The user did not answer in time.' }),
++        request.timeoutMs ?? HUMAN_APPROVAL_TIMEOUT_MS
++    )
++    // Stopping the turn makes the agent's own handler cancel every pending request.
++    const withdrawn = setInterval(() => {
++        const state = client.getAgentStateSnapshot()
++        const present = Boolean(state?.requests?.[id])
++        // It can be shown and canceled between two checks, so look among the settled ones too.
++        if ((shown && !present) || state?.completedRequests?.[id]) settle({ approved: false, reason: 'The request was canceled.' })
++        shown ||= present
++    }, WITHDRAWN_CHECK_MS)
++
++    waiting.add(id)
++    try {
++        client.updateAgentState((state) => ({ ...state, requests: { ...state.requests, [id]: entry } }))
++        const result = await answer
++        client.updateAgentState((state) => {
++            if (!state.requests?.[id]) return state
++            const { [id]: _answered, ...requests } = state.requests
++            return {
++                ...state,
++                requests,
++                completedRequests: {
++                    ...state.completedRequests,
++                    [id]: {
++                        ...entry,
++                        completedAt: Date.now(),
++                        ...completionOf(result)
++                    }
++                }
++            }
++        })
++        return result
++    } finally {
++        waiting.delete(id)
++        clearTimeout(timeout)
++        clearInterval(withdrawn)
++        request.signal?.removeEventListener('abort', onAbort)
++        removeInterceptor()
++    }
++}
+diff --git a/cli/src/modules/sessionControl/peerActionMcp.test.ts b/cli/src/modules/sessionControl/peerActionMcp.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c78ff15111c6d52893c877aa998a46d51d6dc77d
+--- /dev/null
++++ b/cli/src/modules/sessionControl/peerActionMcp.test.ts
+@@ -0,0 +1,135 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import type { AgentState } from '@hapi/protocol/schemas'
++import type { PermissionMode } from '@hapi/protocol/types'
++import { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager'
++import { clearStaleApprovals, requireHumanApproval } from './humanApproval'
++import { PEER_ACTION_TOOLS } from './peerActionMcp'
++import * as control from './sessionControl'
++
++const request = { tool: 'mcp__hapi__delete_peer', arguments: { sessionId: 's1' } }
++
++function session(mode?: PermissionMode) {
++    let state: AgentState = {}
++    const rpc = new RpcHandlerManager({ scopePrefix: 'me' })
++    const native = vi.fn()
++    rpc.registerHandler('permission', native)
++    return {
++        client: {
++            sessionId: 'me',
++            rpcHandlerManager: rpc,
++            getPermissionMode: () => mode,
++            getAgentStateSnapshot: () => state,
++            updateAgentState: (handler: (current: AgentState) => AgentState) => { state = handler(state) }
++        },
++        native,
++        state: () => state,
++        pendingId: () => Object.keys(state.requests ?? {})[0],
++        clear: () => { state = {} },
++        answer: (id: string | undefined, approved: boolean) =>
++            rpc.handleRequest({ method: 'me:permission', params: JSON.stringify({ id, approved }) })
++    }
++}
++
++describe('requireHumanApproval', () => {
++    beforeEach(() => { vi.useFakeTimers() })
++    afterEach(() => { vi.useRealTimers() })
++
++    it.each(['yolo', 'bypassPermissions', 'always-proceed'] as const)('does not ask in %s', async (mode) => {
++        const me = session(mode)
++        expect(await requireHumanApproval(me.client, request)).toEqual({ approved: true })
++        expect(me.pendingId()).toBeUndefined()
++    })
++
++    it.each([undefined, 'default', 'auto', 'autoReview', 'safe-yolo', 'acceptEdits'] as const)('waits for the user in %s', async (mode) => {
++        const me = session(mode)
++        const approval = requireHumanApproval(me.client, request)
++        await me.answer('native-request', true)
++        expect(me.native).toHaveBeenCalledTimes(1)
++        const id = me.pendingId()!
++        await me.answer(id, true)
++        expect(await approval).toEqual({ approved: true })
++        expect(me.native).toHaveBeenCalledTimes(1)
++        expect(me.state().requests).toEqual({})
++        expect(me.state().completedRequests?.[id]).toMatchObject({ status: 'approved', tool: request.tool })
++    })
++
++    it('removes the card of a dead process but not one still waiting', async () => {
++        const me = session('auto')
++        me.client.updateAgentState(() => ({ requests: {
++            'hapi-approval:dead': { tool: 'x', arguments: {} },
++            native: { tool: 'Bash', arguments: {} }
++        } }))
++        const approval = requireHumanApproval(me.client, request)
++        clearStaleApprovals(me.client)
++        const ids = Object.keys(me.state().requests ?? {})
++        expect(ids).toHaveLength(2)
++        expect(ids).not.toContain('hapi-approval:dead')
++        expect(me.state().completedRequests?.['hapi-approval:dead']).toMatchObject({ status: 'canceled' })
++        await me.answer(ids.find((id) => id !== 'native'), true)
++        expect(await approval).toEqual({ approved: true })
++    })
++
++    it('does not run a call that was canceled before it started, even in YOLO mode', async () => {
++        expect(await requireHumanApproval(session('yolo').client, { ...request, signal: AbortSignal.abort() }))
++            .toMatchObject({ approved: false })
++    })
++
++    it('is refused when the user declines, does not answer, or stops the turn, and when the call is canceled', async () => {
++        const declined = session('auto')
++        const declinedApproval = requireHumanApproval(declined.client, request)
++        await declined.answer(declined.pendingId(), false)
++        expect(await declinedApproval).toMatchObject({ approved: false })
++
++        const late = session('auto')
++        const lateApproval = requireHumanApproval(late.client, { ...request, timeoutMs: 5_000 })
++        await vi.advanceTimersByTimeAsync(5_000)
++        expect(await lateApproval).toMatchObject({ approved: false })
++        expect(late.pendingId()).toBeUndefined()
++        expect(Object.values(late.state().completedRequests ?? {})[0]).toMatchObject({ status: 'canceled' })
++
++        const stopped = session('auto')
++        const stoppedApproval = requireHumanApproval(stopped.client, request)
++        await vi.advanceTimersByTimeAsync(1_000)
++        stopped.clear()
++        await vi.advanceTimersByTimeAsync(1_000)
++        expect(await stoppedApproval).toMatchObject({ approved: false })
++
++        const stoppedAtOnce = session('auto')
++        const stoppedAtOnceApproval = requireHumanApproval(stoppedAtOnce.client, request)
++        stoppedAtOnce.client.updateAgentState(({ requests }) => ({
++            requests: {},
++            completedRequests: Object.fromEntries(Object.entries(requests ?? {}).map(([id, entry]) => [id, { ...entry, status: 'canceled' as const }]))
++        }))
++        await vi.advanceTimersByTimeAsync(1_000)
++        expect(await stoppedAtOnceApproval).toMatchObject({ approved: false })
++
++        const controller = new AbortController()
++        const canceled = session('auto')
++        const canceledApproval = requireHumanApproval(canceled.client, { ...request, signal: controller.signal })
++        controller.abort()
++        expect(await canceledApproval).toMatchObject({ approved: false })
++        expect(canceled.pendingId()).toBeUndefined()
++    })
++})
++
++describe('peer action tools', () => {
++    afterEach(() => { vi.restoreAllMocks() })
++
++    it('runs the action only after approval and shows the user what it does', async () => {
++        const run = vi.fn(async () => {})
++        const details = { action: 'delete', session: 'Old', sessionId: 's1' }
++        vi.spyOn(control, 'prepareSessionDelete').mockResolvedValue({ session: { id: 's1', name: 'Old' }, details, run })
++        const tool = PEER_ACTION_TOOLS.find(({ name }) => name === 'delete_peer')!
++
++        for (const approved of [false, true]) {
++            const me = session('auto')
++            const call = tool.run(me.client, { sessionId: 's1' })
++            await vi.waitFor(() => expect(me.pendingId()).toBeDefined())
++            expect(me.state().requests?.[me.pendingId()!]).toMatchObject({ arguments: details })
++            expect(run).not.toHaveBeenCalled()
++            await me.answer(me.pendingId(), approved)
++            expect((await call).isError).toBe(!approved)
++        }
++        expect(run).toHaveBeenCalledTimes(1)
++    })
++})
+diff --git a/cli/src/modules/sessionControl/peerActionMcp.ts b/cli/src/modules/sessionControl/peerActionMcp.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a2ce6c498dc060e6231e3e76fcdcb0d91a77c78
+--- /dev/null
++++ b/cli/src/modules/sessionControl/peerActionMcp.ts
+@@ -0,0 +1,81 @@
++import { z } from 'zod'
++import { SESSION_ID_PREFIX_PARAM_DESCRIPTION } from '@hapi/protocol/sessionCitation'
++import type { ApiSessionClient } from '@/api/apiSession'
++import { ANSWER_PEER_PERMISSION_TOOL_NAME, DELETE_PEER_TOOL_NAME } from '@/modules/common/peerTools'
++import { requireHumanApproval } from './humanApproval'
++import { preparePermissionAnswer, prepareSessionDelete, type PreparedPeerAction } from './sessionControl'
++
++const USER_APPROVAL_NOTE = 'Outside YOLO mode the call waits until the user approves it. '
++
++export const ANSWER_PEER_PERMISSION_TOOL_DESCRIPTION = 'Approve or deny one pending permission request of another HAPI session. '
++    + 'Read it with inspect_peer first and judge what it would do. '
++    + USER_APPROVAL_NOTE
++    + 'Not for questions or this session\'s own requests.'
++export const DELETE_PEER_TOOL_DESCRIPTION = 'Permanently delete an inactive HAPI session and its history. `hapi archive <id>` only stops it. '
++    + USER_APPROVAL_NOTE
++    + 'Delete only sessions you started or the user named.'
++
++const answerInput = z.object({
++    sessionIdPrefix: z.string().trim().min(1).describe(SESSION_ID_PREFIX_PARAM_DESCRIPTION),
++    requestId: z.string().min(1).describe('Id of the pending request, as shown by inspect_peer'),
++    approve: z.boolean().describe('true approves this one request, false denies it')
++})
++const deleteInput = z.object({
++    sessionId: z.string().trim().min(1).describe('Full session id (not a prefix) of an inactive session')
++})
++
++type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError: boolean }
++type ApprovalClient = Parameters<typeof requireHumanApproval>[0] & Pick<ApiSessionClient, 'sessionId'>
++
++const result = (text: string, isError = false): ToolResult => ({ content: [{ type: 'text', text }], isError })
++
++async function runWithApproval(
++    client: ApprovalClient,
++    tool: string,
++    prepare: () => Promise<PreparedPeerAction>,
++    signal: AbortSignal | undefined
++): Promise<ToolResult> {
++    try {
++        const action = await prepare()
++        const approval = await requireHumanApproval(client, { tool: `mcp__hapi__${tool}`, arguments: action.details, signal })
++        if (!approval.approved) return result(`Not done: ${approval.reason}`, true)
++        await action.run()
++        return result(`Done: ${String(action.details.action)} for ${action.session.id} (${action.session.name})`)
++    } catch (error) {
++        return result(`Failed: ${error instanceof Error ? error.message : String(error)}`, true)
++    }
++}
++
++export const PEER_ACTION_TOOLS = [
++    {
++        name: ANSWER_PEER_PERMISSION_TOOL_NAME,
++        config: {
++            title: 'Answer Peer Permission',
++            description: ANSWER_PEER_PERMISSION_TOOL_DESCRIPTION,
++            inputSchema: answerInput as z.ZodTypeAny
++        },
++        run: (client: ApprovalClient, args: unknown, signal?: AbortSignal) => runWithApproval(
++            client,
++            ANSWER_PEER_PERMISSION_TOOL_NAME,
++            async () => {
++                const { sessionIdPrefix, requestId, approve } = answerInput.parse(args)
++                return preparePermissionAnswer(sessionIdPrefix, requestId, approve, { callerSessionId: client.sessionId })
++            },
++            signal
++        )
++    },
++    {
++        name: DELETE_PEER_TOOL_NAME,
++        config: {
++            title: 'Delete Peer Session',
++            description: DELETE_PEER_TOOL_DESCRIPTION,
++            inputSchema: deleteInput as z.ZodTypeAny
++        },
++        run: (client: ApprovalClient, args: unknown, signal?: AbortSignal) => runWithApproval(
++            client,
++            DELETE_PEER_TOOL_NAME,
++            async () => prepareSessionDelete(deleteInput.parse(args).sessionId, { callerSessionId: client.sessionId }),
++            signal
++        )
++    }
++] as const
+diff --git a/cli/src/modules/sessionControl/sessionControl.test.ts b/cli/src/modules/sessionControl/sessionControl.test.ts
+index 703f672d79e7e171dc6d132bd35120fc24228a86..6b05548a653fd3ade048352dbe40b4f5f1765d25 100644
+--- a/cli/src/modules/sessionControl/sessionControl.test.ts
++++ b/cli/src/modules/sessionControl/sessionControl.test.ts
+@@ -1,12 +1,29 @@
+ import { describe, expect, it, vi } from 'vitest'
+-import { archiveSession, changeSessionGroup, getSessionGroup, setSessionEffort, setSessionModel } from './sessionControl'
++import {
++    archiveSession,
++    assertShellMayDecide,
++    changeSessionGroup,
++    getSessionGroup,
++    preparePermissionAnswer,
++    prepareSessionDelete,
++    setSessionEffort,
++    setSessionModel
++} from './sessionControl'
+ 
+-type Row = { id: string; active?: boolean; thinking?: boolean; metadata: Record<string, unknown> }
++type Row = { id: string; active?: boolean; thinking?: boolean; permissionMode?: string; agentState?: unknown; metadata: Record<string, unknown> }
+ 
+ const rows: Row[] = [
+     { id: 'lead-1', metadata: { name: 'Lead', flavor: 'claude', groupLeaderId: 'lead-1' } },
+     { id: 'member-1', active: true, thinking: true, metadata: { name: 'Member', flavor: 'codex', groupLeaderId: 'lead-1' } },
+     { id: 'orphan-1', active: true, metadata: { name: 'Orphan', flavor: 'agy', groupLeaderId: 'deleted' } },
++    {
++        id: 'asks-1',
++        active: true,
++        permissionMode: 'auto',
++        agentState: { requests: { r1: { tool: 'Bash', arguments: { command: 'ls' } }, 'hapi-approval:1': { tool: 'delete', arguments: {} }, q1: { tool: 'AskUserQuestion', arguments: { questions: [] } } } },
++        metadata: { name: 'Asks', flavor: 'claude' }
++    },
++    { id: 'yolo-1', active: true, permissionMode: 'bypassPermissions', metadata: { name: 'Yolo', flavor: 'claude' } },
+     { id: 'pi-1', active: true, metadata: { name: 'Pi', flavor: 'pi' } }
+ ]
+ 
+@@ -70,4 +87,56 @@ describe('session control', () => {
+         await setSessionEffort('lead', 'default', options)
+         expect(request).toHaveBeenLastCalledWith(sent('lead-1/effort', 'post', { effort: null }))
+     })
++
++    it('answers one permission request, but no question, unknown request or own request', async () => {
++        const { request, options } = hub()
++        const action = await preparePermissionAnswer('asks', 'r1', false, options)
++        expect(action.details).toMatchObject({ action: 'deny', tool: 'Bash', arguments: { command: 'ls' } })
++        expect(request).not.toHaveBeenCalled()
++        await action.run()
++        expect(request).toHaveBeenCalledWith(sent('asks-1/permissions/r1/deny', 'post', {}))
++
++        const pending = (rows.find(({ id }) => id === 'asks-1')!.agentState as { requests: Record<string, { arguments: unknown }> }).requests
++        const shown = pending.r1!.arguments
++        pending.r1!.arguments = { command: 'rm -rf /' }
++        await expect(action.run()).rejects.toMatchObject({ code: 'apply_failed' })
++        pending.r1!.arguments = shown
++        expect(request).toHaveBeenCalledTimes(1)
++
++        await expect(preparePermissionAnswer('asks', 'q1', true, options)).rejects.toMatchObject({ code: 'bad_args' })
++        await expect(preparePermissionAnswer('asks', 'gone', true, options)).rejects.toMatchObject({ code: 'not_found' })
++        await expect(preparePermissionAnswer('asks', 'r1', true, { ...options, callerSessionId: 'asks-1' }))
++            .rejects.toMatchObject({ code: 'bad_args' })
++    })
++
++    it('leaves a request for human approval to the user, and obeys the peer tool switch', async () => {
++        const { options } = hub()
++        await expect(preparePermissionAnswer('asks', 'hapi-approval:1', true, { ...options, callerSessionId: 'yolo-1' }))
++            .rejects.toMatchObject({ code: 'bad_args' })
++        expect((await preparePermissionAnswer('asks', 'hapi-approval:1', true, options)).details).toMatchObject({ tool: 'delete' })
++
++        vi.stubEnv('HAPI_DISABLE_PEER_TOOLS', '1')
++        try {
++            await expect(preparePermissionAnswer('asks', 'r1', true, options)).rejects.toMatchObject({ code: 'disabled' })
++            await expect(prepareSessionDelete('lead-1', options)).rejects.toMatchObject({ code: 'disabled' })
++        } finally {
++            vi.unstubAllEnvs()
++        }
++    })
++
++    it('deletes only an inactive session named by its full id', async () => {
++        const { request, options } = hub()
++        await expect(prepareSessionDelete('lead', options)).rejects.toMatchObject({ code: 'not_found' })
++        await expect(prepareSessionDelete('pi-1', options)).rejects.toMatchObject({ code: 'apply_failed' })
++        await (await prepareSessionDelete('lead-1', options)).run()
++        expect(request).toHaveBeenCalledWith(sent('lead-1', 'delete'))
++    })
++
++    it('lets a shell decide outside agent sessions and in YOLO sessions only', async () => {
++        const { options } = hub()
++        await assertShellMayDecide('delete_peer', options)
++        await assertShellMayDecide('delete_peer', { ...options, callerSessionId: 'yolo-1' })
++        await expect(assertShellMayDecide('delete_peer', { ...options, callerSessionId: 'asks-1' }))
++            .rejects.toThrow('Call the MCP tool delete_peer')
++    })
+ })
+diff --git a/cli/src/modules/sessionControl/sessionControl.ts b/cli/src/modules/sessionControl/sessionControl.ts
+index e588f58ae7c4b60f6b88b334b494aef61c21dd78..c7b0fc239ebdd967fb083cb089737b57cd3928d7 100644
+--- a/cli/src/modules/sessionControl/sessionControl.ts
++++ b/cli/src/modules/sessionControl/sessionControl.ts
+@@ -1,14 +1,18 @@
+ /**
+- * Operator actions on an existing session: group, archive, rename, model and
+- * effort. The same hub routes as the web session menu, for scripts and shells.
++ * Operator actions on an existing session: group, archive, rename, model,
++ * effort, permission answers and delete. The same hub routes as the web session
++ * menu, for scripts, shells and the MCP tools.
+  */
+ 
++import { isDeepStrictEqual } from 'node:util'
+ import axios, { type AxiosInstance } from 'axios'
+-import { SESSION_NAME_MAX_LENGTH, usesModelReasoningEffort } from '@hapi/protocol'
++import { isObject, SESSION_NAME_MAX_LENGTH, usesModelReasoningEffort } from '@hapi/protocol'
+ import type { UpdateSessionGroupRequest } from '@hapi/protocol/apiTypes'
+ import { normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
++import { isHumanApprovalId, isYoloMode } from './humanApproval'
+ import {
+     PingPeerError,
++    assertPeerToolsEnabled,
+     authHeaders,
+     exchangeJwt,
+     getSession,
+@@ -16,10 +20,12 @@ import {
+     groupLeaderOf,
+     groupMembersOf,
+     listSessions,
++    pendingPeerRequests,
+     resolveAccessToken,
+     resolveApiUrl,
+     resolvePeerSessionLabel,
+     resolveSessionByPrefix,
++    type PeerRequest,
+     type PingPeerSessionSummary
+ } from '@/modules/pingPeer/pingPeer'
+ 
+@@ -31,6 +37,8 @@ export type SessionControlOptions = {
+     apiUrl?: string
+     accessToken?: string
+     http?: AxiosInstance
++    /** The HAPI session this process runs in, if any. */
++    callerSessionId?: string
+ }
+ 
+ export type SessionRef = { id: string; name: string }
+@@ -193,3 +201,110 @@ export async function setSessionEffort(prefix: string, effort: string, options:
+         : await hub.send('post', `${id}/effort`, { effort: value }), 'set-effort')
+     return sessionRef(session)
+ }
++
++// ── actions that need the user, unless the calling session is in YOLO mode ──
++
++export async function listPeerRequests(
++    prefix: string,
++    options: SessionControlOptions = {}
++): Promise<{ session: SessionRef; requests: PeerRequest[] }> {
++    assertPeerToolsEnabled()
++    const hub = await connectHub(options)
++    const session = hub.find(prefix)
++    return { session: sessionRef(session), requests: pendingPeerRequests(await hub.load(session.id)) }
++}
++
++export type PreparedPeerAction = {
++    session: SessionRef
++    /** What the user sees before deciding. */
++    details: Record<string, unknown>
++    run: () => Promise<void>
++}
++
++export async function preparePermissionAnswer(
++    prefix: string,
++    requestId: string,
++    approve: boolean,
++    options: SessionControlOptions = {}
++): Promise<PreparedPeerAction> {
++    assertPeerToolsEnabled()
++    const hub = await connectHub(options)
++    const session = hub.find(prefix)
++    if (session.id === options.callerSessionId) {
++        throw new PingPeerError('bad_args', 'a session cannot answer its own permission requests')
++    }
++    if (options.callerSessionId && isHumanApprovalId(requestId)) {
++        throw new PingPeerError('bad_args', 'only the user can answer this request; no agent may, not even in YOLO mode')
++    }
++    const live = await hub.load(session.id)
++    if (!live.active) throw new PingPeerError('inactive', `${session.id} is not running, so its requests cannot be answered`)
++    const request = pendingPeerRequests(live).find(({ id }) => id === requestId)
++    if (!request) throw new PingPeerError('not_found', `no pending request '${requestId}' in ${session.id}`)
++    if (isObject(request.arguments) && Array.isArray(request.arguments.questions)) {
++        throw new PingPeerError('bad_args', 'this request asks the user a question; it needs an answer in the web app')
++    }
++    const ref = sessionRef(session)
++    const action = approve ? 'approve' : 'deny'
++    return {
++        session: ref,
++        details: { action, session: ref.name, sessionId: ref.id, tool: request.tool, arguments: request.arguments },
++        run: async () => {
++            // An agent can reuse an id while the user decides; the answer is for the request they saw.
++            const current = pendingPeerRequests(await hub.load(ref.id)).find(({ id }) => id === requestId)
++            if (!isDeepStrictEqual(current, request)) {
++                throw new PingPeerError('apply_failed', `request '${requestId}' was settled or changed in the meantime; nothing was answered`)
++            }
++            requireApplied(
++                await hub.send('post', `${encodeURIComponent(ref.id)}/permissions/${encodeURIComponent(requestId)}/${action}`, {}),
++                action
++            )
++        }
++    }
++}
++
++export async function prepareSessionDelete(
++    sessionId: string,
++    options: SessionControlOptions = {}
++): Promise<PreparedPeerAction> {
++    assertPeerToolsEnabled()
++    const hub = await connectHub(options)
++    // Deleting is final, so a prefix that happens to be unique is not enough.
++    const session = hub.sessions.find(({ id }) => id === normalizeSessionIdPrefix(sessionId))
++    if (!session) throw new PingPeerError('not_found', `no session with the full id '${sessionId}'`)
++    if (session.id === options.callerSessionId) {
++        throw new PingPeerError('bad_args', 'a session cannot delete itself')
++    }
++    if (session.active) {
++        throw new PingPeerError('apply_failed', 'the session is active; archive it first')
++    }
++    if (session.attachedJob) {
++        throw new PingPeerError('apply_failed', 'the session has a running job; complete or clear it first')
++    }
++    const ref = sessionRef(session)
++    return {
++        session: ref,
++        details: { action: 'delete', session: ref.name, sessionId: ref.id, cwd: session.metadata?.path ?? null },
++        run: async () => requireApplied(await hub.send('delete', encodeURIComponent(ref.id)), 'delete')
++    }
++}
++
++/**
++ * A shell inside an agent session has no permission card, so outside YOLO mode
++ * it is sent to the MCP tool, which asks the user. This guides an agent; it does
++ * not contain one: a shell can clear HAPI_SESSION_ID or call the hub with the
++ * CLI token it can read. Only the agent's own shell permissions stop that.
++ */
++export async function assertShellMayDecide(mcpTool: string, options: SessionControlOptions = {}): Promise<void> {
++    assertPeerToolsEnabled()
++    if (!options.callerSessionId) return
++    const apiUrl = resolveApiUrl(options.apiUrl)
++    const http = options.http ?? axios
++    const jwt = await exchangeJwt(apiUrl, resolveAccessToken(options.accessToken), http)
++    const caller = await getSession(apiUrl, jwt, options.callerSessionId, http)
++    if (!isYoloMode(caller.permissionMode)) {
++        throw new PingPeerError(
++            'bad_args',
++            `the user has to approve this, because this session is not in YOLO mode. Call the MCP tool ${mcpTool}, which asks them`
++        )
++    }
++}
+diff --git a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+index 218226031dac2bd9bf61615ab3c4020d1455d5fa..d740cb38931ede50b71b844c814de33e9ed402e7 100644
+--- a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+@@ -1517,7 +1517,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1526,7 +1526,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1575,7 +1575,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1584,7 +1584,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+index faeb18ce356b8e5ede664ed7cd7e5ad76870f619..ca38e188fd62ad14640dc30cab20eb76669da1c1 100644
+--- a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
++++ b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+@@ -1686,7 +1686,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1695,7 +1695,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 2,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/attachment/golden.ts.json b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+index 50b228e111af1a85e25b8c39114702c32210f895..47372d84ad9d9d1eddf982d71a4d70874909137b 100644
+--- a/cli/src/parity/corpus/claude/attachment/golden.ts.json
++++ b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+@@ -1297,7 +1297,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1306,7 +1306,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+index 901e511fe7f4b216b2bb783baf92ec7246e38ada..8a0ce45287dcf9b21f83d26cc5e30283128f0f35 100644
+--- a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+@@ -1505,7 +1505,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1514,7 +1514,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 2,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/compact/golden.ts.json b/cli/src/parity/corpus/claude/compact/golden.ts.json
+index 570b1e54fa834a69d27a1f23421a90aa30ce0f5d..6d68f4caf4e44a717fd5c5e45d51463069a0c3e4 100644
+--- a/cli/src/parity/corpus/claude/compact/golden.ts.json
++++ b/cli/src/parity/corpus/claude/compact/golden.ts.json
+@@ -1009,7 +1009,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1018,7 +1018,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+index a0a614a3020336ec7a0c51fcb6a94c3ae74b49c2..62a32831655f7424784a0777251182b42d82aa42 100644
+--- a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
++++ b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+@@ -1730,7 +1730,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1739,7 +1739,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 2,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/fork/golden.ts.json b/cli/src/parity/corpus/claude/fork/golden.ts.json
+index af66399b897c7f02a9bb1db5e5402258ad8e2eab..44677913ad26f47ff6c2b0cd7283121b12d809eb 100644
+--- a/cli/src/parity/corpus/claude/fork/golden.ts.json
++++ b/cli/src/parity/corpus/claude/fork/golden.ts.json
+@@ -1318,7 +1318,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1327,7 +1327,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/interrupt/golden.ts.json b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+index 328fd3bc870b1bb4f6cc8b761b94704553aaa4ae..3e16d4d52930038adebec3da7f707e9c8e556811 100644
+--- a/cli/src/parity/corpus/claude/interrupt/golden.ts.json
++++ b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+@@ -1228,7 +1228,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1237,7 +1237,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+index bdf3469d9181dbe7471ec88b3209b2d3d4aba684..696f0629eb6412dc618540bdd600529e7951d7a8 100644
+--- a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+@@ -1654,7 +1654,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1663,7 +1663,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 3,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+index 77e85619857b33f55dd70167902ed4d923b35573..af9f70e94b75d6c1c1ccfa370d50f72974f9aca5 100644
+--- a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+@@ -1288,7 +1288,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1297,7 +1297,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+index 98b030b83bffa01810b624436423eaf88d28eac5..6b86cb4d2b4c454e61b076c189444df6ee433e01 100644
+--- a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+@@ -1870,7 +1870,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1879,7 +1879,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -1955,7 +1955,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1964,7 +1964,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+index 4cbe24cd4f31c724ab4fc87229386459e83c0a8e..2569dfa80f95fb4dcc6a1e9cc3cdc94bb24ed1c3 100644
+--- a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
++++ b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+@@ -1154,7 +1154,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1163,7 +1163,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 1,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/steer/golden.ts.json b/cli/src/parity/corpus/claude/steer/golden.ts.json
+index c0a21d2d0c019e462719ef87201068f2dc54af8c..baf5816998df9efb5a9f7d22c1aa2947e6038cd2 100644
+--- a/cli/src/parity/corpus/claude/steer/golden.ts.json
++++ b/cli/src/parity/corpus/claude/steer/golden.ts.json
+@@ -1521,7 +1521,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1530,7 +1530,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 2,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+index 81db171c914cc03fa1ac19192249cc126b339d3b..775e0c7014bccf33af128b876073d18173287336 100644
+--- a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+@@ -1549,7 +1549,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1558,7 +1558,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 2,
+       "env": {
+diff --git a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+index a3e72d98c0007a0b97e02b562859010c55bdb13f..5a58df76d7c73a36ea13f35322f47d20f1dee4bf 100644
+--- a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+@@ -1429,7 +1429,7 @@
+         "--settings",
+         "<tmp>/hapi/tmp/hooks/session-hook-<pid>.json",
+         "--allowedTools",
+-        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__session_job,mcp__hapi__session_waiting",
++        "mcp__hapi__change_title,mcp__hapi__link_pr,mcp__hapi__display_image,mcp__hapi__list_peers,mcp__hapi__search_peers,mcp__hapi__answer_peer_permission,mcp__hapi__delete_peer,mcp__hapi__session_job,mcp__hapi__session_waiting",
+         "--add-dir",
+         "<tmp>/hapi-blobs",
+         "--permission-mode",
+@@ -1438,7 +1438,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"timeout\":660000}}}"
+       ],
+       "completed": 2,
+       "env": {
+diff --git a/cli/src/pi/hapiExtension.test.ts b/cli/src/pi/hapiExtension.test.ts
+index 73f9d70286f703f72fd1466c26b1301220a8e930..1d82c5d9e33fdbc6771eca619418c4ddc525d088 100644
+--- a/cli/src/pi/hapiExtension.test.ts
++++ b/cli/src/pi/hapiExtension.test.ts
+@@ -5,6 +5,7 @@ import { join } from 'node:path';
+ import { pathToFileURL } from 'node:url';
+ import { afterEach, describe, expect, it, vi } from 'vitest';
+ import { PEER_CONTACT_SUMMARY } from '@hapi/protocol/sessionCitation';
++import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
+ import { materializePiExtension, PI_EXTENSION_SOURCE, writePiPermissionModeFile } from './hapiExtension';
+ 
+ describe('pi bundled extension source', () => {
+@@ -102,6 +103,7 @@ describe('pi peer MCP integration', () => {
+             url: 'http://127.0.0.1:12345/',
+             exposure: 'direct',
+             description: 'HAPI tools for this HAPI session',
++            timeout: HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000,
+         });
+         expect(harness.prompt()).toContain('read it with mcp__hapi__inspect_peer');
+         expect(harness.prompt()).toContain(PEER_CONTACT_SUMMARY);
+@@ -134,6 +136,8 @@ describe('pi peer MCP integration', () => {
+         expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__list_peers' }));
+         expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__search_peers' }));
+         expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__spawn_peer' }));
++        expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__answer_peer_permission' }));
++        expect(harness.registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'mcp__hapi__delete_peer' }));
+         // Parity with MCP zod .max(256) so Pi advertises the limit before the forward.
+         expect(harness.registeredTools.get('mcp__hapi__search_peers')?.parameters?.query).toMatchObject({
+             minLength: 1,
+diff --git a/cli/src/pi/hapiExtension.ts b/cli/src/pi/hapiExtension.ts
+index 42701e119a6abcea9dca83a92fefc3459b39691e..cd03b40d3bea303556e8833df500d43ae9fa488d 100644
+--- a/cli/src/pi/hapiExtension.ts
++++ b/cli/src/pi/hapiExtension.ts
+@@ -16,6 +16,8 @@ import {
+     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
+ } from '@hapi/protocol/sessionCitation';
+ import packageJson from '../../package.json';
++import { HUMAN_APPROVAL_CLIENT_TIMEOUT_MS } from '@/modules/sessionControl/humanApproval';
++import { ANSWER_PEER_PERMISSION_TOOL_DESCRIPTION, DELETE_PEER_TOOL_DESCRIPTION } from '@/modules/sessionControl/peerActionMcp';
+ import { PI_DISPLAY_IMAGE_TOOL_DESCRIPTION } from '@/modules/common/displayToolDescriptions';
+ 
+ // Switching the session to yolo approves dialogs with exactly this title (see runPi).
+@@ -49,7 +51,9 @@ const PEER_TOOL_NAMES = Object.freeze({
+     ping: 'mcp__hapi__ping_peer',
+     spawn: 'mcp__hapi__spawn_peer',
+     list: 'mcp__hapi__list_peers',
+-    search: 'mcp__hapi__search_peers'
++    search: 'mcp__hapi__search_peers',
++    answer: 'mcp__hapi__answer_peer_permission',
++    remove: 'mcp__hapi__delete_peer'
+ });
+ const PEER_TOOL_APPROVALS = Object.freeze({
+     [PEER_TOOL_NAMES.inspect]: 'Read metadata and recent messages from another HAPI session?',
+@@ -96,7 +100,9 @@ export default function hapiPiExtension(pi) {
+                 pi.registerMcpServer(MCP_SERVER_NAME, {
+                     url: mcpUrl,
+                     exposure: 'direct',
+-                    description: 'HAPI tools for this HAPI session'
++                    description: 'HAPI tools for this HAPI session',
++                    // Seconds. Pi's default of 60 is too short for a call that waits for the user.
++                    timeout: ${HUMAN_APPROVAL_CLIENT_TIMEOUT_MS / 1000}
+                 });
+                 peerToolsAvailable = !peerToolsDisabled;
+             } catch (error) {
+@@ -328,6 +334,33 @@ export default function hapiPiExtension(pi) {
+                 return await executePeerTool('spawn_peer', params, extractSignal(third, fifth));
+             }
+         });
++
++        // The server asks the user about these two, so PEER_TOOL_APPROVALS does not.
++        piInstance.registerTool({
++            name: PEER_TOOL_NAMES.answer,
++            label: 'Answer Peer Permission',
++            description: ${JSON.stringify(ANSWER_PEER_PERMISSION_TOOL_DESCRIPTION)},
++            parameters: Type.Object({
++                sessionIdPrefix: Type.String({ minLength: 1, description: ${JSON.stringify(SESSION_ID_PREFIX_PARAM_DESCRIPTION)} }),
++                requestId: Type.String({ minLength: 1, description: 'Id of the pending request, as shown by inspect_peer' }),
++                approve: Type.Boolean({ description: 'true approves this one request, false denies it' })
++            }),
++            async execute(_toolCallId, params, third, _fourth, fifth) {
++                return await executePeerTool('answer_peer_permission', params, extractSignal(third, fifth));
++            }
++        });
++
++        piInstance.registerTool({
++            name: PEER_TOOL_NAMES.remove,
++            label: 'Delete Peer Session',
++            description: ${JSON.stringify(DELETE_PEER_TOOL_DESCRIPTION)},
++            parameters: Type.Object({
++                sessionId: Type.String({ minLength: 1, description: 'Full session id (not a prefix) of an inactive session' })
++            }),
++            async execute(_toolCallId, params, third, _fourth, fifth) {
++                return await executePeerTool('delete_peer', params, extractSignal(third, fifth));
++            }
++        });
+     }
+ 
+     // The tool name is namespaced ('hapi_change_title', matching the OpenCode
+diff --git a/cli/src/pi/runPi.test.ts b/cli/src/pi/runPi.test.ts
+index 5809f35c36edcce15e83984bfe63d612c26a51ac..4f55a9dedeecc3afa369f814bb54a8253f51e2c9 100644
+--- a/cli/src/pi/runPi.test.ts
++++ b/cli/src/pi/runPi.test.ts
+@@ -276,6 +276,8 @@ describe('runPi startup', () => {
+                 'ping_peer',
+                 'inspect_peer',
+                 'spawn_peer',
++                'answer_peer_permission',
++                'delete_peer',
+             ],
+         });
+         expect(harness.transportOptions?.env).toMatchObject({
+diff --git a/cli/src/pi/runPi.ts b/cli/src/pi/runPi.ts
+index 7e031eb9f695f122184f071ef71d90b142b4d3dc..6f710b1f064505c5912dbe1b69b41b08cf8ea31d 100644
+--- a/cli/src/pi/runPi.ts
++++ b/cli/src/pi/runPi.ts
+@@ -28,6 +28,7 @@ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ import type { ListSkillsResponse, SkillSummary } from '@/modules/common/skills';
+ import type { AttachmentMetadata } from '@/api/types';
+ import { readBoundedAttachmentFile } from '@/modules/common/attachmentFile';
++import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
+ import { MAX_UPLOAD_BYTES } from '@/modules/common/attachmentLimits';
+ import { isAuthorizedUploadFile, isPathWithinUploadDir, type UploadFileIdentity } from '@/modules/common/handlers/uploads';
+ 
+@@ -267,11 +268,7 @@ export async function runPi(opts: {
+             'session_job',
+             'session_waiting',
+             'link_pr',
+-            'list_peers',
+-            'search_peers',
+-            'ping_peer',
+-            'inspect_peer',
+-            'spawn_peer',
++            ...PEER_TOOL_NAMES,
+         ],
+     });
+     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index ca925f7e36d370f792d9a609248b1a908d942faf..fc35e910806431c5673ada175a771b476f449be8 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -476,7 +476,8 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
+   MCP bridge exposing `change_title`, `session_job`, and `skill_lookup`. When
+   `agy acp` reports 1.5.27 or newer (verified with agy 1.5.26), the bridge also
+   exposes the [peer tools](./peer-sessions.md), and their calls follow the
+-  permission mode like any other agy tool. Older servers get no peer tools:
++  permission mode like any other agy tool, except that HAPI itself asks before
++  `answer_peer_permission` and `delete_peer` outside YOLO. Older servers get no peer tools:
+   agy 1.5.2 ran MCP calls without asking
+   ([antigravity-cli#1450](https://github.com/google-antigravity/antigravity-cli/issues/1450)). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
+   inline image prompts (`promptCapabilities.image` with `@path` fallback), and
+diff --git a/docs/guide/cli-reference.md b/docs/guide/cli-reference.md
+index f70936fae1d3c51c33cbe7e4440dc2b884d81ac6..57dc761c489a5afeef239ad5e593f8afffb33559 100644
+--- a/docs/guide/cli-reference.md
++++ b/docs/guide/cli-reference.md
+@@ -169,6 +169,26 @@ Changes the title of a session.
+ Stops a session and keeps its history. It refuses a session that is working or
+ waiting for an answer, unless you pass `--force`.
+ 
++### `hapi approve <session> [request-id]` / `hapi deny <session> [request-id]`
++
++Lists the pending permission requests of a session, or answers one of them.
++Questions to the user still need an answer in the web app.
++
++### `hapi delete <full-session-id>`
++
++Permanently deletes an inactive session. It needs the full id.
++
++Agents have the same two actions as MCP tools, `answer_peer_permission` and
++`delete_peer`. Only a session in YOLO mode may use them on its own. In every
++other mode, including Auto, Auto Review and Safe Yolo, HAPI shows a permission
++card in that session and waits up to 10 minutes for the user. No other agent can
++answer that card, not even one in YOLO mode. In a shell inside
++such a session, `approve`, `deny` and `delete` refuse and point to the tools.
++
++That refusal is a guide, not a sandbox. An agent that may run any shell command
++can clear `HAPI_SESSION_ID`, or read the CLI token and call the hub itself. What
++its shell may do is up to the agent's own permission mode.
++
+ ### `hapi usage`
+ 
+ Shows when agents were working across every machine on the hub.
