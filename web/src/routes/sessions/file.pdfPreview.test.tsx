@@ -6,16 +6,22 @@ import { encodeBase64 } from '@/lib/utils'
 import FilePage from './file'
 
 const readSessionFileMock = vi.hoisted(() => vi.fn())
+const route = vi.hoisted(() => ({ path: '' }))
 
 vi.mock('@tanstack/react-router', () => ({
     useParams: () => ({ sessionId: 'session-1' }),
-    useSearch: () => ({ path: encodeBase64('docs/report.pdf'), staged: undefined })
+    useSearch: () => ({ path: encodeBase64(route.path), staged: undefined })
 }))
 
 vi.mock('@/lib/app-context', () => ({
     useAppContext: () => ({
         api: {
-            getGitDiffFile: async () => ({ success: true, stdout: 'Binary files a/docs/report.pdf and b/docs/report.pdf differ' }),
+            getGitDiffFile: async (_sessionId: string, path: string) => ({
+                success: true,
+                stdout: path.endsWith('.pdf')
+                    ? `Binary files a/${path} and b/${path} differ`
+                    : '@@ -1 +1 @@\n-old line\n+new line'
+            }),
             readSessionFile: readSessionFileMock
         }
     })
@@ -30,18 +36,26 @@ vi.mock('@/lib/shiki', () => ({
 
 function renderPage() {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    return render(
+    const page = () => (
         <QueryClientProvider client={queryClient}>
             <I18nProvider>
                 <FilePage />
             </I18nProvider>
         </QueryClientProvider>
     )
+    const { rerender } = render(page())
+    return {
+        openFile: (path: string) => {
+            route.path = path
+            rerender(page())
+        }
+    }
 }
 
 describe('FilePage PDF preview', () => {
     beforeEach(() => {
         window.localStorage.clear()
+        route.path = 'docs/report.pdf'
     })
 
     afterEach(() => {
@@ -66,6 +80,32 @@ describe('FilePage PDF preview', () => {
 
         await screen.findByRole('link', { name: 'Open in new window' })
         expect(document.querySelector('iframe')).toBeNull()
+    })
+
+    it('does not reuse the viewer of the previous PDF, whose URL is revoked', async () => {
+        readSessionFileMock.mockImplementation(async (_sessionId: string, path: string) => ({
+            success: true,
+            content: btoa(`%PDF-1.7 ${path}`)
+        }))
+        const { openFile } = renderPage()
+        await screen.findByTitle('report.pdf')
+        openFile('docs/other.pdf')
+        const previousFrame = await screen.findByTitle('other.pdf')
+
+        // Already cached, so no loading state comes between the two viewers.
+        openFile('docs/report.pdf')
+
+        expect(await screen.findByTitle('report.pdf')).not.toBe(previousFrame)
+    })
+
+    it('returns to the diff view for the next file', async () => {
+        readSessionFileMock.mockResolvedValue({ success: true, content: btoa('%PDF-1.7') })
+        const { openFile } = renderPage()
+        await screen.findByTitle('report.pdf')
+
+        openFile('docs/notes.txt')
+
+        expect(await screen.findByText('+new line')).toBeInTheDocument()
     })
 
     it('does not open other content as a PDF', async () => {

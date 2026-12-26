@@ -283,15 +283,12 @@ export default function FilePage() {
 
     const pdfContent = pdfFile && fileContentResult?.success ? fileContentResult.content : undefined
     const pdfBlob = useMemo(() => pdfContent ? base64ToPdfBlob(pdfContent) : null, [pdfContent])
-    const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null)
+    const [pdfPreview, setPdfPreview] = useState<{ blob: Blob; url: string } | null>(null)
     useEffect(() => {
         if (!pdfBlob) return
         const url = URL.createObjectURL(pdfBlob)
-        setPdfPreviewUrl(url)
-        return () => {
-            setPdfPreviewUrl(null)
-            URL.revokeObjectURL(url)
-        }
+        setPdfPreview({ blob: pdfBlob, url })
+        return () => URL.revokeObjectURL(url)
     }, [pdfBlob])
 
     const language = useMemo(() => imageMimeType ? undefined : resolveLanguage(filePath), [filePath, imageMimeType])
@@ -396,7 +393,8 @@ export default function FilePage() {
     useEffect(() => {
         if (imageMimeType || pdfFile) {
             setDisplayMode('file')
-            return
+            // The next file opened in this page starts from its diff again.
+            return () => setDisplayMode('diff')
         }
         if (diffSuccess && !diffContent) {
             setDisplayMode('file')
@@ -405,6 +403,7 @@ export default function FilePage() {
         if (diffFailed) {
             setDisplayMode('file')
         }
+        return
     }, [diffSuccess, diffFailed, diffContent, imageMimeType, pdfFile])
 
     const loading = diffQuery.isLoading || fileQuery.isLoading
@@ -543,8 +542,9 @@ export default function FilePage() {
                                 label={t('file.page.imagePreviewAlt', { name: fileName })}
                                 fileSize={fileContentResult?.size}
                             />
-                        ) : pdfPreviewUrl ? (
-                            <PdfPreview src={pdfPreviewUrl} fileName={fileName} />
+                        ) : pdfBlob ? (
+                            // The URL of the previous file is already revoked.
+                            pdfPreview?.blob === pdfBlob ? <PdfPreview src={pdfPreview.url} fileName={fileName} /> : null
                         ) : binaryFile ? (
                             <div className="text-sm text-[var(--app-hint)]">
                                 {t('file.page.binary')}
