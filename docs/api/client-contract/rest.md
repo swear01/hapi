@@ -78,7 +78,7 @@ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiType
 |---|---|---|
 | `POST /api/sessions/:id/resume` | `{permissionMode?}` (`ResumeSessionRequestSchema`) | `{type: 'success', sessionId}` |
 | `POST /api/sessions/:id/reopen` | `{}` | `{ok: true, sessionId, resumed: boolean, cursorSessionProtocol?}` (`ReopenSessionResponseSchema`); `422 {error, missing[]}` if metadata is incomplete |
-| `POST /api/sessions/:id/restart` | `{force?: boolean}` | Archives and reopens an active runner-started session, so that it runs the runner's build. Same success body as `reopen`. 409 `session_busy` when that would interrupt something; repeat with `force: true` to do it anyway |
+| `POST /api/sessions/:id/restart` | `{force?: boolean}` | Suspends an active runner-started session without archiving and reopens it on the runner's build after confirmed exit. Same success body as `reopen`. Only 409 `session_busy` can be retried with `force: true`. A running job or missing safe suspend support returns 409 `resume_unavailable` even with force. An unconfirmed exit returns 409 `resume_failed` without starting a replacement. |
 | `POST /api/sessions/:id/abort` | `{}` | `{ok: true}` (active sessions only) |
 | `POST /api/sessions/:id/archive` | `{}` | `{ok: true}` or `{ok: true, alreadyArchived: true}`; 409 for a plain inactive session; unconfirmed Runner cleanup returns 409 `archive-cleanup-unconfirmed` or 503 `archive-cleanup-unavailable` / `archive-cleanup-timeout` |
 | `DELETE /api/sessions/:id` | — | `{ok: true}`; 409 while active (archive first) |
@@ -401,7 +401,7 @@ internal and must never be used by clients.
 | Work graph | `/api/work-graph/*` (`hub/src/web/routes/workGraph.ts`), including `GET /api/work-graph/open-loops` (`min_age_ms?`, `bucket?=waiting_on_you\|half_finished`, `project?`, `limit?` 1–100) → `{openLoops, counts}` over latest elevated `work_ad` per session with status ≠ `done` | Web-only feature |
 | Web Push | `/api/push/*` (`hub/src/web/routes/push.ts`) | Browser Push API; natives use `/api/devices/register` (Android/iOS push contract) |
 | Hub settings write | `PUT /api/hub-settings` | Owner-only hub administration |
-| Session jobs | `GET /api/sessions/:id/jobs`, `PUT`/`PATCH`/`DELETE /api/sessions/:id/jobs/:jobKey`, `POST /api/sessions/:id/jobs/:jobKey/clear-stale` (requires the observed `startedAt`, `heartbeatAt` and, when present, `runId`; returns 409 if changed or still fresh) | Web job meters and controls; see [Session jobs](../../guide/session-jobs.md) |
+| Session jobs | `GET /api/sessions/:id/jobs`, `PUT`/`PATCH`/`DELETE /api/sessions/:id/jobs/:jobKey`, `POST /api/sessions/:id/jobs/:jobKey/clear-stale` (requires the observed `startedAt`, `heartbeatAt` and, when present, `runId`; returns 409 if changed or still fresh) | PUT and PATCH return 409 if they would start a job during restart. For job meters and controls, see [Session jobs](../../guide/session-jobs.md) |
 | Telegram | `POST /api/bind` | Telegram Mini App binding only |
 | Web voice | `/api/voice/token`, `/voices`, `/backend`, `/gemini-token`, `/qwen-token`, `/qwen-ws`, `/gemini-ws`, `/transcription/realtime-token`, `/telemetry`, credentials endpoints | Realtime assistant/dictation and provider administration; native apps use standard dictation |
 | Cursor maintenance | `/api/sessions/:id/migrate-to-acp`, `/cursor-chat-store` | Desktop store migration |
