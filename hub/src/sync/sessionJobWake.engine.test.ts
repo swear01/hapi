@@ -431,6 +431,26 @@ describe('SyncEngine wake requeue on machine-updated (#1489)', () => {
         } finally { engine.stop(); store.close() }
     })
 
+    it('does not reclaim a live terminal delivery when the machine reconnects', async () => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        let finish!: () => void
+        const pending = new Promise<void>(resolve => { finish = resolve })
+        try {
+            const { id } = engine.getOrCreateSession('active', { path: '/work', host: 'test', flavor: 'codex' }, null, 'ns')
+            engine.handleSessionAlive({ sid: id, time: Date.now(), thinking: false })
+            const sent: string[] = []
+            engine.sendMessage = async (_id, body) => { sent.push(body.localId!); await pending }
+            engine.upsertSessionJob(id, 'done', { label: 'done', status: 'completed', runId: 'once', wakeOnTerminal: true })
+            engine.requeuePendingJobTerminalWakes()
+            await new Promise(resolve => setTimeout(resolve, 300))
+            expect(sent).toEqual(['hapi-job-wake:done:once'])
+            finish()
+            await new Promise(resolve => setImmediate(resolve))
+            expect(store.sessionJobs.get(id, 'done')?.wakeEmittedRunId).toBe('once')
+        } finally { finish(); engine.stop(); store.close() }
+    })
+
     it('requeues when runner state marks machine online before first heartbeat', () => {
         const store = new Store(':memory:')
         const io = { of: () => ({ to: () => ({ emit() {} }) }) }
