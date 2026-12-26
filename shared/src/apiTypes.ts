@@ -446,9 +446,7 @@ export type ClaudeLocalSessionWithMessages = z.infer<typeof ClaudeLocalSessionWi
 
 export const PrepareCursorImportRpcRequestSchema = z.object({
     uuid: z.string().min(1),
-    workspacePath: z.string().nullable().optional(),
-    // Set by the hub's resume-time upgrade: refuse a legacy store with fewer blobs.
-    minBlobCount: z.number().int().nonnegative().optional()
+    workspacePath: z.string().nullable().optional()
 })
 
 export const PrepareCursorImportRpcResponseSchema = z.union([

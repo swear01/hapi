@@ -110,10 +110,10 @@ export function isKnownUnifiedGrokCommand(command: string, env: NodeJS.ProcessEn
 
 /**
  * Availability must not execute an agent, so it only reads what this found.
- * Runs with `grok` installed too: the New Session list needs to know whether
- * `agent` is still Cursor.
+ * An installed `grok` is available by itself and needs no alias.
  */
 export async function identifyGrokAliases(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+    if (resolveGrokExecutable('grok', env)) return
     await Promise.all(GROK_ALIASES.map(async (alias) => {
         const executable = resolveGrokExecutable(alias, env)
         if (executable) await isUnifiedGrokCli(executable, env)

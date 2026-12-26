@@ -16,6 +16,8 @@ vi.mock('node:os', async (importOriginal) => ({
     homedir: () => home.path
 }))
 
+import * as agentAvailability from '@/agent/agentAvailability'
+import { _resetAgentQuotasCacheForTests, probeAgyQuota } from '@/agent/agentQuotas'
 import { chooseAgyTokenStorage, probeAgySignIn } from '@/modules/common/agyModels'
 import { buildAgyAcpEnv } from './agyAcpBackend'
 
@@ -90,6 +92,34 @@ describe('agy token storage choice', () => {
             return signedOut(command, args, options)
         })
         expect(await probeAgySignIn(signal())).toBe('inconclusive')
+    })
+
+    it('reads quotas from the token file when the default storage is signed out', async () => {
+        _resetAgentQuotasCacheForTests()
+        vi.spyOn(agentAvailability, 'getAgentAvailability').mockReturnValue({ agent: 'agy', available: true })
+        const calls: Array<[string, string | undefined]> = []
+        spawnMock.mockImplementation((_command, args, options) => {
+            const child = Object.assign(new EventEmitter(), {
+                stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn()
+            })
+            const file = options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+            const name = args[0] === 'usage' ? 'usage' : 'credits'
+            calls.push([name, file])
+            queueMicrotask(() => {
+                if (file) {
+                    const data = name === 'usage' ? { groups: [] } : { remaining_credits: 10 }
+                    child.stdout.emit('data', Buffer.from(JSON.stringify({ command: { name, data } })))
+                } else {
+                    child.stderr.emit('data', Buffer.from('Error: Please sign in to view available models.'))
+                }
+                child.emit('close', file ? 0 : 1)
+            })
+            return child
+        })
+        const { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: _unset, ...env } = process.env
+        expect(await probeAgyQuota(env)).toMatchObject({ status: 'ok', creditsLabel: '10 G1 credits' })
+        expect(calls).toEqual([['usage', undefined], ['usage', 'true'], ['credits', 'true']])
+        vi.restoreAllMocks()
     })
 
     it('keeps an explicit user override', async () => {

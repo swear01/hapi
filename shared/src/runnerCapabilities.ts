@@ -41,8 +41,6 @@ export const MACHINE_CAPABILITIES = {
     LocalSessionImport: 'local-session-import',
     /** Resolves a `latest:<family>` Codex launch model against its own catalog. */
     CodexModelFamilies: 'codex-model-families',
-    /** PrepareCursorImport honors minBlobCount (hub auto-upgrade of remote legacy Cursor). */
-    CursorLegacyUpgrade: 'cursor-legacy-upgrade',
     /** Sessions this runner starts report the build they run (`metadata.startedCliMtimeMs`). */
     SessionBuildReport: 'session-build-report',
 } as const
@@ -61,7 +59,6 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.WorkspaceFileAccess,
     MACHINE_CAPABILITIES.LocalSessionImport,
     MACHINE_CAPABILITIES.CodexModelFamilies,
-    MACHINE_CAPABILITIES.CursorLegacyUpgrade,
     MACHINE_CAPABILITIES.SessionBuildReport,
 ]
 

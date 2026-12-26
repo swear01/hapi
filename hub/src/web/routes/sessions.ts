@@ -1161,8 +1161,6 @@ export function createSessionsRoutes(
             return c.json({ error: 'Invalid body' }, 400)
         }
 
-        // Copying the history and starting the agent can outlast the idle timeout.
-        c.env?.disableRequestIdleTimeout?.(c.req.raw)
         const result = await engine.forkConversation(
             sessionResult.sessionId,
             c.get('namespace'),
@@ -1226,8 +1224,6 @@ export function createSessionsRoutes(
             return sessionResult
         }
 
-        // Copying the history and starting the agent can outlast the idle timeout.
-        c.env?.disableRequestIdleTimeout?.(c.req.raw)
         const result = await engine.rewindConversation(
             sessionResult.sessionId,
             c.get('namespace'),

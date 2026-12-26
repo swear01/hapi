@@ -35,7 +35,7 @@ import type { HapiSessionExportResult } from '@hapi/protocol/sessionExport'
 import type { RpcRegistry } from '../socket/rpcRegistry'
 import { clearAgentTerminalBuffer } from '../socket/agentTerminalBuffer'
 import type { SSEManager } from '../sse/sseManager'
-import { CursorLegacyMigrator, minLegacyBlobsForMessageCount, type CursorLegacyMigratorOptions } from '../cursor/cursorLegacyMigrator'
+import { CursorLegacyMigrator, type CursorLegacyMigratorOptions } from '../cursor/cursorLegacyMigrator'
 import { toAttachedJob } from '../store/sessionJobs'
 import {
     buildJobTerminalWakePrompt,
@@ -4580,8 +4580,6 @@ export class SyncEngine {
         if (forkChild?.binding === 'rpc-native-id') {
             childMetadata[nativeIdField] = rpcResult.nativeSessionId
             if (flavor === 'grok') childMetadata.grokCommand = source.metadata?.grokCommand
-            // Only an ACP Cursor chat can fork, and its copy must reopen through ACP.
-            if (nativeIdField === 'cursorSessionId') childMetadata.cursorSessionProtocol = 'acp'
         } else if (forkChild?.binding === 'opencode-checkpoint') {
             childMetadata.opencodeHistoryCheckpoint = rpcResult.opencodeHistoryCheckpoint
             childMetadata.opencodeForkPending = true
@@ -4770,7 +4768,6 @@ export class SyncEngine {
         if (!session) {
             return
         }
-        this.reconcileCursorRewind(session)
         const stored = this.store.sessions.getSession(session.id)
         const rawMetadata = asRecord(stored?.metadata)
         const hasRawRewind = rawMetadata !== null && rawMetadata.claudeRewind !== undefined
@@ -4833,20 +4830,6 @@ export class SyncEngine {
 
         try {
             this.truncateHubTranscriptFrom(session.id, session.namespace, truncateFromLocalId, intent?.discardedThroughSeq)
-        } catch {
-            this.markConversationHistoryDiverged(session.id, session.namespace)
-        }
-    }
-
-    /** A Cursor rewind persists its cut with the rebound native ID; apply it here if the RPC reply was lost. */
-    private reconcileCursorRewind(session: Session): void {
-        const intent = session.metadata?.cursorRewind
-        if (!intent || this.claudeRewindRpcsInFlight.get(session.id) === intent.truncateFromLocalId
-            || this.store.messages.getLocalMessageStates(session.id, [intent.truncateFromLocalId]).length === 0) {
-            return
-        }
-        try {
-            this.truncateHubTranscriptFrom(session.id, session.namespace, intent.truncateFromLocalId, intent.discardedThroughSeq)
         } catch {
             this.markConversationHistoryDiverged(session.id, session.namespace)
         }
@@ -5017,8 +5000,7 @@ export class SyncEngine {
             // side that will inevitably cut the same turns.
             try {
                 this.sessionCache.refreshSession(sessionId)
-                const metadata = this.getSession(sessionId)?.metadata
-                const intent = (metadata?.claudeRewind ?? metadata?.cursorRewind) as { truncateFromLocalId?: string } | undefined
+                const intent = this.getSession(sessionId)?.metadata?.claudeRewind as { truncateFromLocalId?: string } | undefined
                 if (intent?.truncateFromLocalId === messageLocalId) {
                     try {
                         this.truncateHubTranscriptFrom(sessionId, namespace, messageLocalId, discardedThroughSeq)
@@ -6623,10 +6605,6 @@ export class SyncEngine {
             // meant to clean up — refusing here would defeat the whole
             // point and silently fall back to the legacy launcher forever.
             const outcome = await migrator.migrateOne(session, { forceArchiveRunning: true })
-            if (!outcome.ok && outcome.reason === 'cross_host_session' && await this.upgradeCursorStoreOnOwningRunner(session, namespace)) {
-                bannerCleanupNeeded = false
-                return this.sessionCache.getSessionByNamespace(session.id, namespace) ?? session
-            }
             if (outcome.ok) {
                 console.info('[auto-migrate] success', {
                     sessionId: session.id,
@@ -6699,32 +6677,6 @@ export class SyncEngine {
             }
         }
         return session
-    }
-
-    /**
-     * The legacy store lives on another host: ask the owning runner to copy and
-     * ACP-verify it, then flip. Only a copy made by this call is trusted; an ACP
-     * store that already exists is never replaced and may be stale, so the
-     * session stays on stream-json.
-     */
-    private async upgradeCursorStoreOnOwningRunner(session: Session, namespace: string): Promise<boolean> {
-        const md = session.metadata
-        if (!md?.machineId || !md.cursorSessionId) return false
-        const owner = this.resolveOnlineMachineForSession(session, namespace, { strictMachineId: true })
-        // Older runners ignore the history floor, so they are never asked to copy.
-        if (!owner?.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.CursorLegacyUpgrade)) return false
-        const copy = await this.rpcGateway.prepareCursorImportForMachine(owner.id, md.cursorSessionId, md.path, {
-            minBlobCount: minLegacyBlobsForMessageCount(this.store.messages.countMessages(session.id))
-        })
-        const flip = copy.success && copy.sourceFormat === 'legacy'
-            ? this.flipCursorSessionProtocolToAcp(session.id, namespace, null).result
-            : null
-        console.info('[auto-migrate] owning runner upgrade', {
-            sessionId: session.id, machineId: owner.id, flip,
-            sourceFormat: copy.success ? copy.sourceFormat : undefined,
-            refusal: copy.success ? undefined : copy.reason
-        })
-        return flip === 'success'
     }
 
     /**
@@ -6971,10 +6923,6 @@ export class SyncEngine {
         // synchronously before resuming. The user sees the regular session
         // loading state for ~3–5s longer; the session opens as ACP.
         const session = await this.maybeAutoMigrateLegacyCursorSession(initialSession, namespace)
-        // The migrate step can take seconds; a terminal may have reopened the session meanwhile.
-        if (this.sessionCache.getSessionByNamespace(access.sessionId, namespace)?.active) {
-            return { type: 'success', sessionId: access.sessionId }
-        }
 
         const targetResult = this.resolveLocalResumeTarget(access.sessionId, namespace)
         let flavor: AgentFlavor
