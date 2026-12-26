@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 14:11:49 +0800
+Subject: [PATCH 71/96] Carry upstream PR #2929: fix(agy): end a finished turn
+ agy never answers
+
+Upstream-PR: tiann/hapi#2929
+Source-head: a325137ee789e62ebe6db18d8446ee6af7f9f25f
+---
+ cli/src/agy/agyAcpRemoteLauncher.test.ts | 132 ++++++++++++++++++++++-
+ cli/src/agy/agyAcpRemoteLauncher.ts      |  74 +++++++++++--
+ cli/src/agy/agyReactiveWakeup.test.ts    |  51 +++++++++
+ cli/src/agy/agyReactiveWakeup.ts         |  39 +++++++
+ 4 files changed, 287 insertions(+), 9 deletions(-)
+
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.test.ts b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+index f0a3423231a198d1a6a4f3ed2d2edb652a8ee747..30a94fbd626efbcc3797b45dd874014716390a85 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.test.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+@@ -1,7 +1,7 @@
+ import { spawn, type ChildProcess } from 'node:child_process';
+ import { EventEmitter } from 'node:events';
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+@@ -161,6 +161,10 @@ class FakeAgyBackend {
+     isPromptRequestInFlight(): boolean {
+         return this.promptInFlight;
+     }
++    lastSessionUpdateAt = 0;
++    getLastSessionUpdateAt(): number {
++        return this.lastSessionUpdateAt;
++    }
+     get processingMessage(): boolean {
+         return this.promptInFlight || this.draining || this.openSteers > 0;
+     }
+@@ -341,12 +345,13 @@ function makeSession(sessionId: string | null = null) {
+ function launch(
+     session: AgySession,
+     backends: FakeAgyBackend[],
+-    opts: { cancelHardStopMs?: number; killSettleMs?: number; brainDir?: string } = {}
++    opts: { cancelHardStopMs?: number; stalledTurnMs?: number; killSettleMs?: number; brainDir?: string } = {}
+ ) {
+     const created: FakeAgyBackend[] = [];
+     const launcher = new AgyAcpRemoteLauncher(session, {
+         steerCancelGraceMs: 50,
+         cancelHardStopMs: opts.cancelHardStopMs ?? 2_000,
++        stalledTurnMs: opts.stalledTurnMs,
+         killSettleMs: opts.killSettleMs,
+         brainDir: opts.brainDir,
+         createBackend: () => {
+@@ -1659,6 +1664,129 @@ describe('AgyAcpRemoteLauncher Stop', () => {
+         expect(created).toHaveLength(2);
+         expect(second.resumeCalls).toEqual(['agy-conv-new']);
+     });
++
++    it('ends a turn agy finished but never answered, then resumes agy for the next prompt', async () => {
++        const brainDir = mkdtempSync(join(tmpdir(), 'hapi-agy-stalled-'));
++        try {
++            const { session, queue, client } = makeSession();
++            const first = new FakeAgyBackend();
++            first.promptScripts.push(async (onUpdate) => {
++                const args = { CommandLine: 'sleep 1' };
++                onUpdate({
++                    type: 'tool_call', id: 'bg', name: 'sleep 1', input: args, status: 'in_progress',
++                    kind: 'execute', nativeName: 'run_command', nativeArgs: args
++                });
++                onUpdate({ type: 'text', text: 'final answer' });
++                const logsDir = join(brainDir, 'agy-conv-new', '.system_generated', 'logs');
++                mkdirSync(logsDir, { recursive: true });
++                writeFileSync(join(logsDir, 'transcript.jsonl'), [
++                    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' },
++                    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args }] },
++                    { step_index: 2, source: 'MODEL', type: 'RUN_COMMAND', status: 'RUNNING', content: 'Tool is running as a background task with task id: agy-conv-new/task-2' },
++                    // The command ends in the same turn, and agy reports that only here.
++                    {
++                        step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
++                        content: '<SYSTEM_MESSAGE>\n[Message] sender=system content=Task id "agy-conv-new/task-2" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>'
++                    },
++                    { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'final answer' }
++                ].map((step) => `${JSON.stringify(step)}\n`).join(''));
++                // agy never answers session/prompt; only stopping it ends the request.
++                await new Promise<void>((_resolve, reject) => {
++                    first.onDisconnect = () => reject(new Error('ACP transport closed'));
++                });
++            });
++            const second = new FakeAgyBackend();
++            queue.push('question', REVIEW, 'a');
++            // A recent ACP notification, even one that renders nothing, holds the restart off.
++            first.lastSessionUpdateAt = Date.now() + 60_000;
++            const { run, created } = launch(session, [first, second], { brainDir, stalledTurnMs: 50 });
++            await vi.waitFor(() => expect(first.prompts).toHaveLength(1));
++            await new Promise((resolve) => setTimeout(resolve, 300));
++            expect(first.disconnected).toBe(false);
++            first.lastSessionUpdateAt = 0;
++
++            await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
++            expect(first.disconnected).toBe(true);
++            expect(sessionEvents(client)).toContainEqual({
++                type: 'message',
++                message: 'Antigravity finished but did not end the turn; restarting it.'
++            });
++            expect(sessionEvents(client).filter((event) => (event as { type: string }).type === 'error')).toEqual([]);
++            expect(sessionEvents(client)).not.toContainEqual({ type: 'abort-restore', text: 'question' });
++            expect(client.sendAgentMessage.mock.calls.map(([message]) => message)).toContainEqual(
++                expect.objectContaining({ type: 'tool-call-result', callId: 'bg', output: expect.objectContaining({ exit_code: 0 }) })
++            );
++
++            queue.push('next', REVIEW, 'b');
++            await vi.waitFor(() => expect(second.prompts).toHaveLength(1));
++            queue.close();
++            await run;
++            expect(created).toHaveLength(2);
++            expect(second.resumeCalls).toEqual(['agy-conv-new']);
++        } finally {
++            rmSync(brainDir, { recursive: true, force: true });
++        }
++    });
++
++    it('ends a stalled turn once the transcript shows that an earlier background command finished', async () => {
++        const brainDir = mkdtempSync(join(tmpdir(), 'hapi-agy-stalled-'));
++        try {
++            const { session, queue, client } = makeSession();
++            const logsDir = join(brainDir, 'agy-conv-new', '.system_generated', 'logs');
++            mkdirSync(logsDir, { recursive: true });
++            const record = (...steps: object[]) => appendFileSync(
++                join(logsDir, 'transcript.jsonl'), steps.map((step) => `${JSON.stringify(step)}\n`).join('')
++            );
++            const args = { CommandLine: 'sleep 30', WaitMsBeforeAsync: 5000 };
++            const first = new FakeAgyBackend();
++            let reply = (_text: string) => {};
++            first.promptScripts.push(async (onUpdate) => {
++                onUpdate({
++                    type: 'tool_call', id: 'bg', name: 'sleep 30', input: args, status: 'in_progress',
++                    kind: 'execute', nativeName: 'run_command', nativeArgs: args
++                });
++                record(
++                    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' },
++                    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args }] },
++                    { step_index: 2, source: 'MODEL', type: 'RUN_COMMAND', status: 'RUNNING', content: 'Tool is running as a background task with task id: agy-conv-new/task-2' }
++                );
++                onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
++            });
++            first.promptScripts.push(async (onUpdate) => {
++                reply = (text) => onUpdate({ type: 'text', text });
++                reply('final answer');
++                record(
++                    { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' },
++                    { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'final answer' }
++                );
++                await new Promise<void>((_resolve, reject) => {
++                    first.onDisconnect = () => reject(new Error('ACP transport closed'));
++                });
++            });
++            queue.push('start it', REVIEW, 'a');
++            const { run } = launch(session, [first, new FakeAgyBackend()], { brainDir, stalledTurnMs: 50 });
++            await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
++            queue.push('next', REVIEW, 'b');
++            await vi.waitFor(() => expect(first.prompts).toHaveLength(2));
++            // The command still runs, so agy may still be needed.
++            await new Promise((resolve) => setTimeout(resolve, 300));
++            expect(first.disconnected).toBe(false);
++
++            record({
++                step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
++                content: '<SYSTEM_MESSAGE>\n[Message] sender=system content=Task id "agy-conv-new/task-2" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>'
++            }, { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'command done' });
++            reply('command done');
++            await vi.waitFor(() => expect(first.disconnected).toBe(true));
++            await vi.waitFor(() => expect(client.sendAgentMessage.mock.calls.map(([message]) => message)).toContainEqual(
++                expect.objectContaining({ type: 'tool-call-result', callId: 'bg', output: expect.objectContaining({ exit_code: 0 }) })
++            ));
++            queue.close();
++            await run;
++        } finally {
++            rmSync(brainDir, { recursive: true, force: true });
++        }
++    });
+ });
+ 
+ describe('AgyAcpRemoteLauncher steer', () => {
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index 9bcc60daae112d0a6daf7bd4f05761bd26bc9781..521a5213a2485882f4e0f0f0c7274a60eff5a67a 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -52,6 +52,7 @@ import {
+     extractKilledBackgroundTasks,
+     inspectAgyReactiveSteps,
+     inspectSyntheticBackgroundCommandMatch,
++    isAgyTurnDoneInTranscript,
+     isAgyStepContentTruncated,
+     matchAgyBackgroundTaskId,
+     matchesBackgroundTaskId,
+@@ -88,6 +89,7 @@ type UsageMessage = Extract<AgentMessage, { type: 'usage' }>;
+ 
+ const STEER_CANCEL_GRACE_MS = 3_000;
+ const CANCEL_HARD_STOP_MS = 10_000;
++const STALLED_TURN_MS = 60_000;
+ const PROMPT_SEND_POLL_MS = 50;
+ const ECHO_BUFFER_LIMIT = 64 * 1024;
+ const REACTIVE_POLL_MS = 350;
+@@ -351,6 +353,10 @@ type AgyTurn = {
+     usage: UsageMessage | null;
+     // Any agent output proves agy accepted the prompt.
+     sawActivity: boolean;
++    // HAPI ended the turn because agy never answered its finished prompt.
++    stalled: boolean;
++    // Whether wakeups were rendered live when HAPI ended it; the stopped backend cannot tell anymore.
++    stalledLive: boolean;
+     acknowledge: () => void;
+     steers: Promise<void>[];
+     // Steers agy may have taken; one put back in the queue no longer counts.
+@@ -379,6 +385,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+     private readonly buildMcpBridge: typeof buildHapiMcpBridge;
+     private readonly steerCancelGraceMs: number;
+     private readonly cancelHardStopMs: number;
++    private readonly stalledTurnMs: number;
+     private readonly killSettleMs?: number;
+     private readonly brainDir: string;
+     private readonly reactivePollMs: number;
+@@ -476,6 +483,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         buildMcpBridge?: typeof buildHapiMcpBridge;
+         steerCancelGraceMs?: number;
+         cancelHardStopMs?: number;
++        stalledTurnMs?: number;
+         killSettleMs?: number;
+         brainDir?: string;
+         reactivePollMs?: number;
+@@ -490,6 +498,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         this.buildMcpBridge = opts.buildMcpBridge ?? buildHapiMcpBridge;
+         this.steerCancelGraceMs = opts.steerCancelGraceMs ?? STEER_CANCEL_GRACE_MS;
+         this.cancelHardStopMs = opts.cancelHardStopMs ?? CANCEL_HARD_STOP_MS;
++        this.stalledTurnMs = opts.stalledTurnMs ?? STALLED_TURN_MS;
+         this.killSettleMs = opts.killSettleMs;
+         this.brainDir = opts.brainDir ?? defaultAgyBrainDir();
+         this.reactivePollMs = opts.reactivePollMs ?? REACTIVE_POLL_MS;
+@@ -1559,6 +1568,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+             transcriptNumTurns: undefined,
+             usage: null,
+             sawActivity: false,
++            stalled: false,
++            stalledLive: false,
+             // AgySession does not acknowledge on dequeue so startup failures
+             // leave messages queued. A prompt counts as delivered once
+             // `session/prompt` is dispatched (agy 1.5.11 suppresses
+@@ -1688,6 +1699,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                 this.messageBuffer.addMessage(message, 'user');
+             }
+             session.client.updateAgentState((state) => ({ ...state, steeringActive: true }));
++            // A wakeup reattach has no user input of its own to tie a reply to.
++            const stopStallWatch = internalWakeup ? () => {} : this.watchStalledTurn(turn, backend, acpSessionId);
+             try {
+                 await backend.prompt(acpSessionId, prompt, (update) => this.handleTurnUpdate(turn, update), {
+                     ...(live ? { beforeHandlerSwap: beginWindow } : {}),
+@@ -1701,6 +1714,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+                             if (!turn.aborted) turn.acknowledge();
+                         },
+                         onAnswered: () => {
++                            stopStallWatch();
+                             turn.answeredAt = Date.now();
+                             turn.answerMain();
+                         }
+@@ -1716,11 +1730,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+             } catch (error) {
+                 logger.warn('[agy-acp] prompt failed', error);
+                 if (isAcpIndeterminateError(error)) this.backendLost = true;
+-                if (!turn.aborted) {
++                if (!turn.aborted && !turn.stalled) {
+                     this.reportTurnError(`Antigravity prompt failed: ${errorMessage(error)}`);
+                 }
+-                if (!turn.sawActivity && turn.steersTaken === 0) restoreIfUserTurn();
++                // The transcript shows that agy finished a stalled prompt.
++                if (!turn.sawActivity && turn.steersTaken === 0 && !turn.stalled) restoreIfUserTurn();
+                 else turn.acknowledge();
++            } finally {
++                stopStallWatch();
+             }
+             // A steer makes agy answer the request it interrupts right away
+             // (end_turn) while the turn goes on under the steer, so the turn
+@@ -1728,13 +1745,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+             // during this wait extend it.
+             await this.waitForSteers(turn);
+             this.flushDeferredLiveCommandCalls(turn, true);
+-            if (!turn.aborted && !this.backendLost) {
++            // A stalled turn finished in the transcript, so it is reconciled like an answered one.
++            const finished = !turn.aborted && (!this.backendLost || turn.stalled);
++            if (finished) {
+                 this.syncTurnTranscriptCursor(turn, turnStartStepIndex, internalWakeup ? commandWindowAfterStepIndex : undefined);
+             }
+             this.closeBackgroundCommands(turn, commandWindowAfterStepIndex, false, internalWakeup);
+-            if (!turn.aborted && !this.backendLost) {
++            if (finished) {
+                 this.reconcileRetainedAmbiguousCompletions(turn, true);
+-                this.settleTranscriptBackgroundCommands(this.lastTranscriptStepIndex);
++                // No idle watcher runs after a stalled turn, so also settle what ended after its first reply.
++                this.settleTranscriptBackgroundCommands(turn.stalled ? undefined : this.lastTranscriptStepIndex, turn.stalled);
+                 if (this.retainedAmbiguousCompletions.length === 0) {
+                     this.settledSyntheticCommands.length = 0;
+                 }
+@@ -1804,7 +1824,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         internal = false,
+         idleWakeupSteps?: AgyTranscriptStep[]
+     ): void {
+-        if (this.backendLost || (!idle && (turn.aborted || turn.stopReason !== 'end_turn'))) return;
++        if (turn.stalled ? turn.aborted : this.backendLost || (!idle && (turn.aborted || turn.stopReason !== 'end_turn'))) return;
+         const openIds = [...turn.openCommands].sort((a, b) => {
+             const ordA = turn.commandCallIds.indexOf(a);
+             const ordB = turn.commandCallIds.indexOf(b);
+@@ -1816,7 +1836,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         // so its commands can bind unambiguously to task ids for later transcript-only
+         // kills or completions. A prompt turn's own commands bind only to rows after
+         // its USER_INPUT (not yet flushed: left unmatched).
+-        const live = this.usesLiveWakeupRendering();
++        const live = turn.stalled ? turn.stalledLive : this.usesLiveWakeupRendering();
+         let bindFrom: number | null;
+         let turnSteps: AgyTranscriptStep[];
+         if (idle) {
+@@ -2979,6 +2999,46 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+         timer.unref?.();
+     }
+ 
++    /**
++     * agy can record its final reply as DONE yet never answer `session/prompt`
++     * (google-antigravity/antigravity-cli#1041, #1916), and it ignores
++     * `session/cancel` then. Once agy's transcript shows that end and agy has
++     * been silent for a while, the turn is closed by stopping agy; the next
++     * prompt resumes the conversation.
++     */
++    private watchStalledTurn(turn: AgyTurn, backend: AcpSdkBackend, acpSessionId: string): () => void {
++        const stalled = (): boolean => {
++            if (this.turn !== turn || this.backend !== backend || turn.aborted) return false;
++            // Until agy has the prompt, the transcript still ends in the previous reply.
++            if (turn.sentAt === null) return false;
++            if (Date.now() - Math.max(turn.sentAt, backend.getLastSessionUpdateAt()) < this.stalledTurnMs) return false;
++            if (turn.steers.length > 0) return false;
++            if (this.permissionHandler?.hasPendingRequests() || !backend.isPromptRequestInFlight()) return false;
++            // Commands are judged by the transcript alone: agy may record their end only there.
++            return isAgyTurnDoneInTranscript(readAgyTranscriptStepsAfter(this.brainDir, acpSessionId, -1), turn.turnStartStepIndex);
++        };
++        const timer = setInterval(() => {
++            try {
++                if (!stalled()) return;
++            } catch (error) {
++                logger.debug('[agy-acp] stalled-turn check failed', error);
++                return;
++            }
++            clearInterval(timer);
++            logger.warn('[agy-acp] agy finished its reply but did not end the turn; restarting it');
++            this.session.sendSessionEvent({
++                type: 'message',
++                message: 'Antigravity finished but did not end the turn; restarting it.'
++            });
++            turn.stalled = true;
++            turn.stalledLive = this.usesLiveWakeupRendering();
++            this.backendLost = true;
++            void this.retireBackend(backend);
++        }, Math.min(this.stalledTurnMs, 5_000));
++        timer.unref?.();
++        return () => clearInterval(timer);
++    }
++
+     private restartIfCancelIgnored(backend: AcpSdkBackend, turn: AgyTurn): void {
+         // Measured on agy's answers: HAPI's own wait for late output after
+         // them must not count as agy ignoring the cancel.
+diff --git a/cli/src/agy/agyReactiveWakeup.test.ts b/cli/src/agy/agyReactiveWakeup.test.ts
+index 669288ac331de78a3163670ebcb0cef665b9ac3b..0819642d2b68f698d3183e54d97150014500e8c8 100644
+--- a/cli/src/agy/agyReactiveWakeup.test.ts
++++ b/cli/src/agy/agyReactiveWakeup.test.ts
+@@ -21,6 +21,7 @@ import {
+     extractAgyBackgroundCommandRecords,
+     extractKilledBackgroundTasks,
+     inspectAgyReactiveSteps,
++    isAgyTurnDoneInTranscript,
+     inspectSyntheticBackgroundCommandMatch,
+     matchAgyBackgroundTaskId,
+     matchesBackgroundTaskId,
+@@ -252,6 +253,56 @@ describe('agyReactiveWakeup pure helpers', () => {
+         });
+     });
+ 
++    it('treats a turn as finished only when its DONE reply leaves agy nothing to wait for', () => {
++        const user: AgyTranscriptStep = { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' };
++        const reply: AgyTranscriptStep = { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE' };
++        const toolStep = (status: string): AgyTranscriptStep => ({ step_index: 3, source: 'MODEL', type: 'RUN_COMMAND', status });
++        const plannerCalling = (name: string): AgyTranscriptStep => ({
++            step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name, args: {} }]
++        });
++
++        expect(isAgyTurnDoneInTranscript([user, plannerCalling('view_file'), toolStep('DONE'), reply], 0)).toBe(true);
++        expect(isAgyTurnDoneInTranscript([], 0)).toBe(false);
++        expect(isAgyTurnDoneInTranscript([user, { ...reply, status: 'GENERATING' }], 0)).toBe(false);
++        expect(isAgyTurnDoneInTranscript([user, plannerCalling('view_file')], 0)).toBe(false);
++        // A background command keeps running after the reply.
++        expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), toolStep('RUNNING'), reply], 0)).toBe(false);
++        // agy keeps the prompt open while subagents, swarms or schedules work.
++        for (const name of ['invoke_subagent', 'manage_task', 'run_workflow', 'schedule', 'swarm', 'swarm_wait']) {
++            expect(isAgyTurnDoneInTranscript([user, plannerCalling(name), toolStep('DONE'), reply], 0)).toBe(false);
++        }
++        // A wakeup's reply before agy recorded the new prompt is not this turn's end.
++        const wakeup: AgyTranscriptStep = { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE' };
++        expect(isAgyTurnDoneInTranscript([wakeup, reply], 0)).toBe(false);
++        // Work an earlier turn left running in agy still counts.
++        const nextUser: AgyTranscriptStep = { ...user, step_index: 5 };
++        const nextReply: AgyTranscriptStep = { ...reply, step_index: 6 };
++        expect(isAgyTurnDoneInTranscript([user, plannerCalling('invoke_subagent'), toolStep('DONE'), reply, nextUser, nextReply], 4)).toBe(false);
++        expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), toolStep('RUNNING'), reply, nextUser, nextReply], 4)).toBe(false);
++        expect(isAgyTurnDoneInTranscript([user, plannerCalling('view_file'), toolStep('DONE'), reply, nextUser, nextReply], 4)).toBe(true);
++        // agy keeps the command's row RUNNING; only the end of the same task counts.
++        const background = { ...toolStep('RUNNING'), content: 'Tool is running as a background task with task id: conv/task-2' };
++        const ended = (task: string): AgyTranscriptStep => ({
++            step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
++            content: `<SYSTEM_MESSAGE>\n[Message] sender=system content=Task id "conv/${task}" finished with result:\nok\n</SYSTEM_MESSAGE>`
++        });
++        for (const [task, done] of [['task-2', true], ['task-9', false]] as const) {
++            expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), background, ended(task), nextUser, nextReply], 4)).toBe(done);
++        }
++        // agy also records a command as a GENERIC row, RUNNING or DONE.
++        for (const status of ['RUNNING', 'DONE']) {
++            const generic: AgyTranscriptStep = { ...background, type: 'GENERIC', status };
++            expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), generic, reply], 0)).toBe(false);
++            expect(isAgyTurnDoneInTranscript([user, plannerCalling('run_command'), generic, ended('task-2'), nextUser, nextReply], 4)).toBe(true);
++        }
++        // A pasted log is not a command of this conversation.
++        const pasted: AgyTranscriptStep = { ...user, content: 'Tool is running as a background task with task id: other/task-2' };
++        expect(isAgyTurnDoneInTranscript([pasted, reply], 0)).toBe(true);
++        // Unexpected rows are no evidence that agy is done.
++        const malformed = { ...plannerCalling('view_file'), tool_calls: 'view_file' } as unknown as AgyTranscriptStep;
++        expect(isAgyTurnDoneInTranscript([user, malformed, toolStep('DONE'), reply], 0)).toBe(false);
++    });
++
+     it('ignores incomplete trailing JSONL lines and upgrades truncated steps from transcript_full.jsonl', () => {
+         writeTranscript(
+             tempBrainDir,
+diff --git a/cli/src/agy/agyReactiveWakeup.ts b/cli/src/agy/agyReactiveWakeup.ts
+index ffcc2029cdf598dba0d8a6f4c591ef25d0daf141..12b5feae58fedb7f7fee88e444913937420c73f6 100644
+--- a/cli/src/agy/agyReactiveWakeup.ts
++++ b/cli/src/agy/agyReactiveWakeup.ts
+@@ -490,6 +490,45 @@ export function inspectAgyReactiveSteps(
+     return { state: 'running', latestStepIndex: last.step_index };
+ }
+ 
++/** Tools whose work agy keeps `session/prompt` open for after its final reply. */
++const AGY_PROMPT_HOLDING_TOOLS = new Set([
++    'invoke_subagent',
++    'manage_task',
++    'run_workflow',
++    'schedule',
++    'swarm',
++    'swarm_wait'
++]);
++
++/**
++ * True when the user prompt after `turnStartStepIndex` ends in a finished
++ * reply that leaves agy nothing to wait for: the turn has its own user input
++ * and ends in a DONE reply without tool calls, and nothing in the whole
++ * conversation is still RUNNING or ran a subagent, swarm, workflow, task or
++ * schedule, work agy may still keep in its process. Unexpected rows count
++ * as not done.
++ */
++export function isAgyTurnDoneInTranscript(steps: AgyTranscriptStep[], turnStartStepIndex: number): boolean {
++    if (steps.some((step) => step.tool_calls !== undefined && !Array.isArray(step.tool_calls))) return false;
++    const turnSteps = steps.filter((step) => step.step_index > turnStartStepIndex);
++    const last = turnSteps.at(-1);
++    if (!last || last.source !== 'MODEL' || last.type !== 'PLANNER_RESPONSE' || last.status !== 'DONE') return false;
++    if (last.tool_calls?.length) return false;
++    // Not a wakeup reply written before agy recorded this prompt.
++    if (!turnSteps.some((step) => step.source === 'USER_EXPLICIT' && step.type === 'USER_INPUT')) return false;
++    // The row of a background command says nothing about its end; agy reports that in its own row.
++    const ended = (step: AgyTranscriptStep): boolean => {
++        const isCommandRow = step.source === 'MODEL' && (step.type === 'RUN_COMMAND' || step.type === 'GENERIC');
++        const taskId = isCommandRow ? extractAgyBackgroundTaskId(step.content) : undefined;
++        if (taskId === undefined) return step.status !== 'RUNNING';
++        return steps.some((other) => other.type === 'SYSTEM_MESSAGE'
++            && parseCompletedBackgroundTasks(other.content, taskId.slice(0, taskId.lastIndexOf('/')))
++                .some((task) => task.taskId === taskId));
++    };
++    return steps.every((step) => ended(step)
++        && !step.tool_calls?.some((call) => AGY_PROMPT_HOLDING_TOOLS.has(call.name)));
++}
++
+ function stripAgyStepTimestamps(content: string): string {
+     return content.replace(/^(?:Created At: [^\n]*\n(?:Completed At: [^\n]*\n)?)+/, '');
+ }

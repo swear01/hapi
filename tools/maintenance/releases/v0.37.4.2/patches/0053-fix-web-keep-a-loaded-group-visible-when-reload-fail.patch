@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 18:01:33 +0000
+Subject: [PATCH 53/96] fix(web): keep a loaded group visible when reload fails
+
+A failed refetch was hiding the dialog even when the session list was still there, and the dissolve confirmation stayed armed after the group had nothing left to archive.
+---
+ web/src/components/GroupDialog.test.tsx |  9 +++++++++
+ web/src/components/GroupDialog.tsx      |  2 +-
+ web/src/components/SessionHeader.tsx    | 11 +++++++++--
+ 3 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/web/src/components/GroupDialog.test.tsx b/web/src/components/GroupDialog.test.tsx
+index 9d32db2856efa57bd640a076e3d4bc19e7e63427..f3a26ca9795fe516b34a9441cb865eb349e338bd 100644
+--- a/web/src/components/GroupDialog.test.tsx
++++ b/web/src/components/GroupDialog.test.tsx
+@@ -79,6 +79,15 @@ describe('GroupDialog', () => {
+         expect(screen.queryByRole('button', { name: 'Leave group' })).toBeNull()
+     })
+ 
++    it('keeps the loaded group when a later reload fails', () => {
++        const self = session('self', 'Me')
++        const other = session('other', 'Other')
++        renderDialog(self, [self, other], {}, 'Failed to load sessions')
++
++        expect(screen.getByText('Failed to load sessions')).toBeInTheDocument()
++        expect(screen.getByRole('heading', { name: 'Join group' })).toBeInTheDocument()
++    })
++
+     it('shows a load error instead of an empty ungrouped group', () => {
+         const self = session('self', 'Me')
+         renderDialog(self, [], {}, 'Failed to load sessions')
+diff --git a/web/src/components/GroupDialog.tsx b/web/src/components/GroupDialog.tsx
+index eb120338cce4cfafa609dd0d58719ce5edeaff74..8efac49e1625b7aa314f5e131c041fa7083ce961 100644
+--- a/web/src/components/GroupDialog.tsx
++++ b/web/src/components/GroupDialog.tsx
+@@ -105,7 +105,7 @@ export function GroupDialog(props: {
+     const [error, setError] = useState<string | null>(null)
+     const [selected, setSelected] = useState<Set<string>>(() => new Set())
+ 
+-    const showRole = !sessionsError && (!sessionsLoading || sessions.length > 0)
++    const showRole = sessions.length > 0 || (!sessionsLoading && !sessionsError)
+     const self = sessions.find(row => row.id === session.id) ?? session
+     const pointedAt = groupLeaderIdOf(self)
+     const leader = pointedAt ? sessions.find(row => row.id === pointedAt) ?? null : null
+diff --git a/web/src/components/SessionHeader.tsx b/web/src/components/SessionHeader.tsx
+index 6cd13c1c4210dc03b5edb8b1a561ee07b4d5b31c..1503ef9e3fa88a42f82497a414b7af4d651d9aec 100644
+--- a/web/src/components/SessionHeader.tsx
++++ b/web/src/components/SessionHeader.tsx
+@@ -276,8 +276,15 @@ export function SessionHeader(props: {
+     const { sessions: groupSessions, isLoading: groupSessionsLoading, error: groupSessionsError } = useSessions(api, { enabled: groupOpen || dissolveOpen })
+     const dissolveLeader = dissolveOpen ? groupSessions.find(row => row.id === session.id) ?? null : null
+     useEffect(() => {
+-        if (dissolveOpen && !groupSessionsLoading && !dissolveLeader) setDissolveOpen(false)
+-    }, [dissolveOpen, groupSessionsLoading, dissolveLeader])
++        if (!dissolveOpen || groupSessionsLoading) return
++        if (!dissolveLeader) {
++            setDissolveOpen(false)
++            return
++        }
++        const members = collectGroupMembers(groupSessions).get(dissolveLeader.id) ?? []
++        const live = getGroupDissolveTargets(dissolveLeader, members, api?.getReadStateScope?.() ?? null).live
++        if (live.length === 0) setDissolveOpen(false)
++    }, [dissolveOpen, groupSessionsLoading, dissolveLeader, groupSessions, api])
+     const [exportOpen, setExportOpen] = useState(false)
+     const [archiveOpen, setArchiveOpen] = useState(false)
+     const [deleteOpen, setDeleteOpen] = useState(false)

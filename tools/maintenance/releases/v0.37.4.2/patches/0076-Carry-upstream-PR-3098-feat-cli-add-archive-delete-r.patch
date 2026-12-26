@@ -1,0 +1,720 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 17:58:42 +0000
+Subject: [PATCH 76/96] Carry upstream PR #3098: feat(cli): add archive,
+ delete, rename, set-model, set-effort, approve and deny
+
+Upstream-PR: tiann/hapi#3098
+Source-head: b1c786b3b3b465fbf4184aba5625566674293215
+---
+ cli/README.md                                 |   1 +
+ cli/src/agent/permissionAdapter.ts            |   2 +-
+ cli/src/commands/help.ts                      |   7 ++
+ cli/src/commands/registry.ts                  |   2 +
+ cli/src/commands/sessionControl.test.ts       |  40 ++++++
+ cli/src/commands/sessionControl.ts            | 116 ++++++++++++++++++
+ cli/src/grok/utils/permissionHandler.ts       |   7 +-
+ .../common/permission/AcpPermissionHandler.ts |   6 +-
+ .../modules/common/permission/denial.test.ts  |  47 +++++++
+ cli/src/modules/pingPeer/inspectPeer.test.ts  |   2 +
+ cli/src/modules/pingPeer/pingPeer.ts          |  27 +++-
+ .../sessionControl/sessionControl.test.ts     |  61 +++++++++
+ .../modules/sessionControl/sessionControl.ts  | 111 +++++++++++++++++
+ cli/src/opencode/utils/permissionHandler.ts   |   7 +-
+ docs/guide/cli-reference.md                   |  16 +++
+ 15 files changed, 436 insertions(+), 16 deletions(-)
+ create mode 100644 cli/src/commands/sessionControl.test.ts
+ create mode 100644 cli/src/commands/sessionControl.ts
+ create mode 100644 cli/src/modules/common/permission/denial.test.ts
+ create mode 100644 cli/src/modules/sessionControl/sessionControl.test.ts
+ create mode 100644 cli/src/modules/sessionControl/sessionControl.ts
+
+diff --git a/cli/README.md b/cli/README.md
+index e78188009f0968c1f74741db0293bea2b57cd4a6..542c0852d90783407cd937355915ef75ab477798 100644
+--- a/cli/README.md
++++ b/cli/README.md
+@@ -51,6 +51,7 @@ Choose a supported coding agent from your terminal and control its sessions remo
+ - `hapi usage [--since 24h|7d|<ISO>|<ms>] [--until …] [--json]` - When agents were working across every machine on the hub, from `GET /api/activity`. `--json` prints one `hapi.activity.v1` report for other tools (time trackers); errors go to stderr with exit codes 2 (arguments), 3 (no token or refused), 4 (hub too old), 1 (other).
+ - `hapi inspect-peer <session-id-or-prefix>` - Read-only peer metadata + recent message text (no resume). Prefer this or MCP `inspect_peer` when a user cites `[title](/sessions/<id>)` or Copy-reference `See session "…" (/sessions/<id>) for context`. `/sessions/<id>` is a hub path, not a local file. Optional `--limit`.
+ - `hapi set-mode <session-id-or-prefix> <mode>` - Change the permission mode of an existing session, like the web permission picker. Active sessions switch immediately; inactive ones use it on next resume. An invalid mode prints the modes allowed for that agent.
++- `hapi set-model <session> <model> [effort]`, `hapi set-effort <session> <effort>`, `hapi rename <session> <title>`, `hapi archive <session>`, `hapi delete <session>`, `hapi approve <session> <request-id>` and `hapi deny <session> <request-id>` - The matching web session actions. `hapi inspect-peer` lists the pending requests. See `docs/guide/cli-reference.md`.
+ - `hapi job set|update|clear|list|run` - Attach long-running outliving work to a session so the list UI shows progress while the agent is idle (`tiann/hapi#1404`). Prefer `"$HAPI_SESSION_ID"`. Heartbeat via `update` (or `run`); honest `--remaining` or `--done`/`--total` (omit counts if unknown — never invent a percent). Late-attach clock fix: `set --started-at <epoch-ms>` or clear+set. See `docs/guide/session-jobs.md` and `hapi job --help`.
+ 
+ Peer messages default to `auto`: use the target's live capabilities and turn
+diff --git a/cli/src/agent/permissionAdapter.ts b/cli/src/agent/permissionAdapter.ts
+index aa78c81467bd4d3e542e2ffb12bc6187ddc263b3..b1f1dd8327870076e6c0f235a106b65cabdefdff 100644
+--- a/cli/src/agent/permissionAdapter.ts
++++ b/cli/src/agent/permissionAdapter.ts
+@@ -218,7 +218,7 @@ export class PermissionAdapter {
+             return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
+         }
+ 
+-        const optionId = pickOptionId(request, ['reject_once', 'reject_always']);
++        const optionId = pickOptionId(request, ['reject_once', 'reject_always'], { fallbackToFirst: false });
+         return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
+     }
+ 
+diff --git a/cli/src/commands/help.ts b/cli/src/commands/help.ts
+index 3893a550364c3ebfd6cd3a2268aa1d68b22ccf26..8dfa82353543849a76c489f8d5320f5a7c5ea26c 100644
+--- a/cli/src/commands/help.ts
++++ b/cli/src/commands/help.ts
+@@ -29,6 +29,13 @@ Commands:
+   hapi search-peers <query>  Find peers by keyword beyond list recency
+   hapi inspect-peer <id>     Read another session's metadata and messages
+   hapi set-mode <id> <mode>  Change a session's permission mode
++  hapi set-model <id> <m>    Change a session's model
++  hapi set-effort <id> <e>   Change a session's reasoning effort
++  hapi rename <id> <title>   Change a session's title
++  hapi archive <id>          Stop a session and keep its history
++  hapi delete <id>           Permanently delete an inactive session
++  hapi approve <id> <req>    Approve a session's permission request
++  hapi deny <id> <req>       Deny a session's permission request
+   hapi usage [--json]        When agents were working, across machines
+   hapi mcp                   Start the MCP stdio bridge
+ 
+diff --git a/cli/src/commands/registry.ts b/cli/src/commands/registry.ts
+index 9b41047a9ebb0de034b7eae7f4262aa5d95acbf8..a0c3065c88bcde8ca9c4b336cdb4e435a638f772 100644
+--- a/cli/src/commands/registry.ts
++++ b/cli/src/commands/registry.ts
+@@ -49,6 +49,8 @@ const commandMap = new Map<string, () => Promise<CommandDefinition>>([
+     ['display-links', async () => (await import('./displayLinks')).displayLinksCommand],
+     ['spawn-peer', async () => (await import('./spawnPeer')).spawnPeerCommand],
+     ['set-mode', async () => (await import('./setMode')).setModeCommand],
++    ...(['set-model', 'set-effort', 'rename', 'archive', 'delete', 'approve', 'deny'] as const).map((name) =>
++        [name, async () => (await import('./sessionControl')).sessionControlCommand(name)] as const),
+     ['job', async () => (await import('./job')).jobCommand],
+     ['usage', async () => (await import('./usage')).usageCommand]
+ ])
+diff --git a/cli/src/commands/sessionControl.test.ts b/cli/src/commands/sessionControl.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cc9ac747c5344cd59d4b9b8945b3c7d4ffd97a1
+--- /dev/null
++++ b/cli/src/commands/sessionControl.test.ts
+@@ -0,0 +1,40 @@
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++const controlSession = vi.hoisted(() => vi.fn(async () => ({ sessionId: 'id', name: 'name' })))
++vi.mock('@/modules/sessionControl/sessionControl', () => ({ controlSession }))
++vi.mock('@/ui/tokenInit', () => ({ initializeToken: vi.fn() }))
++
++import { sessionControlCommand } from './sessionControl'
++
++const run = (type: Parameters<typeof sessionControlCommand>[0], ...commandArgs: string[]) =>
++    sessionControlCommand(type).run({ args: [type, ...commandArgs], subcommand: type, commandArgs })
++
++describe('sessionControlCommand', () => {
++    afterEach(() => vi.restoreAllMocks())
++
++    it('takes everything after the session id as the title', async () => {
++        vi.spyOn(console, 'log').mockImplementation(() => {})
++
++        await run('rename', 'abc', '- follow', '--help')
++
++        expect(controlSession).toHaveBeenCalledWith('abc', { type: 'rename', name: '- follow --help' })
++    })
++
++    it('accepts a request id that starts with a dash', async () => {
++        vi.spyOn(console, 'log').mockImplementation(() => {})
++
++        await run('deny', 'abc', '-r1')
++
++        expect(controlSession).toHaveBeenCalledWith('abc', { type: 'deny', requestId: '-r1' })
++    })
++
++    it('shows help without contacting the hub', async () => {
++        const log = vi.spyOn(console, 'log').mockImplementation(() => {})
++        controlSession.mockClear()
++
++        await run('delete', 'abc', '--help')
++
++        expect(log.mock.calls.join()).toContain('hapi delete <session>')
++        expect(controlSession).not.toHaveBeenCalled()
++    })
++})
+diff --git a/cli/src/commands/sessionControl.ts b/cli/src/commands/sessionControl.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9374a07f1859d876e3adaff15a6f0d050078e28
+--- /dev/null
++++ b/cli/src/commands/sessionControl.ts
+@@ -0,0 +1,116 @@
++import chalk from 'chalk'
++import { initializeToken } from '@/ui/tokenInit'
++import { PingPeerError, assertPeerToolsEnabled, exitCodeForPingPeerError } from '@/modules/pingPeer/pingPeer'
++import { controlSession, type SessionAction } from '@/modules/sessionControl/sessionControl'
++import type { CommandDefinition } from './types'
++
++type Spec = {
++    summary: string
++    args: string
++    notes: string[]
++    /** Reads the arguments after the session id; null when they do not fit. */
++    parse: (args: string[]) => SessionAction | null
++}
++
++const REQUEST_NOTE = '`hapi inspect-peer <session>` lists the pending requests and their ids.'
++
++const SPECS: Record<SessionAction['type'], Spec> = {
++    archive: {
++        summary: 'Stop a session and keep its history',
++        args: '',
++        notes: [],
++        parse: (args) => args.length === 0 ? { type: 'archive' } : null
++    },
++    delete: {
++        summary: 'Permanently delete an inactive session and its history',
++        args: '',
++        notes: ['Archive a running session first.'],
++        parse: (args) => args.length === 0 ? { type: 'delete' } : null
++    },
++    rename: {
++        summary: 'Change the title of a session',
++        args: ' <title>',
++        notes: [],
++        parse: (args) => {
++            const name = args.join(' ').trim()
++            return name ? { type: 'rename', name } : null
++        }
++    },
++    'set-model': {
++        summary: 'Change the model of a running session',
++        args: ' <model> [effort]',
++        notes: [
++            'Pi models are provider/model. For Cursor, pick the model variant with the effort.',
++            'Claude and Antigravity can change the effort in the same step, for a model that',
++            'does not offer the current one.'
++        ],
++        parse: ([model, effort, ...rest]) => model && rest.length === 0 ? { type: 'set-model', model, effort } : null
++    },
++    'set-effort': {
++        summary: 'Change the reasoning effort of a running session',
++        args: ' <effort>',
++        notes: [
++            'The levels depend on the agent and model.',
++            'Cursor has no separate effort: use set-model with the model variant.'
++        ],
++        parse: ([effort, ...rest]) => effort && rest.length === 0 ? { type: 'set-effort', effort } : null
++    },
++    approve: {
++        summary: 'Approve a pending permission request of a session',
++        args: ' <request-id>',
++        notes: [REQUEST_NOTE],
++        parse: ([requestId, ...rest]) => requestId && rest.length === 0 ? { type: 'approve', requestId } : null
++    },
++    deny: {
++        summary: 'Deny a pending permission request of a session',
++        args: ' <request-id>',
++        notes: [REQUEST_NOTE],
++        parse: ([requestId, ...rest]) => requestId && rest.length === 0 ? { type: 'deny', requestId } : null
++    }
++}
++
++async function runSessionControl(type: SessionAction['type'], args: string[]): Promise<void> {
++    const spec = SPECS[type]
++    const usage = `hapi ${type} <session>${spec.args}`
++    // Titles and request ids may start with a dash.
++    const literal = type === 'rename' || ((type === 'approve' || type === 'deny') && args[1] !== '--help' && args[1] !== '-h')
++    const flags = literal ? args.slice(0, 1) : args
++    if (flags.includes('--help') || flags.includes('-h')) {
++        console.log(`
++${chalk.bold(`hapi ${type}`)} - ${spec.summary}
++
++${chalk.bold('Usage:')}
++  ${usage}
++
++${chalk.bold('Notes:')}
++${['<session> is an id or a unique id prefix.', ...spec.notes].map((note) => `  ${note}`).join('\n')}
++`)
++        return
++    }
++    const flag = flags.find((arg) => arg.startsWith('-'))
++    if (flag) throw new PingPeerError('bad_args', `unexpected flag: ${flag}`)
++    const [session, ...rest] = args
++    const action = session ? spec.parse(rest) : null
++    if (!action) throw new PingPeerError('bad_args', `usage: ${usage}`)
++
++    // Before the token prompt, as in search-peers.
++    assertPeerToolsEnabled()
++    await initializeToken()
++    const { sessionId, name } = await controlSession(session!, action)
++    console.log(chalk.green(`hapi ${type}: OK - ${sessionId} (${name})`))
++}
++
++export function sessionControlCommand(type: SessionAction['type']): CommandDefinition {
++    return {
++        name: type,
++        requiresRuntimeAssets: false,
++        run: async ({ commandArgs }) => {
++            try {
++                await runSessionControl(type, commandArgs)
++            } catch (error) {
++                console.error(chalk.red(`hapi ${type}:`), error instanceof Error ? error.message : 'Unknown error')
++                process.exit(error instanceof PingPeerError ? exitCodeForPingPeerError(error) : 1)
++            }
++        }
++    }
++}
+diff --git a/cli/src/grok/utils/permissionHandler.ts b/cli/src/grok/utils/permissionHandler.ts
+index d8130c0c2fd2a5fcc34a2f5d400a3c5f460bcabb..fb399d24abb18d8577eace45fbce0994f790d9c9 100644
+--- a/cli/src/grok/utils/permissionHandler.ts
++++ b/cli/src/grok/utils/permissionHandler.ts
+@@ -44,11 +44,10 @@ function mapDecisionToOutcome(
+         const optionId = pickOptionId(request, ['allow_once', 'allow_always'])
+         return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' }
+     }
+-    const optionId = pickOptionId(request, ['reject_once', 'reject_always'])
+-    return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' }
++    return denialOutcome(request)
+ }
+ 
+-function planDenial(request: PermissionRequest): PermissionResponse {
++function denialOutcome(request: PermissionRequest): PermissionResponse {
+     const optionId = pickOptionId(request, ['reject_once', 'reject_always'], { fallbackToFirst: false })
+     return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' }
+ }
+@@ -124,7 +123,7 @@ export class GrokPermissionHandler extends BasePermissionHandler<PermissionRespo
+         toolName: string,
+         toolInput: unknown
+     ): Promise<void> {
+-        const outcome = planDenial(request)
++        const outcome = denialOutcome(request)
+         await this.backend.respondToPermission(request.sessionId, request, outcome)
+         const status = outcome.outcome === 'selected' ? 'denied' : 'canceled'
+         const timestamp = Date.now()
+diff --git a/cli/src/modules/common/permission/AcpPermissionHandler.ts b/cli/src/modules/common/permission/AcpPermissionHandler.ts
+index a44aac13f8eeed220db631cb22e8315a2d36d962..687c33241273c3cae6145218e501a27b3b2dad46 100644
+--- a/cli/src/modules/common/permission/AcpPermissionHandler.ts
++++ b/cli/src/modules/common/permission/AcpPermissionHandler.ts
+@@ -26,12 +26,12 @@ export type UserAnswer = {
+     answers?: Record<string, string[]>
+ }
+ 
+-function pickOptionId(request: PermissionRequest, preferredKinds: string[]): string | null {
++function pickOptionId(request: PermissionRequest, preferredKinds: string[], fallbackToFirst = true): string | null {
+     for (const kind of preferredKinds) {
+         const match = request.options.find((option) => option.kind === kind)
+         if (match) return match.optionId
+     }
+-    return request.options[0]?.optionId ?? null
++    return fallbackToFirst ? request.options[0]?.optionId ?? null : null
+ }
+ 
+ function mapDecisionToOutcome(
+@@ -47,7 +47,7 @@ function mapDecisionToOutcome(
+         const optionId = pickOptionId(request, ['allow_once', 'allow_always'])
+         return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' }
+     }
+-    const optionId = pickOptionId(request, ['reject_once', 'reject_always'])
++    const optionId = pickOptionId(request, ['reject_once', 'reject_always'], false)
+     return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' }
+ }
+ 
+diff --git a/cli/src/modules/common/permission/denial.test.ts b/cli/src/modules/common/permission/denial.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..eaf4c6ff0b39409bb936b3df1f00fde0e2c54852
+--- /dev/null
++++ b/cli/src/modules/common/permission/denial.test.ts
+@@ -0,0 +1,47 @@
++import { describe, expect, it, vi } from 'vitest'
++import { PermissionAdapter } from '@/agent/permissionAdapter'
++import type { AgentBackend, PermissionRequest } from '@/agent/types'
++import type { ApiSessionClient } from '@/api/apiSession'
++import { CopilotPermissionHandler } from '@/copilot/utils/permissionHandler'
++import { GrokPermissionHandler } from '@/grok/utils/permissionHandler'
++import { OpencodePermissionHandler } from '@/opencode/utils/permissionHandler'
++import { AcpPermissionHandler } from './AcpPermissionHandler'
++
++const request: PermissionRequest = {
++    id: 'r1',
++    sessionId: 'agent-session',
++    toolCallId: 'r1',
++    title: 'Run command',
++    kind: 'execute',
++    rawInput: { command: 'rm x' },
++    options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }]
++}
++
++describe('denying a request that offers only an allow option', () => {
++    it.each<[string, (session: ApiSessionClient, backend: AgentBackend) => unknown]>([
++        ['PermissionAdapter', (session, backend) => new PermissionAdapter(session, backend)],
++        ['AcpPermissionHandler', (session, backend) => new AcpPermissionHandler(session, backend, () => 'default')],
++        ['GrokPermissionHandler', (session, backend) => new GrokPermissionHandler(session, backend, () => 'default')],
++        ['OpencodePermissionHandler', (session, backend) => new OpencodePermissionHandler(session, backend, () => 'default')],
++        ['CopilotPermissionHandler', (session, backend) => new CopilotPermissionHandler(session, backend, () => 'default')]
++    ])('cancels it in %s', async (_name, create) => {
++        let ask: (request: PermissionRequest) => void = () => {}
++        let answer: (response: unknown) => unknown = () => {}
++        const respondToPermission = vi.fn(async () => {})
++        const session = {
++            updateAgentState: vi.fn(),
++            rpcHandlerManager: { registerHandler: (_method: string, handler: typeof answer) => { answer = handler } }
++        }
++        const backend = {
++            onPermissionRequest: (handler: typeof ask) => { ask = handler },
++            cancelPrompt: vi.fn(async () => {}),
++            respondToPermission
++        }
++        create(session as unknown as ApiSessionClient, backend as unknown as AgentBackend)
++
++        ask(request)
++        await answer({ id: 'r1', approved: false, decision: 'denied' })
++
++        expect(respondToPermission).toHaveBeenCalledWith('agent-session', request, { outcome: 'cancelled' })
++    })
++})
+diff --git a/cli/src/modules/pingPeer/inspectPeer.test.ts b/cli/src/modules/pingPeer/inspectPeer.test.ts
+index 6b1ed824c6ae3698a8989ce35113e0f8327d0422..ed92c1d9ef5758fc569aa1db02bd5593b2a714d2 100644
+--- a/cli/src/modules/pingPeer/inspectPeer.test.ts
++++ b/cli/src/modules/pingPeer/inspectPeer.test.ts
+@@ -297,6 +297,7 @@ describe('formatInspectPeerReport', () => {
+             path: '/tmp/x',
+             machine: 'studio',
+             lifecycleState: null,
++            pendingRequests: [{ id: 'r1', tool: 'Ba\nsh\u001b[2K', arguments: '{"command":"ls"}' }],
+             updatedAt: 1_700_000_000_000,
+             messages: [
+                 { id: '1', role: 'user', text: 'hello', createdAt: 1 },
+@@ -305,6 +306,7 @@ describe('formatInspectPeerReport', () => {
+         })
+         expect(report).toContain('7d55ed21-8a9f-4309-b4f8-30069df36b4b')
+         expect(report).toContain('hub runner version governance')
++        expect(report).toContain('pending request r1: Ba sh {"command":"ls"}')
+         expect(report).toContain('[user] hello')
+         expect(report).toContain('[agent] world')
+         expect(report).toContain('/sessions/7d55ed21-8a9f-4309-b4f8-30069df36b4b')
+diff --git a/cli/src/modules/pingPeer/pingPeer.ts b/cli/src/modules/pingPeer/pingPeer.ts
+index 3562a3eeb147d1c413a257d0ab7248a117e2cc13..c93ebfa89d26b00a6d19d22029ae682395abf33b 100644
+--- a/cli/src/modules/pingPeer/pingPeer.ts
++++ b/cli/src/modules/pingPeer/pingPeer.ts
+@@ -56,7 +56,7 @@ export class PingPeerError extends Error {
+  * surface refuse earlier, but any other caller (stale --tools bridge, shell
+  * `hapi ping-peer` from a wrapped agent) lands here and fails loudly.
+  */
+-function assertPeerToolsEnabled(): void {
++export function assertPeerToolsEnabled(): void {
+     if (isPeerToolsDisabled()) {
+         throw new PingPeerError(
+             'disabled',
+@@ -69,7 +69,11 @@ export type PingPeerSessionSummary = {
+     id: string
+     active: boolean
+     thinking?: boolean
+-    agentState?: { steeringActive?: boolean; controlledByUser?: boolean } | null
++    agentState?: {
++        steeringActive?: boolean
++        controlledByUser?: boolean
++        requests?: Record<string, { tool: string; arguments?: unknown }> | null
++    } | null
+     updatedAt?: number
+     metadata?: {
+         name?: string
+@@ -287,7 +291,7 @@ export function resolveSessionByPrefix(
+     return matches[0]!
+ }
+ 
+-async function listSessions(
++export async function listSessions(
+     apiUrl: string,
+     jwt: string,
+     http: AxiosInstance,
+@@ -334,7 +338,7 @@ async function listSessions(
+     return sessions as PingPeerSessionSummary[]
+ }
+ 
+-async function getSession(
++export async function getSession(
+     apiUrl: string,
+     jwt: string,
+     sessionId: string,
+@@ -1088,6 +1092,7 @@ export type InspectPeerResult = {
+     /** Hostname (or machine id prefix) the peer runs on. */
+     machine: string | null
+     lifecycleState: string | null
++    pendingRequests: Array<{ id: string; tool: string; arguments: string }>
+     updatedAt: number | null
+     messages: InspectPeerMessage[]
+ }
+@@ -1095,6 +1100,7 @@ export type InspectPeerResult = {
+ const DEFAULT_INSPECT_MESSAGE_LIMIT = 30
+ const MAX_INSPECT_MESSAGE_LIMIT = 100
+ const MAX_SNIPPET_CHARS = 1_200
++const MAX_REQUEST_ARGUMENTS_CHARS = 4_000
+ 
+ function clampInspectMessageLimit(raw: number | undefined): number {
+     const n = raw ?? DEFAULT_INSPECT_MESSAGE_LIMIT
+@@ -1234,6 +1240,11 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
+         path: typeof meta?.path === 'string' ? meta.path : null,
+         machine: resolveMachineLabel(meta?.machineId, machineLabels) ?? null,
+         lifecycleState: typeof meta?.lifecycleState === 'string' ? meta.lifecycleState : null,
++        pendingRequests: Object.entries(live.agentState?.requests ?? {}).map(([id, request]) => ({
++            id,
++            tool: request.tool,
++            arguments: formatRequestArguments(request.arguments)
++        })),
+         updatedAt: typeof live.updatedAt === 'number'
+             ? live.updatedAt
+             : typeof matched.updatedAt === 'number'
+@@ -1243,6 +1254,13 @@ export async function inspectPeer(options: InspectPeerOptions): Promise<InspectP
+     }
+ }
+ 
++function formatRequestArguments(value: unknown): string {
++    const text = JSON.stringify(value) ?? ''
++    return text.length > MAX_REQUEST_ARGUMENTS_CHARS
++        ? `${text.slice(0, MAX_REQUEST_ARGUMENTS_CHARS)}… (${text.length} characters in total)`
++        : text
++}
++
+ /** Human/agent-readable report for MCP tool results and CLI stdout. */
+ export function formatInspectPeerReport(result: InspectPeerResult): string {
+     const lines: string[] = [
+@@ -1256,6 +1274,7 @@ export function formatInspectPeerReport(result: InspectPeerResult): string {
+         `machine: ${result.machine ?? '(unknown)'}`,
+         `cwd: ${result.path ?? '(unknown)'}`,
+         `updatedAt: ${result.updatedAt ?? '(unknown)'}`,
++        ...result.pendingRequests.map((request) => terminalText(`pending request ${request.id}: ${request.tool} ${request.arguments}`)),
+         `messages (text snippets, newest page): ${result.messages.length}`
+     ]
+     if (result.messages.length === 0) {
+diff --git a/cli/src/modules/sessionControl/sessionControl.test.ts b/cli/src/modules/sessionControl/sessionControl.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aad5538998c500cd5c132b44076060a9035e58c3
+--- /dev/null
++++ b/cli/src/modules/sessionControl/sessionControl.test.ts
+@@ -0,0 +1,61 @@
++import { describe, expect, it, vi } from 'vitest'
++import { controlSession, type SessionAction } from './sessionControl'
++
++const id = '7d55ed21-8a9f-4309-b4f8-30069df36b4b'
++const requests = {
++    'a/b': { tool: 'Bash', arguments: { command: 'ls' } },
++    question: { tool: 'AskUserQuestion', arguments: { questions: [{ question: 'Which one?' }] } }
++}
++
++function run(action: SessionAction, flavor = 'claude', response: { status: number; data: unknown } = { status: 200, data: { ok: true } }) {
++    const request = vi.fn(async (_config: unknown) => response)
++    const http = {
++        post: async () => ({ status: 200, data: { token: 'jwt' } }),
++        get: async (url: string) => {
++            const session = { id, active: true, metadata: { name: 'worker', flavor }, agentState: { requests } }
++            return { status: 200, data: url.endsWith('/api/sessions') ? { sessions: [session] } : { session } }
++        },
++        request
++    }
++    return { request, result: controlSession('7d55ed21', action, { apiUrl: 'http://hub.test', accessToken: 'tok', http: http as never }) }
++}
++
++describe('controlSession', () => {
++    it.each<[SessionAction, string, string, string, unknown]>([
++        [{ type: 'archive' }, 'claude', 'post', '/archive', undefined],
++        [{ type: 'delete' }, 'claude', 'delete', '', undefined],
++        [{ type: 'rename', name: 'New title' }, 'claude', 'patch', '', { name: 'New title' }],
++        [{ type: 'set-model', model: 'opus' }, 'claude', 'post', '/model', { model: 'opus' }],
++        [{ type: 'set-model', model: 'opus', effort: 'high' }, 'claude', 'post', '/model', { model: 'opus', effort: 'high' }],
++        [{ type: 'set-model', model: 'openai/gpt/x' }, 'pi', 'post', '/model', { model: { provider: 'openai', modelId: 'gpt/x' } }],
++        [{ type: 'set-effort', effort: 'high' }, 'claude', 'post', '/effort', { effort: 'high' }],
++        [{ type: 'set-effort', effort: 'high' }, 'codex', 'post', '/model-reasoning-effort', { modelReasoningEffort: 'high' }],
++        [{ type: 'approve', requestId: 'a/b' }, 'claude', 'post', '/permissions/a%2Fb/approve', {}],
++        [{ type: 'deny', requestId: 'r1' }, 'claude', 'post', '/permissions/r1/deny', { decision: 'denied' }]
++    ])('sends %o for %s', async (action, flavor, method, path, data) => {
++        const { request, result } = run(action, flavor)
++
++        await expect(result).resolves.toEqual({ sessionId: id, name: action.type === 'rename' ? action.name : 'worker' })
++        expect(request).toHaveBeenCalledWith(expect.objectContaining({ method, url: `http://hub.test/api/sessions/${id}${path}`, data }))
++    })
++
++    it('leaves a question pending instead of dismissing it', async () => {
++        const { request, result } = run({ type: 'approve', requestId: 'question' })
++
++        await expect(result).rejects.toThrow('is a question')
++        expect(request).not.toHaveBeenCalled()
++    })
++
++    it.each<SessionAction>([{ type: 'set-effort', effort: 'hgh' }, { type: 'set-model', model: 'opus', effort: 'hgh' }])('refuses the misspelled effort of %o for Claude', async (action) => {
++        const { request, result } = run(action)
++
++        await expect(result).rejects.toThrow("unknown effort 'hgh'; use low, medium, high, xhigh, max")
++        expect(request).not.toHaveBeenCalled()
++    })
++
++    it('reports why the hub refused', async () => {
++        const { result } = run({ type: 'delete' }, 'claude', { status: 409, data: { error: 'Archive it first.' } })
++
++        await expect(result).rejects.toMatchObject({ code: 'apply_failed', message: `delete failed for ${id}: Archive it first.` })
++    })
++})
+diff --git a/cli/src/modules/sessionControl/sessionControl.ts b/cli/src/modules/sessionControl/sessionControl.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfc462a3c303e8c60639f5f26991d7e5be4f6ae5
+--- /dev/null
++++ b/cli/src/modules/sessionControl/sessionControl.ts
+@@ -0,0 +1,111 @@
++/** The actions of the web session menu for the CLI and MCP tools. The hub decides whether each one is allowed. */
++
++import axios, { type AxiosInstance } from 'axios'
++import { CLAUDE_EFFORT_LEVELS, classifyKind, isObject, usesModelReasoningEffort } from '@hapi/protocol'
++import { normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
++import {
++    PingPeerError,
++    assertPeerToolsEnabled,
++    authHeaders,
++    exchangeJwt,
++    getSession,
++    listSessions,
++    resolveAccessToken,
++    resolveApiUrl,
++    resolvePeerSessionLabel,
++    resolveSessionByPrefix
++} from '@/modules/pingPeer/pingPeer'
++
++// The hub gives an archive up to 90 s to stop the agent process.
++const REQUEST_TIMEOUT_MS = 120_000
++
++export type SessionAction =
++    | { type: 'archive' }
++    | { type: 'delete' }
++    | { type: 'rename'; name: string }
++    | { type: 'set-model'; model: string; effort?: string }
++    | { type: 'set-effort'; effort: string }
++    | { type: 'approve' | 'deny'; requestId: string }
++
++export type SessionControlOptions = {
++    apiUrl?: string
++    accessToken?: string
++    http?: AxiosInstance
++}
++
++type HubRequest = { method: 'post' | 'patch' | 'delete'; path: string; data?: unknown }
++
++function modelValue(flavor: string, model: string): string | { provider: string; modelId: string } {
++    const slash = model.indexOf('/')
++    return flavor === 'pi' && slash > 0
++        ? { provider: model.slice(0, slash), modelId: model.slice(slash + 1) }
++        : model
++}
++
++function hubRequest(action: SessionAction, flavor: string): HubRequest {
++    // Claude ignores an unknown effort, so a typo would look like a success.
++    if ('effort' in action && action.effort !== undefined && flavor === 'claude'
++        && !(CLAUDE_EFFORT_LEVELS as string[]).includes(action.effort)) {
++        throw new PingPeerError('bad_args', `unknown effort '${action.effort}'; use ${CLAUDE_EFFORT_LEVELS.join(', ')}`)
++    }
++    switch (action.type) {
++        case 'archive':
++            return { method: 'post', path: '/archive' }
++        case 'delete':
++            return { method: 'delete', path: '' }
++        case 'rename':
++            return { method: 'patch', path: '', data: { name: action.name } }
++        case 'set-model':
++            return {
++                method: 'post',
++                path: '/model',
++                data: { model: modelValue(flavor, action.model), effort: action.effort }
++            }
++        case 'set-effort':
++            return usesModelReasoningEffort(flavor)
++                ? { method: 'post', path: '/model-reasoning-effort', data: { modelReasoningEffort: action.effort } }
++                : { method: 'post', path: '/effort', data: { effort: action.effort } }
++        case 'approve':
++            return { method: 'post', path: `/permissions/${encodeURIComponent(action.requestId)}/approve`, data: {} }
++        case 'deny':
++            // Without a decision Codex stops the whole turn.
++            return { method: 'post', path: `/permissions/${encodeURIComponent(action.requestId)}/deny`, data: { decision: 'denied' } }
++    }
++}
++
++export async function controlSession(
++    sessionIdPrefix: string,
++    action: SessionAction,
++    options: SessionControlOptions = {}
++): Promise<{ sessionId: string; name: string }> {
++    assertPeerToolsEnabled()
++    const apiUrl = resolveApiUrl(options.apiUrl)
++    const accessToken = resolveAccessToken(options.accessToken)
++    const http = options.http ?? axios
++    const jwt = await exchangeJwt(apiUrl, accessToken, http)
++    const session = resolveSessionByPrefix(await listSessions(apiUrl, jwt, http), normalizeSessionIdPrefix(sessionIdPrefix))
++
++    if (action.type === 'approve') {
++        // An approval without answers dismisses the question instead of answering it.
++        const request = (await getSession(apiUrl, jwt, session.id, http)).agentState?.requests?.[action.requestId]
++        if (request && classifyKind(request.tool) === 'input' && isObject(request.arguments) && Array.isArray(request.arguments.questions)) {
++            throw new PingPeerError('bad_args', `request ${action.requestId} is a question; answer it in the web app`)
++        }
++    }
++
++    // The hub treats a missing flavor as claude.
++    const { method, path, data } = hubRequest(action, session.metadata?.flavor ?? 'claude')
++    const response = await http.request({
++        method,
++        url: `${apiUrl}/api/sessions/${encodeURIComponent(session.id)}${path}`,
++        data,
++        headers: authHeaders(jwt),
++        timeout: REQUEST_TIMEOUT_MS,
++        validateStatus: () => true
++    })
++    if (response.status < 200 || response.status >= 300 || response.data?.ok !== true) {
++        const detail = typeof response.data?.error === 'string' ? response.data.error : `HTTP ${response.status}`
++        throw new PingPeerError('apply_failed', `${action.type} failed for ${session.id}: ${detail}`)
++    }
++    return { sessionId: session.id, name: action.type === 'rename' ? action.name : resolvePeerSessionLabel(session) }
++}
+diff --git a/cli/src/opencode/utils/permissionHandler.ts b/cli/src/opencode/utils/permissionHandler.ts
+index cefc179eb909141ad286e8e52b09e76914536592..23f3734fbdc81934398e5a912b49cf03b28a6539 100644
+--- a/cli/src/opencode/utils/permissionHandler.ts
++++ b/cli/src/opencode/utils/permissionHandler.ts
+@@ -64,7 +64,7 @@ function pickOptionId(
+     return request.options.length > 0 ? request.options[0].optionId : null;
+ }
+ 
+-function mapPlanModeDenialToOutcome(request: PermissionRequest): PermissionResponse {
++function mapDenialToOutcome(request: PermissionRequest): PermissionResponse {
+     const optionId = pickOptionId(request, ['reject_once', 'reject_always'], { fallbackToFirst: false });
+     return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
+ }
+@@ -84,8 +84,7 @@ function mapDecisionToOutcome(request: PermissionRequest, decision: PermissionRe
+         return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
+     }
+ 
+-    const optionId = pickOptionId(request, ['reject_once', 'reject_always']);
+-    return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
++    return mapDenialToOutcome(request);
+ }
+ 
+ export class OpencodePermissionHandler extends BasePermissionHandler<PermissionResponseMessage, void> {
+@@ -237,7 +236,7 @@ export class OpencodePermissionHandler extends BasePermissionHandler<PermissionR
+         toolName: string,
+         toolInput: unknown
+     ): Promise<void> {
+-        const outcome = mapPlanModeDenialToOutcome(request);
++        const outcome = mapDenialToOutcome(request);
+         await this.backend.respondToPermission(request.sessionId, request, outcome);
+ 
+         const timestamp = Date.now();
+diff --git a/docs/guide/cli-reference.md b/docs/guide/cli-reference.md
+index 1d838e7899ea2ad75a312f3838166b5fcc931eb5..5c8ecc116990e7281fc52734109ad6da8b023e17 100644
+--- a/docs/guide/cli-reference.md
++++ b/docs/guide/cli-reference.md
+@@ -142,6 +142,22 @@ Active sessions switch immediately; inactive sessions use it on next resume.
+ `<session>` may be an id prefix (8 characters is usually enough). An invalid
+ mode prints the allowed list.
+ 
++### Session actions
++
++The same actions as in the web session menu. `<session>` may be an id prefix.
++
++| Command | Effect |
++|---------|--------|
++| `hapi set-model <session> <model> [effort]` | Changes the model of a running session. Pi models are written `provider/model`. Claude and Antigravity can change the effort in the same step, for a model that does not offer the current one. |
++| `hapi set-effort <session> <effort>` | Changes the reasoning effort of a running session. Cursor has no separate effort: use `set-model` with the model variant. |
++| `hapi rename <session> <title>` | Changes the title. |
++| `hapi archive <session>` | Stops the session and keeps its history. |
++| `hapi delete <session>` | Permanently deletes an inactive session and its history. |
++| `hapi approve <session> <request-id>` | Approves a pending permission request. A question needs an answer in the web app instead. |
++| `hapi deny <session> <request-id>` | Denies a pending permission request. |
++
++`hapi inspect-peer <session>` lists the pending requests and their ids.
++
+ ### `hapi usage`
+ 
+ Shows when agents were working across every machine on the hub.

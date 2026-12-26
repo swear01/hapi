@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 17:58:52 +0000
+Subject: [PATCH 78/96] feat(cli): add hapi group for the fork's session group
+ routes
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/src/commands/help.ts                      |  1 +
+ cli/src/commands/registry.ts                  |  1 +
+ cli/src/commands/sessionGroup.ts              | 47 ++++++++++++++++
+ cli/src/modules/pingPeer/pingPeer.ts          |  1 +
+ .../sessionControl/sessionGroup.test.ts       | 36 ++++++++++++
+ .../modules/sessionControl/sessionGroup.ts    | 55 +++++++++++++++++++
+ docs/guide/cli-reference.md                   |  4 ++
+ 7 files changed, 145 insertions(+)
+ create mode 100644 cli/src/commands/sessionGroup.ts
+ create mode 100644 cli/src/modules/sessionControl/sessionGroup.test.ts
+ create mode 100644 cli/src/modules/sessionControl/sessionGroup.ts
+
+diff --git a/cli/src/commands/help.ts b/cli/src/commands/help.ts
+index 8dfa82353543849a76c489f8d5320f5a7c5ea26c..b7f538754ac2914e1875c542acf32dbdab1adeed 100644
+--- a/cli/src/commands/help.ts
++++ b/cli/src/commands/help.ts
+@@ -32,6 +32,7 @@ Commands:
+   hapi set-model <id> <m>    Change a session's model
+   hapi set-effort <id> <e>   Change a session's reasoning effort
+   hapi rename <id> <title>   Change a session's title
++  hapi group                 Show or change a session's group
+   hapi archive <id>          Stop a session and keep its history
+   hapi delete <id>           Permanently delete an inactive session
+   hapi approve <id> <req>    Approve a session's permission request
+diff --git a/cli/src/commands/registry.ts b/cli/src/commands/registry.ts
+index a0c3065c88bcde8ca9c4b336cdb4e435a638f772..61ad125bdfe766b047dd27be59d14308d89553e2 100644
+--- a/cli/src/commands/registry.ts
++++ b/cli/src/commands/registry.ts
+@@ -51,6 +51,7 @@ const commandMap = new Map<string, () => Promise<CommandDefinition>>([
+     ['set-mode', async () => (await import('./setMode')).setModeCommand],
+     ...(['set-model', 'set-effort', 'rename', 'archive', 'delete', 'approve', 'deny'] as const).map((name) =>
+         [name, async () => (await import('./sessionControl')).sessionControlCommand(name)] as const),
++    ['group', async () => (await import('./sessionGroup')).sessionGroupCommand],
+     ['job', async () => (await import('./job')).jobCommand],
+     ['usage', async () => (await import('./usage')).usageCommand]
+ ])
+diff --git a/cli/src/commands/sessionGroup.ts b/cli/src/commands/sessionGroup.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b51f4cd4d730f3b6fd670a36b9c2e37a92ed172
+--- /dev/null
++++ b/cli/src/commands/sessionGroup.ts
+@@ -0,0 +1,47 @@
++import chalk from 'chalk'
++import { PingPeerError, assertPeerToolsEnabled, exitCodeForPingPeerError } from '@/modules/pingPeer/pingPeer'
++import { sessionGroup, type GroupChange } from '@/modules/sessionControl/sessionGroup'
++import { initializeToken } from '@/ui/tokenInit'
++import type { CommandDefinition } from './types'
++
++const USAGE = `  hapi group <session>                Show its group
++  hapi group join <session> <target>  Move it into the group of <target>
++  hapi group leave <session>          Take it out of its group
++  hapi group promote <session>        Make this member the leader`
++
++function parse([first, second, third, ...rest]: string[]): { session: string; change: GroupChange | null } | null {
++    if (!first || rest.length > 0) return null
++    if (first === 'join') return second && third ? { session: second, change: { action: 'join', target: third } } : null
++    if (first === 'leave' || first === 'promote') return second && !third ? { session: second, change: { action: first } } : null
++    return second ? null : { session: first, change: null }
++}
++
++export const sessionGroupCommand: CommandDefinition = {
++    name: 'group',
++    requiresRuntimeAssets: false,
++    run: async ({ commandArgs }) => {
++        if (commandArgs.includes('--help') || commandArgs.includes('-h')) {
++            console.log(`
++${chalk.bold('hapi group')} - Show or change the group of a session
++
++${chalk.bold('Usage:')}
++${USAGE}
++
++${chalk.bold('Notes:')}
++  <session> and <target> are ids or unique id prefixes.
++  Groups have two levels. A leader that joins another group brings its members along.
++`)
++            return
++        }
++        try {
++            const parsed = parse(commandArgs)
++            if (!parsed) throw new PingPeerError('bad_args', `usage:\n${USAGE}`)
++            assertPeerToolsEnabled()
++            await initializeToken()
++            console.log((await sessionGroup(parsed.session, parsed.change)).join('\n'))
++        } catch (error) {
++            console.error(chalk.red('hapi group:'), error instanceof Error ? error.message : 'Unknown error')
++            process.exit(error instanceof PingPeerError ? exitCodeForPingPeerError(error) : 1)
++        }
++    }
++}
+diff --git a/cli/src/modules/pingPeer/pingPeer.ts b/cli/src/modules/pingPeer/pingPeer.ts
+index c93ebfa89d26b00a6d19d22029ae682395abf33b..f8d4248eb21ed316a6ec5cad56b570ee81aac4b3 100644
+--- a/cli/src/modules/pingPeer/pingPeer.ts
++++ b/cli/src/modules/pingPeer/pingPeer.ts
+@@ -77,6 +77,7 @@ export type PingPeerSessionSummary = {
+     updatedAt?: number
+     metadata?: {
+         name?: string
++        groupLeaderId?: string | null
+         flavor?: string | null
+         path?: string | null
+         machineId?: string | null
+diff --git a/cli/src/modules/sessionControl/sessionGroup.test.ts b/cli/src/modules/sessionControl/sessionGroup.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1a2f3ab3d80656f5d788d7575805ac7906b61bd
+--- /dev/null
++++ b/cli/src/modules/sessionControl/sessionGroup.test.ts
+@@ -0,0 +1,36 @@
++import { describe, expect, it, vi } from 'vitest'
++import { sessionGroup, type GroupChange } from './sessionGroup'
++
++const sessions = [
++    { id: 'lead-1', active: true, metadata: { name: 'Lead' } },
++    { id: 'member-1', active: true, metadata: { name: 'Member', groupLeaderId: 'lead-1' } },
++    { id: 'solo-1', active: true, metadata: { name: 'Solo' } }
++]
++
++function setup() {
++    const request = vi.fn(async (_config: unknown) => ({ status: 200, data: { ok: true } }))
++    const http = {
++        post: async () => ({ status: 200, data: { token: 'jwt' } }),
++        get: async () => ({ status: 200, data: { sessions } }),
++        request
++    }
++    return { request, options: { apiUrl: 'http://hub.test', accessToken: 'tok', http: http as never } }
++}
++
++describe('sessionGroup', () => {
++    it.each(['lead', 'member'])('shows the whole group from %s', async (prefix) => {
++        await expect(sessionGroup(prefix, null, setup().options)).resolves.toEqual(['leader  lead-1 (Lead)', 'member  member-1 (Member)'])
++    })
++
++    it.each<[GroupChange, unknown]>([
++        [{ action: 'join', target: 'lead' }, { action: 'join', leaderId: 'lead-1' }],
++        [{ action: 'leave' }, { action: 'leave' }],
++        [{ action: 'promote' }, { action: 'promoteLeader' }]
++    ])('sends %o', async (change, data) => {
++        const { request, options } = setup()
++
++        await sessionGroup('solo', change, options)
++
++        expect(request).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://hub.test/api/sessions/solo-1/group', data }))
++    })
++})
+diff --git a/cli/src/modules/sessionControl/sessionGroup.ts b/cli/src/modules/sessionControl/sessionGroup.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef3049bd65d24c3a5b952013e0c5d2d853fbce87
+--- /dev/null
++++ b/cli/src/modules/sessionControl/sessionGroup.ts
+@@ -0,0 +1,55 @@
++import axios from 'axios'
++import { normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
++import {
++    PingPeerError,
++    assertPeerToolsEnabled,
++    authHeaders,
++    exchangeJwt,
++    listSessions,
++    resolveAccessToken,
++    resolveApiUrl,
++    resolvePeerSessionLabel,
++    resolveSessionByPrefix,
++    type PingPeerSessionSummary
++} from '@/modules/pingPeer/pingPeer'
++import type { SessionControlOptions } from './sessionControl'
++
++export type GroupChange = { action: 'join'; target: string } | { action: 'leave' } | { action: 'promote' }
++
++const label = (session: PingPeerSessionSummary): string => `${session.id} (${resolvePeerSessionLabel(session)})`
++
++/** Changes the group of a session, or only shows it. Returns the lines to print. */
++export async function sessionGroup(prefix: string, change: GroupChange | null, options: SessionControlOptions = {}): Promise<string[]> {
++    assertPeerToolsEnabled()
++    const apiUrl = resolveApiUrl(options.apiUrl)
++    const accessToken = resolveAccessToken(options.accessToken)
++    const http = options.http ?? axios
++    const jwt = await exchangeJwt(apiUrl, accessToken, http)
++    const sessions = await listSessions(apiUrl, jwt, http)
++    const find = (value: string) => resolveSessionByPrefix(sessions, normalizeSessionIdPrefix(value))
++    const session = find(prefix)
++
++    if (!change) {
++        const leaderId = session.metadata?.groupLeaderId ?? session.id
++        const leader = sessions.find(({ id }) => id === leaderId) ?? session
++        const members = sessions.filter(({ id, metadata }) => id !== leader.id && metadata?.groupLeaderId === leader.id)
++        return members.length === 0
++            ? [`${label(session)} is not in a group`]
++            : [`leader  ${label(leader)}`, ...members.map((member) => `member  ${label(member)}`)]
++    }
++
++    const response = await http.request({
++        method: 'patch',
++        url: `${apiUrl}/api/sessions/${encodeURIComponent(session.id)}/group`,
++        data: change.action === 'join' ? { action: 'join', leaderId: find(change.target).id }
++            : { action: change.action === 'promote' ? 'promoteLeader' : 'leave' },
++        headers: authHeaders(jwt),
++        timeout: 30_000,
++        validateStatus: () => true
++    })
++    if (response.status < 200 || response.status >= 300 || response.data?.ok !== true) {
++        const detail = typeof response.data?.error === 'string' ? response.data.error : `HTTP ${response.status}`
++        throw new PingPeerError('apply_failed', `${change.action} failed for ${session.id}: ${detail}`)
++    }
++    return [`${change.action}: OK - ${label(session)}`]
++}
+diff --git a/docs/guide/cli-reference.md b/docs/guide/cli-reference.md
+index 5c8ecc116990e7281fc52734109ad6da8b023e17..0636d1ce76eb41b6771787b9637d67b0673a7dfe 100644
+--- a/docs/guide/cli-reference.md
++++ b/docs/guide/cli-reference.md
+@@ -151,6 +151,10 @@ The same actions as in the web session menu. `<session>` may be an id prefix.
+ | `hapi set-model <session> <model> [effort]` | Changes the model of a running session. Pi models are written `provider/model`. Claude and Antigravity can change the effort in the same step, for a model that does not offer the current one. |
+ | `hapi set-effort <session> <effort>` | Changes the reasoning effort of a running session. Cursor has no separate effort: use `set-model` with the model variant. |
+ | `hapi rename <session> <title>` | Changes the title. |
++| `hapi group <session>` | Shows the leader and members of its group. |
++| `hapi group join <session> <target>` | Moves it into the group of `<target>`. A leader brings its members along. |
++| `hapi group leave <session>` | Takes it out of its group. |
++| `hapi group promote <session>` | Makes a member the leader. |
+ | `hapi archive <session>` | Stops the session and keeps its history. |
+ | `hapi delete <session>` | Permanently deletes an inactive session and its history. |
+ | `hapi approve <session> <request-id>` | Approves a pending permission request. A question needs an answer in the web app instead. |

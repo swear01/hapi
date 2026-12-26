@@ -1,0 +1,1268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 04:07:36 +0800
+Subject: [PATCH 86/96] Carry upstream PR #3119: fix(cli): show Antigravity
+ quotas on machines where agy is slow
+
+Source: https://github.com/tiann/hapi/pull/3119 by swear01
+Source-head: 9acd11fefc6627c4d8ded121707bad9730e9598d
+
+Reads usage through the token storage choice of carried #3031, with a test.
+---
+ cli/src/agent/agentQuotas.spawnArgs.test.ts | 226 +++++-------
+ cli/src/agent/agentQuotas.test.ts           | 344 ++++--------------
+ cli/src/agent/agentQuotas.ts                | 370 +++++++-------------
+ cli/src/agy/utils/agyTokenStorage.test.ts   |  30 ++
+ cli/src/modules/common/agyModels.ts         |   4 -
+ docs/guide/usage-and-quotas.md              |   2 +-
+ 6 files changed, 308 insertions(+), 668 deletions(-)
+
+diff --git a/cli/src/agent/agentQuotas.spawnArgs.test.ts b/cli/src/agent/agentQuotas.spawnArgs.test.ts
+index e3d326e3972a5d19a9700aec1cd296e09d7ac24c..ab1b3a3fedab79dc39333b0d2ba035a4e97fbcff 100644
+--- a/cli/src/agent/agentQuotas.spawnArgs.test.ts
++++ b/cli/src/agent/agentQuotas.spawnArgs.test.ts
+@@ -1,5 +1,5 @@
+ import { EventEmitter } from 'node:events'
+-import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ 
+ const spawnMock = vi.hoisted(() => vi.fn())
+ vi.mock('node:child_process', async (importOriginal) => {
+@@ -11,169 +11,115 @@ const killMock = vi.hoisted(() => vi.fn())
+ vi.mock('@/utils/process', () => ({ killProcessByChildProcess: killMock }))
+ 
+ import * as agentAvailability from './agentAvailability'
+-import { _resetAgentQuotasCacheForTests, probeAgyQuota } from './agentQuotas'
++import { _resetAgentQuotasCacheForTests, getAgentQuotasResponse } from './agentQuotas'
+ 
+ const USAGE_JSON = JSON.stringify({ command: { name: 'usage', data: { groups: [] } } })
+ const CREDITS_JSON = JSON.stringify({ command: { name: 'credits', data: { remaining_credits: 10 } } })
+ 
+-type SpawnCall = { command: string; args: string[] }
+-
+-function respondingChild(output: string) {
+-    const child = Object.assign(new EventEmitter(), {
+-        stdout: new EventEmitter(),
+-        stderr: new EventEmitter(),
+-        kill: vi.fn()
+-    })
+-    queueMicrotask(() => {
+-        child.stdout.emit('data', `${output}\n`)
+-        child.emit('close', 0)
++/** A fake agy whose commands answer after the given delays; a missing delay hangs. */
++function mockAgy(delays: { usage?: number; credits?: number }): string[][] {
++    const calls: string[][] = []
++    spawnMock.mockImplementation((_command: string, args: string[]) => {
++        calls.push(args)
++        const child = Object.assign(new EventEmitter(), {
++            stdout: new EventEmitter(),
++            stderr: new EventEmitter(),
++            kill: vi.fn()
++        })
++        const isUsage = args[0] === 'usage'
++        const delay = isUsage ? delays.usage : delays.credits
++        if (delay !== undefined) {
++            setTimeout(() => {
++                child.stdout.emit('data', `${isUsage ? USAGE_JSON : CREDITS_JSON}\n`)
++                child.emit('close', 0)
++            }, delay)
++        }
++        return child
+     })
+-    return child
++    return calls
+ }
+ 
+-describe('agy quota subprocess arguments', () => {
++describe('agy quota reads', () => {
+     beforeEach(() => {
+         _resetAgentQuotasCacheForTests()
+         spawnMock.mockReset()
++        killMock.mockReset().mockResolvedValue(false)
++        vi.useFakeTimers()
+         vi.spyOn(agentAvailability, 'getAgentAvailability').mockImplementation((agent) => ({
+             agent,
+             available: agent === 'agy'
+         }))
+     })
+-
+-    it('sends models, usage, and credits as separate calls with their full arguments', async () => {
+-        const calls: SpawnCall[] = []
+-        spawnMock.mockImplementation((command: string, args: string[]) => {
+-            calls.push({ command, args })
+-            if (args[0] === 'models') return respondingChild('gemini-3-pro')
+-            if (args[1] === '/usage') return respondingChild(USAGE_JSON)
+-            if (args[1] === '/credits') return respondingChild(CREDITS_JSON)
+-            throw new Error(`Unexpected agy arguments: ${args.join(' ')}`)
+-        })
+-
+-        const result = await probeAgyQuota({})
+-
+-        expect(result.status).toBe('ok')
+-        expect(calls).toEqual([
+-            { command: 'agy', args: ['models'] },
+-            { command: 'agy', args: ['-p', '/usage', '--output-format', 'json'] },
+-            { command: 'agy', args: ['-p', '/credits', '--output-format', 'json'] }
+-        ])
++    afterEach(() => {
++        vi.useRealTimers()
+     })
+ 
+-    it('starts usage and credits together after models within the shared probe budget', async () => {
+-        vi.useFakeTimers()
+-        killMock.mockResolvedValue(false)
+-        const spawnTimes: number[] = []
+-        spawnMock.mockImplementation((_command: string, args: string[]) => {
+-            spawnTimes.push(Date.now())
+-            const child = Object.assign(new EventEmitter(), {
+-                stdout: new EventEmitter(),
+-                stderr: new EventEmitter(),
+-                kill: vi.fn()
+-            })
+-            const output = args[0] === 'models' ? 'gemini-3-pro' : args[1] === '/usage' ? USAGE_JSON : null
+-            if (output) {
+-                setTimeout(() => {
+-                    child.stdout.emit('data', `${output}\n`)
+-                    child.emit('close', 0)
+-                }, 4_000)
+-            }
+-            return child
+-        })
+-
+-        try {
+-            const startedAt = Date.now()
+-            const probe = probeAgyQuota({})
+-            await vi.advanceTimersByTimeAsync(4_000)
+-            expect(spawnTimes).toHaveLength(3)
+-            expect(spawnTimes[1] - startedAt).toBe(4_000)
+-            expect(spawnTimes[2] - startedAt).toBe(4_000)
++    const agyAccount = async (refresh = false) => {
++        const response = getAgentQuotasResponse({ env: {}, refresh })
++        await vi.advanceTimersByTimeAsync(17_000)
++        return (await response).accounts.find((account) => account.agent === 'agy')
++    }
++
++    it('reads usage before credits', async () => {
++        const calls = mockAgy({ usage: 3_000, credits: 3_000 })
++        const account = await agyAccount()
++        expect(account).toMatchObject({ status: 'ok', creditsLabel: '10 G1 credits' })
++        expect(calls).toEqual([['usage', '--json'], ['-p', '/credits', '--output-format', 'json']])
++    })
+ 
+-            const settled: { result?: Awaited<ReturnType<typeof probeAgyQuota>>; at?: number } = {}
+-            void probe.then((value) => {
+-                settled.result = value
+-                settled.at = Date.now()
+-            })
+-            await vi.advanceTimersByTimeAsync(10_000)
+-            expect(settled.result).toBeDefined()
+-            expect(settled.result?.status).toBe('ok')
+-            expect(settled.at).toBe(startedAt + 14_000)
+-        } finally {
+-            vi.useRealTimers()
+-            killMock.mockReset()
++    it('answers within 17s when agy is slower, then serves the finished read', async () => {
++        const calls = mockAgy({ usage: 20_000, credits: 5_000 })
++        expect(await agyAccount()).toMatchObject({ status: 'error', note: expect.stringContaining('refresh again') })
++
++        // The read finishes in the background and replaces the cached answer. An
++        // ordinary poll in between does not take it from the refresh.
++        await vi.advanceTimersByTimeAsync(8_000)
++        for (const refresh of [false, true]) {
++            const finished = await agyAccount(refresh)
++            expect(finished).toMatchObject({ status: 'ok', creditsLabel: '10 G1 credits' })
++            expect(finished?.note).toBeUndefined()
+         }
+-    })
++        expect(calls).toHaveLength(2)
+ 
+-    it('reads quotas from an agy whose usage and credits each take more than 5s', async () => {
+-        // Timings measured with agy 1.5.25: models ~4s, /usage ~6.2s, /credits ~5.2s.
+-        vi.useFakeTimers()
+-        killMock.mockResolvedValue(false)
+-        const delays: Record<string, number> = { models: 4_000, '/usage': 6_500, '/credits': 5_500 }
+-        spawnMock.mockImplementation((_command: string, args: string[]) => {
+-            const child = Object.assign(new EventEmitter(), {
+-                stdout: new EventEmitter(),
+-                stderr: new EventEmitter(),
+-                kill: vi.fn()
+-            })
+-            const key = args[0] === 'models' ? 'models' : args[1]
+-            const output = key === 'models' ? 'gemini-3-pro' : key === '/usage' ? USAGE_JSON : CREDITS_JSON
+-            setTimeout(() => {
+-                child.stdout.emit('data', `${output}\n`)
+-                child.emit('close', 0)
+-            }, delays[key])
+-            return child
+-        })
++        // The next refresh reads again; too slow, it shows that reading with its age.
++        expect(await agyAccount(true)).toMatchObject({ status: 'ok', note: expect.stringContaining('min ago') })
++    })
+ 
+-        try {
+-            const probe = probeAgyQuota({})
+-            await vi.advanceTimersByTimeAsync(10_500)
+-            const result = await probe
+-            expect(result.status).toBe('ok')
+-            expect(result.creditsLabel).toBe('10 G1 credits')
+-        } finally {
+-            vi.useRealTimers()
+-            killMock.mockReset()
+-        }
++    it('reads again on the refresh after one that joined the late read', async () => {
++        const calls = mockAgy({ usage: 20_000, credits: 1_000 })
++        await agyAccount()
++        expect((await agyAccount(true))?.note).toBeUndefined()
++        expect(calls).toHaveLength(2)
++        await agyAccount(true)
++        expect(calls).toHaveLength(3)
+     })
+ 
+-    it('returns a usage error before a hung credits command settles', async () => {
+-        vi.useFakeTimers()
+-        killMock.mockResolvedValue(false)
+-        const creditsChildren: EventEmitter[] = []
+-        spawnMock.mockImplementation((_command: string, args: string[]) => {
+-            const child = Object.assign(new EventEmitter(), {
+-                stdout: new EventEmitter(),
+-                stderr: new EventEmitter(),
+-                kill: vi.fn()
+-            })
+-            if (args[0] === 'models') {
+-                queueMicrotask(() => {
+-                    child.stdout.emit('data', 'gemini-3-pro\n')
+-                    child.emit('close', 0)
+-                })
+-            } else if (args[1] === '/usage') {
+-                queueMicrotask(() => {
+-                    child.stdout.emit('data', 'not quota json\n')
+-                    child.emit('close', 0)
+-                })
+-            } else {
+-                creditsChildren.push(child)
+-            }
+-            return child
+-        })
++    it('shows a late failure on the next refresh, then tries again', async () => {
++        const calls = mockAgy({})
++        await agyAccount()
++        await vi.advanceTimersByTimeAsync(75_000)
++        expect(await agyAccount(true)).toMatchObject({ status: 'error', note: expect.stringContaining('timed out') })
++        expect(calls).toHaveLength(1)
++        await agyAccount(true)
++        expect(calls).toHaveLength(2)
++    })
+ 
+-        try {
+-            const startedAt = Date.now()
+-            const result = await probeAgyQuota({})
++    it('does not show a reading older than 15 minutes', async () => {
++        mockAgy({ usage: 1_000, credits: 1_000 })
++        expect((await agyAccount())?.status).toBe('ok')
++        mockAgy({})
++        await vi.advanceTimersByTimeAsync(15 * 60_000)
++        expect((await agyAccount())?.status).toBe('error')
++    })
+ 
+-            expect(result.status).toBe('error')
+-            expect(result.note).toBe('Unable to parse Antigravity quota output')
+-            expect(Date.now() - startedAt).toBe(0)
+-            expect(creditsChildren).toHaveLength(1)
+-        } finally {
+-            vi.useRealTimers()
+-            killMock.mockReset()
+-        }
++    it('does not keep an old reading in the response cache past 15 minutes', async () => {
++        mockAgy({ usage: 1_000, credits: 1_000 })
++        await agyAccount()
++        mockAgy({})
++        await vi.advanceTimersByTimeAsync(857_000)
++        // 14 min 50 s old when the slow refresh gives up, 15 min 5 s at the next poll.
++        expect((await agyAccount(true))?.status).toBe('ok')
++        await vi.advanceTimersByTimeAsync(15_000)
++        expect((await agyAccount())?.status).toBe('error')
+     })
+ })
+diff --git a/cli/src/agent/agentQuotas.test.ts b/cli/src/agent/agentQuotas.test.ts
+index c251b70e987bf88f8dc16663d39a20dca32f7a94..0e90efb69133ae54779af18c8ebfc8f5c8e4dce6 100644
+--- a/cli/src/agent/agentQuotas.test.ts
++++ b/cli/src/agent/agentQuotas.test.ts
+@@ -28,10 +28,9 @@ describe('agentQuotas parsers and probes', () => {
+         vi.restoreAllMocks()
+     })
+ 
+-    function createFakeAgy(): { directory: string; eventLog: string; usageDone: string; env: NodeJS.ProcessEnv } {
++    function createFakeAgy(): { directory: string; eventLog: string; env: NodeJS.ProcessEnv } {
+         const directory = mkdtempSync(join(tmpdir(), 'hapi-agy-fake-'))
+         const eventLog = join(directory, 'events.log')
+-        const usageDone = join(directory, 'usage-done')
+         const script = join(directory, 'fake-agy.cjs')
+         writeFileSync(script, `
+ const fs = require('node:fs')
+@@ -41,66 +40,23 @@ log(argv.join(' '))
+ const wait = (seconds) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000)
+ const out = (line) => fs.writeSync(1, line + '\\n')
+ const err = (line) => fs.writeSync(2, line + '\\n')
+-const countFile = (name) => {
+-    const file = process.env[name]
+-    if (!file) return 0
+-    const count = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8') || '0') : 0
+-    fs.writeFileSync(file, String(count + 1))
+-    return count
+-}
+-if (argv[0] === 'models') {
+-    const modelsCount = countFile('AGY_MODELS_COUNT_FILE')
+-    if (process.env.AGY_FAKE_MODELS_DELAY) wait(Number(process.env.AGY_FAKE_MODELS_DELAY))
+-    if (process.env.AGY_FAKE_MODELS_FAIL === 'hang') {
+-        wait(11)
+-        out('gemini-3-pro')
+-        process.exit(0)
+-    }
+-    if (process.env.AGY_FAKE_AUTH === 'unauthenticated-delayed-once' && modelsCount === 0) {
+-        err('Error: Please sign in to view available models. Launch the CLI without arguments to sign in.')
+-        wait(Number(process.env.AGY_FAKE_UNAUTH_DELAY ?? '1.5'))
+-        process.exit(1)
+-    }
+-    if (process.env.AGY_FAKE_AUTH === 'error-delayed-once' && modelsCount === 0) {
+-        err('unexpected failure')
+-        wait(Number(process.env.AGY_FAKE_ERROR_DELAY ?? '1.5'))
+-        process.exit(2)
+-    }
+-    if (process.env.AGY_FAKE_AUTH === 'unauthenticated') {
+-        err('Error: Please sign in to view available models. Launch the CLI without arguments to sign in.')
++if (argv.join(' ') === 'usage --json') {
++    const countFile = process.env.AGY_FAKE_COUNT_FILE
++    const first = !countFile || !fs.existsSync(countFile)
++    if (countFile) fs.writeFileSync(countFile, '')
++    if (process.env.AGY_FAKE_DELAY) wait(Number(process.env.AGY_FAKE_DELAY))
++    if (first && process.env.AGY_FAKE_AUTH === 'signed-out') {
++        err('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.')
+         process.exit(1)
+     }
+-    if (process.env.AGY_FAKE_AUTH === 'not-logged-in-exit2') {
+-        err('Error: not logged in')
+-        process.exit(2)
+-    }
+-    if (process.env.AGY_FAKE_AUTH === 'diagnostic-zero-exit') {
++    if (first && process.env.AGY_FAKE_AUTH === 'diagnostic-zero-exit') {
+         err('Authentication failed (session expired)')
+         process.exit(0)
+     }
+-    if (process.env.AGY_FAKE_MODELS_FAIL === 'no-listing') {
+-        out('Fetching available models...')
+-        process.exit(0)
+-    }
+-    if (process.env.AGY_FAKE_MODELS_FAIL === 'exit2') {
+-        err('unexpected failure')
+-        process.exit(2)
+-    }
+-    out('gemini-3-pro')
+-    process.exit(0)
+-}
+-if (argv[0] === '-p' && argv[1] === '/usage') {
+-    log('usage-start')
+-    if (process.env.AGY_FAKE_USAGE_FAIL === 'hang') wait(11)
+-    wait(0.1)
+-    fs.writeFileSync(process.env.AGY_USAGE_DONE, '')
+-    log('usage-complete')
+     out('{"command":{"name":"usage","data":{"groups":[]}}}')
+-    process.exit(process.env.AGY_FAKE_USAGE_EXIT ? Number(process.env.AGY_FAKE_USAGE_EXIT) : 0)
++    process.exit(first ? Number(process.env.AGY_FAKE_EXIT ?? '0') : 0)
+ }
+ if (argv[0] === '-p' && argv[1] === '/credits') {
+-    if (!fs.existsSync(process.env.AGY_USAGE_DONE)) log('credits-before-usage-complete')
+-    log('credits-start')
+     if (process.env.AGY_FAKE_CREDITS_FORK === 'hang') {
+         const grandchild = require('node:child_process').spawn(process.execPath, ['-e', 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000)'], { stdio: 'ignore' })
+         fs.writeFileSync(process.env.AGY_CREDITS_PID, String(process.pid))
+@@ -118,169 +74,61 @@ process.exit(2)
+         return {
+             directory,
+             eventLog,
+-            usageDone,
+             env: {
+                 ...process.env,
+                 PATH: `${directory}${delimiter}${process.env.PATH ?? ''}`,
+-                AGY_EVENT_LOG: eventLog,
+-                AGY_USAGE_DONE: usageDone
++                AGY_EVENT_LOG: eventLog
+             }
+         }
+     }
+ 
+     const agyFixtureIt = process.platform === 'win32' ? it.skip : it
+ 
+-    agyFixtureIt('treats a not-logged-in message as unauthenticated even on a non-zero models exit', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_AUTH: 'not-logged-in-exit2' }
+-            const result = await probeAgyQuota(env)
+-
+-            expect(result.status).toBe('unauthenticated')
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models'])
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    })
+-
+-    agyFixtureIt('treats a zero models exit with only a sign-in diagnostic on stderr as unauthenticated', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_AUTH: 'diagnostic-zero-exit' }
+-            const result = await probeAgyQuota(env)
+-
+-            expect(result.status).toBe('unauthenticated')
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models'])
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    })
+-
+-    agyFixtureIt('does not launch print commands when the models probe exits zero without a listing', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_MODELS_FAIL: 'no-listing' }
+-            const result = await probeAgyQuota(env)
++    const USAGE = 'usage --json'
++    const CREDITS = '-p /credits --output-format json'
++    const eventsOf = (fakeAgy: { eventLog: string }) => readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+ 
+-            expect(result.status).toBe('error')
+-            expect(result.note).toContain('model listing')
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models'])
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    })
+-
+-    agyFixtureIt('rechecks agy auth on ordinary polls and explicit refreshes', async () => {
++    agyFixtureIt('never runs a print command while signed out, and reads quotas once signed in', async () => {
+         const fakeAgy = createFakeAgy()
+         try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_AUTH: 'unauthenticated' }
+-            expect((await probeAgyQuota(env)).status).toBe('unauthenticated')
+-            // a normal poll re-runs the safe models check instead of replaying the verdict
+-            expect((await probeAgyQuota(env)).status).toBe('unauthenticated')
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models', 'models'])
+-
+-            // an explicit refresh runs the same safe check
+-            expect((await probeAgyQuota(env, { refresh: true })).status).toBe('unauthenticated')
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models', 'models', 'models'])
+-
+-            // the user signs in; refresh recovers to ok
+-            const recovered = await probeAgyQuota(fakeAgy.env, { refresh: true })
+-            expect(recovered.status).toBe('ok')
+-            const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-            expect(events.filter((event) => event === 'models')).toHaveLength(4)
+-            expect(events.filter((event) => event === '-p /usage --output-format json')).toHaveLength(1)
+-            expect(events.filter((event) => event === '-p /credits --output-format json')).toHaveLength(1)
+-            expect(events.filter((event) => event === 'usage-start')).toHaveLength(1)
+-            expect(events.filter((event) => event === 'credits-start')).toHaveLength(1)
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    })
+-
+-    agyFixtureIt('starts a new guarded preflight when explicit refresh joins an unauthenticated in-flight probe', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = {
+-                ...fakeAgy.env,
+-                AGY_FAKE_AUTH: 'unauthenticated-delayed-once',
+-                AGY_FAKE_UNAUTH_DELAY: '1.5',
+-                AGY_MODELS_COUNT_FILE: join(fakeAgy.directory, 'models-count')
++            for (const AGY_FAKE_AUTH of ['signed-out', 'diagnostic-zero-exit']) {
++                expect((await probeAgyQuota({ ...fakeAgy.env, AGY_FAKE_AUTH })).status).toBe('unauthenticated')
+             }
++            expect(eventsOf(fakeAgy)).toEqual([USAGE, USAGE])
+ 
+-            const ordinary = probeAgyQuota(env)
+-            await new Promise((resolve) => setTimeout(resolve, 200))
+-            const refresh = probeAgyQuota(env, { refresh: true })
+-
+-            const [ordinaryResult, refreshResult] = await Promise.all([ordinary, refresh])
+-            expect(ordinaryResult.status).toBe('unauthenticated')
+-            expect(refreshResult.status).toBe('ok')
+-
+-            const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-            expect(events.filter((event) => event === 'models')).toHaveLength(2)
+-            expect(events.filter((event) => event === '-p /usage --output-format json')).toHaveLength(1)
+-            expect(events.filter((event) => event === '-p /credits --output-format json')).toHaveLength(1)
++            const recovered = await probeAgyQuota(fakeAgy.env)
++            expect(recovered.status).toBe('ok')
++            expect(recovered.creditsLabel).toBe('10 G1 credits')
++            expect(eventsOf(fakeAgy)).toEqual([USAGE, USAGE, USAGE, CREDITS])
+         } finally {
+             rmSync(fakeAgy.directory, { recursive: true, force: true })
+         }
+     })
+ 
+-    agyFixtureIt('starts a new guarded preflight when explicit refresh joins an errored in-flight probe', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = {
+-                ...fakeAgy.env,
+-                AGY_FAKE_AUTH: 'error-delayed-once',
+-                AGY_FAKE_ERROR_DELAY: '1.5',
+-                AGY_MODELS_COUNT_FILE: join(fakeAgy.directory, 'models-count')
++    agyFixtureIt('reads once more when a refresh joins a read that fails', async () => {
++        for (const failure of [{ AGY_FAKE_AUTH: 'signed-out' }, { AGY_FAKE_EXIT: '2' }]) {
++            _resetAgentQuotasCacheForTests()
++            const fakeAgy = createFakeAgy()
++            try {
++                const env = {
++                    ...fakeAgy.env,
++                    ...failure,
++                    AGY_FAKE_DELAY: '0.3',
++                    AGY_FAKE_COUNT_FILE: join(fakeAgy.directory, 'ran-once')
++                }
++                const [ordinary, refresh] = await Promise.all([
++                    probeAgyQuota(env),
++                    probeAgyQuota(env, { refresh: true })
++                ])
++                expect(ordinary.status).not.toBe('ok')
++                expect(refresh.status).toBe('ok')
++                expect(eventsOf(fakeAgy)).toEqual([USAGE, USAGE, CREDITS])
++            } finally {
++                rmSync(fakeAgy.directory, { recursive: true, force: true })
+             }
+-
+-            const ordinary = probeAgyQuota(env)
+-            await new Promise((resolve) => setTimeout(resolve, 200))
+-            const refresh = probeAgyQuota(env, { refresh: true })
+-
+-            const [ordinaryResult, refreshResult] = await Promise.all([ordinary, refresh])
+-            expect(ordinaryResult.status).toBe('error')
+-            expect(refreshResult.status).toBe('ok')
+-
+-            const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-            expect(events.filter((event) => event === 'models')).toHaveLength(2)
+-            expect(events.filter((event) => event === '-p /usage --output-format json')).toHaveLength(1)
+-            expect(events.filter((event) => event === '-p /credits --output-format json')).toHaveLength(1)
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+         }
+     })
+ 
+-    agyFixtureIt('bounds a refresh that joins a failing probe by the deadline it arrived under', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = {
+-                ...fakeAgy.env,
+-                AGY_FAKE_MODELS_DELAY: '4.5',
+-                AGY_FAKE_USAGE_FAIL: 'hang'
+-            }
+-
+-            const ordinary = probeAgyQuota(env)
+-            await new Promise((resolve) => setTimeout(resolve, 200))
+-            const refreshStartedAt = Date.now()
+-            const refresh = probeAgyQuota(env, { refresh: true })
+-
+-            const [ordinaryResult, refreshResult] = await Promise.all([ordinary, refresh])
+-            const elapsed = Date.now() - refreshStartedAt
+-
+-            expect(ordinaryResult.status).toBe('error')
+-            expect(refreshResult.status).toBe('error')
+-            const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-            expect(events.filter((event) => event === 'models')).toHaveLength(2)
+-            // The fresh attempt must run on the budget left from when the
+-            // refresh arrived, so the joined sequence stays inside one probe
+-            // budget instead of getting a second full budget after the join.
+-            expect(elapsed).toBeLessThan(18_000)
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    }, 30_000)
+-
+     agyFixtureIt('recovers agy quotas on the next ordinary request after the user signs in', async () => {
+         vi.useFakeTimers({ toFake: ['Date'] })
+         vi.spyOn(agentAvailability, 'getAgentAvailability').mockImplementation((agent) => ({
+@@ -293,14 +141,13 @@ process.exit(2)
+                 const agyStatus = async (env: NodeJS.ProcessEnv) =>
+                     (await getAgentQuotasResponse({ env })).accounts.find((account) => account.agent === 'agy')?.status
+ 
+-                expect(await agyStatus({ ...fakeAgy.env, AGY_FAKE_AUTH: 'unauthenticated' })).toBe('unauthenticated')
++                expect(await agyStatus({ ...fakeAgy.env, AGY_FAKE_AUTH: 'signed-out' })).toBe('unauthenticated')
+                 // the one-minute response cache still serves the last verdict
+                 expect(await agyStatus(fakeAgy.env)).toBe('unauthenticated')
+-                // the next uncached poll must run the safe models check again
++                // the next uncached poll must ask agy again
+                 vi.setSystemTime(Date.now() + 61_000)
+                 expect(await agyStatus(fakeAgy.env)).toBe('ok')
+-                const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-                expect(events.filter((event) => event === 'models')).toHaveLength(2)
++                expect(eventsOf(fakeAgy)).toEqual([USAGE, USAGE, CREDITS])
+             } finally {
+                 rmSync(fakeAgy.directory, { recursive: true, force: true })
+             }
+@@ -309,99 +156,41 @@ process.exit(2)
+         }
+     }, 15_000)
+ 
+-    agyFixtureIt('single-flights the agy probe across concurrent callers including refresh', async () => {
++    agyFixtureIt('shares one agy read between concurrent callers and the next ordinary poll', async () => {
+         const fakeAgy = createFakeAgy()
+         try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_MODELS_DELAY: '0.3' }
+-            const [first, second, third] = await Promise.all([
++            const env = { ...fakeAgy.env, AGY_FAKE_DELAY: '0.3' }
++            const results = await Promise.all([
+                 probeAgyQuota(env),
+                 probeAgyQuota(env, { refresh: true }),
+                 probeAgyQuota(env)
+             ])
+-
+-            expect(first.status).toBe('ok')
+-            expect(second.status).toBe('ok')
+-            expect(third.status).toBe('ok')
+-            const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-            expect(events.filter((event) => event === 'models')).toHaveLength(1)
+-            expect(events.filter((event) => event.startsWith('-p /usage'))).toHaveLength(1)
+-            expect(events.filter((event) => event.startsWith('-p /credits'))).toHaveLength(1)
+-
+-            // the inflight guard clears after completion so later probes run fresh
++            expect(results.map((result) => result.status)).toEqual(['ok', 'ok', 'ok'])
+             await probeAgyQuota(env)
+-            const eventsAfter = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-            expect(eventsAfter.filter((event) => event === 'models')).toHaveLength(2)
++            expect(eventsOf(fakeAgy)).toEqual([USAGE, CREDITS])
++
++            await probeAgyQuota(env, { refresh: true })
++            expect(eventsOf(fakeAgy)).toEqual([USAGE, CREDITS, USAGE, CREDITS])
+         } finally {
+             rmSync(fakeAgy.directory, { recursive: true, force: true })
+         }
+     })
+ 
+-    agyFixtureIt('reports an error status without print commands when the models check fails for reasons other than the sign-in message', async () => {
++    agyFixtureIt('keeps an error for ordinary polls, but not for a refresh', async () => {
+         const fakeAgy = createFakeAgy()
+         try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_MODELS_FAIL: 'exit2' }
+-            const first = await probeAgyQuota(env)
+-            expect(first.status).toBe('error')
+-            expect(first.note).toBeTruthy()
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models'])
+-
+-            // a short error cache keeps immediate polls from re-spawning the check
++            // The usage JSON parses, but the exit code says it failed.
++            const env = { ...fakeAgy.env, AGY_FAKE_EXIT: '7' }
+             expect((await probeAgyQuota(env)).status).toBe('error')
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models'])
+-
+-            // refresh bypasses the short error cache and re-runs the safe check
++            expect((await probeAgyQuota(env)).status).toBe('error')
++            expect(eventsOf(fakeAgy)).toEqual([USAGE])
+             expect((await probeAgyQuota(env, { refresh: true })).status).toBe('error')
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models', 'models'])
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    })
+-
+-    agyFixtureIt('returns an error status when the models check times out and never runs print commands', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_MODELS_FAIL: 'hang' }
+-            const startedAt = Date.now()
+-            const result = await probeAgyQuota(env)
+-
+-            expect(result.status).toBe('error')
+-            expect(Date.now() - startedAt).toBeLessThan(14_000)
+-            expect(readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')).toEqual(['models'])
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    }, 20_000)
+-
+-    agyFixtureIt('treats a non-zero usage exit as an error even when the usage JSON parses', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_USAGE_EXIT: '7' }
+-            const result = await probeAgyQuota(env)
+-
+-            expect(result.status).toBe('error')
+-            expect(result.buckets).toEqual([])
++            expect(eventsOf(fakeAgy)).toEqual([USAGE, USAGE])
+         } finally {
+             rmSync(fakeAgy.directory, { recursive: true, force: true })
+         }
+     })
+ 
+-    agyFixtureIt('caches the error after a usage timeout so immediate polls do not re-spawn', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const env = { ...fakeAgy.env, AGY_FAKE_USAGE_FAIL: 'hang' }
+-            const timedOut = await probeAgyQuota(env)
+-            expect(timedOut.status).toBe('error')
+-            expect(timedOut.note).toContain('timed out')
+-
+-            const next = await probeAgyQuota(env)
+-            expect(next.status).toBe('error')
+-            const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-            expect(events.filter((event) => event === 'models')).toHaveLength(1)
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    }, 20_000)
+-
+     agyFixtureIt('stops a hung credits child and its grandchild without a tree scan on timeout', async () => {
+         const fakeAgy = createFakeAgy()
+         const pgrepDir = mkdtempSync(join(tmpdir(), 'hapi-agy-pgrep-'))
+@@ -453,21 +242,6 @@ process.exit(2)
+         }
+     }, 25_000)
+ 
+-    agyFixtureIt('starts agy credits alongside usage after the sign-in check', async () => {
+-        const fakeAgy = createFakeAgy()
+-        try {
+-            const result = await probeAgyQuota(fakeAgy.env)
+-            const events = readFileSync(fakeAgy.eventLog, 'utf8').trim().split('\n')
+-
+-            expect(result.status).toBe('ok')
+-            expect(events[0]).toBe('models')
+-            expect(events.filter((event) => event === '-p /usage --output-format json')).toHaveLength(1)
+-            expect(events.filter((event) => event === '-p /credits --output-format json')).toHaveLength(1)
+-        } finally {
+-            rmSync(fakeAgy.directory, { recursive: true, force: true })
+-        }
+-    })
+-
+     it('extracts Codex rate limit buckets across primary, secondary, and rateLimitsByLimitId', () => {
+         const buckets = extractCodexQuotaBuckets({
+             rateLimits: {
+diff --git a/cli/src/agent/agentQuotas.ts b/cli/src/agent/agentQuotas.ts
+index d2c3d2d3b41be2cd35c11db09b9b6c6f3485ce08..c2dc488f50f394428a606604905778cdf7e43704 100644
+--- a/cli/src/agent/agentQuotas.ts
++++ b/cli/src/agent/agentQuotas.ts
+@@ -19,7 +19,7 @@ import type {
+     CodexRateLimitWindow
+ } from '@/codex/appServerTypes'
+ import { resolveHapiHomeDir } from '@/configuration'
+-import { hasAgyAuthRequiredOutput, hasAgyModelListing } from '@/modules/common/agyModels'
++import { hasAgyAuthRequiredOutput } from '@/modules/common/agyModels'
+ import { withBunRuntimeEnv } from '@/utils/bunRuntime'
+ import { killProcessByChildProcess } from '@/utils/process'
+ import { getAgentAvailability } from './agentAvailability'
+@@ -28,15 +28,15 @@ import { probeCursorQuota } from './cursorQuota'
+ 
+ const CACHE_TTL_MS = 60_000
+ const DEFAULT_PROVIDER_PROBE_TIMEOUT_MS = 5_000
+-// agy 1.5.x needs about 4s for `models` and 6s for a headless `/usage`, so the
+-// shared 5s provider timeout failed every Antigravity quota read.
+-const AGY_PROBE_TIMEOUT_MS = 10_000
+-// One deadline bounds the models check plus the parallel usage and credits
+-// pair: each command gets only the time left in the hub's 20s quota window,
+-// minus 3s to write the response. A slow agy then cannot time out the whole
+-// machine quota request.
+-const AGY_PROBE_BUDGET_MS = 20_000 - 3_000
+-const AGY_ERROR_CACHE_TTL_MS = 60_000
++// `agy usage` answers in about 3s from a local disk, but took 20s with agy and
++// its data on a slow NFS home. A read may therefore outlive the request that
++// started it; its result then answers the next one.
++const AGY_USAGE_TIMEOUT_MS = 90_000
++const AGY_CREDITS_TIMEOUT_MS = 10_000
++// The hub gives the whole machine 20s, so a slow agy must not hold back the
++// other accounts: leave 3s to write the response.
++const AGY_RESPONSE_WAIT_MS = 20_000 - 3_000
++const AGY_LAST_READING_MAX_AGE_MS = 15 * 60_000
+ const CLAUDE_PROBE_TIMEOUT_MS = DEFAULT_PROVIDER_PROBE_TIMEOUT_MS
+ const CLAUDE_INIT_REQ_ID = 'hapi-claude-quota-init'
+ const CLAUDE_STATUS_REQ_ID = 'hapi-claude-quota-status'
+@@ -206,10 +206,12 @@ let cachedResponse: { startedAt: number; expiresAt: number; response: AgentQuota
+ let inflightPromise: Promise<AgentQuotasResponse> | null = null
+ const liveClaudeBuckets = new Map<string, LiveClaudeBucketRecord>()
+ let liveAgyTierLabel: string | null = null
+-let agyErrorUntil = 0
+-let agyErrorNote: string | null = null
+-let agyProbeInflight: Promise<AgentQuotaAccount> | null = null
+-let agyRefreshInflight: Promise<AgentQuotaAccount> | null = null
++// The latest finished read, good or failed, reused by ordinary polls until it expires.
++// `late` marks one that a request gave up waiting for; it is kept for the next refresh.
++let agyRecentRead: { account: AgentQuotaAccount; expiresAt: number; late?: boolean } | null = null
++// The latest successful reading, shown when a newer read outlasts the request.
++let agyLastReading: AgentQuotaAccount | null = null
++let agyReadInflight: Promise<AgentQuotaAccount> | null = null
+ 
+ function shortHash(value: string): string {
+     return createHash('sha256').update(value).digest('hex').slice(0, 16)
+@@ -732,16 +734,12 @@ type AgyCommandOutput = {
+     exitCode: number | null
+ }
+ 
+-function agyCommandTimeoutMs(deadlineAt: number): number {
+-    return Math.min(AGY_PROBE_TIMEOUT_MS, Math.max(0, deadlineAt - Date.now()))
+-}
+-
+ async function runAgyCommand(
+     command: string,
+     args: string[],
+     label: string,
+     env: NodeJS.ProcessEnv,
+-    timeoutMs: number = AGY_PROBE_TIMEOUT_MS,
++    timeoutMs: number,
+     useTokenFile?: boolean
+ ): Promise<AgyCommandOutput> {
+     return new Promise((resolve, reject) => {
+@@ -792,245 +790,140 @@ async function runAgyCommand(
+     })
+ }
+ 
+-function runAgyHeadlessCommand(
+-    command: string,
+-    promptCommand: string,
+-    env: NodeJS.ProcessEnv,
+-    timeoutMs?: number
+-): Promise<AgyCommandOutput> {
+-    return runAgyCommand(command, ['-p', promptCommand, '--output-format', 'json'], promptCommand, env, timeoutMs)
+-}
+-
+-function clearAgyErrorCache(): void {
+-    agyErrorUntil = 0
+-    agyErrorNote = null
+-}
+-
+-function cacheAgyError(note: string): void {
+-    agyErrorUntil = Date.now() + AGY_ERROR_CACHE_TTL_MS
+-    agyErrorNote = note
+-}
+-
+-type AgyAuthCheck =
+-    | { outcome: 'authenticated' }
+-    | { outcome: 'unauthenticated' }
+-    | { outcome: 'error'; note: string }
+-
+-function classifyAgyAuthCheck(result: AgyCommandOutput): AgyAuthCheck {
+-    // The sign-in message can arrive on either stream, but only stdout carries
+-    // the model listing; a diagnostic on stderr must not stand in for one.
+-    if (hasAgyAuthRequiredOutput(`${result.stdout}\n${result.stderr}`)) {
+-        return { outcome: 'unauthenticated' }
+-    }
+-    if (result.exitCode !== 0) {
+-        const exitLabel = result.exitCode === null ? 'signal' : `exit ${result.exitCode}`
+-        return { outcome: 'error', note: `Antigravity auth check failed (${exitLabel})` }
+-    }
+-    if (!hasAgyModelListing(result.stdout)) {
+-        return { outcome: 'error', note: 'Antigravity auth check found no model listing' }
+-    }
+-    return { outcome: 'authenticated' }
+-}
++async function readAgyQuota(command: string, env: NodeJS.ProcessEnv): Promise<AgentQuotaAccount> {
++    const failed = (status: 'unauthenticated' | 'error', note: string): AgentQuotaAccount => ({
++        agent: 'agy',
++        available: true,
++        status,
++        buckets: [],
++        note,
++        updatedAt: Date.now()
++    })
+ 
+-async function checkAgyAuthentication(
+-    command: string,
+-    env: NodeJS.ProcessEnv,
+-    options?: { refresh?: boolean; timeoutMs?: number }
+-): Promise<AgyAuthCheck> {
+-    if (!options?.refresh) {
+-        if (agyErrorUntil > Date.now() && agyErrorNote) return { outcome: 'error', note: agyErrorNote }
+-    }
+     try {
+-        // Both token storages share one time budget.
+-        const deadlineAt = Date.now() + (options?.timeoutMs ?? AGY_PROBE_TIMEOUT_MS)
+-        const classified = await checkAgyTokenStorages(
++        // Signed out, `agy usage` exits with a message, while the `-p` commands
++        // open an interactive sign-in. Nothing with `-p` may run before this
++        // one has succeeded.
++        const { usageOut, usage } = await checkAgyTokenStorages(
+             env,
+-            async (useTokenFile) => classifyAgyAuthCheck(await runAgyCommand(
+-                command, ['models'], 'models', env, Math.max(0, deadlineAt - Date.now()), useTokenFile
+-            )),
+-            ({ outcome }) => outcome === 'authenticated' ? 'signed-in'
+-                : outcome === 'unauthenticated' ? 'signed-out' : 'inconclusive'
++            async (useTokenFile) => {
++                const usageOut = await runAgyCommand(
++                    command, ['usage', '--json'], 'usage', env, AGY_USAGE_TIMEOUT_MS, useTokenFile
++                )
++                return { usageOut, usage: parseAgyUsageCommandJson(`${usageOut.stdout}\n${usageOut.stderr}`) }
++            },
++            ({ usageOut, usage }) => usage?.unauthenticated ? 'signed-out'
++                : usageOut.exitCode === 0 && usage ? 'signed-in' : 'inconclusive'
+         )
+-        if (classified.outcome === 'unauthenticated') clearAgyErrorCache()
+-        if (classified.outcome === 'error') cacheAgyError(classified.note)
+-        return classified
++        if (usage?.unauthenticated) {
++            agyLastReading = null
++            return failed('unauthenticated', 'Not signed in to Antigravity')
++        }
++        if (usageOut.exitCode !== 0 || !usage) {
++            return failed('error', 'Unable to parse Antigravity quota output')
++        }
++
++        const reading: AgentQuotaAccount = {
++            agent: 'agy',
++            available: true,
++            status: 'ok',
++            accountLabel: null,
++            planLabel: liveAgyTierLabel ?? readPersistedLiveQuotaState(env).agyTierLabel ?? null,
++            creditsLabel: null,
++            buckets: usage.buckets,
++            updatedAt: Date.now()
++        }
++        // Available to a waiting request even if credits take too long.
++        agyLastReading = reading
++
++        const creditsOut = await runAgyCommand(
++            command, ['-p', '/credits', '--output-format', 'json'], '/credits', env, AGY_CREDITS_TIMEOUT_MS
++        ).catch(() => null)
++        const credits = creditsOut ? parseAgyCreditsCommandJson(creditsOut.stdout) : null
++        if (credits !== null && credits > 0) {
++            agyLastReading = { ...reading, creditsLabel: `${credits.toLocaleString('en-US')} G1 credits` }
++        }
++        return agyLastReading
+     } catch (error) {
+-        const message = error instanceof Error ? error.message : String(error)
+-        const note = message.includes('timed out')
+-            ? 'Antigravity auth check timed out'
+-            : 'Antigravity auth check failed'
+-        cacheAgyError(note)
+-        return { outcome: 'error', note }
++        return failed('error', error instanceof Error ? error.message : 'Failed to query Antigravity quota')
+     }
+ }
+ 
++/** Joins the running read, or starts one: agy never runs twice at a time for quotas. */
++function startAgyRead(command: string, env: NodeJS.ProcessEnv): Promise<AgentQuotaAccount> {
++    agyReadInflight ??= readAgyQuota(command, env).then((account) => {
++        // A sign-in must show on the next poll, so that verdict is not kept.
++        agyRecentRead = account.status === 'unauthenticated'
++            ? null
++            : { account, expiresAt: Date.now() + CACHE_TTL_MS }
++        agyReadInflight = null
++        return account
++    })
++    return agyReadInflight
++}
++
+ export async function probeAgyQuota(
+     env: NodeJS.ProcessEnv = process.env,
+-    options?: { refresh?: boolean; deadlineAt?: number }
++    options?: { refresh?: boolean }
+ ): Promise<AgentQuotaAccount> {
+-    const updatedAt = Date.now()
+-    const availability = getAgentAvailability('agy', env)
+-    if (!availability.available) {
++    if (!getAgentAvailability('agy', env).available) {
+         return {
+             agent: 'agy',
+             available: false,
+             status: 'unavailable',
+             buckets: [],
+-            updatedAt
++            updatedAt: Date.now()
+         }
+     }
+ 
+-    const executable = getAgentLaunchCommand('agy', env)
+     const refresh = options?.refresh === true
+-    if (!refresh) {
+-        if (agyErrorUntil > updatedAt && agyErrorNote) {
+-            return {
+-                agent: 'agy',
+-                available: true,
+-                status: 'error',
+-                buckets: [],
+-                note: agyErrorNote,
+-                updatedAt
+-            }
++    if (agyRecentRead && agyRecentRead.expiresAt > Date.now()) {
++        if (!refresh) return agyRecentRead.account
++        // The user was told to refresh for this result, good or failed: hand it
++        // over once instead of making them wait for another slow read.
++        if (agyRecentRead.late) {
++            agyRecentRead.late = false
++            return agyRecentRead.account
+         }
+     }
+-    // One auth check + print sequence at a time, shared by every caller, so
+-    // concurrent quota requests can never multiply the print-mode invocations.
+-    if (agyProbeInflight) {
+-        if (!refresh) return agyProbeInflight
+-        if (agyRefreshInflight) return agyRefreshInflight
+-        // The hub bounds the whole machine quota response, so the refresh's
+-        // budget starts when the refresh arrives, not when the joined probe
+-        // finishes: the fresh attempt only gets the time that is left.
+-        const deadlineAt = Date.now() + AGY_PROBE_BUDGET_MS
+-        const previous = agyProbeInflight
+-        agyRefreshInflight = previous.then((result) => {
+-            // The joined probe may have failed before the refresh started, so
+-            // any non-success verdict can be stale: one fresh attempt lets the
+-            // refresh answer from the current connection instead.
+-            if (result.status !== 'unauthenticated' && result.status !== 'error') return result
+-            if (agyProbeInflight && agyProbeInflight !== previous) return agyProbeInflight
+-            agyProbeInflight = null
+-            if (deadlineAt <= Date.now()) {
+-                // The response window closed while the joined probe ran, so a
+-                // fresh sequence must not start; the other accounts still ship.
+-                const expired: AgentQuotaAccount = {
+-                    agent: 'agy',
+-                    available: true,
+-                    status: 'error',
+-                    buckets: [],
+-                    note: 'Antigravity quota refresh ran out of time',
+-                    updatedAt: Date.now()
+-                }
+-                return expired
+-            }
+-            return probeAgyQuota(env, { refresh: true, deadlineAt })
+-        }).finally(() => {
+-            agyRefreshInflight = null
+-        })
+-        return agyRefreshInflight
+-    }
+ 
+-    const probe = (async (): Promise<AgentQuotaAccount> => {
+-        // A refresh that joined an in-flight probe hands down the deadline it
+-        // arrived under, so the fresh attempt cannot outlive the response window.
+-        const deadlineAt = options?.deadlineAt ?? Date.now() + AGY_PROBE_BUDGET_MS
+-        const auth = await checkAgyAuthentication(executable, env, {
+-            refresh,
+-            timeoutMs: agyCommandTimeoutMs(deadlineAt)
+-        })
+-        if (auth.outcome === 'unauthenticated') {
+-            return {
+-                agent: 'agy',
+-                available: true,
+-                status: 'unauthenticated',
+-                buckets: [],
+-                note: 'Not signed in to Antigravity',
+-                updatedAt
+-            }
+-        }
+-        if (auth.outcome === 'error') {
+-            return {
+-                agent: 'agy',
+-                available: true,
+-                status: 'error',
+-                buckets: [],
+-                note: auth.note,
+-                updatedAt
+-            }
+-        }
+-        // The auth check succeeded: a stale error verdict must not short-circuit
+-        // later normal polls.
+-        clearAgyErrorCache()
+-
+-        try {
+-            // Start both commands before waiting: credits must not wait for
+-            // usage, but a failed usage still drops credits instead of
+-            // returning partial data.
+-            const usage = runAgyHeadlessCommand(executable, '/usage', env, agyCommandTimeoutMs(deadlineAt))
+-            // If usage fails, credits can run until its own timeout while an explicit refresh starts a new probe.
+-            const credits = runAgyHeadlessCommand(executable, '/credits', env, agyCommandTimeoutMs(deadlineAt))
+-                .catch(() => ({ stdout: '', stderr: '', exitCode: null }))
+-            const usageOut = await usage
+-
+-            const parsedUsage = parseAgyUsageCommandJson(`${usageOut.stdout}\n${usageOut.stderr}`)
+-            if (parsedUsage?.unauthenticated) {
+-                clearAgyErrorCache()
+-                return {
+-                    agent: 'agy',
+-                    available: true,
+-                    status: 'unauthenticated',
+-                    buckets: [],
+-                    note: 'Not signed in to Antigravity',
+-                    updatedAt
+-                }
+-            }
+-
+-            if (usageOut.exitCode !== 0 || !parsedUsage) {
+-                cacheAgyError('Unable to parse Antigravity quota output')
+-                return {
+-                    agent: 'agy',
+-                    available: true,
+-                    status: 'error',
+-                    buckets: [],
+-                    note: 'Unable to parse Antigravity quota output',
+-                    updatedAt
+-                }
+-            }
+-
+-            const creditsOut = await credits
+-            const remainingCredits = parseAgyCreditsCommandJson(creditsOut.stdout)
+-            const creditsLabel = remainingCredits !== null && remainingCredits > 0
+-                ? `${remainingCredits.toLocaleString('en-US')} G1 credits`
+-                : null
++    const command = getAgentLaunchCommand('agy', env)
++    const joined = agyReadInflight
++    // A joined read may have failed before the refresh was asked for, for
++    // example before the user signed in, so a refresh then reads once more.
++    const read = refresh && joined
++        ? joined.then((account) => account.status === 'ok' ? account : startAgyRead(command, env))
++        : startAgyRead(command, env)
++
++    let timer: ReturnType<typeof setTimeout> | undefined
++    const outOfTime = new Promise<null>((resolve) => {
++        timer = setTimeout(() => resolve(null), AGY_RESPONSE_WAIT_MS)
++    })
++    const account = await Promise.race([read, outOfTime])
++    clearTimeout(timer)
++    if (account) {
++        if (refresh && agyRecentRead) agyRecentRead.late = false
++        return account
++    }
+ 
+-            return {
+-                agent: 'agy',
+-                available: true,
+-                status: 'ok',
+-                accountLabel: null,
+-                planLabel: liveAgyTierLabel ?? readPersistedLiveQuotaState(env).agyTierLabel ?? null,
+-                creditsLabel,
+-                buckets: parsedUsage.buckets,
+-                updatedAt
+-            }
+-        } catch (error) {
+-            const note = error instanceof Error ? error.message : 'Failed to query Antigravity quota'
+-            cacheAgyError(note)
+-            return {
+-                agent: 'agy',
+-                available: true,
+-                status: 'error',
+-                buckets: [],
+-                note,
+-                updatedAt
+-            }
+-        }
+-    })()
+-    agyProbeInflight = probe
+-    return await probe.finally(() => {
+-        if (agyProbeInflight === probe) agyProbeInflight = null
++    // Drop the response this request is about to cache once the read finishes.
++    void read.then(() => {
++        cachedResponse = null
++        if (agyRecentRead) agyRecentRead.late = true
+     })
++    const now = Date.now()
++    if (agyLastReading && now - agyLastReading.updatedAt < AGY_LAST_READING_MAX_AGE_MS) {
++        const minutes = Math.max(1, Math.round((now - agyLastReading.updatedAt) / 60_000))
++        return { ...agyLastReading, note: `Read about ${minutes} min ago; Antigravity is slow to answer` }
++    }
++    return {
++        agent: 'agy',
++        available: true,
++        status: 'error',
++        buckets: [],
++        note: 'Antigravity is slow to answer; refresh again in a moment',
++        updatedAt: now
++    }
+ }
+ 
+ type ClaudeControlProbeResult = {
+@@ -1440,6 +1333,7 @@ export async function getAgentQuotasResponse(options?: {
+             probeClaudeQuota(env),
+             probeCursorQuota(env, probeTimeoutMs)
+         ])
++        const agyReadAt = accounts[1].updatedAt
+         const fetchedAt = Date.now()
+         const response: AgentQuotasResponse = {
+             accounts,
+@@ -1447,7 +1341,8 @@ export async function getAgentQuotasResponse(options?: {
+         }
+         cachedResponse = {
+             startedAt,
+-            expiresAt: fetchedAt + CACHE_TTL_MS,
++            // An earlier Antigravity reading must not outlive its own age limit here.
++            expiresAt: Math.min(fetchedAt + CACHE_TTL_MS, agyReadAt + AGY_LAST_READING_MAX_AGE_MS),
+             response
+         }
+         return response
+@@ -1466,9 +1361,8 @@ export function _resetAgentQuotasCacheForTests(): void {
+     inflightPromise = null
+     liveClaudeBuckets.clear()
+     liveAgyTierLabel = null
+-    agyErrorUntil = 0
+-    agyErrorNote = null
+-    agyProbeInflight = null
+-    agyRefreshInflight = null
++    agyRecentRead = null
++    agyLastReading = null
++    agyReadInflight = null
+     claudeStatusProbeOverrideForTests = null
+ }
+diff --git a/cli/src/agy/utils/agyTokenStorage.test.ts b/cli/src/agy/utils/agyTokenStorage.test.ts
+index 9b82ff779edb35b23f8a1933afb464adde9bef23..3c9e251faed1a9d21d74aa3b833977ea8b38b7b4 100644
+--- a/cli/src/agy/utils/agyTokenStorage.test.ts
++++ b/cli/src/agy/utils/agyTokenStorage.test.ts
+@@ -16,6 +16,8 @@ vi.mock('node:os', async (importOriginal) => ({
+     homedir: () => home.path
+ }))
+ 
++import * as agentAvailability from '@/agent/agentAvailability'
++import { _resetAgentQuotasCacheForTests, probeAgyQuota } from '@/agent/agentQuotas'
+ import { chooseAgyTokenStorage, probeAgySignIn } from '@/modules/common/agyModels'
+ import { buildAgyAcpEnv } from './agyAcpBackend'
+ 
+@@ -92,6 +94,34 @@ describe('agy token storage choice', () => {
+         expect(await probeAgySignIn(signal())).toBe('inconclusive')
+     })
+ 
++    it('reads quotas from the token file when the default storage is signed out', async () => {
++        _resetAgentQuotasCacheForTests()
++        vi.spyOn(agentAvailability, 'getAgentAvailability').mockReturnValue({ agent: 'agy', available: true })
++        const calls: Array<[string, string | undefined]> = []
++        spawnMock.mockImplementation((_command, args, options) => {
++            const child = Object.assign(new EventEmitter(), {
++                stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn()
++            })
++            const file = options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE
++            const name = args[0] === 'usage' ? 'usage' : 'credits'
++            calls.push([name, file])
++            queueMicrotask(() => {
++                if (file) {
++                    const data = name === 'usage' ? { groups: [] } : { remaining_credits: 10 }
++                    child.stdout.emit('data', Buffer.from(JSON.stringify({ command: { name, data } })))
++                } else {
++                    child.stderr.emit('data', Buffer.from('Error: Please sign in to view available models.'))
++                }
++                child.emit('close', file ? 0 : 1)
++            })
++            return child
++        })
++        const { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: _unset, ...env } = process.env
++        expect(await probeAgyQuota(env)).toMatchObject({ status: 'ok', creditsLabel: '10 G1 credits' })
++        expect(calls).toEqual([['usage', undefined], ['usage', 'true'], ['credits', 'true']])
++        vi.restoreAllMocks()
++    })
++
+     it('keeps an explicit user override', async () => {
+         vi.stubEnv('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'true')
+         fakeAgy('default')
+diff --git a/cli/src/modules/common/agyModels.ts b/cli/src/modules/common/agyModels.ts
+index b1b7154e383835a1fbd410306a509c41222478f9..6ce2a0bce83ac2b4be125d1d68f04c8a31b87755 100644
+--- a/cli/src/modules/common/agyModels.ts
++++ b/cli/src/modules/common/agyModels.ts
+@@ -188,10 +188,6 @@ function parseAgyModelsOutput(output: string): AgyModelsResponse['availableModel
+ 
+ export const _parseAgyModelsOutputForTests = parseAgyModelsOutput
+ 
+-export function hasAgyModelListing(output: string): boolean {
+-    return parseAgyModelsJson(output) !== null || parseAgyModelsOutput(output) !== null
+-}
+-
+ export function hasAgyAuthRequiredOutput(output: string): boolean {
+     const lower = output.toLowerCase()
+     return AUTH_REQUIRED_PATTERNS.some((pattern) => lower.includes(pattern))
+diff --git a/docs/guide/usage-and-quotas.md b/docs/guide/usage-and-quotas.md
+index 19b4e8a953e1a1fd231602c34d085b969d00f8bb..a8dab1a9911cfc04fb27076efb14e7e7f3192238 100644
+--- a/docs/guide/usage-and-quotas.md
++++ b/docs/guide/usage-and-quotas.md
+@@ -83,7 +83,7 @@ On Android, open **Settings → Usage → CLI account quotas** and tap **Refresh
+ | Claude Code | Reads the plan's 5-hour and 7-day windows on demand from Claude Code (the same data as its `/usage` command), plus `rate_limit` events observed during Claude turns | Expired login shows **Not signed in**. A custom endpoint or API key with no plan window shows **Custom endpoint / API key** |
+ | Codex | Asks the Codex app-server for the account and its rate limits, plus rate-limit updates observed during Codex turns | Shows plan and credits; additional named limits appear as separate groups. API-key accounts without plan windows show **Custom endpoint / API key** |
+ | Cursor | Reads current billing-cycle usage from the Dashboard service Cursor CLI uses, with the runner's existing Cursor login (`CURSOR_AUTH_TOKEN`, macOS keychain, or `auth.json`) | Shows the included pool plus Auto and API pools. Free plans, which report 0% with no included limit, show no pools. Logins kept only in the Linux keyring or Windows credential store show **Not signed in**; the card links to Cursor's usage dashboard |
+-| Antigravity | Runs Antigravity's `/usage` command headlessly | Windows are grouped by model group |
++| Antigravity | Runs `agy usage` (Antigravity CLI 1.5.22 or later) | Windows are grouped by model group. If `agy` takes longer than 17 seconds, the card shows the last reading from the past 15 minutes, or asks you to refresh again |
+ 
+ Other agents do not report account quotas. Agents that are not installed on a machine are hidden from the list.
+ 

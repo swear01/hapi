@@ -1,0 +1,654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 04:07:34 +0800
+Subject: [PATCH 85/96] Carry upstream PR #3128: fix(claude): keep waiting
+ messages when /compact or /clear is sent
+
+Source: https://github.com/tiann/hapi/pull/3128 by junmo-kim
+Source-head: 8b89b166833e7f5225ffb33da807cbcb2993d15b
+---
+ ...claudeRemoteLauncher.launchFailure.test.ts |  10 +-
+ cli/src/claude/claudeRemoteLauncher.test.ts   |   6 +-
+ cli/src/claude/runClaude.commandQueue.test.ts | 250 ++++++++++++++++++
+ cli/src/claude/runClaude.ts                   |   6 +-
+ cli/src/claude/runClaudeRewindTwice.test.ts   |   6 +-
+ cli/src/grok/grokRemoteLauncher.test.ts       |   2 +-
+ cli/src/kimi/kimiRemoteLauncher.test.ts       |   2 +-
+ .../opencode/opencodeRemoteLauncher.test.ts   |   2 +-
+ cli/src/utils/MessageQueue2.test.ts           | 112 +++++---
+ cli/src/utils/MessageQueue2.ts                |  46 ----
+ 10 files changed, 338 insertions(+), 104 deletions(-)
+ create mode 100644 cli/src/claude/runClaude.commandQueue.test.ts
+
+diff --git a/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts b/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts
+index c03c08a4b405b0fa46739dd911e7ceee7a28760d..a93d1d8dce1d9fde6b7e27dfa9642f0384522934 100644
+--- a/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.launchFailure.test.ts
+@@ -186,7 +186,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
+         claudeRemoteMock.mockImplementationOnce(async (opts) => {
+             delivered.push((await opts.nextMessage())?.message);
+             await opts.onReady();
+-            queue.pushIsolateAndClear(command, mode, 'command');
++            queue.pushIsolated(command, mode, 'command');
+             queue.push('follow-up', mode, 'follow-up');
+             const next = await opts.nextMessage(true);
+             delivered.push(next?.message);
+@@ -227,7 +227,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
+         claudeRemoteMock.mockImplementationOnce(async (opts) => {
+             delivered.push((await opts.nextMessage())?.message);
+             await opts.onReady();
+-            queue.pushIsolateAndClear(command, mode, 'command');
++            queue.pushIsolated(command, mode, 'command');
+             const next = await opts.nextMessage(correlated);
+             delivered.push(next?.message);
+             if (next) triggerSwitch(client);
+@@ -265,7 +265,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
+             if (scenario === 'alias') {
+                 queue.push(command, mode, 'command');
+             } else {
+-                queue.pushIsolateAndClear(command, mode, 'command');
++                queue.pushIsolated(command, mode, 'command');
+             }
+             delivered.push((await opts.nextMessage(true))?.message);
+             queue.push('follow-up', mode, 'follow-up');
+@@ -305,7 +305,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
+         claudeRemoteMock.mockImplementationOnce(async (opts) => {
+             expect((await opts.nextMessage())?.message).toBe('first');
+             await opts.onReady();
+-            queue.pushIsolateAndClear('/clear', mode, 'clear-id');
++            queue.pushIsolated('/clear', mode, 'clear-id');
+             queue.push('follow-up', mode, 'follow-up-id');
+             expect((await opts.nextMessage(true))?.message).toBe('/clear');
+             opts.onSessionReset('new-session');
+@@ -595,7 +595,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
+         // this oscillation would reset the streak every other attempt and the
+         // cap would never fire.
+         const queue = new MessageQueue2<EnhancedMode>((mode) => JSON.stringify(mode));
+-        queue.pushIsolateAndClear('/compact', { permissionMode: 'default' });
++        queue.pushIsolated('/compact', { permissionMode: 'default' });
+ 
+         const client = makeClient();
+         const session = makeSession(queue, client);
+diff --git a/cli/src/claude/claudeRemoteLauncher.test.ts b/cli/src/claude/claudeRemoteLauncher.test.ts
+index bd143f699b2da50938558f16c2118112ff3ae1bb..aa14788586d03bb347d963cb394f4800024e9226 100644
+--- a/cli/src/claude/claudeRemoteLauncher.test.ts
++++ b/cli/src/claude/claudeRemoteLauncher.test.ts
+@@ -298,7 +298,7 @@ describe('claudeRemoteLauncher resume anchor', () => {
+             // Simulate the reopen-then-idle-then-/compact repro: an
+             // isolate-triggering message is already queued before the very
+             // first claudeRemote() attempt ever runs.
+-            queue.pushIsolateAndClear('/compact', { permissionMode: 'default' }, 'local-1')
++            queue.pushIsolated('/compact', { permissionMode: 'default' }, 'local-1')
+             harness.triggerSwitch = () => {
+                 client.rpcHandlers.get(RPC_METHODS.Switch)?.()
+             }
+@@ -328,7 +328,7 @@ describe('claudeRemoteLauncher resume anchor', () => {
+             // it must NOT keep the resume anchor alive: the user asked for the
+             // context to be discarded, so the follow-up message has to start a
+             // genuinely fresh Claude session rather than resume the cleared one.
+-            queue.pushIsolateAndClear('/clear', { permissionMode: 'default' }, 'local-1')
++            queue.pushIsolated('/clear', { permissionMode: 'default' }, 'local-1')
+             queue.push('hello', { permissionMode: 'default' }, 'local-2')
+             harness.switchAfterCall = 3
+             harness.triggerSwitch = () => {
+@@ -373,7 +373,7 @@ describe('claudeRemoteLauncher resume anchor', () => {
+         }
+ 
+         try {
+-            queue.pushIsolateAndClear('/clear', { permissionMode: 'default' }, 'local-1')
++            queue.pushIsolated('/clear', { permissionMode: 'default' }, 'local-1')
+             queue.push('hello', { permissionMode: 'default' }, 'local-2')
+             harness.switchAfterCall = 3
+             harness.triggerSwitch = () => {
+diff --git a/cli/src/claude/runClaude.commandQueue.test.ts b/cli/src/claude/runClaude.commandQueue.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c60be206a79df0e44a209f722c944bec1aa2d5de
+--- /dev/null
++++ b/cli/src/claude/runClaude.commandQueue.test.ts
+@@ -0,0 +1,250 @@
++import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
++import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
++import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { Session } from './session'
++import { runClaude } from './runClaude'
++
++// Covers the message pipeline's queue contract for slash commands: prompts
++// queued while a turn is running must survive a /compact or /clear arriving
++// behind them, be delivered first, and each be acknowledged exactly once.
++const harness = vi.hoisted(() => {
++    const state = { metadata: {} as any, agentState: {} as any }
++    const rpcHandlers = new Map<string, (payload: any) => any>()
++    const consumed: string[][] = []
++    const sessionStub: any = {
++        rpcHandlerManager: {
++            registerHandler: (method: string, handler: any) => { rpcHandlers.set(method, handler) }
++        },
++        updateMetadata: (mutator: any, options?: { signal?: AbortSignal }) => {
++            if (options?.signal?.aborted) return
++            const next = mutator(state.metadata)
++            if (next != null) state.metadata = next
++        },
++        updateAgentState: (mutator: any) => {
++            const next = mutator(state.agentState)
++            if (next !== undefined) state.agentState = next
++        },
++        getMetadata: () => state.metadata,
++        flushMetadata: async () => true,
++        refreshMetadata: async () => true,
++        onReconnect: () => {},
++        keepAlive: () => {},
++        sendSessionEvent: () => {},
++        sendAgentMessage: () => {},
++        sendClaudeSessionMessage: () => {},
++        sendSessionDeath: () => {},
++        flush: async () => true,
++        close: async () => {},
++        emitMessagesConsumed: (localIds: string[]) => { consumed.push([...localIds]) },
++        notePendingHubPromptEcho: () => {},
++        discardPendingHubPromptEcho: () => {},
++        discardPendingHubPromptEchoText: () => {},
++        onUserMessage: (handler: any) => { harness.userMessageHandler = handler },
++        onCancelQueuedMessage: () => {}
++    }
++    return {
++        state,
++        rpcHandlers,
++        sessionStub,
++        consumed,
++        loopOpts: null as any,
++        runError: null as unknown,
++        userMessageHandler: null as ((message: any, localId?: string) => void) | null,
++        hookHandlers: null as any
++    }
++})
++
++vi.mock('@/agent/sessionFactory', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('@/agent/sessionFactory')>()
++    return {
++        ...actual,
++        bootstrapSession: async () => ({
++            api: {},
++            session: harness.sessionStub,
++            sessionInfo: { id: 'hapi-command-queue-test', metadata: {} }
++        }),
++        bootstrapExistingSession: async () => ({
++            api: {},
++            session: harness.sessionStub,
++            sessionInfo: { id: 'hapi-command-queue-test', metadata: {} }
++        })
++    }
++})
++
++vi.mock('@/claude/loop', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('@/claude/loop')>()
++    return {
++        ...actual,
++        loop: async (opts: any) => {
++            harness.loopOpts = opts
++            // The real loop runs for the session's lifetime; the test drives
++            // onSessionReady and the user-message handler directly.
++            return new Promise(() => {})
++        }
++    }
++})
++
++vi.mock('@/claude/utils/startHappyServer', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('@/claude/utils/startHappyServer')>()
++    return {
++        ...actual,
++        startHappyServer: async () => ({ url: 'http://127.0.0.1:3997', toolNames: [], stop: async () => {} }),
++        toClaudeAllowedHapiMcpTools: (names: string[]) => names
++    }
++})
++
++vi.mock('@/claude/utils/startHookServer', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('@/claude/utils/startHookServer')>()
++    return {
++        ...actual,
++        startHookServer: async (handlers: any) => {
++            harness.hookHandlers = handlers
++            return { port: 3997, token: 'test-token', stop: async () => {} }
++        }
++    }
++})
++
++vi.mock('@/modules/common/hooks/generateHookSettings', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('@/modules/common/hooks/generateHookSettings')>()
++    return {
++        ...actual,
++        generateHookSettingsFile: () => '/tmp/hapi-command-queue-test-hook-settings.json',
++        cleanupHookSettingsFile: () => {}
++    }
++})
++
++vi.mock('@/claude/sdk/metadataExtractor', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('@/claude/sdk/metadataExtractor')>()
++    return {
++        ...actual,
++        extractSDKMetadata: async () => ({ slashCommands: undefined })
++    }
++})
++
++vi.mock('node:child_process', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('node:child_process')>()
++    return {
++        ...actual,
++        execFileSync: () => '2.1.310 (Claude Code)'
++    }
++})
++
++vi.mock('./sdk/utils', async (importOriginal) => {
++    const actual = await importOriginal<typeof import('./sdk/utils')>()
++    return {
++        ...actual,
++        getDefaultClaudeCodePath: () => '/usr/bin/claude'
++    }
++})
++
++let configRoot: string | null = null
++beforeAll(() => {
++    configRoot = mkdtempSync(join(tmpdir(), 'hapi-command-queue-'))
++    const projectDir = join(configRoot, 'projects', '/tmp/hapi-command-queue-test'.replace(/[^a-zA-Z0-9]/g, '-'))
++    mkdirSync(projectDir, { recursive: true })
++    process.env.CLAUDE_CONFIG_DIR = configRoot
++})
++afterAll(() => {
++    if (configRoot) {
++        if (process.env.CLAUDE_CONFIG_DIR === configRoot) delete process.env.CLAUDE_CONFIG_DIR
++        rmSync(configRoot, { recursive: true, force: true })
++    }
++})
++
++function snapshotRunner() {
++    return {
++        loopOpts: harness.loopOpts,
++        hooks: harness.hookHandlers
++    }
++}
++
++// Each test starts its own runClaude() while the previous instance is still
++// alive (the loop mock never resolves), so the shared harness slots must be
++// waited on by IDENTITY: a truthy loopOpts alone would satisfy the wait with
++// the previous instance's registrations.
++async function waitForFreshRunner(prev: ReturnType<typeof snapshotRunner>) {
++    await vi.waitFor(() => {
++        if (harness.runError) throw harness.runError
++        expect(harness.loopOpts).toBeTruthy()
++        expect(harness.loopOpts).not.toBe(prev.loopOpts)
++        expect(harness.hookHandlers).not.toBe(prev.hooks)
++    }, { timeout: 10_000, interval: 25 })
++}
++
++// Mirrors loop.ts: the real Session receives runClaude's messageQueue, so the
++// queue the user-message handler pushes into is the one the launcher drains.
++function createRunnerSession(): Session {
++    return new Session({
++        api: {} as any,
++        client: harness.sessionStub,
++        path: '/tmp/hapi-command-queue-test',
++        logPath: '/tmp/hapi-command-queue-test.log',
++        sessionId: null,
++        claudeEnvVars: {},
++        claudeArgs: [],
++        mcpServers: {},
++        messageQueue: harness.loopOpts.messageQueue,
++        onModeChange: () => {},
++        allowedTools: [],
++        mode: 'remote',
++        startedBy: 'runner',
++        startingMode: 'remote',
++        hookSettingsPath: '/tmp/hapi-command-queue-test-hook-settings.json',
++        permissionMode: 'default'
++    })
++}
++
++describe('runClaude command queueing', () => {
++    it.each(['/compact', '/clear'])('keeps prompts queued ahead of %s and acknowledges them in delivery order', { timeout: 20_000 }, async (command) => {
++        const prev = snapshotRunner()
++        const runPromise = runClaude({
++            workingDirectory: '/tmp/hapi-command-queue-test',
++            startedBy: 'runner',
++            startingMode: 'remote'
++        })
++        runPromise.catch((error) => { harness.runError = error })
++        await waitForFreshRunner(prev)
++
++        const sessionInstance = createRunnerSession()
++        harness.consumed.length = 0
++        try {
++            harness.loopOpts.onSessionReady(sessionInstance)
++
++            const queue = harness.loopOpts.messageQueue
++            const first = { content: { text: 'A', attachments: [] } }
++            harness.userMessageHandler!(first, 'local-a')
++            // The first push proves the message pipeline is ready (messages
++            // arriving earlier are deferred, not queued); the rest land
++            // synchronously, like hub messages during a running turn.
++            await vi.waitFor(() => expect(queue.size()).toBe(1))
++            harness.userMessageHandler!({ content: { text: 'B', attachments: [] } }, 'local-b')
++            harness.userMessageHandler!({ content: { text: command, attachments: [] } }, 'local-command')
++            harness.userMessageHandler!({ content: { text: 'C', attachments: [] } }, 'local-c')
++
++            // A and B are still queued ahead of the command, and the later
++            // message stays behind it.
++            expect(queue.pendingLocalIds()).toEqual(['local-a', 'local-b', 'local-command', 'local-c'])
++
++            // Delivery: A and B first as one batch, then the command alone on
++            // its own turn, then C.
++            const batch1 = await queue.waitForMessagesAndGetAsString()
++            expect(batch1?.message).toBe('A\nB')
++            expect(batch1?.isolate).toBe(false)
++            expect(batch1?.items.map((item: { localId?: string }) => item.localId)).toEqual(['local-a', 'local-b'])
++            const batch2 = await queue.waitForMessagesAndGetAsString()
++            expect(batch2?.message).toBe(command)
++            expect(batch2?.isolate).toBe(true)
++            expect(batch2?.items.map((item: { localId?: string }) => item.localId)).toEqual(['local-command'])
++            const batch3 = await queue.waitForMessagesAndGetAsString()
++            expect(batch3?.message).toBe('C')
++            expect(batch3?.isolate).toBe(false)
++
++            // Every queued row is consumed exactly once, in delivery order.
++            expect(harness.consumed).toEqual([['local-a', 'local-b'], ['local-command'], ['local-c']])
++        } finally {
++            sessionInstance.stopKeepAlive()
++        }
++    })
++})
+diff --git a/cli/src/claude/runClaude.ts b/cli/src/claude/runClaude.ts
+index 5afdcf53b90a3fb5bc439975d505b5e66acb5bbc..b108af17ab8070200752cb03ffb9e27af89f5dfc 100644
+--- a/cli/src/claude/runClaude.ts
++++ b/cli/src/claude/runClaude.ts
+@@ -914,7 +914,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
+             };
+             // Use raw text only, ignore attachments for special commands
+             const commandText = specialCommand.originalMessage || message.content.text;
+-            messageQueue.pushIsolateAndClear(commandText, enhancedMode, localId);
++            // Runs alone, after the messages that were already waiting.
++            messageQueue.pushIsolated(commandText, enhancedMode, localId);
+             logger.debugLargeJson('[start] /compact command pushed to queue:', message);
+             return;
+         }
+@@ -933,7 +934,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
+             };
+             // Use raw text only, ignore attachments for special commands
+             const commandText = specialCommand.originalMessage || message.content.text;
+-            messageQueue.pushIsolateAndClear(commandText, enhancedMode, localId);
++            // Runs alone, after the messages that were already waiting.
++            messageQueue.pushIsolated(commandText, enhancedMode, localId);
+             logger.debugLargeJson('[start] /clear command pushed to queue:', message);
+             return;
+         }
+diff --git a/cli/src/claude/runClaudeRewindTwice.test.ts b/cli/src/claude/runClaudeRewindTwice.test.ts
+index 7aa427aad29088a673b6a7529d69ff00b40e5460..1d88d7b6f3f4ffc36f24f9313eb89a0a0f999175 100644
+--- a/cli/src/claude/runClaudeRewindTwice.test.ts
++++ b/cli/src/claude/runClaudeRewindTwice.test.ts
+@@ -1910,7 +1910,7 @@ describe('runClaude rewind proof lifetime', () => {
+             expect(harness.loopOpts.messageQueue.size()).toBe(0)
+ 
+             const pushSpy = vi.spyOn(harness.loopOpts.messageQueue, 'push')
+-            const clearSpy = vi.spyOn(harness.loopOpts.messageQueue, 'pushIsolateAndClear')
++            const clearSpy = vi.spyOn(harness.loopOpts.messageQueue, 'pushIsolated')
+ 
+             // Reconnect starts settleUnknownRewind(true): unknownRewindIntent becomes null while
+             // requestRemoteRestart() is still awaited.
+@@ -1932,7 +1932,9 @@ describe('runClaude rewind proof lifetime', () => {
+             resolveRestart()
+             await vi.advanceTimersByTimeAsync(0)
+             await vi.waitFor(() => {
+-                expect(harness.loopOpts.messageQueue.queue.map((i: any) => i.localId)).toEqual(['user-msg-2-clear', 'user-msg-3'])
++                // The flushed queue keeps FIFO order: M1 outranks the /clear
++                // that arrived after it, so it is delivered first.
++                expect(harness.loopOpts.messageQueue.queue.map((i: any) => i.localId)).toEqual(['user-msg-1', 'user-msg-2-clear', 'user-msg-3'])
+             })
+             expect(events).toEqual(['restart-start', 'restart-done'])
+             expect(pushSpy.mock.calls.map((c: any[]) => c[2])).toEqual(['user-msg-1', 'user-msg-3'])
+diff --git a/cli/src/grok/grokRemoteLauncher.test.ts b/cli/src/grok/grokRemoteLauncher.test.ts
+index 359f7e262c537b63f647f8c53e1ba6216bd80be1..bc45de6659c87936c136e4a018008333131a47ce 100644
+--- a/cli/src/grok/grokRemoteLauncher.test.ts
++++ b/cli/src/grok/grokRemoteLauncher.test.ts
+@@ -124,7 +124,7 @@ import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport
+ function createSession(keepQueueOpen = false) {
+     const queue = new MessageQueue2<GrokMode>((mode) => JSON.stringify(mode))
+     if (!keepQueueOpen) {
+-        queue.pushIsolateAndClear('first', { permissionMode: 'default', model: 'grok-a', effort: 'low' })
++        queue.pushIsolated('first', { permissionMode: 'default', model: 'grok-a', effort: 'low' })
+         queue.push('second', { permissionMode: 'default', model: 'grok-b', effort: 'medium' })
+         queue.close()
+     }
+diff --git a/cli/src/kimi/kimiRemoteLauncher.test.ts b/cli/src/kimi/kimiRemoteLauncher.test.ts
+index 01b87da940a9363efdcff01a7eaede682647dbae..bce6aee393cb4518204555f9c40f08e43a5d2fea 100644
+--- a/cli/src/kimi/kimiRemoteLauncher.test.ts
++++ b/cli/src/kimi/kimiRemoteLauncher.test.ts
+@@ -72,7 +72,7 @@ function createSession(modes: KimiMode[] = [
+ ], keepQueueOpen = false) {
+     const queue = new MessageQueue2<KimiMode>((mode) => JSON.stringify(mode))
+     if (!keepQueueOpen) {
+-        queue.pushIsolateAndClear('first', modes[0])
++        queue.pushIsolated('first', modes[0])
+         queue.push('second', modes[1])
+         queue.close()
+     }
+diff --git a/cli/src/opencode/opencodeRemoteLauncher.test.ts b/cli/src/opencode/opencodeRemoteLauncher.test.ts
+index b3873292b1f7e2e33c5ed3d9984a519586b6e4b4..f03a49202ebf11e45d03a143706df96693ad0b2c 100644
+--- a/cli/src/opencode/opencodeRemoteLauncher.test.ts
++++ b/cli/src/opencode/opencodeRemoteLauncher.test.ts
+@@ -595,7 +595,7 @@ function createSessionStub(
+     const queue = new MessageQueue2<OpencodeMode>((mode) => JSON.stringify(mode));
+     items.forEach(({ message, mode, localId }, index) => {
+         if (index === 0 && items.length > 1) {
+-            queue.pushIsolateAndClear(message, mode, localId);
++            queue.pushIsolated(message, mode, localId);
+         } else {
+             queue.push(message, mode, localId);
+         }
+diff --git a/cli/src/utils/MessageQueue2.test.ts b/cli/src/utils/MessageQueue2.test.ts
+index afcfdcf7b07b78671e4a1359381a4c80164d94e4..61e746fb9865c671444b6dea6f3c3e72e92989ab 100644
+--- a/cli/src/utils/MessageQueue2.test.ts
++++ b/cli/src/utils/MessageQueue2.test.ts
+@@ -593,31 +593,6 @@ describe('MessageQueue2', () => {
+         expect(batch3?.message).toBe('message3');
+     });
+ 
+-    it('should isolate messages pushed with pushIsolateAndClear', async () => {
+-        const queue = new MessageQueue2<{ type: string }>((mode) => mode.type);
+-        
+-        // Add some regular messages
+-        queue.push('message1', { type: 'A' });
+-        queue.push('message2', { type: 'A' });
+-        
+-        // Add an isolated message that clears the queue
+-        queue.pushIsolateAndClear('isolated', { type: 'A' });
+-        
+-        // Add more messages after
+-        queue.push('message3', { type: 'A' });
+-        queue.push('message4', { type: 'A' });
+-        
+-        // First batch should only contain the isolated message
+-        const batch1 = await queue.waitForMessagesAndGetAsString();
+-        expect(batch1?.message).toBe('isolated');
+-        expect(batch1?.mode.type).toBe('A');
+-        
+-        // Second batch should contain the messages added after
+-        const batch2 = await queue.waitForMessagesAndGetAsString();
+-        expect(batch2?.message).toBe('message3\nmessage4');
+-        expect(batch2?.mode.type).toBe('A');
+-    });
+-
+     it('should stop batching when hitting isolated message', async () => {
+         const queue = new MessageQueue2<{ type: string }>((mode) => mode.type);
+         
+@@ -904,46 +879,97 @@ describe('MessageQueue2', () => {
+         expect(queue.takeByLocalId('b')?.item.message).toBe('replacement');
+     });
+ 
+-    it('does not restore an indeterminate reservation after clear', () => {
++    it('keeps an indeterminate steer held when an isolated command is pushed', async () => {
++        // The command lands while a steer's outcome is unknown. The held row
++        // must neither be replayed into the queue (it may already have been
++        // delivered) nor dropped: it stays reserved for explicit resolution,
++        // and only the command is collected.
+         const queue = new MessageQueue2<string>(mode => mode);
++        const consumed: string[][] = [];
++        queue.onBatchConsumed = (ids) => { consumed.push([...ids]); };
+         queue.push('b', 'B', 'b');
+         const reservation = queue.takeByLocalId('b');
+         expect(reservation).not.toBeNull();
+         expect(queue.beginReservationDispatch(reservation!)).toBe(true);
+         expect(queue.markReservationIndeterminate(reservation!)).toBe(true);
+-        queue.pushIsolateAndClear('clear', 'B');
+-        expect(queue.restoreReservation(reservation!)).toBe(false);
++        queue.pushIsolated('clear', 'B');
++        expect(queue.restoreReservation(reservation!)).toBe(true);
+         expect(queue.queue.map((item) => item.message)).toEqual(['clear']);
++        const batch = await queue.waitForMessagesAndGetAsString();
++        expect(batch?.message).toBe('clear');
++        expect(consumed).toEqual([]);
++        // The held row stays resolvable: explicit cancel still finds it.
++        expect(queue.cancelByLocalId('b')).toBe(true);
+     });
+ 
+-    it('should differentiate between pushImmediate and pushIsolateAndClear behavior', async () => {
++    it('delivers a steer committed while an isolated command is queued exactly once, and a rejected one ahead of it', async () => {
++        const queue = new MessageQueue2<string>(mode => mode);
++        const consumed: string[][] = [];
++        queue.onBatchConsumed = (ids) => { consumed.push([...ids]); };
++        queue.push('steer', 'B', 's');
++        const taken = queue.takeByLocalId('s');
++        expect(taken).not.toBeNull();
++        expect(queue.beginReservationDispatch(taken!)).toBe(true);
++        queue.pushIsolated('clear', 'B', 'clear-1');
++
++        // Delivered into the running turn: the reservation commits (the
++        // launcher acks it), the row is never re-queued, and the command is
++        // the only thing left to collect.
++        expect(queue.commitReservation(taken!)).toBe(true);
++        const batch = await queue.waitForMessagesAndGetAsString();
++        expect(batch?.message).toBe('clear');
++        expect(consumed).toEqual([['clear-1']]);
++
++        // Rejected instead: the row returns to its original position, ahead
++        // of the command that arrived after it.
++        queue.push('steer-2', 'B', 's2');
++        const rejected = queue.takeByLocalId('s2');
++        expect(rejected).not.toBeNull();
++        expect(queue.beginReservationDispatch(rejected!)).toBe(true);
++        queue.pushIsolated('clear-2', 'B', 'clear-2');
++        expect(queue.restoreReservation(rejected!)).toBe(true);
++        expect(queue.pendingLocalIds()).toEqual(['s2', 'clear-2']);
++        const first = await queue.waitForMessagesAndGetAsString();
++        expect(first?.message).toBe('steer-2');
++        const second = await queue.waitForMessagesAndGetAsString();
++        expect(second?.message).toBe('clear-2');
++        expect(second?.isolate).toBe(true);
++        expect(consumed).toEqual([['clear-1'], ['s2'], ['clear-2']]);
++    });
++
++    it('should differentiate between pushImmediate and pushIsolated behavior', async () => {
+         const queue = new MessageQueue2<{ type: string }>((mode) => mode.type);
+-        
+-        // Test pushImmediate behavior - does NOT clear queue
++
++        // Test pushImmediate behavior - batches with siblings
+         queue.push('before1', { type: 'A' });
+         queue.push('before2', { type: 'A' });
+         queue.pushImmediate('immediate', { type: 'A' });
+         queue.push('after', { type: 'A' });
+-        
++
+         // All should be batched together
+         const batch1 = await queue.waitForMessagesAndGetAsString();
+         expect(batch1?.message).toBe('before1\nbefore2\nimmediate\nafter');
+         expect(batch1?.mode.type).toBe('A');
+-        
+-        // Test pushIsolateAndClear behavior - DOES clear queue and isolate
+-        queue.push('will-be-cleared1', { type: 'B' });
+-        queue.push('will-be-cleared2', { type: 'B' });
+-        queue.pushIsolateAndClear('isolated', { type: 'B' });
++
++        // Test pushIsolated behavior - never batches with siblings
++        queue.push('queued1', { type: 'B' });
++        queue.push('queued2', { type: 'B' });
++        queue.pushIsolated('isolated', { type: 'B' });
+         queue.push('after-isolated', { type: 'B' });
+-        
+-        // First batch should only be the isolated message
++
++        // First batch should stop before the isolated message
+         const batch2 = await queue.waitForMessagesAndGetAsString();
+-        expect(batch2?.message).toBe('isolated');
++        expect(batch2?.message).toBe('queued1\nqueued2');
+         expect(batch2?.mode.type).toBe('B');
+-        
+-        // Second batch should be the message added after
++
++        // Second batch should only be the isolated message
+         const batch3 = await queue.waitForMessagesAndGetAsString();
+-        expect(batch3?.message).toBe('after-isolated');
++        expect(batch3?.message).toBe('isolated');
+         expect(batch3?.mode.type).toBe('B');
++
++        // Third batch should be the message added after
++        const batch4 = await queue.waitForMessagesAndGetAsString();
++        expect(batch4?.message).toBe('after-isolated');
++        expect(batch4?.mode.type).toBe('B');
+     });
+ });
+diff --git a/cli/src/utils/MessageQueue2.ts b/cli/src/utils/MessageQueue2.ts
+index 340dd15bed3c00a1e1362c48edbd97a50ff0c6c3..9cc19cdfedc88269b945d1cc2982a9a0e66dcaf5 100644
+--- a/cli/src/utils/MessageQueue2.ts
++++ b/cli/src/utils/MessageQueue2.ts
+@@ -212,52 +212,6 @@ export class MessageQueue2<T> {
+         logger.debug(`[MessageQueue2] pushIsolated() completed. Queue size: ${this.queue.length}`);
+     }
+ 
+-    /**
+-     * Push a message that must be processed in complete isolation.
+-     * Clears any pending messages and ensures this message is never batched with others.
+-     * Used for special commands that require dedicated processing.
+-     */
+-    pushIsolateAndClear(message: string, mode: T, localId?: string): void {
+-        if (this.closed) {
+-            throw new Error('Cannot push to closed queue');
+-        }
+-
+-        const modeHash = this.modeHasher(mode);
+-        logger.debug(`[MessageQueue2] pushIsolateAndClear() called with mode hash: ${modeHash} - clearing ${this.queue.length} pending messages`);
+-
+-        // Clear any pending messages to ensure this message is processed in complete isolation
+-        this.queue = [];
+-        // Reservations live outside this.queue; a steer awaiting an explicit
+-        // rejection must not restore a prompt the clear command discarded.
+-        this.cancelReservations();
+-
+-        const item = {
+-            message,
+-            mode,
+-            modeHash,
+-            localId,
+-            isolate: true,
+-            enqueueOrder: this.nextEnqueueOrder++
+-        };
+-        Object.defineProperty(item, 'enqueueOrder', { value: item.enqueueOrder, enumerable: false, writable: true });
+-        this.queue.push(item);
+-
+-        // Trigger message handler if set
+-        if (this.onMessageHandler) {
+-            this.onMessageHandler(message, mode);
+-        }
+-
+-        // Notify waiter if any
+-        if (this.waiter) {
+-            logger.debug(`[MessageQueue2] Notifying waiter for isolated message`);
+-            const waiter = this.waiter;
+-            this.waiter = null;
+-            waiter(true);
+-        }
+-
+-        logger.debug(`[MessageQueue2] pushIsolateAndClear() completed. Queue size: ${this.queue.length}`);
+-    }
+-
+     /**
+      * Push a message to the beginning of the queue with a mode.
+      */

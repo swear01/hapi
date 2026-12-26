@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 00:40:02 +0800
+Subject: [PATCH 66/96] Carry upstream PR #3080: feat(web): add a restart
+ button for sessions on an old build
+
+Upstream-PR: tiann/hapi#3080
+Source-head: 70edddac5db85a17588f58ac0b31c6ab30c7a9db
+---
+ docs/api/client-contract/rest.md              |  1 +
+ hub/src/sync/sessionBuildRestart.test.ts      | 20 +++++
+ hub/src/sync/sessionBuildRestart.ts           | 18 ++---
+ hub/src/sync/syncEngine.ts                    | 24 +++++-
+ hub/src/web/routes/sessions.ts                | 20 +++++
+ shared/src/runnerCapabilities.ts              | 15 ++++
+ web/src/api/client.ts                         |  8 ++
+ web/src/components/SessionHeader.tsx          | 24 +++++-
+ .../components/SessionRestartButton.test.tsx  | 60 +++++++++++++++
+ web/src/components/SessionRestartButton.tsx   | 75 +++++++++++++++++++
+ web/src/lib/locales/en.ts                     |  5 ++
+ web/src/lib/locales/ja.ts                     |  5 ++
+ web/src/lib/locales/ru.ts                     |  5 ++
+ web/src/lib/locales/zh-CN.ts                  |  5 ++
+ 14 files changed, 267 insertions(+), 18 deletions(-)
+ create mode 100644 web/src/components/SessionRestartButton.test.tsx
+ create mode 100644 web/src/components/SessionRestartButton.tsx
+
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 6c044d74448f1a8e681efb477e8634b6888cb159..a5061f7187d87e53956fc81267700db4b18cca2a 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -78,6 +78,7 @@ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiType
+ |---|---|---|
+ | `POST /api/sessions/:id/resume` | `{permissionMode?}` (`ResumeSessionRequestSchema`) | `{type: 'success', sessionId}` |
+ | `POST /api/sessions/:id/reopen` | `{}` | `{ok: true, sessionId, resumed: boolean, cursorSessionProtocol?}` (`ReopenSessionResponseSchema`); `422 {error, missing[]}` if metadata is incomplete |
++| `POST /api/sessions/:id/restart` | `{force?: boolean}` | Archives and reopens an active runner-started session, so that it runs the runner's build. Same success body as `reopen`. 409 `session_busy` when that would interrupt something; repeat with `force: true` to do it anyway |
+ | `POST /api/sessions/:id/abort` | `{}` | `{ok: true}` (active sessions only) |
+ | `POST /api/sessions/:id/archive` | `{}` | `{ok: true}` or `{ok: true, alreadyArchived: true}`; 409 for a plain inactive session; unconfirmed Runner cleanup returns 409 `archive-cleanup-unconfirmed` or 503 `archive-cleanup-unavailable` / `archive-cleanup-timeout` |
+ | `DELETE /api/sessions/:id` | — | `{ok: true}`; 409 while active (archive first) |
+diff --git a/hub/src/sync/sessionBuildRestart.test.ts b/hub/src/sync/sessionBuildRestart.test.ts
+index 02f5f151128642b443936c3224c887a79834a996..11fc05f5828521e4e69fe06dcd0b1846fe5d2e5e 100644
+--- a/hub/src/sync/sessionBuildRestart.test.ts
++++ b/hub/src/sync/sessionBuildRestart.test.ts
+@@ -131,6 +131,26 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () =>
+         expect(world.calls).toEqual([])
+     })
+ 
++    it('restarts on request at once, but asks before it interrupts something', async () => {
++        const restart = (id: string, force = false) => world.engine.restartSession(world.engine.getSession(id)!, force)
++        world.session('idle')
++        expect(await restart('idle')).toMatchObject({ type: 'success', sessionId: 'idle' })
++        expect(world.processes.get('idle')).toBe(NEW)
++
++        world.session('thinking')
++        world.heartbeat('thinking', true)
++        world.calls.length = 0
++        expect(await restart('thinking')).toEqual({ type: 'busy' })
++        expect(world.calls).toEqual([])
++        // A second tap joins the restart that is under way.
++        const results = await Promise.all([restart('thinking', true), restart('thinking', true)])
++        expect(results[0]).toMatchObject({ type: 'success' })
++        expect(world.calls).toEqual(['stop:thinking', 'start:thinking'])
++
++        world.session('terminal', { startedBy: 'terminal' })
++        expect(await restart('terminal', true)).toMatchObject({ type: 'error', code: 'resume_unavailable' })
++    })
++
+     it('waits while the session is in use, and starts counting again afterwards', async () => {
+         const terminals = new Map([['terminal', 1]])
+         world.engine.setOpenTerminalCounter((id) => terminals.get(id) ?? 0)
+diff --git a/hub/src/sync/sessionBuildRestart.ts b/hub/src/sync/sessionBuildRestart.ts
+index 62e2a7035ef319357e29d29a4981bd31848f4da4..4b0b16b1eaa1f098aabb4b2ea99e9e330e08f020 100644
+--- a/hub/src/sync/sessionBuildRestart.ts
++++ b/hub/src/sync/sessionBuildRestart.ts
+@@ -1,4 +1,4 @@
+-import { MACHINE_CAPABILITIES, cliBinaryUpdatedOnDisk } from '@hapi/protocol'
++import { sessionRunsOtherBuild } from '@hapi/protocol'
+ import type { Session } from '@hapi/protocol/types'
+ import type { Machine } from './machineCache'
+ 
+@@ -57,19 +57,13 @@ export class SessionBuildRestarter {
+ 
+     /**
+      * The machine whose runner started this session and now runs another build.
+-     * Mtimes rather than versions, because a rebuild can keep the version. A
+-     * session without one is too old to report what a restart would lose.
++     * A session that reports no build is too old to say what a restart would lose.
+      */
+     private outdatedOn(session: Session): Machine | null {
+-        const { machineId, startedCliMtimeMs, startedBy, startedFromRunner } = session.metadata ?? {}
+-        if (!session.active || !machineId || startedCliMtimeMs === undefined) return null
+-        if (startedBy !== 'runner' && startedFromRunner !== true) return null
+-        const machine = this.deps.getMachine(machineId)
+-        const runner = machine?.metadata
++        const { metadata } = session
++        if (!session.active || !metadata?.machineId || metadata.startedCliMtimeMs === undefined) return null
++        const machine = this.deps.getMachine(metadata.machineId)
+         if (!machine?.active || machine.namespace !== session.namespace) return null
+-        if (!runner?.capabilities?.includes(MACHINE_CAPABILITIES.SessionBuildReport)) return null
+-        // A runner that is about to be replaced itself already starts the newer binary.
+-        if (typeof runner.startedCliMtimeMs !== 'number' || cliBinaryUpdatedOnDisk(runner)) return null
+-        return startedCliMtimeMs === runner.startedCliMtimeMs ? null : machine
++        return sessionRunsOtherBuild(metadata, machine.metadata) ? machine : null
+     }
+ }
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index 5f86b30a1e13bf820a7c29d0fb9da906612cd87d..638660f532848480bddad5fee313d0a5495cd403 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -3100,6 +3100,20 @@ export class SyncEngine {
+         this.countOpenTerminals = count
+     }
+ 
++    /**
++     * The operator's restart. Without `force` it answers `busy` when stopping the
++     * session would interrupt something.
++     */
++    async restartSession(session: Session, force: boolean): Promise<ReopenSessionResult | { type: 'busy' }> {
++        const running = this.restartTails.get(session.id)
++        if (running) return await running
++        if (!this.canBringBack(session)) {
++            return { type: 'error', message: 'This session cannot be restarted from here', code: 'resume_unavailable' }
++        }
++        if (!force && !this.canRestartOnNewBuild(session)) return { type: 'busy' }
++        return await this.archiveAndReopen(session)
++    }
++
+     private archiveAndReopen(session: Session): Promise<ReopenSessionResult> {
+         const running = this.restartTails.get(session.id)
+         if (running) return running
+@@ -3120,6 +3134,13 @@ export class SyncEngine {
+         return restart
+     }
+ 
++    private canBringBack(session: Session): boolean {
++        const { id, metadata, namespace } = session
++        if (!session.active || (metadata?.startedBy !== 'runner' && metadata?.startedFromRunner !== true)) return false
++        return this.resolveLocalResumeTarget(id, namespace).type === 'success'
++            || this.canFreshSpawnNeverStartedSession(session, id, namespace)
++    }
++
+     /** Whether stopping the session loses nothing, and it can be brought back. */
+     private canRestartOnNewBuild(session: Session): boolean {
+         const { id, metadata, namespace } = session
+@@ -3134,8 +3155,7 @@ export class SyncEngine {
+         // Its process also runs another session.
+         if (metadata?.hostPid !== undefined && this.sessionCache.getSessions().some((other) => other.id !== id && other.active
+             && other.metadata?.machineId === metadata.machineId && other.metadata?.hostPid === metadata.hostPid)) return false
+-        return this.resolveLocalResumeTarget(id, namespace).type === 'success'
+-            || this.canFreshSpawnNeverStartedSession(session, id, namespace)
++        return this.canBringBack(session)
+     }
+ 
+     /**
+diff --git a/hub/src/web/routes/sessions.ts b/hub/src/web/routes/sessions.ts
+index 0a74c0acfb066a55bf1c5fe7f46b489fba15ea0a..4662b308001bfb57891ca46f1adbffc3b58f18e4 100644
+--- a/hub/src/web/routes/sessions.ts
++++ b/hub/src/web/routes/sessions.ts
+@@ -845,6 +845,26 @@ export function createSessionsRoutes(
+         })
+     })
+ 
++    app.post('/sessions/:id/restart', async (c) => {
++        const engine = requireSyncEngine(c, getSyncEngine)
++        if (engine instanceof Response) return engine
++        const access = requireSessionFromParam(c, engine, { requireActive: true })
++        if (access instanceof Response) return access
++        const body = await c.req.json().catch(() => null) as { force?: unknown } | null
++        try {
++            const result = await engine.restartSession(access.session, body?.force === true)
++            if (result.type === 'busy') return c.json({ error: 'Session is busy', code: 'session_busy' }, 409)
++            if (result.type !== 'success') {
++                const code = result.type === 'error' ? result.code : undefined
++                return c.json({ error: result.message, ...(code ? { code } : {}) }, code === 'no_machine_online' ? 503 : 409)
++            }
++            return c.json({ ok: true, sessionId: result.sessionId, resumed: result.resumed })
++        } catch (error) {
++            if (error instanceof ArchiveCleanupError) return c.json({ error: error.message, code: error.code }, error.status)
++            throw error
++        }
++    })
++
+     app.post('/sessions/:id/upload', async (c) => {
+         const engine = requireSyncEngine(c, getSyncEngine)
+         if (engine instanceof Response) {
+diff --git a/shared/src/runnerCapabilities.ts b/shared/src/runnerCapabilities.ts
+index a75cd2aa71eb19ef70f00a30164c7e4dff70db16..7e44293d4912ec20343d5bdad4ce6079f85c294a 100644
+--- a/shared/src/runnerCapabilities.ts
++++ b/shared/src/runnerCapabilities.ts
+@@ -98,3 +98,18 @@ export function cliBinaryUpdatedOnDisk(metadata: {
+         && Number.isFinite(installed)
+         && started !== installed
+ }
++
++/**
++ * True when a runner-started session still runs another build than its runner.
++ * Mtimes rather than versions, because a rebuild can keep the version. A runner
++ * that is about to be replaced itself already starts the newer binary.
++ */
++export function sessionRunsOtherBuild(
++    session: { startedCliMtimeMs?: number; startedBy?: string; startedFromRunner?: boolean } | null | undefined,
++    runner: { capabilities?: readonly string[] | null; startedCliMtimeMs?: number | null; installedCliMtimeMs?: number | null } | null | undefined
++): boolean {
++    if (session?.startedBy !== 'runner' && session?.startedFromRunner !== true) return false
++    if (!runner?.capabilities?.includes(MACHINE_CAPABILITIES.SessionBuildReport)) return false
++    if (typeof runner.startedCliMtimeMs !== 'number' || cliBinaryUpdatedOnDisk(runner)) return false
++    return session.startedCliMtimeMs !== runner.startedCliMtimeMs
++}
+diff --git a/web/src/api/client.ts b/web/src/api/client.ts
+index 4617a3a71727af1debac683a44f7595e4a46bd81..e50943c31c8195afe73a3718fdd79d13f39f8719 100644
+--- a/web/src/api/client.ts
++++ b/web/src/api/client.ts
+@@ -1228,6 +1228,14 @@ export class ApiClient {
+         )
+     }
+ 
++    /** Throws `session_busy` when a restart would interrupt something and `force` is false. */
++    async restartSession(sessionId: string, force: boolean): Promise<ReopenSessionResponse> {
++        return await this.request<ReopenSessionResponse>(
++            `/api/sessions/${encodeURIComponent(sessionId)}/restart`,
++            { method: 'POST', body: JSON.stringify({ force }) }
++        )
++    }
++
+     /**
+      * Migrate a legacy stream-json Cursor session to ACP. See tiann/hapi#824.
+      *
+diff --git a/web/src/components/SessionHeader.tsx b/web/src/components/SessionHeader.tsx
+index 1503ef9e3fa88a42f82497a414b7af4d651d9aec..1b7e7093b795150f2b82eafbf860011712a2866f 100644
+--- a/web/src/components/SessionHeader.tsx
++++ b/web/src/components/SessionHeader.tsx
+@@ -2,10 +2,12 @@ import { isLiveLifecycleState } from '@hapi/protocol/sessionLifecycle'
+ import { useEffect, useId, useMemo, useRef, useState } from 'react'
+ import { NativeAppPromoButton } from '@/components/NativeAppPromo'
+ import { useIsMutating, useQueryClient } from '@tanstack/react-query'
++import type { ReopenSessionResponse } from '@hapi/protocol/apiTypes'
+ import type { Session } from '@/types/api'
+ import type { ApiClient } from '@/api/client'
+ import { isTelegramApp } from '@/hooks/useTelegram'
+ import { sessionArchiveMutationKey, sessionModelMutationKey, sessionReopenMutationKey, useSessionActions } from '@/hooks/mutations/useSessionActions'
++import { SessionRestartButton } from '@/components/SessionRestartButton'
+ import { SessionActionMenu } from '@/components/SessionActionMenu'
+ import { SessionExportDialog } from '@/components/SessionExportDialog'
+ import { RenameSessionDialog } from '@/components/RenameSessionDialog'
+@@ -355,13 +357,19 @@ export function SessionHeader(props: {
+         onSessionDeleted?.()
+     }
+ 
++    const moveToReopened = (targetId: string) => {
++        retargetSharePendingTransfer(session.id, targetId)
++        return onSessionReopened?.(targetId)
++    }
++
++    const followRestarted = async (result: ReopenSessionResponse) => {
++        if (result.sessionId && result.sessionId !== session.id) await moveToReopened(result.sessionId)
++    }
++
+     const handleReopen = async () => {
+         setReopenError(null)
+         try {
+-            await reopenSession((targetId) => {
+-                retargetSharePendingTransfer(session.id, targetId)
+-                return onSessionReopened?.(targetId)
+-            })
++            await reopenSession(moveToReopened)
+         } catch (error) {
+             setReopenError(reopenErrorFeedback(error, t))
+         }
+@@ -615,6 +623,14 @@ export function SessionHeader(props: {
+                         </div>
+                     </div>
+ 
++                    <SessionRestartButton
++                        key={session.id}
++                        api={api}
++                        session={session}
++                        machine={machines.find((machine) => machine.id === session.metadata?.machineId)}
++                        onRestarted={followRestarted}
++                    />
++
+                     {props.onToggleFiles ? (
+                         <button
+                             type="button"
+diff --git a/web/src/components/SessionRestartButton.test.tsx b/web/src/components/SessionRestartButton.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd344b03f5174f6351b4d366c8c590958524a448
+--- /dev/null
++++ b/web/src/components/SessionRestartButton.test.tsx
+@@ -0,0 +1,60 @@
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import { MACHINE_CAPABILITIES } from '@hapi/protocol'
++import { ApiError, type ApiClient } from '@/api/client'
++import { I18nProvider } from '@/lib/i18n-context'
++import { ToastProvider } from '@/lib/toast-context'
++import type { Machine, Session } from '@/types/api'
++import { SessionRestartButton } from './SessionRestartButton'
++
++const machine = {
++    id: 'm1', active: true,
++    metadata: { capabilities: [MACHINE_CAPABILITIES.SessionBuildReport], startedCliMtimeMs: 2, installedCliMtimeMs: 2 }
++} as unknown as Machine
++
++function renderButton(build: number, restartSession = vi.fn()) {
++    const onRestarted = vi.fn()
++    const session = { id: 's1', active: true, metadata: { machineId: 'm1', startedBy: 'runner', startedCliMtimeMs: build } } as unknown as Session
++    render(
++        <QueryClientProvider client={new QueryClient()}>
++            <ToastProvider>
++                <I18nProvider>
++                    <SessionRestartButton api={{ restartSession } as unknown as ApiClient} session={session} machine={machine} onRestarted={onRestarted} />
++                </I18nProvider>
++            </ToastProvider>
++        </QueryClientProvider>
++    )
++    return { restartSession, onRestarted }
++}
++
++describe('SessionRestartButton', () => {
++    afterEach(cleanup)
++
++    it('is hidden when the session runs its runner\'s build', () => {
++        renderButton(2)
++        expect(screen.queryByRole('button')).toBeNull()
++    })
++
++    it('restarts an idle session without asking', async () => {
++        const result = { ok: true, sessionId: 's1', resumed: true }
++        const { restartSession, onRestarted } = renderButton(1, vi.fn().mockResolvedValue(result))
++        fireEvent.click(screen.getByRole('button', { name: 'Restart' }))
++        await waitFor(() => expect(onRestarted).toHaveBeenCalledWith(result))
++        expect(restartSession).toHaveBeenCalledExactlyOnceWith('s1', false)
++        expect(screen.queryByRole('dialog')).toBeNull()
++    })
++
++    it('asks before it interrupts a busy session', async () => {
++        const restartSession = vi.fn()
++            .mockRejectedValueOnce(new ApiError('Session is busy', 409, 'session_busy'))
++            .mockResolvedValueOnce({ ok: true, sessionId: 's1', resumed: true })
++        const { onRestarted } = renderButton(1, restartSession)
++        fireEvent.click(screen.getByRole('button', { name: 'Restart' }))
++        const dialog = await screen.findByRole('dialog')
++        expect(restartSession).toHaveBeenCalledTimes(1)
++        fireEvent.click([...dialog.querySelectorAll('button')].find((button) => button.textContent === 'Restart')!)
++        await waitFor(() => expect(onRestarted).toHaveBeenCalled())
++        expect(restartSession).toHaveBeenLastCalledWith('s1', true)
++    })
++})
+diff --git a/web/src/components/SessionRestartButton.tsx b/web/src/components/SessionRestartButton.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b3e4a1cc6eca0fcdae911e143aec1631d77a8d0
+--- /dev/null
++++ b/web/src/components/SessionRestartButton.tsx
+@@ -0,0 +1,75 @@
++import { useState } from 'react'
++import { useQueryClient } from '@tanstack/react-query'
++import { sessionRunsOtherBuild } from '@hapi/protocol'
++import type { ReopenSessionResponse } from '@hapi/protocol/apiTypes'
++import type { Machine, Session } from '@/types/api'
++import { ApiError, type ApiClient } from '@/api/client'
++import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
++import { queryKeys } from '@/lib/query-keys'
++import { formatReopenError } from '@/lib/reopenError'
++import { useToast } from '@/lib/toast-context'
++import { useTranslation } from '@/lib/use-translation'
++
++/** Shown only while the session runs another build than its runner. */
++export function SessionRestartButton({ api, session, machine, onRestarted }: {
++    api: ApiClient | null
++    session: Session
++    machine: Machine | undefined
++    onRestarted: (result: ReopenSessionResponse) => Promise<void> | void
++}) {
++    const { t } = useTranslation()
++    const { addToast } = useToast()
++    const queryClient = useQueryClient()
++    const [restarting, setRestarting] = useState(false)
++    const [confirmOpen, setConfirmOpen] = useState(false)
++
++    const outdated = session.active && machine?.active === true && sessionRunsOtherBuild(session.metadata, machine.metadata)
++    if (!api || (!outdated && !restarting)) return null
++
++    const restart = async (force: boolean) => {
++        setRestarting(true)
++        try {
++            await onRestarted(await api.restartSession(session.id, force))
++        } catch (error) {
++            if (!force && error instanceof ApiError && error.code === 'session_busy') {
++                setConfirmOpen(true)
++                return
++            }
++            addToast({ title: t('session.restart.failed'), body: formatReopenError(error), sessionId: session.id, url: `/sessions/${session.id}` })
++        } finally {
++            setRestarting(false)
++            void queryClient.invalidateQueries({ queryKey: queryKeys.session(session.id) })
++            void queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
++        }
++    }
++
++    return (
++        <>
++            <button
++                type="button"
++                onClick={() => void restart(false)}
++                disabled={restarting}
++                className="flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-[var(--app-link)] transition-colors hover:bg-[var(--app-secondary-bg)] disabled:opacity-60"
++                title={t('session.restart.hint')}
++                aria-label={t('session.restart.action')}
++            >
++                <svg className={restarting ? 'animate-spin' : undefined} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
++                    <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
++                    <path d="M21 3v5h-5" />
++                </svg>
++                <span className="hidden split:inline">{t('session.restart.action')}</span>
++            </button>
++            <ConfirmDialog
++                isOpen={confirmOpen}
++                onClose={() => setConfirmOpen(false)}
++                title={t('session.restart.busyTitle')}
++                description={t('session.restart.busyBody')}
++                confirmLabel={t('session.restart.action')}
++                confirmingLabel={t('session.restart.action')}
++                onConfirm={async () => { void restart(true) }}
++                isPending={false}
++                destructive
++            />
++        </>
++    )
++}
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index af2d9296f40cd6c58bb16e5404fb812e42a619cd..e94c9cd70c3d5b8134eee31a0e591882eca252be 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -463,6 +463,11 @@ export default {
+   'session.title': 'Files',
+   'session.view.returnToChat': 'Return to conversation',
+   'session.header.metadata': 'Session metadata',
++  'session.restart.action': 'Restart',
++  'session.restart.hint': 'HAPI was upgraded. Restart this session to run the new version.',
++  'session.restart.busyTitle': 'Session is busy',
++  'session.restart.busyBody': 'Something is still running or waiting in this session. Restarting stops it; the conversation is kept.',
++  'session.restart.failed': 'Restart failed',
+   'session.more': 'More actions',
+   'session.sidebar.show': 'Show session list',
+   'session.outline.open': 'Conversation outline',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index af9ea85baa2616a812de5bfa8916af679bb9fd01..4635f02753ca40d53d889182f66bfcd457d2cc76 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -421,6 +421,11 @@ export default {
+   // セッションヘッダー
+   'session.title': 'ファイル',
+   'session.view.returnToChat': '会話に戻る',
++  'session.restart.action': '再起動',
++  'session.restart.hint': 'HAPI が更新されました。再起動すると、このセッションは新しいバージョンで動作します。',
++  'session.restart.busyTitle': 'セッションは作業中です',
++  'session.restart.busyBody': 'このセッションではまだ何かが実行中または待機中です。再起動すると停止しますが、会話は残ります。',
++  'session.restart.failed': '再起動に失敗しました',
+   'session.more': 'その他の操作',
+   'session.sidebar.show': 'セッション一覧を表示',
+   'session.outline.open': '会話のアウトライン',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index 5d2506b719fad0dfc0c9b63d7acdf49ef392e93e..234e32b2c94faa90ac8c5e15801e1155991818a9 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -350,6 +350,11 @@ export default {
+   // Шапка сессии
+   'session.title': 'Файлы',
+   'session.view.returnToChat': 'Вернуться к диалогу',
++  'session.restart.action': 'Перезапустить',
++  'session.restart.hint': 'HAPI обновлён. Перезапустите сессию, чтобы она работала на новой версии.',
++  'session.restart.busyTitle': 'Сессия занята',
++  'session.restart.busyBody': 'В этой сессии ещё что-то выполняется или ожидает. Перезапуск остановит это, переписка сохранится.',
++  'session.restart.failed': 'Не удалось перезапустить',
+   'session.more': 'Дополнительные действия',
+   'session.sidebar.show': 'Показать список сессий',
+   'session.outline.open': 'План диалога',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 85f25c02b3049baaffda1b7f3ea296634e1a3991..24677c654448d976e68e2b85139acc351e7139ba 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -463,6 +463,11 @@ export default {
+   'session.title': '文件',
+   'session.view.returnToChat': '返回会话',
+   'session.header.metadata': '会话元数据',
++  'session.restart.action': '重启',
++  'session.restart.hint': 'HAPI 已升级。重启此会话即可运行新版本。',
++  'session.restart.busyTitle': '会话正忙',
++  'session.restart.busyBody': '此会话中仍有内容在运行或等待。重启会将其停止，对话会保留。',
++  'session.restart.failed': '重启失败',
+   'session.more': '更多操作',
+   'session.sidebar.show': '显示会话列表',
+   'session.outline.open': '会话大纲',

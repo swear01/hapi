@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 19:05:06 +0000
+Subject: [PATCH 94/96] fix(web): keep file page state correct when leaving a
+ PDF
+
+Opening another file in the same page could show the revoked URL of the
+previous PDF, and stayed on the File tab when the next file had a diff.
+Also note the web's PDF label and MIME type in the Android parity comments.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .../feature/chat/blocks/GeneratedMedia.kt     |  3 +-
+ .../companion/feature/files/FileDownloads.kt  |  3 +-
+ .../routes/sessions/file.pdfPreview.test.tsx  | 46 +++++++++++++++++--
+ web/src/routes/sessions/file.tsx              | 18 ++++----
+ 4 files changed, 56 insertions(+), 14 deletions(-)
+
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/GeneratedMedia.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/GeneratedMedia.kt
+index bd24a19ff950668b28e8ca23e99f9ab85d0b8a8a..26e8e4f7aadec2df9f32b86c6af00548a71a66fb 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/GeneratedMedia.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/GeneratedMedia.kt
+@@ -63,7 +63,8 @@ val GeneratedMediaKind.labelRes: Int
+ /**
+  * Load-gate button label for this kind, or null when it loads on mount
+  * (IMAGE shows no button). English values match the web's hardcoded
+- * `Load video` / `Load audio` / `Prepare download` verbatim.
++ * `Load video` / `Load audio` / `Prepare download` verbatim. The web says
++ * `Load PDF` for .pdf files, which it previews inline; this app only saves them.
+  */
+ val GeneratedMediaKind.loadActionRes: Int?
+     get() = when (this) {
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/files/FileDownloads.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/files/FileDownloads.kt
+index dabe9725d3a6d2a4e151bab3d0f2871cb9ef4af3..28037a47f2b87f9a4a8a0d701913a6811c19bff2 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/files/FileDownloads.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/files/FileDownloads.kt
+@@ -203,7 +203,8 @@ object FileDownloads {
+ 
+     /**
+      * Web viewer parity (`file.tsx`): image extensions get their real mime,
+-     * everything else downloads as `application/octet-stream`.
++     * everything else downloads as `application/octet-stream`. The web also
++     * types PDFs, which it previews inline.
+      */
+     fun downloadMimeType(path: String): String =
+         FileViewerViewModel.imageMimeType(path) ?: FALLBACK_MIME
+diff --git a/web/src/routes/sessions/file.pdfPreview.test.tsx b/web/src/routes/sessions/file.pdfPreview.test.tsx
+index 19fac591496ae46f99bcc6a8b78d8438476511a6..4424245e4b9afbe0159a2ebbff8b71a3a2ee1b39 100644
+--- a/web/src/routes/sessions/file.pdfPreview.test.tsx
++++ b/web/src/routes/sessions/file.pdfPreview.test.tsx
+@@ -6,16 +6,22 @@ import { encodeBase64 } from '@/lib/utils'
+ import FilePage from './file'
+ 
+ const readSessionFileMock = vi.hoisted(() => vi.fn())
++const route = vi.hoisted(() => ({ path: '' }))
+ 
+ vi.mock('@tanstack/react-router', () => ({
+     useParams: () => ({ sessionId: 'session-1' }),
+-    useSearch: () => ({ path: encodeBase64('docs/report.pdf'), staged: undefined })
++    useSearch: () => ({ path: encodeBase64(route.path), staged: undefined })
+ }))
+ 
+ vi.mock('@/lib/app-context', () => ({
+     useAppContext: () => ({
+         api: {
+-            getGitDiffFile: async () => ({ success: true, stdout: 'Binary files a/docs/report.pdf and b/docs/report.pdf differ' }),
++            getGitDiffFile: async (_sessionId: string, path: string) => ({
++                success: true,
++                stdout: path.endsWith('.pdf')
++                    ? `Binary files a/${path} and b/${path} differ`
++                    : '@@ -1 +1 @@\n-old line\n+new line'
++            }),
+             readSessionFile: readSessionFileMock
+         }
+     })
+@@ -30,18 +36,26 @@ vi.mock('@/lib/shiki', () => ({
+ 
+ function renderPage() {
+     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+-    return render(
++    const page = () => (
+         <QueryClientProvider client={queryClient}>
+             <I18nProvider>
+                 <FilePage />
+             </I18nProvider>
+         </QueryClientProvider>
+     )
++    const { rerender } = render(page())
++    return {
++        openFile: (path: string) => {
++            route.path = path
++            rerender(page())
++        }
++    }
+ }
+ 
+ describe('FilePage PDF preview', () => {
+     beforeEach(() => {
+         window.localStorage.clear()
++        route.path = 'docs/report.pdf'
+     })
+ 
+     afterEach(() => {
+@@ -68,6 +82,32 @@ describe('FilePage PDF preview', () => {
+         expect(document.querySelector('iframe')).toBeNull()
+     })
+ 
++    it('does not reuse the viewer of the previous PDF, whose URL is revoked', async () => {
++        readSessionFileMock.mockImplementation(async (_sessionId: string, path: string) => ({
++            success: true,
++            content: btoa(`%PDF-1.7 ${path}`)
++        }))
++        const { openFile } = renderPage()
++        await screen.findByTitle('report.pdf')
++        openFile('docs/other.pdf')
++        const previousFrame = await screen.findByTitle('other.pdf')
++
++        // Already cached, so no loading state comes between the two viewers.
++        openFile('docs/report.pdf')
++
++        expect(await screen.findByTitle('report.pdf')).not.toBe(previousFrame)
++    })
++
++    it('returns to the diff view for the next file', async () => {
++        readSessionFileMock.mockResolvedValue({ success: true, content: btoa('%PDF-1.7') })
++        const { openFile } = renderPage()
++        await screen.findByTitle('report.pdf')
++
++        openFile('docs/notes.txt')
++
++        expect(await screen.findByText('+new line')).toBeInTheDocument()
++    })
++
+     it('does not open other content as a PDF', async () => {
+         readSessionFileMock.mockResolvedValue({ success: true, content: btoa('<script>alert(1)</script>') })
+         renderPage()
+diff --git a/web/src/routes/sessions/file.tsx b/web/src/routes/sessions/file.tsx
+index 3a018c7fb7007663816373940b84206a7a732328..e31ba0bc52e7b142bb26afdaf0b4a40f96678e3b 100644
+--- a/web/src/routes/sessions/file.tsx
++++ b/web/src/routes/sessions/file.tsx
+@@ -283,15 +283,12 @@ export default function FilePage() {
+ 
+     const pdfContent = pdfFile && fileContentResult?.success ? fileContentResult.content : undefined
+     const pdfBlob = useMemo(() => pdfContent ? base64ToPdfBlob(pdfContent) : null, [pdfContent])
+-    const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null)
++    const [pdfPreview, setPdfPreview] = useState<{ blob: Blob; url: string } | null>(null)
+     useEffect(() => {
+         if (!pdfBlob) return
+         const url = URL.createObjectURL(pdfBlob)
+-        setPdfPreviewUrl(url)
+-        return () => {
+-            setPdfPreviewUrl(null)
+-            URL.revokeObjectURL(url)
+-        }
++        setPdfPreview({ blob: pdfBlob, url })
++        return () => URL.revokeObjectURL(url)
+     }, [pdfBlob])
+ 
+     const language = useMemo(() => imageMimeType ? undefined : resolveLanguage(filePath), [filePath, imageMimeType])
+@@ -396,7 +393,8 @@ export default function FilePage() {
+     useEffect(() => {
+         if (imageMimeType || pdfFile) {
+             setDisplayMode('file')
+-            return
++            // The next file opened in this page starts from its diff again.
++            return () => setDisplayMode('diff')
+         }
+         if (diffSuccess && !diffContent) {
+             setDisplayMode('file')
+@@ -405,6 +403,7 @@ export default function FilePage() {
+         if (diffFailed) {
+             setDisplayMode('file')
+         }
++        return
+     }, [diffSuccess, diffFailed, diffContent, imageMimeType, pdfFile])
+ 
+     const loading = diffQuery.isLoading || fileQuery.isLoading
+@@ -543,8 +542,9 @@ export default function FilePage() {
+                                 label={t('file.page.imagePreviewAlt', { name: fileName })}
+                                 fileSize={fileContentResult?.size}
+                             />
+-                        ) : pdfPreviewUrl ? (
+-                            <PdfPreview src={pdfPreviewUrl} fileName={fileName} />
++                        ) : pdfBlob ? (
++                            // The URL of the previous file is already revoked.
++                            pdfPreview?.blob === pdfBlob ? <PdfPreview src={pdfPreview.url} fileName={fileName} /> : null
+                         ) : binaryFile ? (
+                             <div className="text-sm text-[var(--app-hint)]">
+                                 {t('file.page.binary')}

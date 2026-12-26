@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 22:31:10 +0800
+Subject: [PATCH 87/96] test(hub): reproduce destructive Codex wake retries and
+ forced job loss
+
+---
+ hub/src/sync/archivedFork.test.ts          | 15 ++++---
+ hub/src/sync/rpcGateway.test.ts            | 12 ++++++
+ hub/src/sync/sessionBuildRestart.test.ts   | 12 ++++++
+ hub/src/sync/sessionJobWake.engine.test.ts | 48 +++++++++++++++++++++-
+ 4 files changed, 80 insertions(+), 7 deletions(-)
+
+diff --git a/hub/src/sync/archivedFork.test.ts b/hub/src/sync/archivedFork.test.ts
+index b7413cee81188f875419ffd16b21120446a8569e..dbc3c681824e7de3b430c2b2ea65793ef177b617 100644
+--- a/hub/src/sync/archivedFork.test.ts
++++ b/hub/src/sync/archivedFork.test.ts
+@@ -86,7 +86,7 @@ describe('archived Codex fork coordination', () => {
+         } finally { f.engine.stop() }
+     })
+ 
+-    it('retains an unconfirmed resume across Hub restart and reconciles only a proven stopped process', async () => {
++    it('never stops an unconfirmed Codex process on retry, even across Hub restart', async () => {
+         const f = fixture()
+         let restarted: SyncEngine | undefined
+         try {
+@@ -96,12 +96,15 @@ describe('archived Codex fork coordination', () => {
+             restarted = new SyncEngine(f.store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+             expect((await restarted.forkConversation(f.source.id, 'ns')).type).toBe('error')
+             const rpc = (restarted as unknown as { rpcGateway: RpcGateway }).rpcGateway
+-            rpc.stopRunnerSession = async () => 'unknown'
+-            expect((await restarted.resumeSession(f.source.id, 'ns')).type).toBe('error')
++            let stops = 0
++            rpc.stopRunnerSession = async () => { stops++; throw new Error('ack lost') }
++            expect(await restarted.resumeSession(f.source.id, 'ns')).toMatchObject({ type: 'error', rollbackSafe: false })
++            restarted.handleSessionAlive({ sid: f.source.id, time: Date.now(), mode: 'remote' })
++            expect((await restarted.reopenSession(f.source.id, 'ns')).type).toBe('error')
++            expect(stops).toBe(0)
+             expect(restarted.getSession(f.source.id)?.metadata?.codexResumePending).toBeDefined()
+-            rpc.stopRunnerSession = async () => 'already_gone'
+-            rpc.spawnSession = async () => ({ type: 'error', message: 'confirmed refusal', childStarted: false })
+-            await restarted.resumeSession(f.source.id, 'ns')
++            restarted.handleSessionReady({ sid: f.source.id, time: Date.now() })
++            expect((await restarted.reopenSession(f.source.id, 'ns')).type).toBe('success')
+             expect(restarted.getSession(f.source.id)?.metadata?.codexResumePending).toBeUndefined()
+         } finally { restarted?.stop(); f.engine.stop() }
+     })
+diff --git a/hub/src/sync/rpcGateway.test.ts b/hub/src/sync/rpcGateway.test.ts
+index e043bb6022e201a41e60c1749ab6689ed20baf1c..74600c761ea30060a9d2304d1fa2ec4630656e4c 100644
+--- a/hub/src/sync/rpcGateway.test.ts
++++ b/hub/src/sync/rpcGateway.test.ts
+@@ -56,6 +56,18 @@ function createGateway() {
+ }
+ 
+ describe('RpcGateway RPC timeouts', () => {
++    it('proves no spawn only before dispatch, never from a lost acknowledgement', async () => {
++        const registry = new RpcRegistry()
++        const sockets = new Map()
++        const gateway = new RpcGateway({ of: () => ({ sockets }) } as never, registry)
++        const spawn = () => gateway.spawnSession('m', '/work', 'codex')
++        expect(await spawn()).toMatchObject({ type: 'error', childStarted: false })
++        registry.register({ id: 'socket' } as Socket, rpcKey('machine', 'm', 'm:spawn-happy-session'), () => true)
++        expect(await spawn()).toMatchObject({ type: 'error', childStarted: false })
++        sockets.set('socket', { timeout: () => ({ emitWithAck: async () => { throw new Error('ack lost') } }) })
++        expect(await spawn()).toEqual({ type: 'error', message: 'ack lost' })
++    })
++
+     it('allows Codex startup and preflight to finish before the outer RPC expires', async () => {
+         const { gateway, timeouts } = createGateway()
+         await gateway.spawnSession('machine-1', 'C:\\workspace', 'codex')
+diff --git a/hub/src/sync/sessionBuildRestart.test.ts b/hub/src/sync/sessionBuildRestart.test.ts
+index 11fc05f5828521e4e69fe06dcd0b1846fe5d2e5e..978d453d9ca8ec0665c97acf9286d2c236f60e46 100644
+--- a/hub/src/sync/sessionBuildRestart.test.ts
++++ b/hub/src/sync/sessionBuildRestart.test.ts
+@@ -151,6 +151,18 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () =>
+         expect(await restart('terminal', true)).toMatchObject({ type: 'error', code: 'resume_unavailable' })
+     })
+ 
++    it('refuses even a forced restart while an attached job could be lost', async () => {
++        world.session('working')
++        world.engine.upsertSessionJob('working', 'batch', { label: 'worker', status: 'running' })
++        await world.pass(100)
++        for (const force of [false, true]) {
++            expect(await world.engine.restartSession(world.engine.getSession('working')!, force))
++                .toMatchObject({ type: 'error', message: expect.stringContaining('batch') })
++        }
++        expect(world.calls).toEqual([])
++        expect(world.store.sessionJobs.get('working', 'batch')?.status).toBe('running')
++    })
++
+     it('waits while the session is in use, and starts counting again afterwards', async () => {
+         const terminals = new Map([['terminal', 1]])
+         world.engine.setOpenTerminalCounter((id) => terminals.get(id) ?? 0)
+diff --git a/hub/src/sync/sessionJobWake.engine.test.ts b/hub/src/sync/sessionJobWake.engine.test.ts
+index f1550e08c0e1411a88444b8b87a550c355c07e11..b992c70c554cfbd00c3a47f538fb61557fa3814b 100644
+--- a/hub/src/sync/sessionJobWake.engine.test.ts
++++ b/hub/src/sync/sessionJobWake.engine.test.ts
+@@ -1,6 +1,6 @@
+ import { afterEach, describe, expect, it, mock } from 'bun:test'
+ import type { AttachedJobUpsert } from '@hapi/protocol'
+-import { RpcRegistry } from '../socket/rpcRegistry'
++import { RpcRegistry, rpcKey } from '../socket/rpcRegistry'
+ import { Store } from '../store'
+ import { SyncEngine } from './syncEngine'
+ 
+@@ -385,6 +385,52 @@ describe('SyncEngine job terminal wake scheduling (#1489)', () => {
+ })
+ 
+ describe('SyncEngine wake requeue on machine-updated (#1489)', () => {
++    it('retries a missing spawn handler without stopping the reconnecting owner or its other job', async () => {
++        const store = new Store(':memory:')
++        const registry = new RpcRegistry()
++        const calls: string[] = []
++        const socket = {
++            id: 'runner',
++            timeout: () => ({
++                async emitWithAck(_event: string, payload: { method: string }) {
++                    calls.push(payload.method)
++                    return { status: 'still_alive' }
++                }
++            })
++        }
++        const io = { of: () => ({ sockets: new Map([[socket.id, socket]]), to: () => ({ emit() {} }) }) }
++        const engine = new SyncEngine(store, io as never, registry, { broadcast() {} } as never)
++        try {
++            const machine = engine.getOrCreateMachine('runner', { host: 'test', platform: 'linux', happyCliVersion: '1' }, null, 'ns')
++            engine.handleMachineAlive({ machineId: machine.id, time: Date.now() })
++            const { id } = engine.getOrCreateSession('source', {
++                path: '/work', host: 'test', machineId: machine.id, flavor: 'codex',
++                codexSessionId: 'native', lifecycleState: 'running', startedBy: 'runner'
++            }, null, 'ns')
++            const stop = machine.id + ':stop-session'
++            registry.register(socket as never, rpcKey('machine', machine.id, stop), () => true)
++            const messages: string[] = []
++            engine.sendMessage = async (_id, body) => { messages.push(body.localId!) }
++            const internals = engine as unknown as { maybeScheduleJobTerminalWake(id: string, key: string): void }
++            engine.upsertSessionJob(id, 'other', { label: 'other', status: 'running', runId: 'ongoing' })
++            engine.upsertSessionJob(id, 'done', { label: 'done', status: 'completed', runId: 'one', wakeOnTerminal: true })
++            await new Promise(resolve => setImmediate(resolve))
++            // A second delivery before spawn registration used to call stop-session.
++            internals.maybeScheduleJobTerminalWake(id, 'done')
++            await new Promise(resolve => setImmediate(resolve))
++            expect(calls).toEqual([])
++            expect(engine.getSession(id)?.metadata?.codexResumePending).toBeUndefined()
++            expect(store.sessionJobs.get(id, 'done')?.wakeEmittedRunId).toBeUndefined()
++            engine.handleSessionAlive({ sid: id, time: Date.now(), thinking: false })
++            engine.handleSessionReady({ sid: id, time: Date.now() })
++            internals.maybeScheduleJobTerminalWake(id, 'done')
++            await new Promise(resolve => setImmediate(resolve))
++            expect(messages).toEqual(['hapi-job-wake:done:one'])
++            expect(engine.getSession(id)?.metadata?.lifecycleState).toBe('running')
++            expect(store.sessionJobs.get(id, 'other')).toMatchObject({ status: 'running', runId: 'ongoing' })
++        } finally { engine.stop(); store.close() }
++    })
++
+     it('requeues when runner state marks machine online before first heartbeat', () => {
+         const store = new Store(':memory:')
+         const io = { of: () => ({ to: () => ({ emit() {} }) }) }

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 22:32:23 +0800
+Subject: [PATCH 88/96] fix(hub): never turn a Codex resume retry into a stop
+ request
+
+---
+ hub/src/sync/rpcGateway.ts |  8 ++++++--
+ hub/src/sync/syncEngine.ts | 23 +++++++++++++++--------
+ 2 files changed, 21 insertions(+), 10 deletions(-)
+
+diff --git a/hub/src/sync/rpcGateway.ts b/hub/src/sync/rpcGateway.ts
+index c0416bb0340b409f41165df6c529784baf79d16f..48d6ca0caf05a48478c9baca653fb93323d2ddb1 100644
+--- a/hub/src/sync/rpcGateway.ts
++++ b/hub/src/sync/rpcGateway.ts
+@@ -420,8 +420,12 @@ export class RpcGateway {
+                 })()
+             return { type: 'error', message: `Unexpected spawn result: ${details}` }
+         } catch (error) {
+-            // Ambiguous: the machine RPC may have started a child before failing.
+-            // Do not claim childStarted: false — hub keeps the stub.
++            // rpcCall throws this only before emitWithAck. A reconnect can put
++            // the machine online before its spawn handler is registered.
++            if (error instanceof RpcTargetMissingError) {
++                return { type: 'error', message: error.message, childStarted: false }
++            }
++            // A lost acknowledgement after dispatch is still ambiguous.
+             return { type: 'error', message: error instanceof Error ? error.message : String(error) }
+         }
+     }
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index b01f6ce694ab7911206bc15bd0c793f93bb30f8d..e1d6cccdc38017c3d5d6d3360627f3bb55e3679e 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -3107,6 +3107,11 @@ export class SyncEngine {
+     async restartSession(session: Session, force: boolean): Promise<ReopenSessionResult | { type: 'busy' }> {
+         const running = this.restartTails.get(session.id)
+         if (running) return await running
++        const job = this.store.sessionJobs.getPrimaryRunning(session.id)
++        if (job) {
++            return { type: 'error', code: 'resume_unavailable',
++                message: `Restart blocked: job "${job.key}" could be interrupted. Wait for it to finish or verify and clear its stale meter.` }
++        }
+         if (!this.canBringBack(session)) {
+             return { type: 'error', message: 'This session cannot be restarted from here', code: 'resume_unavailable' }
+         }
+@@ -3826,18 +3831,18 @@ export class SyncEngine {
+         throw new Error('Failed to persist Codex resume state')
+     }
+ 
+-    private async reconcileCodexResume(session: Session): Promise<boolean> {
++    private reconcileCodexResume(session: Session): boolean {
+         const pending = session.metadata?.codexResumePending
+         if (!pending) return true
+         if (session.active && this.sessionReadyIds.has(session.id) && session.metadata?.codexSessionId === pending.nativeSessionId) {
+             this.writeCodexResumePending(session.id, session.namespace, undefined)
+             return true
+         }
+-        const stopped = await this.rpcGateway.stopRunnerSession(pending.machineId, session.id)
+-        if (stopped !== 'stopped' && stopped !== 'already_gone') return false
+-        if (this.sessionCache.getSession(session.id)?.active) this.handleSessionEnd({ sid: session.id, time: Date.now(), reason: 'error' })
+-        this.writeCodexResumePending(session.id, session.namespace, undefined)
+-        return true
++        // A missing acknowledgement is not evidence of a stray child. The
++        // runner may still own the original healthy session under this same
++        // id, and its stop-session RPC archives the native thread. Only a
++        // matching ready signal or an explicit archive may clear this fence.
++        return false
+     }
+ 
+     private setArchivedForkAttempt(sessionId: string, namespace: string,
+@@ -6818,7 +6823,9 @@ export class SyncEngine {
+ 
+         let initialSession = access.session
+         if (initialSession.metadata?.codexResumePending) {
+-            if (!await this.reconcileCodexResume(initialSession)) return { type: 'error', message: 'Codex resume startup is still unconfirmed', code: 'resume_failed', rollbackSafe: false }
++            if (!this.reconcileCodexResume(initialSession)) {
++                return { type: 'error', message: 'Codex resume startup is still unconfirmed. Waiting for the original session; no process was stopped.', code: 'resume_failed', rollbackSafe: false }
++            }
+             initialSession = this.sessionCache.getSessionByNamespace(sessionId, namespace) ?? initialSession
+         }
+         if (await this.recoverInactiveReservedClear(initialSession, namespace)) {
+@@ -7045,7 +7052,7 @@ export class SyncEngine {
+                     if (spawnResult.childStarted === false) this.writeCodexResumePending(access.sessionId, namespace, undefined)
+                     else return { type: 'error', message: spawnResult.message, code: 'resume_failed', rollbackSafe: false }
+                 }
+-                if (requiresPiNativeReady) {
++                if (requiresPiNativeReady && spawnResult.childStarted !== false) {
+                     const stopped = await this.terminateInPlacePiResume(
+                         targetMachine.id,
+                         access.sessionId,

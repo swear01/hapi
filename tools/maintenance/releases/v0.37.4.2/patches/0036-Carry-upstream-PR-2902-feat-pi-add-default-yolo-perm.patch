@@ -1,0 +1,1210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 14:10:54 +0800
+Subject: [PATCH 36/96] Carry upstream PR #2902: feat(pi): add default/yolo
+ permission modes for the peer-tool confirmation
+
+Upstream-PR: tiann/hapi#2902
+Source-head: bb24880acf73b2d96014187c25c22f2804ddf36a
+---
+ .../kotlin/app/hapi/protocol/catalog/Modes.kt |  8 ++--
+ .../app/hapi/protocol/catalog/CatalogTest.kt  |  7 +--
+ cli/src/claude/utils/startHappyServer.ts      |  4 +-
+ cli/src/codex/happyMcpStdioBridge.ts          |  4 +-
+ cli/src/commands/agentCommandOptions.test.ts  |  9 +++-
+ cli/src/commands/pi.ts                        |  3 --
+ cli/src/commands/resume.test.ts               |  1 +
+ cli/src/commands/resume.ts                    |  6 +--
+ cli/src/commands/spawnPeer.ts                 |  4 +-
+ cli/src/modules/spawnPeer/spawnPeer.test.ts   |  4 +-
+ cli/src/modules/spawnPeer/spawnPeer.ts        |  2 +-
+ cli/src/pi/hapiExtension.test.ts              | 45 +++++++++++++++++--
+ cli/src/pi/hapiExtension.ts                   | 28 +++++++++++-
+ cli/src/pi/runPi.test.ts                      | 35 ++++++++++++++-
+ cli/src/pi/runPi.ts                           | 26 +++++++++--
+ cli/src/pi/session.ts                         |  5 ++-
+ cli/src/pi/types.ts                           |  3 ++
+ cli/src/runner/buildCliArgs.test.ts           | 15 +++++++
+ cli/src/runner/run.ts                         | 15 +++----
+ docs/api/client-contract/rest.md              |  2 +-
+ docs/guide/agents.md                          |  2 +-
+ docs/guide/cli-reference.md                   |  4 +-
+ hub/src/web/routes/machines.test.ts           | 35 +++++++++++++++
+ ios/HapiTests/SessionConfigTests.swift        |  2 +-
+ .../Catalog/PermissionModes.swift             |  4 +-
+ .../HapiProtocolTests/CatalogTests.swift      |  4 +-
+ shared/fixtures/catalogs/modes.json           | 13 +++++-
+ shared/src/agentConfig.test.ts                |  6 +--
+ shared/src/flavors.test.ts                    |  8 ++--
+ shared/src/flavors.ts                         |  4 +-
+ shared/src/peerSpawnDefaults.test.ts          | 12 +++++
+ shared/src/peerSpawnDefaults.ts               | 17 ++++---
+ web/src/api/client.ts                         |  2 +-
+ .../HappyComposer.modelEffortButtons.test.tsx | 14 +++---
+ .../NewSession/PermissionField.test.tsx       |  6 +--
+ web/src/components/NewSession/index.test.tsx  | 22 ++++++++-
+ web/src/components/NewSession/index.tsx       | 26 ++++++-----
+ .../components/NewSession/preferences.test.ts |  3 +-
+ web/src/routes/settings/general.tsx           |  4 +-
+ 39 files changed, 321 insertions(+), 93 deletions(-)
+
+diff --git a/android/core/protocol/src/main/kotlin/app/hapi/protocol/catalog/Modes.kt b/android/core/protocol/src/main/kotlin/app/hapi/protocol/catalog/Modes.kt
+index 784daada47d63822fd2258ab3ec5b53106a88cf6..6cb183287d22cab3664349c517c18a23067ec9d0 100644
+--- a/android/core/protocol/src/main/kotlin/app/hapi/protocol/catalog/Modes.kt
++++ b/android/core/protocol/src/main/kotlin/app/hapi/protocol/catalog/Modes.kt
+@@ -85,9 +85,9 @@ object PermissionModes {
+     )
+ 
+     /**
+-     * `getPermissionModesForFlavor`: branch-for-branch port. Pi has no runtime
+-     * permission switching (always auto-approve) → empty; `null`/unknown
+-     * flavors fall back to the Claude list, exactly like the TS.
++     * `getPermissionModesForFlavor`: branch-for-branch port. Pi's modes only
++     * gate HAPI peer-tool confirmations; `null`/unknown flavors fall back to
++     * the Claude list, exactly like the TS.
+      */
+     fun forFlavor(flavor: String?): List<PermissionMode> = when (flavor) {
+         "codex" -> CODEX
+@@ -99,7 +99,7 @@ object PermissionModes {
+         "dsh" -> emptyList()
+         "agy" -> AGY
+         "cursor" -> CURSOR
+-        "pi" -> emptyList()
++        "pi" -> listOf(PermissionMode.Default, PermissionMode.Yolo)
+         else -> CLAUDE
+     }
+ 
+diff --git a/android/core/protocol/src/test/kotlin/app/hapi/protocol/catalog/CatalogTest.kt b/android/core/protocol/src/test/kotlin/app/hapi/protocol/catalog/CatalogTest.kt
+index fde2bf63cdda394cb68bb4cee5ddf16d1d6392e8..5d131af874bf1822e0f93c852f31bceca5f6d215 100644
+--- a/android/core/protocol/src/test/kotlin/app/hapi/protocol/catalog/CatalogTest.kt
++++ b/android/core/protocol/src/test/kotlin/app/hapi/protocol/catalog/CatalogTest.kt
+@@ -74,8 +74,8 @@ class CatalogTest {
+             listOf("default", "plan", "ask", "debug", "autoReview", "yolo"),
+             PermissionModes.forFlavor("cursor").map { it.wireId }
+         )
+-        // Pi has no runtime permission switching.
+-        assertTrue(PermissionModes.forFlavor("pi").isEmpty())
++        // Pi's modes only gate HAPI peer-tool confirmations.
++        assertEquals(listOf("default", "yolo"), PermissionModes.forFlavor("pi").map { it.wireId })
+         // Unknown / null flavors fall back to the Claude list.
+         assertEquals(PermissionModes.CLAUDE, PermissionModes.forFlavor(null))
+         assertEquals(PermissionModes.CLAUDE, PermissionModes.forFlavor("mystery-agent"))
+@@ -85,7 +85,8 @@ class CatalogTest {
+     fun `mode allowance mirrors isPermissionModeAllowedForFlavor`() {
+         assertTrue(PermissionModes.isAllowedForFlavor(PermissionMode.Plan, "claude"))
+         assertFalse(PermissionModes.isAllowedForFlavor(PermissionMode.AcceptEdits, "codex"))
+-        assertFalse(PermissionModes.isAllowedForFlavor(PermissionMode.Yolo, "pi"))
++        assertTrue(PermissionModes.isAllowedForFlavor(PermissionMode.Yolo, "pi"))
++        assertFalse(PermissionModes.isAllowedForFlavor(PermissionMode.Yolo, "dsh"))
+     }
+ 
+     @Test
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index c4d6c885a84b4d0f4e7210a75e21336dc33383eb..609b7abd8d086a299e4c399b27e62e681a2971b3 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -560,9 +560,9 @@ function createHapiMcpServer(
+             .describe('simple or worktree. Default simple (use directory as cwd). worktree creates a new tree from directory, which must be a git repository.'),
+         permissionMode: PermissionModeSchema.optional()
+             .describe(
+-                'Permission mode for the new session. Omit to use hub/stock default (yolo). '
++                'Permission mode for the new session. Omit to use hub/stock default (yolo; Pi: default). '
+                 + 'Pass only to tighten or when the operator names a mode — do not clone the parent session. '
+-                + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for pi and dsh. '
++                + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for dsh. '
+                 + 'Other modes differ per agent.'
+             ),
+         waitForReply: z.boolean().optional().describe(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION),
+diff --git a/cli/src/codex/happyMcpStdioBridge.ts b/cli/src/codex/happyMcpStdioBridge.ts
+index 853a4632c4f425d6a1465468c25cb0c0d101f391..1706ca0e54275c0dea3a51845d1c79d748cc521b 100644
+--- a/cli/src/codex/happyMcpStdioBridge.ts
++++ b/cli/src/codex/happyMcpStdioBridge.ts
+@@ -651,9 +651,9 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
+         .describe('simple or worktree. Default simple (use directory as cwd). worktree creates a new tree from directory.'),
+       permissionMode: PermissionModeSchema.optional()
+         .describe(
+-          'Permission mode for the new session. Omit to use hub/stock default (yolo). '
++          'Permission mode for the new session. Omit to use hub/stock default (yolo; Pi: default). '
+           + 'Pass only to tighten or when the operator names a mode — do not clone the parent session. '
+-          + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for pi and dsh. '
++          + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for dsh. '
+           + 'Other modes differ per agent.'
+         ),
+       waitForReply: z.boolean().optional().describe(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION),
+diff --git a/cli/src/commands/agentCommandOptions.test.ts b/cli/src/commands/agentCommandOptions.test.ts
+index 786a2fa03de0638cb6a538acfc60f05923d4cbf3..b1b893b2eff6e668acf1cad0645b998aeab95ec3 100644
+--- a/cli/src/commands/agentCommandOptions.test.ts
++++ b/cli/src/commands/agentCommandOptions.test.ts
+@@ -14,7 +14,14 @@ describe('parseRemoteAgentCommandOptions', () => {
+     })
+ 
+     it('ignores --yolo when the declaration has no launch modes', () => {
+-        expect(parseRemoteAgentCommandOptions(['--yolo'], Flavors.pi).permissionMode).toBeUndefined()
++        const noModes = { launchPermissionModes: [], allowsLaunchPermissionMode: (_mode: string): _mode is never => false, launchYoloPermissionMode: null }
++        expect(parseRemoteAgentCommandOptions(['--yolo'], noModes).permissionMode).toBeUndefined()
++    })
++
++    it('maps Pi --yolo and --permission-mode to its declared modes', () => {
++        expect(parseRemoteAgentCommandOptions(['--yolo'], Flavors.pi).permissionMode).toBe('yolo')
++        expect(parseRemoteAgentCommandOptions(['--permission-mode', 'default'], Flavors.pi).permissionMode).toBe('default')
++        expect(() => parseRemoteAgentCommandOptions(['--permission-mode', 'bypassPermissions'], Flavors.pi)).toThrow()
+     })
+ 
+     it('parses --hapi-session-id into reservedSessionId (fresh prealloc / adopt)', () => {
+diff --git a/cli/src/commands/pi.ts b/cli/src/commands/pi.ts
+index b7e7d1a7b25edc24235d87169793d6f2b918b56e..72812f3fb598f34e997deb0b027c53be136f755d 100644
+--- a/cli/src/commands/pi.ts
++++ b/cli/src/commands/pi.ts
+@@ -11,9 +11,6 @@ export const piCommand: CommandDefinition = {
+     requiresRuntimeAssets: false,
+     run: async ({ commandArgs }) => {
+         try {
+-            // Pi RPC mode has no runtime permission switching; its declaration
+-            // offers no modes, so --permission-mode is rejected and no mode
+-            // leaks into the session state.
+             const options = parseRemoteAgentCommandOptions(commandArgs, Flavors.pi)
+ 
+             await initializeToken()
+diff --git a/cli/src/commands/resume.test.ts b/cli/src/commands/resume.test.ts
+index 6c89a3276c7e519bd2fff2200f868ca6b263ca41..dbc96dcbdd2ab833e76e67a31ca7723d3e111c9d 100644
+--- a/cli/src/commands/resume.test.ts
++++ b/cli/src/commands/resume.test.ts
+@@ -476,6 +476,7 @@ describe('resumeCommand', () => {
+             startedBy: 'terminal',
+             // Pi has no local TUI input path, so resume defaults to remote control.
+             startingMode: 'remote',
++            permissionMode: 'yolo',
+             model: 'deepseek-v3',
+             effort: 'high'
+         })
+diff --git a/cli/src/commands/resume.ts b/cli/src/commands/resume.ts
+index 5ec7b0909a3201dc1a7e37c217fa1d93012de392..7a69548b0b239c9e11a79aa9d9ee8f1e6d2a6216 100644
+--- a/cli/src/commands/resume.ts
++++ b/cli/src/commands/resume.ts
+@@ -242,13 +242,11 @@ const RESUME_FLAVORS = {
+         launch: async (target, mode) => {
+             // Pi runs as `pi --mode rpc` with piped stdio and no local TUI
+             // input path, so 'local' would advertise local-control that
+-            // cannot be used and hide/reject remote-only controls. It offers no
+-            // launch modes either, so a stored one is dropped with a warning
+-            // like every other flavor.
+-            storedMode(Flavors.pi, mode)
++            // cannot be used and hide/reject remote-only controls.
+             const { runPi } = await import('@/pi/runPi')
+             await runPi({
+                 ...baseFields(target),
++                permissionMode: storedMode(Flavors.pi, mode),
+                 startingMode: 'remote',
+                 model: target.model ?? undefined,
+                 effort: target.effort ?? undefined
+diff --git a/cli/src/commands/spawnPeer.ts b/cli/src/commands/spawnPeer.ts
+index e199f2efb4f7ffc50b637282aea9b639cca9d0e4..dddeb833d2eab77ba1dabf1f9c70c572a748d29f 100644
+--- a/cli/src/commands/spawnPeer.ts
++++ b/cli/src/commands/spawnPeer.ts
+@@ -59,8 +59,8 @@ ${chalk.bold('Options:')}
+   --effort LEVEL          Effort override (flavor-dependent; e.g. claude high)
+   --session-type TYPE     simple | worktree (default: simple; worktree creates a new tree from PATH,
+                           which must be a git repository)
+-  --permission-mode MODE  Optional; omit = hub/stock default (yolo). Pass to tighten or when named; not cloned from parent.
+-                          yolo selects the agent's own auto-approve mode; always omit the mode for pi and dsh.
++  --permission-mode MODE  Optional; omit = hub/stock default (yolo; Pi: default). Pass to tighten or when named; not cloned from parent.
++                          yolo selects the agent's own auto-approve mode; always omit the mode for dsh.
+                           Other modes differ per agent
+   --wait SECONDS          Active/verify timeout (default 60, or HAPI_WAIT_ACTIVE_SECS)
+   ${PEER_RECEIPT_FLAG_HELP}
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.test.ts b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+index 88a930ceec094b8cd0541395603cd0674e7a23d1..6eb08f84c9b14d98a9e0bcca75a8e4c1b20adff6 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.test.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+@@ -345,7 +345,7 @@ describe('spawnPeer', () => {
+     })
+ 
+ 
+-    it('omits permissionMode for pi (empty launch catalog)', async () => {
++    it('spawns pi in default mode, not the stock yolo fallback', async () => {
+         let spawnedBody: Record<string, unknown> | undefined
+         const http = createHttpMock({
+             post: (url, body) => {
+@@ -408,7 +408,7 @@ describe('spawnPeer', () => {
+         })
+ 
+         expect(spawnedBody?.agent).toBe('pi')
+-        expect(spawnedBody).not.toHaveProperty('permissionMode')
++        expect(spawnedBody?.permissionMode).toBe('default')
+     })
+ 
+ it('resolves relative directory against cwd (MCP session working directory)', async () => {
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.ts b/cli/src/modules/spawnPeer/spawnPeer.ts
+index 6ee2a40b7c74bd4ecfb819d25947c93396d7aeaf..f254b30bcbd769bab05ce6d9ec523f87f3460cbb 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.ts
+@@ -639,7 +639,7 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
+         sessionType,
+         agent: resolved.agent
+     }
+-    // Pi/DSH have empty launch-permission catalogs — omit permissionMode so the
++    // DSH has an empty launch-permission catalog — omit permissionMode so the
+     // machine route does not 400 invalid_permission_mode on inherited default.
+     if (supportedModes.length > 0) {
+         spawnBody.permissionMode = resolved.permissionMode
+diff --git a/cli/src/pi/hapiExtension.test.ts b/cli/src/pi/hapiExtension.test.ts
+index d03b5cfbee27d4f3839a25bc20d4fd5ec144dc6b..520f2334db56e571a1fcf81d7a8cc7b310ce868f 100644
+--- a/cli/src/pi/hapiExtension.test.ts
++++ b/cli/src/pi/hapiExtension.test.ts
+@@ -5,7 +5,7 @@ import { join } from 'node:path';
+ import { pathToFileURL } from 'node:url';
+ import { afterEach, describe, expect, it, vi } from 'vitest';
+ import { PEER_CONTACT_SUMMARY } from '@hapi/protocol/sessionCitation';
+-import { materializePiExtension, PI_EXTENSION_SOURCE } from './hapiExtension';
++import { materializePiExtension, PI_EXTENSION_SOURCE, writePiPermissionModeFile } from './hapiExtension';
+ 
+ describe('pi bundled extension source', () => {
+     it('registers a namespaced hapi_change_title tool and applies it via setTitle', () => {
+@@ -65,7 +65,7 @@ function loadExtension(options: {
+     const load = new Function('Type', 'fs', PI_EXTENSION_SOURCE
+         .replace("import { Type } from '@sinclair/typebox';", '')
+         .replace('export default function', 'function')
+-        .replace("await import('node:fs/promises')", 'fs')
++        .replaceAll("await import('node:fs/promises')", 'fs')
+         + '\nreturn hapiPiExtension;');
+     load({
+         Object: (properties: unknown) => properties,
+@@ -211,6 +211,45 @@ describe('pi peer MCP integration', () => {
+         });
+     });
+ 
++    it.each([
++        ['yolo', false],
++        ['default', true],
++        ['unknown', true],
++    ])('permission mode file %s → confirm %s, re-read on every call', async (mode, confirms) => {
++        const modeFile = join(await mkdtemp(join(tmpdir(), 'hapi-pi-mode-')), 'mode');
++        await writePiPermissionModeFile(modeFile, mode);
++        vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
++        vi.stubEnv('HAPI_PI_PERMISSION_MODE_FILE', modeFile);
++        const harness = loadExtension();
++        const toolCall = harness.handlers.get('tool_call')![0];
++        const confirm = vi.fn(async () => true);
++
++        for (const toolName of ['mcp__hapi__inspect_peer', 'mcp__hapi__ping_peer', 'mcp__hapi__spawn_peer']) {
++            expect(await toolCall({ toolName, input: {} }, { ui: { confirm } })).toBeUndefined();
++        }
++        expect(confirm).toHaveBeenCalledTimes(confirms ? 3 : 0);
++
++        // A live mode change applies to the next call without reloading Pi.
++        await writePiPermissionModeFile(modeFile, mode === 'yolo' ? 'default' : 'yolo');
++        confirm.mockClear();
++        await toolCall({ toolName: 'mcp__hapi__ping_peer', input: {} }, { ui: { confirm } });
++        expect(confirm).toHaveBeenCalledTimes(mode === 'yolo' ? 1 : 0);
++    });
++
++    it.each([
++        ['unset', undefined],
++        ['missing', '/nonexistent/hapi-pi-mode'],
++    ])('confirms when the permission mode file is %s', async (_label, modeFile) => {
++        vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
++        vi.stubEnv('HAPI_PI_PERMISSION_MODE_FILE', modeFile ?? '');
++        const harness = loadExtension();
++        const toolCall = harness.handlers.get('tool_call')![0];
++        const confirm = vi.fn(async () => false);
++
++        expect(await toolCall({ toolName: 'mcp__hapi__spawn_peer', input: {} }, { ui: { confirm } })).toMatchObject({ block: true });
++        expect(confirm).toHaveBeenCalledTimes(1);
++    });
++
+     it('does not gate peer tools when MCP registration did not succeed', async () => {
+         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+         vi.stubEnv('HAPI_DISABLE_PEER_TOOLS', 'yes');
+@@ -425,7 +464,7 @@ function loadImageTool(fileSystem: unknown = fs) {
+     const load = new Function('Type', 'fs', PI_EXTENSION_SOURCE
+         .replace("import { Type } from '@sinclair/typebox';", '')
+         .replace('export default function', 'function')
+-        .replace("await import('node:fs/promises')", 'fs')
++        .replaceAll("await import('node:fs/promises')", 'fs')
+         + '\nreturn hapiPiExtension;');
+     const registerTool = vi.fn();
+     load({
+diff --git a/cli/src/pi/hapiExtension.ts b/cli/src/pi/hapiExtension.ts
+index b0652d1399d96cb8a4d8e16b1f285abd2b0433b6..cdf9035ba1afb74012678489f0ebddc43d662059 100644
+--- a/cli/src/pi/hapiExtension.ts
++++ b/cli/src/pi/hapiExtension.ts
+@@ -28,8 +28,8 @@ const SESSION_CITATION_INSTRUCTION = buildSessionCitationSteerInstruction({
+  * Pi's RPC mode does not support HAPI's MCP stdio bridge, but current Pi
+  * releases expose built-in MCP support to extensions. This extension registers
+  * HAPI's local streamable HTTP MCP server, gates the sensitive peer tools behind
+- * the RPC confirmation UI, and injects the same title/citation instructions as
+- * the other launchers.
++ * the RPC confirmation UI (skipped in the session's `yolo` permission mode),
++ * and injects the same title/citation instructions as the other launchers.
+  *
+  * The source is kept as a string (plain JS, no template literals) so it can be
+  * materialized to disk at launch time and passed to `pi --extension`, including
+@@ -67,6 +67,19 @@ const TITLE_INSTRUCTION = [
+ const SESSION_CITATION_INSTRUCTION = ${JSON.stringify(SESSION_CITATION_INSTRUCTION)};
+ const SESSION_CITATION_DISABLED_INSTRUCTION = ${JSON.stringify(SESSION_CITATION_DISABLED_STEER)};
+ 
++// The HAPI CLI rewrites this file when the session permission mode changes.
++// Anything other than an explicit 'yolo' (missing, unreadable, unknown) keeps the confirmation.
++async function isYoloPermissionMode() {
++    const modeFile = String(process.env.HAPI_PI_PERMISSION_MODE_FILE || '').trim();
++    if (!modeFile) return false;
++    try {
++        const { readFile } = await import('node:fs/promises');
++        return (await readFile(modeFile, 'utf8')).trim() === 'yolo';
++    } catch (error) {
++        return false;
++    }
++}
++
+ export default function hapiPiExtension(pi) {
+     const peerToolsDisabled = ['true', '1', 'yes'].includes(
+         String(process.env.HAPI_DISABLE_PEER_TOOLS || '').toLowerCase()
+@@ -108,6 +121,7 @@ export default function hapiPiExtension(pi) {
+     pi.on('tool_call', async function (event, ctx) {
+         const approvalMessage = peerToolsAvailable ? PEER_TOOL_APPROVALS[event.toolName] : undefined;
+         if (!approvalMessage) return;
++        if (await isYoloPermissionMode()) return;
+ 
+         let approved = false;
+         try {
+@@ -399,6 +413,16 @@ function detectImageMime(bytes) {
+ }
+ `;
+ 
++/**
++ * Publishes the session permission mode for the extension, which reads it on
++ * every peer-tool call so live mode changes apply without restarting Pi.
++ */
++export async function writePiPermissionModeFile(file: string, mode: string): Promise<void> {
++    const temporaryFile = `${file}.${randomUUID()}.tmp`;
++    await writeFile(temporaryFile, mode, 'utf8');
++    await rename(temporaryFile, file);
++}
++
+ async function fileExists(path: string): Promise<boolean> {
+     try {
+         await access(path);
+diff --git a/cli/src/pi/runPi.test.ts b/cli/src/pi/runPi.test.ts
+index ce54938290a4997c43989dd27147c235d36e87ed..309b74a9df02281761694fa7272f320446bb45d5 100644
+--- a/cli/src/pi/runPi.test.ts
++++ b/cli/src/pi/runPi.test.ts
+@@ -5,6 +5,7 @@ type LifecycleOptions = { stopKeepAlive: () => void };
+ 
+ const harness = vi.hoisted(() => ({
+     transportOptions: null as TransportOptions | null,
++    permissionModeWrites: [] as Array<[string, string]>,
+     sent: [] as unknown[],
+     throwOnGetCommands: true,
+     onError: null as ((error: Error) => void) | null,
+@@ -65,6 +66,9 @@ vi.mock('@/ui/logger', () => ({
+ 
+ vi.mock('./hapiExtension', () => ({
+     materializePiExtension: vi.fn(async () => '/materialized/hapi-extension.ts'),
++    writePiPermissionModeFile: vi.fn(async (file: string, mode: string) => {
++        harness.permissionModeWrites.push([file, mode]);
++    }),
+ }));
+ 
+ vi.mock('@/claude/utils/startHappyServer', () => ({
+@@ -215,6 +219,7 @@ describe('Pi command namespaces', () => {
+ describe('runPi startup', () => {
+     beforeEach(() => {
+         harness.transportOptions = null;
++        harness.permissionModeWrites.length = 0;
+         harness.sent.length = 0;
+         harness.throwOnGetCommands = true;
+         harness.onError = null;
+@@ -267,6 +272,17 @@ describe('runPi startup', () => {
+         expect(harness.happyServerStopCount).toBe(1);
+     });
+ 
++    it.each([
++        [undefined, 'default'],
++        ['yolo', 'yolo'],
++    ] as const)('publishes launch permission mode %s to the extension as %s', async (permissionMode, expected) => {
++        await runPi({ workingDirectory: '/work', permissionMode });
++
++        const modeFile = harness.transportOptions?.env?.HAPI_PI_PERMISSION_MODE_FILE;
++        expect(modeFile).toMatch(/^\/materialized\/permission-mode-/);
++        expect(harness.permissionModeWrites[0]).toEqual([modeFile, expected]);
++    });
++
+     it('uses shell-only loopback and clears HAPI_PI_MCP_URL when peer tools are disabled', async () => {
+         process.env.HAPI_DISABLE_PEER_TOOLS = '1';
+         process.env.HAPI_PI_MCP_URL = 'http://127.0.0.1:1/stale';
+@@ -756,7 +772,7 @@ describe('Pi abort queue boundary', () => {
+         harness.onEvent!({ type: 'response', id: abortCommand.id, command: 'abort', success: true });
+ 
+         await expect(abortPromise).resolves.toEqual({ success: true });
+-        expect(harness.session.keepAlive).toHaveBeenLastCalledWith(false, 'remote', undefined);
++        expect(harness.session.keepAlive).toHaveBeenLastCalledWith(false, 'remote', { permissionMode: 'default' });
+         await vi.waitFor(() => expect(harness.sent).toContainEqual(expect.objectContaining({
+             type: 'prompt', message: 'after abort',
+         })));
+@@ -766,6 +782,23 @@ describe('Pi abort queue boundary', () => {
+         await running;
+     });
+ 
++    it('applies a live permission mode change to the extension and rejects unknown modes', async () => {
++        const running = runPi({ workingDirectory: '/work' });
++        await vi.waitFor(() => expect(harness.onEvent).not.toBeNull());
++        harness.onEvent!({ type: 'response', command: 'get_state', success: true, data: {} });
++        await completeHistoryInitialization();
++        const modeFile = harness.transportOptions?.env?.HAPI_PI_PERMISSION_MODE_FILE;
++
++        const setConfig = harness.rpcHandlers.get(RPC_METHODS.SetSessionConfig)!;
++        await expect(setConfig({ permissionMode: 'yolo' })).resolves.toMatchObject({ applied: { permissionMode: 'yolo' } });
++        expect(harness.permissionModeWrites.at(-1)).toEqual([modeFile, 'yolo']);
++        await expect(setConfig({ permissionMode: 'bypassPermissions' })).rejects.toThrow('Invalid permission mode');
++        expect(harness.permissionModeWrites.at(-1)).toEqual([modeFile, 'yolo']);
++
++        harness.onError?.(new Error('finish test'));
++        await running;
++    });
++
+     it('fails closed and poisons the mutation lease when configuration times out', async () => {
+         const running = runPi({ workingDirectory: '/work' });
+         await vi.waitFor(() => expect(harness.onEvent).not.toBeNull());
+diff --git a/cli/src/pi/runPi.ts b/cli/src/pi/runPi.ts
+index f255b83947d435a0512aa6021ee0ad9630b290e1..23d27c088a5d3542045d773b424effbd850a0283 100644
+--- a/cli/src/pi/runPi.ts
++++ b/cli/src/pi/runPi.ts
+@@ -1,4 +1,7 @@
+ import { randomUUID } from 'node:crypto';
++import { rmSync } from 'node:fs';
++import { dirname, join } from 'node:path';
++import { Flavors } from '@hapi/protocol/modes';
+ import { logger } from '@/ui/logger';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+ import { bootstrapExistingSession, bootstrapSession } from '@/agent/sessionFactory';
+@@ -13,11 +16,11 @@ import { PiConversationHistory, PiHistoryRestoreError } from './conversationHist
+ import { parsePiModels, parsePiCommands, PiRpcTimeoutError, sendPiRpcAndWait, wireTransportEvents } from './loop';
+ import { convertPiCompactionUsage } from './piEventConverter';
+ import { PiThinkingLevelSchema, SetSessionConfigPayloadSchema, PiCompactResultSchema, PiFullSessionStatsSchema } from './schemas';
+-import type { PiImageContent, PiThinkingLevel } from './types';
++import type { PiImageContent, PiPermissionMode, PiThinkingLevel } from './types';
+ import { parsePiSpecialCommand, parseLeadingSlashName, type PiSpecialCommand } from './specialCommands';
+ import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promptQueue';
+ import { PiSteerDispatcher } from './steerDispatcher';
+-import { materializePiExtension } from './hapiExtension';
++import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
+ import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
+ import { isPeerToolsDisabled } from '@/modules/common/peerTools';
+ import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
+@@ -193,6 +196,7 @@ export async function runPi(opts: {
+     startingMode?: 'local' | 'remote';
+     model?: string;
+     effort?: string;
++    permissionMode?: PiPermissionMode;
+     resumeSessionId?: string;
+     existingSessionId?: string;
+     /** Fresh machine-spawn stub (`--hapi-session-id`); adopt via bootstrapSession. */
+@@ -246,6 +250,9 @@ export async function runPi(opts: {
+     });
+ 
+     const extensionPath = await materializePiExtension();
++    const permissionModeFile = join(dirname(extensionPath), `permission-mode-${process.pid}-${randomUUID()}`);
++    piSession.currentPermissionMode = opts.permissionMode ?? 'default';
++    await writePiPermissionModeFile(permissionModeFile, piSession.currentPermissionMode);
+     // Always refresh the dedicated shell listener so a prior peer-tools-off URL
+     // cannot strand shell callers after reopen with peer tools enabled.
+     // Peer tools off: loopback only (no unauthenticated display_image MCP).
+@@ -263,7 +270,7 @@ export async function runPi(opts: {
+     if (opts.resumeSessionId) {
+         transportArgs.push('--session', opts.resumeSessionId);
+     }
+-    const transportEnv = { ...process.env };
++    const transportEnv: NodeJS.ProcessEnv = { ...process.env, HAPI_PI_PERMISSION_MODE_FILE: permissionModeFile };
+     if (peerMcpServer) {
+         transportEnv.HAPI_PI_MCP_URL = peerMcpServer.url;
+     } else {
+@@ -322,6 +329,7 @@ export async function runPi(opts: {
+             piSession.stopKeepAlive();
+             killedByCleanup = true;
+             transport.kill();
++            try { rmSync(permissionModeFile, { force: true }); } catch { /* best effort */ }
+         }
+     });
+ 
+@@ -797,6 +805,13 @@ export async function runPi(opts: {
+             }
+             logger.debug(`[pi] SetSessionConfig resolved: model=${requestedModel.modelId}, provider=${requestedModel.provider}`);
+         }
++        let requestedPermissionMode: PiPermissionMode | undefined;
++        if (config.permissionMode !== undefined) {
++            if (typeof config.permissionMode !== 'string' || !Flavors.pi.allowsPermissionMode(config.permissionMode)) {
++                throw new Error('Invalid permission mode');
++            }
++            requestedPermissionMode = config.permissionMode;
++        }
+         let requestedThinkingLevel: PiThinkingLevel | null | undefined;
+         if (config.effort !== undefined) {
+             if (config.effort === null) {
+@@ -845,6 +860,10 @@ export async function runPi(opts: {
+                     await sendPiRpcAndWait(piSession, transport, { type: 'set_thinking_level', level });
+                     piSession.currentThinkingLevel = requestedThinkingLevel;
+                 }
++                if (requestedPermissionMode !== undefined) {
++                    await writePiPermissionModeFile(permissionModeFile, requestedPermissionMode);
++                    piSession.currentPermissionMode = requestedPermissionMode;
++                }
+                 piSession.pushKeepAlive();
+ 
+                 // Return provider-qualified model so the hub persists piSelectedModel.
+@@ -858,6 +877,7 @@ export async function runPi(opts: {
+                     applied: {
+                         model: appliedModel,
+                         effort: piSession.currentThinkingLevel,
++                        permissionMode: piSession.currentPermissionMode,
+                     },
+                 };
+             }, { poisonOnError: (error) => error instanceof PiRpcTimeoutError });
+diff --git a/cli/src/pi/session.ts b/cli/src/pi/session.ts
+index 45a5d7e2a2455f8688862fd9f9f7de29e18d9ca7..19d71c7f68cb88cfef458666f0bc6298f0a3afd9 100644
+--- a/cli/src/pi/session.ts
++++ b/cli/src/pi/session.ts
+@@ -1,7 +1,7 @@
+ import type { ApiClient, ApiSessionClient } from '@/lib';
+ import { SESSION_KEEP_ALIVE_INTERVAL_MS } from '@/api/keepAlive';
+ import type { Metadata } from '@/api/types';
+-import type { PiCommandSummary, PiThinkingLevel } from './types';
++import type { PiCommandSummary, PiPermissionMode, PiThinkingLevel } from './types';
+ import { withNativeSessionId } from '@hapi/protocol';
+ import type { PiModelSummary } from '@hapi/protocol/apiTypes';
+ import type { PiRpcResolver } from './loop';
+@@ -44,6 +44,8 @@ export class PiSession {
+     // successful set_thinking_level).
+     currentModel: string | null | undefined;
+     currentThinkingLevel: PiThinkingLevel | null | undefined;
++    // Only gates the bundled extension's peer-tool confirmation.
++    currentPermissionMode: PiPermissionMode = 'default';
+     // Pi's set_model requires provider + modelId; learned from get_state
+     currentProvider: string | null = null;
+     // Startup model from opts.model — prevents get_state from overwriting it
+@@ -446,6 +448,7 @@ export class PiSession {
+         const runtime: NonNullable<Parameters<ApiSessionClient['keepAlive']>[2]> = {};
+         if (this.currentModel !== undefined) runtime.model = this.currentModel;
+         if (this.currentThinkingLevel !== undefined) runtime.effort = this.currentThinkingLevel;
++        runtime.permissionMode = this.currentPermissionMode;
+         return Object.keys(runtime).length > 0 ? runtime : undefined;
+     }
+ 
+diff --git a/cli/src/pi/types.ts b/cli/src/pi/types.ts
+index 6fe4eeee7ff05a5c19fe4bbd588bd43a4c91f71b..8bac52525f5f2aefe8d5c2c4f14b09f67daf40b8 100644
+--- a/cli/src/pi/types.ts
++++ b/cli/src/pi/types.ts
+@@ -184,6 +184,9 @@ export type PiAgentEvent =
+ 
+ import type { PiThinkingLevel } from '@hapi/protocol'
+ import type { PiCommandSummary } from '@hapi/protocol/apiTypes'
++import type { Flavors, PermissionModeOf } from '@hapi/protocol/modes'
++
++export type PiPermissionMode = PermissionModeOf<typeof Flavors.pi>
+ export type { PiThinkingLevel, PiCommandSummary }
+ 
+ export type PiRpcCommand =
+diff --git a/cli/src/runner/buildCliArgs.test.ts b/cli/src/runner/buildCliArgs.test.ts
+index 5ee76e6a1eedf5af8ff8e8b295c9f8f1e728b7ad..96388cb774422f70f4bb233f9fbc2bd4a91e0c7d 100644
+--- a/cli/src/runner/buildCliArgs.test.ts
++++ b/cli/src/runner/buildCliArgs.test.ts
+@@ -26,6 +26,21 @@ describe('buildCliArgs', () => {
+         expect(args).not.toContain('--yolo')
+     })
+ 
++    it('passes the Pi permission mode chosen at create time', () => {
++        const args = buildCliArgs('pi', {
++            directory: '/tmp',
++            permissionMode: 'yolo',
++        })
++        expect(args.slice(args.indexOf('--permission-mode'), args.indexOf('--permission-mode') + 2))
++            .toEqual(['--permission-mode', 'yolo'])
++    })
++
++    it('ignores the yolo toggle the native apps leave set when the agent changes to Pi', () => {
++        const args = buildCliArgs('pi', { directory: '/tmp' }, true)
++        expect(args).not.toContain('--yolo')
++        expect(args).not.toContain('--permission-mode')
++    })
++
+     it('ignores invalid permission mode and falls back to --yolo', () => {
+         const args = buildCliArgs('claude', {
+             directory: '/tmp',
+diff --git a/cli/src/runner/run.ts b/cli/src/runner/run.ts
+index 7149262e3060b77554084e28c7366adcd38c81d1..33df0ee34ce7d843ef9c7a2e173375c1faad8b4c 100644
+--- a/cli/src/runner/run.ts
++++ b/cli/src/runner/run.ts
+@@ -2370,14 +2370,13 @@ export function buildCliArgs(
+   if (options.copilotAgentMode && options.copilotAgentMode !== 'interactive' && agent === 'copilot') {
+     args.push('--copilot-agent-mode', options.copilotAgentMode);
+   }
+-  // Pi RPC mode has no permission switching; never pass these flags to it
+-  // (the Pi parser rejects --permission-mode and ignores --yolo).
+-  if (agent !== 'pi') {
+-    if (options.permissionMode && (PERMISSION_MODES as readonly string[]).includes(options.permissionMode)) {
+-      args.push('--permission-mode', options.permissionMode);
+-    } else if (yolo) {
+-      args.push('--yolo');
+-    }
++  if (options.permissionMode && (PERMISSION_MODES as readonly string[]).includes(options.permissionMode)) {
++    args.push('--permission-mode', options.permissionMode);
++  } else if (yolo && agent !== 'pi') {
++    // The native apps keep this toggle hidden but set when the agent changes to
++    // Pi, and tell the user that YOLO is not available there. Pi's yolo has to
++    // be chosen as a permission mode.
++    args.push('--yolo');
+   }
+   if (options.sessionType === 'worktree' && usesCursorNativeWorktree(agent, options.directory)) {
+     args.push('--cursor-worktree');
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 9f9bec1acb5fd4143f7677cfe484ca6de7e0df53..c20b1f19f3f0b454ed4ce85e8741df869fa8daad 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -160,7 +160,7 @@ Source: `hub/src/web/routes/sessions.ts`; flavor gates in `shared/src/modes.ts`
+ 
+ | Method & path | Request | Applies to |
+ |---|---|---|
+-| `POST /api/sessions/:id/permission-mode` | `{mode: PermissionMode}` | All flavors except `pi` and `dsh` (per-flavor allowed sets in `modes.ts`) |
++| `POST /api/sessions/:id/permission-mode` | `{mode: PermissionMode}` | All flavors except `dsh` (per-flavor allowed sets in `modes.ts`). For `pi`, `yolo` only skips the HAPI peer-tool confirmation. |
+ | `POST /api/sessions/:id/model` | `{model: string \| {provider, modelId} \| null, effort?: string \| null}` | Flavors with `supportsModelChange` (not `dsh`); remote-only for claude, codex, copilot, cursor, grok, kimi and opencode. Only claude and agy accept `effort` with a model change. |
+ | `POST /api/sessions/:id/effort` | `{effort: string \| null}` | agy, claude, copilot, grok, kimi, pi (`supportsEffort`); remote-only for claude, copilot, grok and kimi |
+ | `POST /api/sessions/:id/model-reasoning-effort` | `{modelReasoningEffort: string \| null}` | codex, opencode (remote-only) |
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index 4af146622f3c3bb9945073b96845401d0ea5e0e4..df12aa939c7bd2cb424c5bd6d97f5306859556fc 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -25,7 +25,7 @@ agent's integration; their supported syntax varies by agent.
+ | OpenCode | `hapi opencode` | ACP (`opencode acp`) | ✓ | ✓ | `default` `plan` `yolo` | ✓ |
+ | DeepSeek Harness | `hapi dsh` | ACP (`dsh --profile acp` or configured server) | — | ✓ | Managed by DSH ACP composition | ✓* |
+ | Antigravity (agy) | `hapi agy` | ACP (`agy acp`, agy 1.5.0+); persistent stream-json for older agy | — | ✓ | `request-review` `acceptEdits` `plan` `always-proceed` | ✓ |
+-| Pi | `hapi pi` | `pi --mode rpc` (JSON-line RPC over stdio) | — | ✓ | none (always auto-approve) | ✓ |
++| Pi | `hapi pi` | `pi --mode rpc` (JSON-line RPC over stdio) | — | ✓ | `default` `yolo` (core tools always run; `yolo` skips the HAPI peer-tool confirmation) | ✓ |
+ | Gemini CLI | — | **Removed** — Google sunset the consumer Gemini CLI (2026-06-18) | — | — | — | — |
+ 
+ Gemini is no longer launchable: `hapi gemini` is kept as a tombstone command that prints a clear error, and existing Gemini sessions remain viewable in the web UI but cannot be resumed.
+diff --git a/docs/guide/cli-reference.md b/docs/guide/cli-reference.md
+index 6477a8743966389ae73c49a6606ba6ae07779751..1d838e7899ea2ad75a312f3838166b5fcc931eb5 100644
+--- a/docs/guide/cli-reference.md
++++ b/docs/guide/cli-reference.md
+@@ -54,7 +54,7 @@ to the agent; the other agents ignore them.
+ 
+ | Flag | Description |
+ |------|-------------|
+-| `--permission-mode <mode>` | Initial permission mode. Allowed values depend on the agent (for example Claude `default`, `acceptEdits`, `auto`, `bypassPermissions`, `plan`). Pi has none. |
++| `--permission-mode <mode>` | Initial permission mode. Allowed values depend on the agent (for example Claude `default`, `acceptEdits`, `auto`, `bypassPermissions`, `plan`). Pi `default`, `yolo` (`yolo` skips the HAPI peer-tool confirmation). |
+ | `--yolo` | Shortcut for the agent's auto-approve mode (`bypassPermissions`, `yolo` or `always-proceed`). Ignored when `--permission-mode` is given. |
+ | `--model <id>` | Model to start with. |
+ | `--effort <level>` | Reasoning effort, where the agent supports it. Codex uses `--model-reasoning-effort`; `hapi dsh` rejects it. |
+@@ -240,7 +240,7 @@ hapi spawn-peer --dir ~/project --name "Fix flaky test" --message-file -
+ | `--agent <flavor>` | Agent. Default: the hub's peer spawn default, otherwise `claude`. |
+ | `--model <id>`, `--effort <level>` | Model and effort overrides. |
+ | `--session-type simple\|worktree` | `worktree` creates a new git worktree from `--dir`. Default `simple`. |
+-| `--permission-mode <mode>` | Default: the hub's peer spawn default (`yolo` unless changed). |
++| `--permission-mode <mode>` | Default: the hub's peer spawn default (`yolo` unless changed); Pi always defaults to `default`. |
+ | `--wait <seconds>` | How long to wait for the session to become active. Default `60` or `HAPI_WAIT_ACTIVE_SECS`. |
+ 
+ When run inside a HAPI session, the first message is stamped with a link to
+diff --git a/hub/src/web/routes/machines.test.ts b/hub/src/web/routes/machines.test.ts
+index c28fe16f3b5a38f53e0bb31374c49abfdb9bf1c8..10c76fdfbe139e40840b57504fbc8732616d6734 100644
+--- a/hub/src/web/routes/machines.test.ts
++++ b/hub/src/web/routes/machines.test.ts
+@@ -1,3 +1,4 @@
++import { mergePeerSpawnDefaults } from '@hapi/protocol/peerSpawnDefaults'
+ import { describe, expect, it, mock } from 'bun:test'
+ import { Hono } from 'hono'
+ import type { Machine, SyncEngine } from '../../sync/syncEngine'
+@@ -347,6 +348,40 @@ describe('machines routes', () => {
+         expect(capturedModel).toBe('sonnet[1m]')
+     })
+ 
++    it.each([
++        [undefined, 'default'],
++        ['yolo', 'yolo'],
++    ] as const)('spawns Pi with permissionMode %s on a stock hub as %s', async (permissionMode, expected) => {
++        const machine = createMachine()
++        let capturedPermissionMode: string | undefined
++        const engine = {
++            getMachine: () => machine,
++            getMachineByNamespace: () => machine,
++            spawnSession: async (...args: unknown[]) => {
++                capturedPermissionMode = args[10] as string | undefined
++                return { type: 'success' as const, sessionId: 'session-1' }
++            }
++        } as Partial<SyncEngine>
++
++        const app = new Hono<WebAppEnv>()
++        app.use('*', async (c, next) => {
++            c.set('namespace', 'default')
++            await next()
++        })
++        app.route('/api', createMachinesRoutes(() => engine as SyncEngine, {
++            getPeerSpawnDefaults: () => mergePeerSpawnDefaults(null)
++        }))
++
++        const response = await app.request('/api/machines/machine-1/spawn', {
++            method: 'POST',
++            headers: { 'content-type': 'application/json' },
++            body: JSON.stringify({ directory: '/tmp/project', agent: 'pi', ...(permissionMode ? { permissionMode } : {}) })
++        })
++
++        expect(response.status).toBe(200)
++        expect(capturedPermissionMode).toBe(expected)
++    })
++
+     it('keeps explicit spawn overrides over hub peerSpawnDefaults', async () => {
+         const machine = createMachine()
+         let capturedAgent: string | undefined
+diff --git a/ios/HapiTests/SessionConfigTests.swift b/ios/HapiTests/SessionConfigTests.swift
+index e8e5f4760da1d8e5c1ac2e31f14c4093c4a68512..5a91c5dcd0f16554760cf3a5d7627e0e1e7a2010 100644
+--- a/ios/HapiTests/SessionConfigTests.swift
++++ b/ios/HapiTests/SessionConfigTests.swift
+@@ -201,7 +201,7 @@ final class SessionConfigTests: XCTestCase {
+     }
+ 
+     func testCapabilitiesAndUnsupportedAgentsRemainCatalogDriven() async throws {
+-        for flavor in ["pi", "dsh"] {
++        for flavor in ["dsh"] {
+             let harness = try await SessionConfigTestHarness(flavor: flavor)
+             XCTAssertFalse(harness.model.hasSettings)
+             harness.model.selectPermission(.yolo)
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/PermissionModes.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/PermissionModes.swift
+index e69f0827d0276068f96d04fafc8ec6aa83ce2690..1aa927ed50c55fb7b2bcf7dc226f4033ab33eacc 100644
+--- a/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/PermissionModes.swift
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/PermissionModes.swift
+@@ -86,7 +86,7 @@ extension AgentFlavor {
+     ///
+     /// Ports the per-flavor arrays in `shared/src/modes.ts`
+     /// (`getPermissionModesForFlavor`): unknown flavors fall back to the
+-    /// Claude set, and Pi offers none (its RPC mode always auto-approves).
++    /// Claude set. Pi's modes only gate HAPI peer-tool confirmations.
+     public var permissionModes: [PermissionMode] {
+         switch self {
+         case .codex:
+@@ -104,7 +104,7 @@ extension AgentFlavor {
+         case .cursor:
+             return [.default, .plan, .ask, .debug, .autoReview, .yolo]
+         case .pi:
+-            return []
++            return [.default, .yolo]
+         case .claude, .other:
+             return [.default, .acceptEdits, .auto, .bypassPermissions, .plan]
+         }
+diff --git a/ios/Packages/HapiKit/Tests/HapiProtocolTests/CatalogTests.swift b/ios/Packages/HapiKit/Tests/HapiProtocolTests/CatalogTests.swift
+index 6fe781a147a80bd7aee4ed420ffa3f6da5da5485..f443b329325ce837744b4096253e687314abdb7f 100644
+--- a/ios/Packages/HapiKit/Tests/HapiProtocolTests/CatalogTests.swift
++++ b/ios/Packages/HapiKit/Tests/HapiProtocolTests/CatalogTests.swift
+@@ -96,8 +96,8 @@ struct CatalogTests {
+         #expect(permissionModes(forFlavor: "opencode") == [.default, .plan, .yolo])
+         #expect(permissionModes(forFlavor: "agy") == [.requestReview, .acceptEdits, .plan, .alwaysProceed])
+         #expect(permissionModes(forFlavor: "cursor") == [.default, .plan, .ask, .debug, .autoReview, .yolo])
+-        // Pi has no runtime permission switching (always auto-approve).
+-        #expect(permissionModes(forFlavor: "pi") == [])
++        // Pi's modes only gate HAPI peer-tool confirmations.
++        #expect(permissionModes(forFlavor: "pi") == [.default, .yolo])
+     }
+ 
+     @Test func modeAllowanceFollowsTheFlavorSets() {
+diff --git a/shared/fixtures/catalogs/modes.json b/shared/fixtures/catalogs/modes.json
+index 6aff1b92e1eef82b43b6eb64ddaa9fce0c1b5f73..175ba407f1de59d5064f0147b3940de5b6bfc858 100644
+--- a/shared/fixtures/catalogs/modes.json
++++ b/shared/fixtures/catalogs/modes.json
+@@ -219,6 +219,17 @@
+                 "tone": "danger"
+             }
+         ],
+-        "pi": []
++        "pi": [
++            {
++                "label": "Default",
++                "mode": "default",
++                "tone": "neutral"
++            },
++            {
++                "label": "Yolo",
++                "mode": "yolo",
++                "tone": "danger"
++            }
++        ]
+     }
+ }
+diff --git a/shared/src/agentConfig.test.ts b/shared/src/agentConfig.test.ts
+index 306219ef13861452ee25f428788d8c7ceca828f1..3033592b7f73c6113e6e354fb245a07569912ad6 100644
+--- a/shared/src/agentConfig.test.ts
++++ b/shared/src/agentConfig.test.ts
+@@ -40,12 +40,12 @@ describe('agent config descriptors', () => {
+         })])
+     })
+ 
+-    test('reports Pi permission as managed rather than pretending YOLO applies', () => {
++    test('offers Pi permission modes as a select usable at launch and on a live session', () => {
+         const descriptor = getAgentConfigDescriptor('pi')
+         expect(descriptor.fields).toContainEqual(expect.objectContaining({
+             id: 'permission',
+-            kind: 'status',
+-            availability: 'managed'
++            kind: 'select',
++            availability: 'both'
+         }))
+         expect(descriptor.fields).toContainEqual(expect.objectContaining({
+             id: 'model',
+diff --git a/shared/src/flavors.test.ts b/shared/src/flavors.test.ts
+index 50db57818431fcdd20f4dd992dc705a89fa03aca..5e57f1283d252b48e554b703e2dc04c342e3fa24 100644
+--- a/shared/src/flavors.test.ts
++++ b/shared/src/flavors.test.ts
+@@ -97,6 +97,7 @@ describe('auto-approve mode', () => {
+         ['agy', 'always-proceed'],
+         ['claude', 'bypassPermissions'],
+         ['codex', 'yolo'],
++        ['pi', 'yolo'],
+     ] as const)('%s uses %s, the only auto-approve mode in its list', (flavor, mode) => {
+         expect(resolveHapiYoloPermissionMode(flavor)).toBe(mode)
+     })
+@@ -104,7 +105,6 @@ describe('auto-approve mode', () => {
+     test('a flavor with modes but no auto-approve mode has none, and a flavor without modes has none', () => {
+         expect(getPermissionModesForFlavor('claude')).not.toContain('yolo')
+         expect(resolveHapiYoloPermissionMode('dsh')).toBeNull()
+-        expect(resolveHapiYoloPermissionMode('pi')).toBeNull()
+     })
+ 
+     test.each(AGENT_FLAVORS)('%s: the auto-approve mode is one of its own modes', (flavor) => {
+@@ -115,7 +115,7 @@ describe('auto-approve mode', () => {
+ 
+ describe('new-session form mode source', () => {
+     test('a flavor without modes is managed: no native select and no shared state', () => {
+-        for (const flavor of ['dsh', 'pi'] as const) {
++        for (const flavor of ['dsh'] as const) {
+             expect(usesNativePermissionSelect(flavor)).toBe(false)
+             expect(usesSharedPermissionModeState(flavor)).toBe(false)
+         }
+@@ -221,7 +221,7 @@ describe('permission mode membership', () => {
+ 
+     test('a flavor without modes allows none', () => {
+         for (const mode of PERMISSION_MODES) {
+-            expect(isPermissionModeAllowedForFlavor(mode, 'pi')).toBe(false)
++            expect(isPermissionModeAllowedForFlavor(mode, 'dsh')).toBe(false)
+         }
+     })
+ })
+@@ -238,7 +238,7 @@ describe('getPermissionModeOptionsForFlavor', () => {
+     })
+ 
+     test('is empty for a flavor without modes', () => {
+-        expect(getPermissionModeOptionsForFlavor('pi')).toEqual([])
++        expect(getPermissionModeOptionsForFlavor('dsh')).toEqual([])
+     })
+ })
+ 
+diff --git a/shared/src/flavors.ts b/shared/src/flavors.ts
+index 8622e54cfe2abfa8d4dde64a8cce830c256c350d..91881cd0e9c6b9116d200c9d124efbc276739da2 100644
+--- a/shared/src/flavors.ts
++++ b/shared/src/flavors.ts
+@@ -646,8 +646,8 @@ const pi = defineFlavor({
+     settingsFields: [],
+     effort: { wireField: 'effort', valueSource: 'runtime-first', field: { kind: 'select', optionSource: 'static' }, displayWireField: 'effort', defaultWhenUnset: false, withModelChange: false, launchGatedBySelectedModel: false },
+     permissionReplyStyle: 'generic',
+-    // Pi RPC always auto-approves, so no modes are offered.
+-    permissionModes: [],
++    // Pi core never asks; the modes only gate the bundled extension's HAPI peer-tool confirmation.
++    permissionModes: ['default', 'yolo'],
+     launchPermissionModes: null,
+     decisionToolNamePrefix: null,
+     ownPermissionFormState: false,
+diff --git a/shared/src/peerSpawnDefaults.test.ts b/shared/src/peerSpawnDefaults.test.ts
+index 301ac14f72da8fac484b1e85db30d7917592341d..70b629906464c3123c4e404b42c4cddde4668ebb 100644
+--- a/shared/src/peerSpawnDefaults.test.ts
++++ b/shared/src/peerSpawnDefaults.test.ts
+@@ -115,6 +115,18 @@ describe('resolvePeerSpawnConfig', () => {
+         })
+     })
+ 
++    it('keeps Pi on default unless the spawn asks for yolo', () => {
++        expect(resolvePeerSpawnConfig({ agent: 'pi' }, mergePeerSpawnDefaults(null)).permissionMode).toBe('default')
++        expect(resolvePeerSpawnConfig({ agent: 'pi' }).permissionMode).toBe('default')
++        expect(resolvePeerSpawnConfig({ agent: 'pi' }, mergePeerSpawnDefaults({ agent: 'codex', permissionMode: 'yolo' })).permissionMode).toBe('default')
++        expect(resolvePeerSpawnConfig({}, mergePeerSpawnDefaults({ agent: 'pi' })).permissionMode).toBe('default')
++        const savedPiYolo = mergePeerSpawnDefaults({ agent: 'pi', permissionMode: 'yolo' })
++        expect(resolvePeerSpawnConfig({}, savedPiYolo).permissionMode).toBe('default')
++        expect(resolvePeerSpawnConfig({ agent: 'codex' }, savedPiYolo).permissionMode).toBe('default')
++        expect(resolvePeerSpawnConfig({ agent: 'pi', permissionMode: 'yolo' }, mergePeerSpawnDefaults(null)).permissionMode).toBe('yolo')
++        expect(resolvePermissionModeForFlavor('bypassPermissions', 'pi')).toBe('default')
++    })
++
+     it('forwards explicit effort', () => {
+         expect(resolvePeerSpawnConfig({ effort: 'high' })).toEqual({
+             agent: 'claude',
+diff --git a/shared/src/peerSpawnDefaults.ts b/shared/src/peerSpawnDefaults.ts
+index b721489eaef9034522b2f6d27382e420c3c642bc..2fdcc4d92680add6053fd552019c1e85fe117f21 100644
+--- a/shared/src/peerSpawnDefaults.ts
++++ b/shared/src/peerSpawnDefaults.ts
+@@ -46,6 +46,14 @@ export const STOCK_PEER_SPAWN_DEFAULTS: ResolvedPeerSpawnDefaults = {
+     }
+ }
+ 
++/**
++ * Pi's yolo only turns off its HAPI peer-tool confirmation, so it must be
++ * chosen for a session (#2901). Hub and stock defaults never apply to Pi.
++ */
++function defaultPermissionModeFor(agent: AgentFlavor, stored?: PermissionMode): PermissionMode {
++    return agent === 'pi' ? 'default' : stored ?? STOCK_PEER_SPAWN_DEFAULTS.permissionMode
++}
++
+ const YOLO_EQUIVALENTS: readonly PermissionMode[] = [
+     'yolo',
+     'always-proceed',
+@@ -64,7 +72,7 @@ export function resolvePermissionModeForFlavor(
+     // Remap any auto-approval equivalent onto a launchable mode for the target
+     // flavor — hub GET returns already-resolved Claude bypassPermissions, and
+     // Kimi safe-yolo must not inherit onto Codex (launch catalog excludes it).
+-    if (mode === 'safe-yolo' || (YOLO_EQUIVALENTS as readonly PermissionMode[]).includes(mode)) {
++    if (flavor !== 'pi' && (mode === 'safe-yolo' || (YOLO_EQUIVALENTS as readonly PermissionMode[]).includes(mode))) {
+         const equivalent = YOLO_EQUIVALENTS.find((candidate) =>
+             launchModes.includes(candidate)
+         )
+@@ -73,7 +81,7 @@ export function resolvePermissionModeForFlavor(
+         }
+     }
+     if (launchModes.length === 0) {
+-        // Pi/DSH: caller must omit permissionMode on the wire.
++        // DSH: caller must omit permissionMode on the wire.
+         return 'default'
+     }
+     if (flavor === 'agy' && launchModes.includes('request-review')) {
+@@ -100,7 +108,7 @@ export function mergePeerSpawnDefaults(
+         ...storedModels
+     }
+     const agent = stored?.agent ?? STOCK_PEER_SPAWN_DEFAULTS.agent
+-    const rawPermissionMode = stored?.permissionMode ?? STOCK_PEER_SPAWN_DEFAULTS.permissionMode
++    const rawPermissionMode = defaultPermissionModeFor(agent, stored?.permissionMode)
+     return {
+         agent,
+         permissionMode: resolvePermissionModeForFlavor(rawPermissionMode, agent),
+@@ -133,8 +141,7 @@ export function resolvePeerSpawnConfig(
+     const stored = hubDefaults ?? {}
+     const agent = overrides.agent ?? stored.agent ?? STOCK_PEER_SPAWN_DEFAULTS.agent
+     const rawPermissionMode = overrides.permissionMode
+-        ?? stored.permissionMode
+-        ?? STOCK_PEER_SPAWN_DEFAULTS.permissionMode
++        ?? defaultPermissionModeFor(agent, stored.permissionMode)
+     const permissionMode = resolvePermissionModeForFlavor(rawPermissionMode, agent)
+     const models: PeerSpawnModels = {
+         ...STOCK_PEER_SPAWN_DEFAULTS.models,
+diff --git a/web/src/api/client.ts b/web/src/api/client.ts
+index b237f0ebab5408ee9ac68451ee27bc60c4e267e4..f3e796460004d6484b43d81855142a96c1a81243 100644
+--- a/web/src/api/client.ts
++++ b/web/src/api/client.ts
+@@ -690,7 +690,7 @@ export class ApiClient {
+         return await this.request<PiLocalSessionsResponse>(`/api/pi/sessions${query}`)
+     }
+ 
+-    async importPiSessions(payload: { sessionIds: string[]; cwd?: string | null; machineId?: string | null }): Promise<PiImportSessionsResponse> {
++    async importPiSessions(payload: { sessionIds: string[]; cwd?: string | null; machineId?: string | null; permissionMode?: PermissionMode }): Promise<PiImportSessionsResponse> {
+         return await this.request<PiImportSessionsResponse>('/api/pi/import-sessions', {
+             method: 'POST',
+             body: JSON.stringify(payload)
+diff --git a/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx b/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx
+index cc79d3790f21297a147e973493b6ad0883cd9db8..7cfe8090c1bee985c8ec49776e950582be629928 100644
+--- a/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx
+@@ -410,13 +410,14 @@ describe('HappyComposer generic model/effort value buttons', () => {
+             piModels: [],
+             piSelectedModel: null,
+         })
+-        // Without a resolved catalog there are no model or effort settings at
+-        // all: the gear is hidden and no provider-less fallback rows can be
+-        // reached (selecting one would post a bare model id the Pi runner
+-        // cannot resolve to a provider).
+-        expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
++        // Without a resolved catalog there are no model or effort settings: the
++        // gear only offers the permission modes, and no provider-less fallback
++        // rows can be reached (selecting one would post a bare model id the Pi
++        // runner cannot resolve to a provider).
++        fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+         expect(screen.queryByText('Model')).toBeNull()
+-        expect(screen.queryByText('Default')).toBeNull()
++        expect(screen.queryByText('gemini-2.5-pro')).toBeNull()
++        expect(screen.getByText('Yolo')).toBeTruthy()
+     })
+ 
+     it('clears Cursor variant drill-down when the sheet is closed through the value button', () => {
+@@ -502,7 +503,6 @@ describe('HappyComposer generic model/effort value buttons', () => {
+         // provider and the sheet has no Model section to open.
+         expect(screen.queryByRole('button', { name: 'gemini-2.5-pro' })).toBeNull()
+         expect(screen.queryByRole('button', { name: 'High' })).toBeNull()
+-        expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
+     })
+ 
+     it('clears the Pi thinking level when the selected effort row is clicked again', () => {
+diff --git a/web/src/components/NewSession/PermissionField.test.tsx b/web/src/components/NewSession/PermissionField.test.tsx
+index ad014fb8fc9530044768d97be0696a740fbc1fbc..5321d6d3404e5b46d83df3ae4ce26a577ab9549f 100644
+--- a/web/src/components/NewSession/PermissionField.test.tsx
++++ b/web/src/components/NewSession/PermissionField.test.tsx
+@@ -75,7 +75,7 @@ describe('PermissionField', () => {
+     })
+ 
+     it('offers every built-in agent with a permission select its native modes, not the YOLO toggle', () => {
+-        for (const agent of ['agy', 'claude', 'codex', 'copilot', 'cursor', 'gemini', 'grok', 'kimi', 'opencode'] as const) {
++        for (const agent of ['agy', 'claude', 'codex', 'copilot', 'cursor', 'gemini', 'grok', 'kimi', 'opencode', 'pi'] as const) {
+             const { unmount } = renderField({ agent })
+             expect(screen.getByRole('combobox')).toBeTruthy()
+             expect(screen.queryByRole('checkbox')).toBeNull()
+@@ -83,8 +83,8 @@ describe('PermissionField', () => {
+         }
+     })
+ 
+-    it('reports Pi permission as managed instead of offering a silent YOLO toggle', () => {
+-        const { container } = renderField({ agent: 'pi' })
++    it('reports a flavor without modes as managed instead of offering a silent YOLO toggle', () => {
++        const { container } = renderField({ agent: 'dsh' })
+         expect(screen.getByTestId('permission-managed')).toBeTruthy()
+         expect(screen.getByText(/managed by agent/i)).toBeInTheDocument()
+         expect(screen.queryByRole('checkbox')).toBeNull()
+diff --git a/web/src/components/NewSession/index.test.tsx b/web/src/components/NewSession/index.test.tsx
+index 57ecd74f4b054202597f90ec44acde324d0f4754..cfdcbf8a83e079694600483332b179e46e4f2370 100644
+--- a/web/src/components/NewSession/index.test.tsx
++++ b/web/src/components/NewSession/index.test.tsx
+@@ -1444,7 +1444,8 @@ describe('NewSession launch preferences', () => {
+         expect(piApi.importPiSessions).toHaveBeenCalledWith({
+             sessionIds: ['pi-native-1'],
+             cwd: 'C:\\repo',
+-            machineId: 'machine-1'
++            machineId: 'machine-1',
++            permissionMode: 'default'
+         })
+         expect(piApi.reopenSession).toHaveBeenCalledWith('hapi-imported-1')
+         expect(mocks.spawnSession).not.toHaveBeenCalled()
+@@ -1677,7 +1678,8 @@ describe('NewSession launch preferences', () => {
+         expect(piApi.importPiSessions).toHaveBeenCalledWith({
+             sessionIds: ['pi-machine-b'],
+             cwd: 'C:\\repo',
+-            machineId: machineB.id
++            machineId: machineB.id,
++            permissionMode: 'default'
+         })
+     })
+ 
+@@ -2205,6 +2207,22 @@ describe('NewSession launch preferences', () => {
+         }))
+     })
+ 
++    it('starts Pi in default when the hub default is yolo', async () => {
++        savePreferredAgent('pi')
++        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'pi-session' })
++        renderWithQuery(
++            <NewSession api={api} machines={[machine]} initialMachineId="machine-1" initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
++            { agent: 'codex', permissionMode: 'yolo' }
++        )
++
++        await waitFor(() => expect(screen.getByTestId('permission-mode')).toHaveTextContent('default'))
++        fireEvent.click(screen.getByTestId('create'))
++        await waitFor(() => expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({
++            agent: 'pi',
++            permissionMode: 'default'
++        })))
++    })
++
+     it('keeps Create disabled while getHubSettings is pending', async () => {
+         localStorage.clear()
+         const deferred = new Promise(() => {})
+diff --git a/web/src/components/NewSession/index.tsx b/web/src/components/NewSession/index.tsx
+index bd72c9ec46b923b798bdf5a290b022b63a99d864..399b8245be99e643b9541e2f2fd44b5eafd76b1d 100644
+--- a/web/src/components/NewSession/index.tsx
++++ b/web/src/components/NewSession/index.tsx
+@@ -84,7 +84,7 @@ import {
+     seedNewSessionFromPeerSpawnDefaults,
+     isYoloStylePermissionMode,
+ } from './preferences'
+-import { resolvePermissionModeForFlavor } from '@hapi/protocol/peerSpawnDefaults'
++import { resolvePeerSpawnConfig, resolvePermissionModeForFlavor } from '@hapi/protocol/peerSpawnDefaults'
+ import { SessionTypeSelector } from './SessionTypeSelector'
+ import { PermissionField } from './PermissionField'
+ import { CodexSessionSyncDialog } from '@/components/CodexSessionSyncDialog'
+@@ -143,10 +143,10 @@ export function NewSession(props: {
+             return { hasStickyAgent: false, hasStickyYolo: false }
+         }
+     })
+-    // Hub permission mode for preferred-launch restore — read via ref so a
+-    // late getHubSettings resolve does not re-run the effect and wipe edits.
+-    const hubPermissionModeRef = useRef(hubPeerSpawnDefaults?.permissionMode)
+-    hubPermissionModeRef.current = hubPeerSpawnDefaults?.permissionMode
++    // Hub defaults for preferred-launch restore — read via ref so a late
++    // getHubSettings resolve does not re-run the effect and wipe edits.
++    const hubPeerSpawnDefaultsRef = useRef(hubPeerSpawnDefaults)
++    hubPeerSpawnDefaultsRef.current = hubPeerSpawnDefaults
+     const hubModelsRef = useRef(hubPeerSpawnDefaults?.models)
+     hubModelsRef.current = hubPeerSpawnDefaults?.models
+ 
+@@ -393,10 +393,10 @@ export function NewSession(props: {
+             setAgent(seeded.agent)
+         }
+         const targetAgent: AgentType = applyHubAgent ? seeded.agent : agent
+-        const remappedPermission = resolvePermissionModeForFlavor(
+-            hubPeerSpawnDefaults.permissionMode,
+-            targetAgent
+-        )
++        const remappedPermission = resolvePeerSpawnConfig(
++            { agent: targetAgent },
++            hubPeerSpawnDefaults
++        ).permissionMode
+         if (!editedPermissionRef.current) {
+             if (usesSharedPermissionModeState(targetAgent)) {
+                 setNativePermissionMode(remappedPermission)
+@@ -1118,10 +1118,11 @@ export function NewSession(props: {
+         }
+ 
+         const savedLaunch = loadPreferredLaunchSettings(machineId, agent)
++        const hubDefaults = hubPeerSpawnDefaultsRef.current
+         const preferred = resolvePreferredLaunchSettings(
+             agent,
+             savedLaunch,
+-            hubPermissionModeRef.current
++            hubDefaults && resolvePeerSpawnConfig({ agent }, hubDefaults).permissionMode
+         )
+ 
+         // Model always seeds from the hub flavor default (Settings → Agents), never last-used.
+@@ -1136,7 +1137,7 @@ export function NewSession(props: {
+             setNativePermissionMode(preferred.permissionMode ?? resolvePermissionModeForFlavor('default', agent))
+         }
+         if (agent === 'grok' && !editedPermissionRef.current) {
+-            const hubMode = hubPermissionModeRef.current
++            const hubMode = hubDefaults?.permissionMode
+             if (
+                 hubMode === 'default'
+                 || hubMode === 'auto'
+@@ -2134,7 +2135,8 @@ export function NewSession(props: {
+                 const result = await props.api.importPiSessions({
+                     sessionIds: [selectedPiImportSession.id],
+                     cwd: selectedPiImportSession.cwd ?? trimmedDirectory,
+-                    machineId: piImport.machineId ?? machineId
++                    machineId: piImport.machineId ?? machineId,
++                    permissionMode: nativePermissionMode
+                 })
+                 const imported = result.results.find((item) => item.piSessionId === selectedPiImportSession.id)
+                 if (imported?.error) {
+diff --git a/web/src/components/NewSession/preferences.test.ts b/web/src/components/NewSession/preferences.test.ts
+index 7d446a91ec0e32ea9c9c2b29123790add1fe7e15..4904ab0118ff36f30f5695a12369c7189e316bee 100644
+--- a/web/src/components/NewSession/preferences.test.ts
++++ b/web/src/components/NewSession/preferences.test.ts
+@@ -97,7 +97,8 @@ describe('NewSession preferences', () => {
+         expect(resolvePreferredLaunchSettings('codex', null, 'read-only').permissionMode).toBe('read-only')
+         expect(resolvePreferredLaunchSettings('codex', null, 'acceptEdits').permissionMode).toBe('default')
+         expect(resolvePreferredLaunchSettings('codex', null).permissionMode).toBe('default')
+-        expect(resolvePreferredLaunchSettings('pi', null, 'yolo').permissionMode).toBeUndefined()
++        expect(resolvePreferredLaunchSettings('pi', null, 'yolo').permissionMode).toBe('yolo')
++        expect(resolvePreferredLaunchSettings('dsh', null, 'yolo').permissionMode).toBeUndefined()
+     })
+ 
+     it('seeds New Session agent and permission from hub peerSpawnDefaults', () => {
+diff --git a/web/src/routes/settings/general.tsx b/web/src/routes/settings/general.tsx
+index 8d429b24a2786f1185edb77431a55a7f89300c35..91e4881e3db69f2e37e2213bb9bfb51f1c4de064 100644
+--- a/web/src/routes/settings/general.tsx
++++ b/web/src/routes/settings/general.tsx
+@@ -75,7 +75,9 @@ export default function SettingsGeneralPage() {
+ 
+     const peerDefaults = hubSettingsQuery.data?.peerSpawnDefaults
+     const agentOptions = CREATABLE_AGENT_FLAVORS.map((value) => ({ value, label: value }))
+-    const permissionOptions = getPermissionModesForFlavor(peerDefaults?.agent).map((mode) => ({
++    // Pi never takes the hub default: its yolo is chosen per session.
++    const permissionModes = peerDefaults?.agent === 'pi' ? [] : getPermissionModesForFlavor(peerDefaults?.agent)
++    const permissionOptions = permissionModes.map((mode) => ({
+         value: mode,
+         label: getPermissionModeLabel(mode)
+     }))

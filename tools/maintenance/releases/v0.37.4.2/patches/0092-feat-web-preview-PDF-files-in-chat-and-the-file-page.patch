@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 17:46:28 +0000
+Subject: [PATCH 92/96] feat(web): preview PDF files in chat and the file page
+
+PDFs sent with display_media only got a download card, and the file page
+called them binary. Show both in the browser's own viewer, with a link to
+open the file in a new window for browsers that have no inline viewer.
+
+Only content with a PDF signature is given the application/pdf type.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .../ToolMessage.generatedMedia.test.tsx       | 34 +++++++-
+ .../AssistantChat/messages/ToolMessage.tsx    | 37 +++++----
+ web/src/components/PdfPreview.tsx             | 34 ++++++++
+ web/src/lib/pdf.ts                            | 23 ++++++
+ .../routes/sessions/file.pdfPreview.test.tsx  | 80 +++++++++++++++++++
+ web/src/routes/sessions/file.tsx              | 26 +++++-
+ web/src/test/setup.ts                         | 12 +++
+ 7 files changed, 227 insertions(+), 19 deletions(-)
+ create mode 100644 web/src/components/PdfPreview.tsx
+ create mode 100644 web/src/lib/pdf.ts
+ create mode 100644 web/src/routes/sessions/file.pdfPreview.test.tsx
+
+diff --git a/web/src/components/AssistantChat/messages/ToolMessage.generatedMedia.test.tsx b/web/src/components/AssistantChat/messages/ToolMessage.generatedMedia.test.tsx
+index 023164eca4a3ee74a4e96544f960eebc97100262..18f0fc227c3aecb235c7805cb1992b61a99ed4b6 100644
+--- a/web/src/components/AssistantChat/messages/ToolMessage.generatedMedia.test.tsx
++++ b/web/src/components/AssistantChat/messages/ToolMessage.generatedMedia.test.tsx
+@@ -8,6 +8,7 @@ import type { HappyChatContextValue } from '@/components/AssistantChat/context'
+ 
+ function renderCard(options: {
+     mimeType: string | null
++    fileName?: string
+     locale?: 'en' | 'zh-CN' | 'ru'
+     getGeneratedImageBlob?: ReturnType<typeof vi.fn>
+ }) {
+@@ -43,7 +44,7 @@ function renderCard(options: {
+                         localId: null,
+                         createdAt: 1,
+                         imageId: 'img-1',
+-                        fileName: 'clip.mp4',
++                        fileName: options.fileName ?? 'clip.mp4',
+                         mimeType: options.mimeType,
+                     }}
+                 />
+@@ -367,4 +368,35 @@ describe('GeneratedImageCard media fetch', () => {
+         expect(screen.getByRole('link', { name: /Download clip\.mp4/ }).closest('[data-hapi-generated-media-id]')).toHaveAttribute('data-hapi-generated-media-loaded', 'true')
+         expect(screen.getByRole('link', { name: /Download clip\.mp4/ })).toHaveAttribute('data-hapi-generated-media-download', 'true')
+     })
++
++    it('previews PDF content next to its download link', async () => {
++        renderCard({
++            mimeType: 'application/octet-stream',
++            fileName: 'report.pdf',
++            getGeneratedImageBlob: vi.fn(async () => new Blob(['%PDF-1.7'], { type: 'application/octet-stream' })),
++        })
++        const createObjectURL = vi.spyOn(URL, 'createObjectURL')
++        try {
++            fireEvent.click(screen.getByRole('button', { name: 'Load PDF' }))
++
++            const frame = await screen.findByTitle('report.pdf')
++            const download = screen.getByRole('link', { name: /Download report\.pdf/ })
++            expect(frame).toHaveAttribute('src', `${download.getAttribute('href')}#navpanes=0`)
++            expect(createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }))
++        } finally {
++            createObjectURL.mockRestore()
++        }
++    })
++
++    it('does not preview a .pdf file without a PDF signature', async () => {
++        renderCard({
++            mimeType: 'application/octet-stream',
++            fileName: 'report.pdf',
++            getGeneratedImageBlob: vi.fn(async () => new Blob(['<script>'], { type: 'text/html' })),
++        })
++        fireEvent.click(screen.getByRole('button', { name: 'Load PDF' }))
++
++        await screen.findByRole('link', { name: /Download report\.pdf/ })
++        expect(document.querySelector('iframe')).toBeNull()
++    })
+ })
+diff --git a/web/src/components/AssistantChat/messages/ToolMessage.tsx b/web/src/components/AssistantChat/messages/ToolMessage.tsx
+index ad67c295b7d1f5692f44dba686e75b6eab507ae6..c6ec42c7f3e43f5534ebda24a4fdfcbf81fda2f4 100644
+--- a/web/src/components/AssistantChat/messages/ToolMessage.tsx
++++ b/web/src/components/AssistantChat/messages/ToolMessage.tsx
+@@ -16,9 +16,11 @@ import { CliOutputBlock } from '@/components/CliOutputBlock'
+ import { UserBubbleContent, getUserBubbleClassName, shouldShowMessageStatus } from '@/components/AssistantChat/messages/user-bubble'
+ import { ImagePreview } from '@/components/ImagePreview'
+ import { FileIcon } from '@/components/FileIcon'
++import { PdfPreview } from '@/components/PdfPreview'
+ import { useTranslation } from '@/lib/use-translation'
+ import { useOpenExternalLinksInNewTab } from '@/hooks/useOpenExternalLinksInNewTab'
+ import { inlineMediaLabelKey, isInlineAudioMimeType, isInlineImageMimeType, isInlineVideoMimeType } from '@/lib/generatedInlineMedia'
++import { asPdfBlob, isPdfFileName } from '@/lib/pdf'
+ 
+ function isToolCallBlock(value: unknown): value is ToolCallBlock {
+     if (!isObject(value)) return false
+@@ -135,6 +137,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+     const { t } = useTranslation()
+     const [objectUrl, setObjectUrl] = useState<string | null>(null)
+     const [fileSize, setFileSize] = useState<number | undefined>(undefined)
++    const [isPdf, setIsPdf] = useState(false)
+     const [hasError, setHasError] = useState(false)
+     const [imageStyle, setImageStyle] = useState<CSSProperties | undefined>(undefined)
+     const [loadMedia, setLoadMedia] = useState(false)
+@@ -176,6 +179,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+         }
+         setObjectUrl(null)
+         setFileSize(undefined)
++        setIsPdf(false)
+         setImageStyle(undefined)
+         setIsFetching(true)
+         // Clear a previous failure only when we moved to a different block. On a
+@@ -187,9 +191,10 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+         }
+ 
+         void ctx.api.getGeneratedImageBlob(ctx.sessionId, props.block.imageId)
+-            .then((blob) => {
++            .then(async (blob) => {
++                const pdfBlob = isFile ? await asPdfBlob(blob) : null
+                 if (disposed) return
+-                const nextObjectUrl = URL.createObjectURL(blob)
++                const nextObjectUrl = URL.createObjectURL(pdfBlob ?? blob)
+                 if (objectUrlRef.current) {
+                     URL.revokeObjectURL(objectUrlRef.current)
+                 }
+@@ -202,6 +207,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+                     && document.activeElement === retryButtonRef.current
+                 setObjectUrl(nextObjectUrl)
+                 setFileSize(blob.size)
++                setIsPdf(pdfBlob !== null)
+                 if (isImage) {
+                     setImageStyle(undefined)
+                     const probe = new Image()
+@@ -231,7 +237,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+         return () => {
+             disposed = true
+         }
+-    }, [ctx.api, ctx.sessionId, props.block.imageId, isImage, shouldFetch, loadRetryCount])
++    }, [ctx.api, ctx.sessionId, props.block.imageId, isImage, isFile, shouldFetch, loadRetryCount])
+ 
+     useEffect(() => {
+         if (!objectUrl || !restoreFocusRef.current) return
+@@ -253,7 +259,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+     return (
+         <div
+             ref={cardRef}
+-            className="w-fit max-w-[92%] rounded-2xl border border-[var(--app-border)] bg-[var(--app-tool-card-bg)] p-3"
++            className={`${isPdf && objectUrl ? 'w-full' : 'w-fit'} max-w-[92%] rounded-2xl border border-[var(--app-border)] bg-[var(--app-tool-card-bg)] p-3`}
+             data-hapi-generated-media-id={props.block.imageId}
+             data-hapi-generated-media-file-name={props.block.fileName}
+             data-hapi-generated-media-loaded={isFile && objectUrl ? 'true' : undefined}
+@@ -279,15 +285,18 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+                         className="w-full min-w-[12rem]"
+                     />
+                 ) : isFile ? (
+-                    <a
+-                        href={objectUrl}
+-                        download={props.block.fileName}
+-                        data-hapi-generated-media-download="true"
+-                        className="flex items-center gap-3 rounded-xl border border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-4 py-3 text-sm font-medium text-[var(--app-fg)]"
+-                    >
+-                        <FileIcon fileName={props.block.fileName} size={24} />
+-                        <span className="min-w-0 truncate">Download {props.block.fileName}</span>
+-                    </a>
++                    <div className="flex flex-col gap-2">
++                        <a
++                            href={objectUrl}
++                            download={props.block.fileName}
++                            data-hapi-generated-media-download="true"
++                            className="flex items-center gap-3 rounded-xl border border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-4 py-3 text-sm font-medium text-[var(--app-fg)]"
++                        >
++                            <FileIcon fileName={props.block.fileName} size={24} />
++                            <span className="min-w-0 truncate">Download {props.block.fileName}</span>
++                        </a>
++                        {isPdf ? <PdfPreview src={objectUrl} fileName={props.block.fileName} /> : null}
++                    </div>
+                 ) : (
+                     <div className="flex w-fit max-w-full items-center justify-center rounded-xl bg-[var(--app-subtle-bg)]">
+                         <ImagePreview
+@@ -329,7 +338,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+                     data-hapi-generated-media-download={isFile ? 'true' : undefined}
+                     className="flex h-48 w-72 max-w-full items-center justify-center rounded-xl border border-[var(--app-border)] bg-[var(--app-subtle-bg)] text-sm font-medium text-[var(--app-fg)]"
+                 >
+-                    {isVideo ? 'Load video' : isAudio ? 'Load audio' : 'Prepare download'}
++                    {isVideo ? 'Load video' : isAudio ? 'Load audio' : isPdfFileName(props.block.fileName) ? 'Load PDF' : 'Prepare download'}
+                 </button>
+             ) : (
+                 <div className="h-48 w-72 max-w-full animate-pulse rounded-xl bg-[var(--app-subtle-bg)]" />
+diff --git a/web/src/components/PdfPreview.tsx b/web/src/components/PdfPreview.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..509f7453fe5a15c1736d005fc963e6e884503306
+--- /dev/null
++++ b/web/src/components/PdfPreview.tsx
+@@ -0,0 +1,34 @@
++import { useTranslation } from '@/lib/use-translation'
++
++/**
++ * Shows a PDF blob URL in the browser's own viewer. Browsers without an inline
++ * viewer (Android Chrome) report `pdfViewerEnabled === false` and only get the
++ * link, which hands the file to the system viewer. The iframe is not sandboxed
++ * because Chrome refuses to load its PDF viewer in a sandboxed frame; callers
++ * must pass a blob typed `application/pdf`, which never runs as a HAPI page.
++ */
++export function PdfPreview(props: { src: string; fileName: string }) {
++    const { t } = useTranslation()
++
++    return (
++        // Share Turn snapshots cannot reuse a blob URL or capture a viewer, so they leave this out.
++        <div data-hapi-share-action="true" className="flex w-full flex-col gap-2">
++            <a
++                href={props.src}
++                target="_blank"
++                rel="noopener noreferrer"
++                className="self-end rounded px-2 py-1 text-xs text-[var(--app-hint)] hover:bg-[var(--app-subtle-bg)] hover:text-[var(--app-fg)]"
++            >
++                {t('file.page.htmlOpenInNewWindow')}
++            </a>
++            {navigator.pdfViewerEnabled !== false ? (
++                <iframe
++                    // Chrome's thumbnail sidebar would take half of a chat card.
++                    src={`${props.src}#navpanes=0`}
++                    title={props.fileName}
++                    className="block h-[75dvh] w-full rounded-md border border-[var(--app-border)] bg-white"
++                />
++            ) : null}
++        </div>
++    )
++}
+diff --git a/web/src/lib/pdf.ts b/web/src/lib/pdf.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d59a16ccbfd4f9485c2cd124516bc46693dbb80f
+--- /dev/null
++++ b/web/src/lib/pdf.ts
+@@ -0,0 +1,23 @@
++const PDF_MIME_TYPE = 'application/pdf'
++
++const PDF_SIGNATURE = '%PDF-'
++
++export function isPdfFileName(fileName: string): boolean {
++    return /\.pdf$/i.test(fileName)
++}
++
++/**
++ * The file name and declared MIME type are not trusted: only content with a PDF
++ * signature gets the `application/pdf` type that lets a browser viewer open it.
++ */
++export async function asPdfBlob(blob: Blob): Promise<Blob | null> {
++    const header = await blob.slice(0, PDF_SIGNATURE.length).text()
++    return header === PDF_SIGNATURE ? blob.slice(0, blob.size, PDF_MIME_TYPE) : null
++}
++
++export function base64ToPdfBlob(base64Content: string): Blob | null {
++    // 8 base64 characters hold the first 6 bytes, enough for the signature.
++    if (!atob(base64Content.slice(0, 8)).startsWith(PDF_SIGNATURE)) return null
++    const bytes = Uint8Array.from(atob(base64Content), (char) => char.charCodeAt(0))
++    return new Blob([bytes], { type: PDF_MIME_TYPE })
++}
+diff --git a/web/src/routes/sessions/file.pdfPreview.test.tsx b/web/src/routes/sessions/file.pdfPreview.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..19fac591496ae46f99bcc6a8b78d8438476511a6
+--- /dev/null
++++ b/web/src/routes/sessions/file.pdfPreview.test.tsx
+@@ -0,0 +1,80 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { render, screen, waitFor } from '@testing-library/react'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { I18nProvider } from '@/lib/i18n-context'
++import { encodeBase64 } from '@/lib/utils'
++import FilePage from './file'
++
++const readSessionFileMock = vi.hoisted(() => vi.fn())
++
++vi.mock('@tanstack/react-router', () => ({
++    useParams: () => ({ sessionId: 'session-1' }),
++    useSearch: () => ({ path: encodeBase64('docs/report.pdf'), staged: undefined })
++}))
++
++vi.mock('@/lib/app-context', () => ({
++    useAppContext: () => ({
++        api: {
++            getGitDiffFile: async () => ({ success: true, stdout: 'Binary files a/docs/report.pdf and b/docs/report.pdf differ' }),
++            readSessionFile: readSessionFileMock
++        }
++    })
++}))
++
++vi.mock('@/hooks/useAppGoBack', () => ({ useAppGoBack: () => vi.fn() }))
++
++vi.mock('@/lib/shiki', () => ({
++    langAlias: {},
++    useShikiHighlighter: (content: string) => content
++}))
++
++function renderPage() {
++    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
++    return render(
++        <QueryClientProvider client={queryClient}>
++            <I18nProvider>
++                <FilePage />
++            </I18nProvider>
++        </QueryClientProvider>
++    )
++}
++
++describe('FilePage PDF preview', () => {
++    beforeEach(() => {
++        window.localStorage.clear()
++    })
++
++    afterEach(() => {
++        Reflect.deleteProperty(navigator, 'pdfViewerEnabled')
++    })
++
++    it('shows a PDF in the browser viewer even when the file has a diff', async () => {
++        readSessionFileMock.mockResolvedValue({ success: true, content: btoa('%PDF-1.7\n\0\xff') })
++        renderPage()
++
++        const frame = await screen.findByTitle('report.pdf')
++        expect(frame.tagName).toBe('IFRAME')
++        const href = screen.getByRole('link', { name: 'Open in new window' }).getAttribute('href')
++        expect(href).toMatch(/^blob:/)
++        expect(frame).toHaveAttribute('src', `${href}#navpanes=0`)
++    })
++
++    it('offers only the link when the browser has no inline PDF viewer', async () => {
++        Object.defineProperty(navigator, 'pdfViewerEnabled', { configurable: true, value: false })
++        readSessionFileMock.mockResolvedValue({ success: true, content: btoa('%PDF-1.7\n\0\xff') })
++        renderPage()
++
++        await screen.findByRole('link', { name: 'Open in new window' })
++        expect(document.querySelector('iframe')).toBeNull()
++    })
++
++    it('does not open other content as a PDF', async () => {
++        readSessionFileMock.mockResolvedValue({ success: true, content: btoa('<script>alert(1)</script>') })
++        renderPage()
++
++        await waitFor(() => {
++            expect(screen.getByText('<script>alert(1)</script>')).toBeInTheDocument()
++        })
++        expect(document.querySelector('iframe')).toBeNull()
++    })
++})
+diff --git a/web/src/routes/sessions/file.tsx b/web/src/routes/sessions/file.tsx
+index 6c3c1d6f24d8da91f6b72f4fca321ef05d99541f..3a018c7fb7007663816373940b84206a7a732328 100644
+--- a/web/src/routes/sessions/file.tsx
++++ b/web/src/routes/sessions/file.tsx
+@@ -15,6 +15,7 @@ import { decodeBase64 } from '@/lib/utils'
+ import { ImagePreview } from '@/components/ImagePreview'
+ import { MarkdownRenderer } from '@/components/MarkdownRenderer'
+ import { HtmlFilePreview } from '@/components/HtmlFilePreview'
++import { PdfPreview } from '@/components/PdfPreview'
+ import { isHtmlFile } from '@/lib/file-html-preview'
+ import { ExpandableErrorMessage } from '@/components/ExpandableErrorMessage'
+ import { formatFileMetadata } from '@/lib/file-metadata'
+@@ -26,6 +27,7 @@ import {
+     type MarkdownPreviewMode,
+ } from '@/lib/file-markdown-preview'
+ import { downloadBase64File } from '@/lib/file-download'
++import { base64ToPdfBlob, isPdfFileName } from '@/lib/pdf'
+ import { ScrollableTitle } from '@/components/ScrollableTitle'
+ import { useCodeWrap } from '@/hooks/useCodeWrap'
+ import { useSession } from '@/hooks/queries/useSession'
+@@ -237,6 +239,7 @@ export default function FilePage() {
+     const imageMimeType = useMemo(() => resolveImageMimeType(filePath), [filePath])
+     const markdownFile = useMemo(() => isMarkdownFile(filePath), [filePath])
+     const htmlFile = useMemo(() => isHtmlFile(filePath), [filePath])
++    const pdfFile = isPdfFileName(filePath)
+     const previewableFile = markdownFile || htmlFile
+ 
+     const diffQuery = useQuery({
+@@ -278,11 +281,24 @@ export default function FilePage() {
+         ? `data:${imageMimeType};base64,${fileContentResult.content}`
+         : null
+ 
++    const pdfContent = pdfFile && fileContentResult?.success ? fileContentResult.content : undefined
++    const pdfBlob = useMemo(() => pdfContent ? base64ToPdfBlob(pdfContent) : null, [pdfContent])
++    const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null)
++    useEffect(() => {
++        if (!pdfBlob) return
++        const url = URL.createObjectURL(pdfBlob)
++        setPdfPreviewUrl(url)
++        return () => {
++            setPdfPreviewUrl(null)
++            URL.revokeObjectURL(url)
++        }
++    }, [pdfBlob])
++
+     const language = useMemo(() => imageMimeType ? undefined : resolveLanguage(filePath), [filePath, imageMimeType])
+     const [markdownMode, setMarkdownMode] = useState<MarkdownPreviewMode>(getInitialMarkdownPreviewMode)
+     const showMarkdownSource = !previewableFile || markdownMode === 'source'
+     const highlighted = useShikiHighlighter(
+-        imageMimeType || (previewableFile && !showMarkdownSource) ? '' : decodedContent,
++        imageMimeType || pdfBlob || (previewableFile && !showMarkdownSource) ? '' : decodedContent,
+         language
+     )
+     const contentSizeBytes = useMemo(
+@@ -378,7 +394,7 @@ export default function FilePage() {
+     }
+ 
+     useEffect(() => {
+-        if (imageMimeType) {
++        if (imageMimeType || pdfFile) {
+             setDisplayMode('file')
+             return
+         }
+@@ -389,7 +405,7 @@ export default function FilePage() {
+         if (diffFailed) {
+             setDisplayMode('file')
+         }
+-    }, [diffSuccess, diffFailed, diffContent, imageMimeType])
++    }, [diffSuccess, diffFailed, diffContent, imageMimeType, pdfFile])
+ 
+     const loading = diffQuery.isLoading || fileQuery.isLoading
+     const fileError = fileContentResult && !fileContentResult.success
+@@ -441,7 +457,7 @@ export default function FilePage() {
+                     {canDownload ? (
+                         <button
+                             type="button"
+-                            onClick={() => downloadBase64File(fileName, fileContentResult!.content!, imageMimeType)}
++                            onClick={() => downloadBase64File(fileName, fileContentResult!.content!, pdfBlob?.type ?? imageMimeType)}
+                             className="shrink-0 rounded p-1 text-[var(--app-hint)] hover:bg-[var(--app-subtle-bg)] hover:text-[var(--app-fg)] transition-colors"
+                             title={t('file.page.download')}
+                         >
+@@ -527,6 +543,8 @@ export default function FilePage() {
+                                 label={t('file.page.imagePreviewAlt', { name: fileName })}
+                                 fileSize={fileContentResult?.size}
+                             />
++                        ) : pdfPreviewUrl ? (
++                            <PdfPreview src={pdfPreviewUrl} fileName={fileName} />
+                         ) : binaryFile ? (
+                             <div className="text-sm text-[var(--app-hint)]">
+                                 {t('file.page.binary')}
+diff --git a/web/src/test/setup.ts b/web/src/test/setup.ts
+index c0530250fc13b42d0d482b1f3d552ad9d752bb47..f24877829477ec4cb3b5fe5935c740f3d237b85c 100644
+--- a/web/src/test/setup.ts
++++ b/web/src/test/setup.ts
+@@ -15,6 +15,18 @@ for (const name of ['localStorage', 'sessionStorage'] as const) {
+     Object.defineProperty(window, name, { value: storage, configurable: true })
+ }
+ 
++// jsdom's Blob has no text(), which every supported browser provides.
++if (typeof Blob.prototype.text !== 'function') {
++    Blob.prototype.text = function (this: Blob) {
++        return new Promise((resolve, reject) => {
++            const reader = new FileReader()
++            reader.onload = () => resolve(reader.result as string)
++            reader.onerror = () => reject(reader.error)
++            reader.readAsText(this)
++        })
++    }
++}
++
+ if (!('IntersectionObserver' in globalThis)) {
+     class MockIntersectionObserver implements IntersectionObserver {
+         readonly root = null

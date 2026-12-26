@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 18:48:11 +0000
+Subject: [PATCH 93/96] fix(web): detect PDFs with bytes before the signature
+
+PDF viewers accept the header within the first 1024 bytes, so do the same
+for files named .pdf. Invalid base64 no longer throws while rendering.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .../AssistantChat/messages/ToolMessage.tsx    |  4 +--
+ web/src/lib/pdf.test.ts                       | 26 +++++++++++++++++
+ web/src/lib/pdf.ts                            | 28 +++++++++++++------
+ 3 files changed, 47 insertions(+), 11 deletions(-)
+ create mode 100644 web/src/lib/pdf.test.ts
+
+diff --git a/web/src/components/AssistantChat/messages/ToolMessage.tsx b/web/src/components/AssistantChat/messages/ToolMessage.tsx
+index c6ec42c7f3e43f5534ebda24a4fdfcbf81fda2f4..f4cccee9d5bc0887f3ee52403ddb8ddf16f50495 100644
+--- a/web/src/components/AssistantChat/messages/ToolMessage.tsx
++++ b/web/src/components/AssistantChat/messages/ToolMessage.tsx
+@@ -192,7 +192,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+ 
+         void ctx.api.getGeneratedImageBlob(ctx.sessionId, props.block.imageId)
+             .then(async (blob) => {
+-                const pdfBlob = isFile ? await asPdfBlob(blob) : null
++                const pdfBlob = isFile ? await asPdfBlob(blob, props.block.fileName) : null
+                 if (disposed) return
+                 const nextObjectUrl = URL.createObjectURL(pdfBlob ?? blob)
+                 if (objectUrlRef.current) {
+@@ -237,7 +237,7 @@ export function GeneratedImageCard(props: { block: GeneratedImageBlock }) {
+         return () => {
+             disposed = true
+         }
+-    }, [ctx.api, ctx.sessionId, props.block.imageId, isImage, isFile, shouldFetch, loadRetryCount])
++    }, [ctx.api, ctx.sessionId, props.block.imageId, props.block.fileName, isImage, isFile, shouldFetch, loadRetryCount])
+ 
+     useEffect(() => {
+         if (!objectUrl || !restoreFocusRef.current) return
+diff --git a/web/src/lib/pdf.test.ts b/web/src/lib/pdf.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..66577ca8bffb418a170d1e338574b333406e5591
+--- /dev/null
++++ b/web/src/lib/pdf.test.ts
+@@ -0,0 +1,26 @@
++import { describe, expect, it } from 'vitest'
++import { asPdfBlob, base64ToPdfBlob } from './pdf'
++
++const SHIFTED_PDF = '\n\n%PDF-1.7'
++
++describe('PDF detection', () => {
++    it('accepts a .pdf file with bytes before the signature', async () => {
++        expect((await asPdfBlob(new Blob([SHIFTED_PDF]), 'report.pdf'))?.type).toBe('application/pdf')
++        expect(base64ToPdfBlob(btoa(SHIFTED_PDF))?.type).toBe('application/pdf')
++    })
++
++    it('needs the signature first when the name is not .pdf', async () => {
++        expect((await asPdfBlob(new Blob(['%PDF-1.7']), 'Report'))?.type).toBe('application/pdf')
++        expect(await asPdfBlob(new Blob(["const signature = '%PDF-'"]), 'pdf.ts')).toBeNull()
++    })
++
++    it('ignores a signature past the header area', async () => {
++        const content = ' '.repeat(1024) + '%PDF-1.7'
++        expect(await asPdfBlob(new Blob([content]), 'report.pdf')).toBeNull()
++        expect(base64ToPdfBlob(btoa(content))).toBeNull()
++    })
++
++    it('returns null for invalid base64', () => {
++        expect(base64ToPdfBlob('%%%')).toBeNull()
++    })
++})
+diff --git a/web/src/lib/pdf.ts b/web/src/lib/pdf.ts
+index d59a16ccbfd4f9485c2cd124516bc46693dbb80f..b898f8813462f046931ba31dde565185e091a3fc 100644
+--- a/web/src/lib/pdf.ts
++++ b/web/src/lib/pdf.ts
+@@ -2,22 +2,32 @@ const PDF_MIME_TYPE = 'application/pdf'
+ 
+ const PDF_SIGNATURE = '%PDF-'
+ 
++// PDF viewers accept other bytes before the signature, up to this offset.
++const PDF_HEADER_BYTES = 1024
++
+ export function isPdfFileName(fileName: string): boolean {
+     return /\.pdf$/i.test(fileName)
+ }
+ 
+ /**
+- * The file name and declared MIME type are not trusted: only content with a PDF
+- * signature gets the `application/pdf` type that lets a browser viewer open it.
++ * The declared MIME type is not trusted: only content with a PDF signature gets
++ * the `application/pdf` type that lets a browser viewer open it. Without a
++ * `.pdf` name the signature must come first, so text that mentions it stays text.
+  */
+-export async function asPdfBlob(blob: Blob): Promise<Blob | null> {
+-    const header = await blob.slice(0, PDF_SIGNATURE.length).text()
+-    return header === PDF_SIGNATURE ? blob.slice(0, blob.size, PDF_MIME_TYPE) : null
++export async function asPdfBlob(blob: Blob, fileName: string): Promise<Blob | null> {
++    const headerBytes = isPdfFileName(fileName) ? PDF_HEADER_BYTES : PDF_SIGNATURE.length
++    const header = await blob.slice(0, headerBytes).text()
++    return header.includes(PDF_SIGNATURE) ? blob.slice(0, blob.size, PDF_MIME_TYPE) : null
+ }
+ 
++/** For content of a `.pdf` file; null when it is not a PDF or not valid base64. */
+ export function base64ToPdfBlob(base64Content: string): Blob | null {
+-    // 8 base64 characters hold the first 6 bytes, enough for the signature.
+-    if (!atob(base64Content.slice(0, 8)).startsWith(PDF_SIGNATURE)) return null
+-    const bytes = Uint8Array.from(atob(base64Content), (char) => char.charCodeAt(0))
+-    return new Blob([bytes], { type: PDF_MIME_TYPE })
++    let binary: string
++    try {
++        binary = atob(base64Content)
++    } catch {
++        return null
++    }
++    if (!binary.slice(0, PDF_HEADER_BYTES).includes(PDF_SIGNATURE)) return null
++    return new Blob([Uint8Array.from(binary, (char) => char.charCodeAt(0))], { type: PDF_MIME_TYPE })
+ }

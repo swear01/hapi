@@ -1,0 +1,866 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 22:45:57 +0800
+Subject: [PATCH 89/96] fix(session): suspend without archiving and fence
+ restarts against attached jobs
+
+---
+ cli/src/agent/runnerLifecycle.test.ts         |  13 ++
+ cli/src/agent/runnerLifecycle.ts              |  17 ++-
+ cli/src/agent/sessionRestart.ts               |  15 ++
+ cli/src/agy/runAgy.ts                         |   2 +-
+ .../claude/registerKillSessionHandler.test.ts |  13 ++
+ cli/src/claude/registerKillSessionHandler.ts  |  10 ++
+ .../codex/shared/frontend.integration.test.ts |  11 ++
+ cli/src/codex/shared/runtime.ts               |  13 ++
+ docs/guide/configuration.md                   |   2 +-
+ docs/guide/session-jobs.md                    |   2 +
+ hub/src/sync/rpcGateway.ts                    |  10 ++
+ hub/src/sync/sessionBuildRestart.test.ts      | 100 +++++++------
+ hub/src/sync/sessionBuildRestart.ts           |   4 +-
+ hub/src/sync/sessionJobWake.engine.test.ts    |  20 +++
+ hub/src/sync/syncEngine.ts                    | 139 ++++++++++++------
+ hub/src/web/routes/sessions-jobs.test.ts      |  23 +++
+ hub/src/web/routes/sessions.ts                |   8 +
+ shared/src/rpcMethods.ts                      |   1 +
+ 18 files changed, 311 insertions(+), 92 deletions(-)
+ create mode 100644 cli/src/agent/sessionRestart.ts
+
+diff --git a/cli/src/agent/runnerLifecycle.test.ts b/cli/src/agent/runnerLifecycle.test.ts
+index e6f82f5e04300990ed415a89112ed77f1221c4b1..566278ce5a4a62fcc84465b523c4d0797e3063ed 100644
+--- a/cli/src/agent/runnerLifecycle.test.ts
++++ b/cli/src/agent/runnerLifecycle.test.ts
+@@ -51,6 +51,19 @@ describe('createRunnerLifecycle', () => {
+         });
+     });
+ 
++    it('suspends without archiving or deleting pending uploads', async () => {
++        const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never)
++        try {
++            const session = createMockApiSessionWithMetadataCapture()
++            const worker = createRunnerLifecycle({ session, logTag: 'test' })
++            worker.suspendAndExit()
++            await worker.cleanup()
++            expect(session.metadataWrites).toEqual([])
++            expect(session.sendSessionDeath).toHaveBeenCalledWith('terminated', { preserveUploads: true })
++            expect(session.close).toHaveBeenCalledOnce()
++        } finally { exit.mockRestore() }
++    })
++
+     // --- D-9: hasExplicitSessionEndReason ---
+ 
+     describe('hasExplicitSessionEndReason', () => {
+diff --git a/cli/src/agent/runnerLifecycle.ts b/cli/src/agent/runnerLifecycle.ts
+index f35a782ed6610e13d4955882f50229b6c8de7f56..e0f6f85bb8342a5e97d7806a6809fe4cffed71be 100644
+--- a/cli/src/agent/runnerLifecycle.ts
++++ b/cli/src/agent/runnerLifecycle.ts
+@@ -19,6 +19,7 @@ export type RunnerLifecycle = {
+     markCrash: (error: unknown) => void
+     cleanup: () => Promise<void>
+     cleanupConfirmed: (options?: { timeoutMs?: number }) => Promise<void>
++    suspendAndExit: () => void
+     cleanupAndExit: (codeOverride?: number) => Promise<void>
+     registerProcessHandlers: () => void
+ }
+@@ -75,7 +76,14 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+         }
+     }
+ 
+-    const archiveAndClose = async () => {
++    let suspending = false
++    const closeSession = async () => {
++        if (suspending) {
++            options.session.sendSessionDeath('terminated', { preserveUploads: true })
++            await options.session.flush({ timeoutMs: 1_000 })
++            await options.session.close()
++            return
++        }
+         options.session.updateMetadata((currentMetadata) => ({
+             ...currentMetadata,
+             lifecycleState: 'archived',
+@@ -102,7 +110,7 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+             try {
+                 options.stopKeepAlive?.()
+                 await options.onBeforeClose?.()
+-                await archiveAndClose()
++                await closeSession()
+                 debugBestEffort(`${logPrefix} Cleanup complete`)
+             } finally {
+                 try {
+@@ -273,6 +281,11 @@ export function createRunnerLifecycle(options: RunnerLifecycleOptions): RunnerLi
+         markCrash,
+         cleanup,
+         cleanupConfirmed,
++        suspendAndExit() {
++            if (cleanupStarted) throw new Error('Session is already closing')
++            suspending = true
++            void cleanupAndExit()
++        },
+         cleanupAndExit,
+         registerProcessHandlers
+     }
+diff --git a/cli/src/agent/sessionRestart.ts b/cli/src/agent/sessionRestart.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0abdfa209569063dbd9c016e574acf3ade4bcf29
+--- /dev/null
++++ b/cli/src/agent/sessionRestart.ts
+@@ -0,0 +1,15 @@
++import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
++import type { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager'
++import { getProcessStartMarker } from '@/utils/process'
++
++/** Never alias this to KillSession: older clients must refuse, not archive. */
++export function registerSuspendForRestart(rpc: RpcHandlerManager, suspend: () => void | Promise<void>): void {
++    rpc.registerHandler(RPC_METHODS.SuspendForRestart, async (raw: unknown) => {
++        const target = raw as { pid?: number; marker?: string } | null
++        if (target?.pid !== process.pid || !target.marker || target.marker !== getProcessStartMarker(process.pid)) {
++            throw new Error('Session generation changed before restart')
++        }
++        await suspend()
++        return { success: true }
++    })
++}
+diff --git a/cli/src/agy/runAgy.ts b/cli/src/agy/runAgy.ts
+index f08f2b35045b9e260aa251f8ba3c9fe3e5e335af..57566382cd43b6e32fda94ea92feee184a20247f 100644
+--- a/cli/src/agy/runAgy.ts
++++ b/cli/src/agy/runAgy.ts
+@@ -92,7 +92,7 @@ export async function runAgy(opts: {
+     });
+ 
+     lifecycle.registerProcessHandlers();
+-    registerKillSessionHandler(session.rpcHandlerManager, lifecycle.cleanupAndExit, session);
++    registerKillSessionHandler(session.rpcHandlerManager, lifecycle, session);
+     registerLocalHandoffHandler(session.rpcHandlerManager, lifecycle);
+ 
+     let crashed = false;
+diff --git a/cli/src/claude/registerKillSessionHandler.test.ts b/cli/src/claude/registerKillSessionHandler.test.ts
+index be275d23d98c81cc41e6026491e69e77086aafb8..f4c34ce1652af71fdde7bc6ae6406c0bf661b1d9 100644
+--- a/cli/src/claude/registerKillSessionHandler.test.ts
++++ b/cli/src/claude/registerKillSessionHandler.test.ts
+@@ -26,6 +26,19 @@ describe('registerKillSessionHandler (tiann/hapi#914)', () => {
+         }
+     }
+ 
++    it('suspends only the requested generation without invoking archive cleanup', async () => {
++        const registry = makeRegistry()
++        const lifecycle = { cleanupAndExit: vi.fn(), suspendAndExit: vi.fn(), setArchiveReason: vi.fn() }
++        registerKillSessionHandler(registry as never, lifecycle)
++        const suspend = registry.handlers.get(RPC_METHODS.SuspendForRestart)!
++        await expect(suspend({ pid: process.pid, marker: 'stale' })).rejects.toThrow('generation')
++        expect(lifecycle.suspendAndExit).not.toHaveBeenCalled()
++        await expect(suspend({ pid: process.pid, marker: 'generation' })).resolves.toEqual({ success: true })
++        expect(lifecycle.suspendAndExit).toHaveBeenCalledOnce()
++        expect(lifecycle.setArchiveReason).not.toHaveBeenCalled()
++        expect(lifecycle.cleanupAndExit).not.toHaveBeenCalled()
++    })
++
+     it('stamps archiveReason=User terminated before triggering cleanupAndExit', async () => {
+         const registry = makeRegistry()
+         const lifecycle = {
+diff --git a/cli/src/claude/registerKillSessionHandler.ts b/cli/src/claude/registerKillSessionHandler.ts
+index 4d1bfa6ba66fe979ea0c039beb44fb1fa07943b5..c4a44cb9ae716722f59518de75cef9a0b3b06996 100644
+--- a/cli/src/claude/registerKillSessionHandler.ts
++++ b/cli/src/claude/registerKillSessionHandler.ts
+@@ -2,6 +2,7 @@ import { RpcHandlerManager } from "@/api/rpc/RpcHandlerManager";
+ import { logger } from "@/lib";
+ import { DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods';
+ import { getProcessStartMarker } from '@/utils/process';
++import { registerSuspendForRestart } from '@/agent/sessionRestart';
+ import { monotonicTimeMs } from '@/utils/time';
+ 
+ interface KillSessionRequest {
+@@ -34,6 +35,7 @@ interface KillSessionResponse {
+  */
+ export interface KillSessionLifecycle {
+     cleanupAndExit: () => Promise<void>;
++    suspendAndExit?: () => void;
+     setArchiveReason?: (reason: string) => void;
+     /** Complete queued publications before the hub starts runner termination. */
+     beforeKill?: (lease?: SessionStopPreparationLease) => Promise<boolean | void>;
+@@ -54,6 +56,14 @@ export function registerKillSessionHandler(
+         : lifecycleOrCleanup;
+     const machineId = lifecycle.machineId;
+ 
++    const suspend = lifecycle.suspendAndExit;
++    if (suspend) {
++        registerSuspendForRestart(rpcHandlerManager, async () => {
++            if (await lifecycle.beforeKill?.() === false) throw new Error('Session is not ready to suspend');
++            suspend();
++        });
++    }
++
+     const exitFromHubArchive = () => {
+         logger.debug('Hub-archived metadata received; exiting CLI');
+         lifecycle.setArchiveReason?.('User terminated');
+diff --git a/cli/src/codex/shared/frontend.integration.test.ts b/cli/src/codex/shared/frontend.integration.test.ts
+index 54f7ecdfecbf1655b26fc035b124f4df4dd78416..4f6ccec51e9a971e565d88b8da56847b88132f95 100644
+--- a/cli/src/codex/shared/frontend.integration.test.ts
++++ b/cli/src/codex/shared/frontend.integration.test.ts
+@@ -265,6 +265,17 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1' || process.platf
+             runtimePids.add(Number(record(record(independent.session).metadata).hostPid));
+             await api(`/sessions/${webId}/messages`, { text: 'HELLO_WEB_CREATED', localId: randomUUID() });
+             await eventually(() => api(`/sessions/${webId}/messages`), value => hasReply(value, 'HELLO_WEB_CREATED'), 'new Web execution reply');
++            // A build restart must suspend rather than natively archive the
++            // root. Require a new process and the original thread and history.
++            const beforeRestart = record(record(independent.session).metadata);
++            const restarted = await api(`/sessions/${webId}/restart`, { force: true });
++            expect(restarted.sessionId).toBe(webId);
++            const afterRestart = record(record((await webDetail()).session).metadata);
++            runtimePids.delete(Number(beforeRestart.hostPid));
++            runtimePids.add(Number(afterRestart.hostPid));
++            expect(afterRestart.hostPid).not.toBe(beforeRestart.hostPid);
++            expect(afterRestart.codexSessionId).toBe(beforeRestart.codexSessionId);
++            expect(afterRestart.lifecycleState).not.toBe('archived');
+             const newAttachOutput = output.length;
+             const newAttached = openTerminal(['resume', webId]);
+             await eventually(async () => output.slice(newAttachOutput), text => text.includes('HELLO_WEB_CREATED'), 'attach to Web-created session');
+diff --git a/cli/src/codex/shared/runtime.ts b/cli/src/codex/shared/runtime.ts
+index b7d718f92c73552aa1e4468dc25975fc3705d021..90ce7cbe9344722e80ff3a6147ad47e2b80f227d 100644
+--- a/cli/src/codex/shared/runtime.ts
++++ b/cli/src/codex/shared/runtime.ts
+@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
+ import { randomUUID, randomBytes, createHash } from 'node:crypto';
+ import { configuration } from '@/configuration';
+ import { bootstrapSession, bootstrapExistingSession, isPreSharedCodexRow } from '@/agent/sessionFactory';
++import { registerSuspendForRestart } from '@/agent/sessionRestart';
+ import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+ import { runGit } from '@/utils/git';
+ import { getProcessStartMarker, killProcessByChildProcess } from '@/utils/process';
+@@ -413,6 +414,18 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+             await bind(root, response, false, options);
+         } else root = await create('thread/start', { ...launch.threadParams, cwd: launch.cwd }, undefined, options);
+         assertRunning();
++        if (options.startedBy === 'runner') {
++            registerSuspendForRestart(root.session.rpcHandlerManager, () => {
++                assertRunning();
++                if (roots.size !== 1 || roots.get(root.threadId) !== root || prepared.size !== 1
++                    || reservations.size || operations.size || archived.has(root)) {
++                    throw new Error('Cannot suspend a shared or changing Codex runtime');
++                }
++                // shutdown closes unarchived roots with preserveUploads. Never
++                // call end(root): even after an ACK timeout it archives natively.
++                void shutdown();
++            });
++        }
+         onReady?.({ sessionId: root.session.sessionId, runtime });
+     })();
+     void startup.catch(error => { if (!stopping) void shutdown(error); });
+diff --git a/docs/guide/configuration.md b/docs/guide/configuration.md
+index aeec7ffe0fc33bef7bf51efb61d351ca343127c1..e376cf5c0516ebc20ed426567ab269bc07484eef 100644
+--- a/docs/guide/configuration.md
++++ b/docs/guide/configuration.md
+@@ -195,7 +195,7 @@ are unset, the hub uses the `HAPI_TITLE_PROVIDER_*` connection.
+ | Variable | Default | Description |
+ |----------|---------|-------------|
+ | `HAPI_SESSION_IDLE_TIMEOUT_MS` | `43200000` (12 h) | A session that sends only keep-alives for this long, with no visible work or pending request, is shown as idle. `0` disables. |
+-| `HAPI_AUTO_RESTART_SESSIONS` | `1` | After a runner upgrade, the hub archives and reopens idle sessions so that they run the new build. `0` disables. |
++| `HAPI_AUTO_RESTART_SESSIONS` | `1` | After a runner upgrade, the hub suspends and reopens idle sessions that support safe restart. It skips sessions with running jobs or older clients without suspend support. `0` disables. |
+ | `HAPI_MAX_UPLOAD_BYTES` | `536870912` (512 MiB) | Maximum size of one uploaded file; capped at 10 GiB. The machine that receives the file checks the same variable, so set it on the hub and the CLI/runner. |
+ | `HAPI_SCRATCHLIST_MAX_ATTACHMENT_BYTES_PER_FILE` | `10485760` (10 MiB) | Scratchlist attachment limit per file. |
+ | `HAPI_SCRATCHLIST_MAX_ATTACHMENTS_PER_ENTRY` | `4` | Attachments per scratchlist entry. |
+diff --git a/docs/guide/session-jobs.md b/docs/guide/session-jobs.md
+index 38d2f18a3adbddcd3ef14de4dd4cdda649e316b4..0a8a620f1985e4eab6b7d045329fc82be3a3d710 100644
+--- a/docs/guide/session-jobs.md
++++ b/docs/guide/session-jobs.md
+@@ -27,6 +27,8 @@ Jobs enrich **Layer 0** session summaries (same layer as cite / inspect / ping).
+ 
+ ## When to attach
+ 
++**Restart safety.** A terminal wake retries while the runner reconnects. An uncertain Codex startup is not permission to stop or archive its process. HAPI refuses even a forced build restart while a job reports `running`. If the meter is stale, verify the work has actually ended before clearing it. `--detach` separates the supervisor from the launching shell, not from OS service limits or cleanup. For jobs that must survive an explicit archive or loss of their SSH connection, run the workload under an independent supervisor and attach its progress instead.
++
+ **Default is not to attach.** A job is worth the operator's list chrome only when a process must keep running after this agent goes idle *and* someone would reopen the chat to ask "how's it doing?". Short work — tests, builds, installs, typechecks, one-shot scripts — never belongs here, even when the command takes a while.
+ 
+ Attach a job **before** (or immediately when) you start process-shaped work that will keep running after the agent goes idle:
+diff --git a/hub/src/sync/rpcGateway.ts b/hub/src/sync/rpcGateway.ts
+index 48d6ca0caf05a48478c9baca653fb93323d2ddb1..609fb4e84f2072c04c1126cbd52c5e6579ecce38 100644
+--- a/hub/src/sync/rpcGateway.ts
++++ b/hub/src/sync/rpcGateway.ts
+@@ -228,6 +228,16 @@ export class RpcGateway {
+         return await this.sessionRpc(sessionId, RPC_METHODS.SetSessionConfig, config)
+     }
+ 
++    canSuspendForRestart(sessionId: string, machineId: string): boolean {
++        return Boolean(this.rpcRegistry.getSocketIdForMethod(rpcKey('session', sessionId, `${sessionId}:${RPC_METHODS.SuspendForRestart}`))
++            && this.rpcRegistry.getSocketIdForMethod(rpcKey('machine', machineId, `${machineId}:${RPC_METHODS.SpawnHappySession}`)))
++    }
++
++    async suspendForRestart(sessionId: string, pid: number, marker: string): Promise<boolean> {
++        const result = await this.sessionRpc(sessionId, RPC_METHODS.SuspendForRestart, { pid, marker })
++        return Boolean(result && typeof result === 'object' && 'success' in result && result.success === true)
++    }
++
+     async killSession(sessionId: string, options: {
+         prepareOnly?: boolean; expectedMachineId?: string; expectedPid?: number; expectedProcessStartMarker?: string; preparationLease?: SessionStopPreparationLease
+     } = {}): Promise<{ pid?: number; machineId?: string; processStartMarker?: string; preparationLease?: SessionStopPreparationLease }> {
+diff --git a/hub/src/sync/sessionBuildRestart.test.ts b/hub/src/sync/sessionBuildRestart.test.ts
+index 978d453d9ca8ec0665c97acf9286d2c236f60e46..9d251463a2f0aa3862b2e5173f1247f3981ddd65 100644
+--- a/hub/src/sync/sessionBuildRestart.test.ts
++++ b/hub/src/sync/sessionBuildRestart.test.ts
+@@ -16,8 +16,8 @@ class World {
+     readonly calls: string[] = []
+     spawnError: string | null = null
+     spawnBuild = NEW
+-    /** How many times a stop is answered "still alive" first. */
+-    exitDelay = 0
++    deferExit = false
++    supportsSuspend = true
+     private readonly tick: () => void
+ 
+     constructor() {
+@@ -26,21 +26,20 @@ class World {
+         const internals = this.engine as unknown as {
+             inactivityTimer: ReturnType<typeof setInterval>
+             expireInactive: () => void
+-            stopRetryMs: number
++            restartExitTimeoutMs: number
+             rpcGateway: Record<string, unknown>
+         }
+         clearInterval(internals.inactivityTimer)
+-        internals.stopRetryMs = 0
++        internals.restartExitTimeoutMs = 1_000
+         this.tick = () => internals.expireInactive()
+         Object.assign(internals.rpcGateway, {
+-            killSession: async (id: string) => {
+-                this.calls.push(`stop:${id}`)
+-                return {}
+-            },
+-            stopRunnerSession: async (_machine: string, id: string) => {
+-                if (this.exitDelay-- > 0) return 'still_alive'
+-                this.processes.delete(id)
+-                return 'stopped'
++            canSuspendForRestart: () => this.supportsSuspend,
++            killSession: async () => { this.calls.push('archive'); throw new Error('unexpected archive') },
++            stopRunnerSession: async () => { this.calls.push('kill'); throw new Error('unexpected stop') },
++            suspendForRestart: async (id: string) => {
++                this.calls.push(`suspend:${id}`)
++                if (!this.deferExit) this.exit(id)
++                return true
+             },
+             spawnSession: async (machineId: string, ...args: unknown[]) => {
+                 const id = args.find((arg) => typeof arg === 'string' && this.store.sessions.getSession(arg)) as string
+@@ -71,12 +70,19 @@ class World {
+         this.processes.set(id, build ?? 0)
+         const row = this.store.sessions.getSession(id)!
+         this.store.sessions.updateSessionMetadata(id, {
+-            ...row.metadata as object, machineId, hostPid: 100 + this.calls.length * 100 + this.processes.size, lifecycleState: 'running', startedCliMtimeMs: build ?? undefined
++            ...row.metadata as object, machineId, hostStartMarker: `generation-${this.calls.length}`, hostPid: 100 + this.calls.length * 100 + this.processes.size, lifecycleState: 'running', startedCliMtimeMs: build ?? undefined
+         }, row.metadataVersion, 'default', { touchUpdatedAt: false, allowUnarchive: true })
+         ;(this.engine as unknown as { sessionCache: { refreshSession(id: string): void } }).sessionCache.refreshSession(id)
+         this.heartbeat(id)
+     }
+ 
++    exit(id: string): void {
++        const metadata = this.engine.getSession(id)!.metadata!
++        this.processes.delete(id)
++        this.engine.handleSessionChildExited({ sid: id, machineId: 'm1', namespace: 'default',
++            pid: metadata.hostPid!, processStartMarker: metadata.hostStartMarker, time: Date.now() })
++    }
++
+     heartbeat(id: string, thinking = false): void {
+         this.engine.handleSessionAlive({ sid: id, time: Date.now(), thinking })
+     }
+@@ -112,7 +118,7 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () =>
+         await world.pass(55)
+         expect(world.calls).toEqual([])
+         await world.pass(200)
+-        expect(world.calls).toEqual(['stop:a', 'start:a'])
++        expect(world.calls).toEqual(['suspend:a', 'start:a'])
+         expect(world.processes.get('a')).toBe(NEW)
+         expect(world.engine.getSession('a')).toMatchObject({ active: true, metadata: { lifecycleState: 'running', claudeSessionId: 'native-a' } })
+     })
+@@ -145,7 +151,7 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () =>
+         // A second tap joins the restart that is under way.
+         const results = await Promise.all([restart('thinking', true), restart('thinking', true)])
+         expect(results[0]).toMatchObject({ type: 'success' })
+-        expect(world.calls).toEqual(['stop:thinking', 'start:thinking'])
++        expect(world.calls).toEqual(['suspend:thinking', 'start:thinking'])
+ 
+         world.session('terminal', { startedBy: 'terminal' })
+         expect(await restart('terminal', true)).toMatchObject({ type: 'error', code: 'resume_unavailable' })
+@@ -178,16 +184,17 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () =>
+         await world.pass(55)
+         expect(world.calls).toEqual([])
+         await world.pass(15)
+-        expect(world.calls).toEqual(['stop:terminal', 'start:terminal'])
++        expect(world.calls).toEqual(['suspend:terminal', 'start:terminal'])
+     })
+ 
+-    it('leaves a session that fails to start archived, and touches no other one on that build', async () => {
++    it('leaves a session that fails to start unarchived, and touches no other one on that build', async () => {
+         world.session('a')
+         world.session('b')
+         world.spawnError = 'no such binary'
+         await world.pass(200)
+-        expect(world.calls).toEqual(['stop:a', 'start:a'])
+-        expect(world.engine.getSession('a')).toMatchObject({ active: false, metadata: { lifecycleState: 'archived' } })
++        expect(world.calls).toEqual(['suspend:a', 'start:a'])
++        expect(world.engine.getSession('a')?.active).toBe(false)
++        expect(world.engine.getSession('a')?.metadata?.lifecycleState).not.toBe('archived')
+         expect(world.processes.get('b')).toBe(OLD)
+ 
+         world.spawnError = null
+@@ -196,36 +203,47 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () =>
+         ;(world.engine.getMachine('m1')!.metadata as Record<string, unknown>).startedCliMtimeMs = NEW + 1
+         ;(world.engine.getMachine('m1')!.metadata as Record<string, unknown>).installedCliMtimeMs = NEW + 1
+         await world.pass(100)
+-        expect(world.calls.slice(2)).toEqual(['stop:b', 'start:b'])
++        expect(world.calls.slice(2)).toEqual(['suspend:b', 'start:b'])
+     })
+ 
+-    it('starts nothing until the old process is confirmed gone', async () => {
+-        world.session('a')
+-        world.exitDelay = 2
+-        await world.pass(200)
+-        expect(world.calls).toEqual(['stop:a', 'stop:a', 'stop:a', 'start:a'])
++    it('does not fall back to archive when suspend is unavailable', async () => {
++        world.session('legacy')
++        world.supportsSuspend = false
++        await world.pass(100)
++        expect((await world.engine.restartSession(world.engine.getSession('legacy')!, true)).type).toBe('error')
++        expect(world.calls).toEqual([])
++    })
+ 
+-        world.session('b')
+-        world.exitDelay = Infinity
+-        await world.pass(300)
+-        expect(world.calls).not.toContain('start:b')
+-        expect(world.processes.get('b')).toBe(OLD)
++    it('does not retry or archive after a suspend timeout, even on late exit', async () => {
++        world.session('a')
++        world.deferExit = true
++        ;(world.engine as unknown as { restartExitTimeoutMs: number }).restartExitTimeoutMs = 10
++        const restart = world.engine.restartSession(world.engine.getSession('a')!, true)
++        world.engine.handleSessionEnd({ sid: 'a', time: Date.now() })
++        const resume = world.engine.resumeSession('a', 'default')
++        expect((await restart).type).toBe('error')
++        expect((await resume).type).toBe('error')
++        world.exit('a')
++        expect(world.calls).toEqual(['suspend:a'])
++        expect(world.engine.getSession('a')?.metadata?.lifecycleState).not.toBe('archived')
+     })
+ 
+-    it('makes a message sent while the old process is exiting wait for the restart', async () => {
++    it('holds messages through disconnect and waits for exit of exactly the suspended process', async () => {
+         world.session('a')
+-        world.exitDelay = 1
+-        ;(world.engine as unknown as { stopRetryMs: number }).stopRetryMs = 50
++        world.deferExit = true
+         await world.pass(65)
+-        expect(world.calls).toEqual(['stop:a'])
+-        // The old process has left the hub, but its exit is not confirmed yet.
+-        world.processes.delete('a')
++        expect(world.calls).toEqual(['suspend:a'])
+         world.engine.handleSessionEnd({ sid: 'a', time: Date.now() })
+         const resumed = world.engine.resumeSession('a', 'default')
+-        await new Promise((resolve) => setTimeout(resolve, 100))
++        const pid = world.engine.getSession('a')!.metadata!.hostPid!
++        world.engine.handleSessionChildExited({ sid: 'a', namespace: 'default', machineId: 'm1',
++            pid, processStartMarker: 'stale', time: Date.now() })
++        await new Promise(resolve => setImmediate(resolve))
++        expect(world.calls).toEqual(['suspend:a'])
++        expect(world.engine.isSessionRestarting('a')).toBe(true)
++        world.exit('a')
+         expect(await resumed).toMatchObject({ type: 'success' })
+-        await world.pass(100)
+-        expect(world.calls).toEqual(['stop:a', 'stop:a', 'start:a'])
++        expect(world.calls).toEqual(['suspend:a', 'start:a'])
+         expect(world.processes.get('a')).toBe(NEW)
+     })
+ 
+@@ -237,14 +255,14 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () =>
+         await world.pass(55)
+         expect(world.calls).toEqual([])
+         await world.pass(10)
+-        expect(world.calls).toEqual(['stop:a', 'start:a'])
++        expect(world.calls).toEqual(['suspend:a', 'start:a'])
+     })
+ 
+     it('does not loop when a session comes back on another build', async () => {
+         world.session('a')
+         world.spawnBuild = NEW + 1
+         await world.pass(300)
+-        expect(world.calls).toEqual(['stop:a', 'start:a'])
++        expect(world.calls).toEqual(['suspend:a', 'start:a'])
+     })
+ 
+     it('can be turned off', async () => {
+diff --git a/hub/src/sync/sessionBuildRestart.ts b/hub/src/sync/sessionBuildRestart.ts
+index 4b0b16b1eaa1f098aabb4b2ea99e9e330e08f020..8f5a15641fb71e744c98001672ce26140e6941fc 100644
+--- a/hub/src/sync/sessionBuildRestart.ts
++++ b/hub/src/sync/sessionBuildRestart.ts
+@@ -7,8 +7,8 @@ const QUIET_MS = 60_000
+ 
+ /**
+  * Moves idle sessions onto their runner's build after an upgrade (tiann/hapi#2057),
+- * by archiving and reopening them, one at a time per machine. A session that does
+- * not come back stays archived, and the operator can reopen it.
++ * by suspending and reopening them, one at a time per machine. A session that
++ * fails to come back remains unarchived and available for a later retry.
+  */
+ export class SessionBuildRestarter {
+     /** Session id → since when it could have been restarted on this runner build. */
+diff --git a/hub/src/sync/sessionJobWake.engine.test.ts b/hub/src/sync/sessionJobWake.engine.test.ts
+index b992c70c554cfbd00c3a47f538fb61557fa3814b..721eaf9422b5b78d7a823f5383fa617785aa062b 100644
+--- a/hub/src/sync/sessionJobWake.engine.test.ts
++++ b/hub/src/sync/sessionJobWake.engine.test.ts
+@@ -431,6 +431,26 @@ describe('SyncEngine wake requeue on machine-updated (#1489)', () => {
+         } finally { engine.stop(); store.close() }
+     })
+ 
++    it('does not reclaim a live terminal delivery when the machine reconnects', async () => {
++        const store = new Store(':memory:')
++        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
++        let finish!: () => void
++        const pending = new Promise<void>(resolve => { finish = resolve })
++        try {
++            const { id } = engine.getOrCreateSession('active', { path: '/work', host: 'test', flavor: 'codex' }, null, 'ns')
++            engine.handleSessionAlive({ sid: id, time: Date.now(), thinking: false })
++            const sent: string[] = []
++            engine.sendMessage = async (_id, body) => { sent.push(body.localId!); await pending }
++            engine.upsertSessionJob(id, 'done', { label: 'done', status: 'completed', runId: 'once', wakeOnTerminal: true })
++            engine.requeuePendingJobTerminalWakes()
++            await new Promise(resolve => setTimeout(resolve, 300))
++            expect(sent).toEqual(['hapi-job-wake:done:once'])
++            finish()
++            await new Promise(resolve => setImmediate(resolve))
++            expect(store.sessionJobs.get(id, 'done')?.wakeEmittedRunId).toBe('once')
++        } finally { finish(); engine.stop(); store.close() }
++    })
++
+     it('requeues when runner state marks machine online before first heartbeat', () => {
+         const store = new Store(':memory:')
+         const io = { of: () => ({ to: () => ({ emit() {} }) }) }
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index e1d6cccdc38017c3d5d6d3360627f3bb55e3679e..5f59a7d8000b15a385ff7474c98038d83c78dd78 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -380,12 +380,13 @@ export class SyncEngine {
+         getMachine: (machineId) => this.machineCache.getMachine(machineId),
+         canRestart: (session) => this.canRestartOnNewBuild(session),
+         restart: async (session) => {
+-            const result = await this.archiveAndReopen(session)
++            const result = await this.suspendAndReopen(session)
+             if (result.type !== 'success') throw new Error(result.message)
+         }
+     })
+     private readonly restartTails = new Map<string, Promise<ReopenSessionResult>>()
+-    private readonly stopRetryMs = 3_000
++    private readonly restartExits = new Map<string, { pid: number; marker: string; confirm: () => void }>()
++    private readonly restartExitTimeoutMs = 60_000
+     private countOpenTerminals: (sessionId: string) => number = () => 0
+     private inactivityTimer: NodeJS.Timeout | null = null
+     /** Sessions that emitted `session-ready` (Cursor ACP or validated Pi get_state). */
+@@ -551,8 +552,9 @@ export class SyncEngine {
+         this.sessionCache.closeTurnsLeftOpen()
+         this.reloadAll()
+         this.inactivityTimer = setInterval(() => this.expireInactive(), 5_000)
+-        // Hub start: undelivered opt-in wakes survive process restart as eligible
+-        // SQLite rows — requeue after caches are warm.
++        // Only startup can prove a pending wake belonged to a dead Hub.
++        // A runner reconnect must not steal a live delivery's claim.
++        this.store.sessionJobs.clearAbandonedProvisionalWakeClaims()
+         this.requeuePendingJobTerminalWakes()
+         // Receipts a previous hub process was still holding: load them, and
+         // settle those whose session finished in the meantime.
+@@ -2306,6 +2308,14 @@ export class SyncEngine {
+             const ownerRegisteredAt = session.metadata?.lifecycleStateSince
+             if (ownerRegisteredAt === undefined || payload.time < ownerRegisteredAt) return false
+         }
++        const restart = this.restartExits.get(session.id)
++        if (restart && restart.pid === payload.pid && restart.marker === payload.processStartMarker) {
++            if (session.active || session.thinking) {
++                this.handleSessionEnd({ sid: session.id, time: payload.time, reason: 'terminated' })
++            }
++            restart.confirm()
++            return true
++        }
+         if (!session.active && !session.thinking) return false
+ 
+         this.handleSessionEnd({ sid: session.id, time: payload.time, reason: 'error' })
+@@ -2657,9 +2667,6 @@ export class SyncEngine {
+             this.jobTerminalWakeRetryAttempts.clear()
+             let pending: import('../store/types').StoredSessionJob[] = []
+             try {
+-                // Hub restart leaves pending:<claimId> markers with no in-flight
+-                // deliverer — clear them so rows are reclaimable.
+-                this.store.sessionJobs.clearAbandonedProvisionalWakeClaims()
+                 pending = this.store.sessionJobs.listPendingTerminalWakes()
+             } catch (error) {
+                 console.warn('[session-job-wake] list pending failed', {
+@@ -3113,35 +3120,70 @@ export class SyncEngine {
+                 message: `Restart blocked: job "${job.key}" could be interrupted. Wait for it to finish or verify and clear its stale meter.` }
+         }
+         if (!this.canBringBack(session)) {
+-            return { type: 'error', message: 'This session cannot be restarted from here', code: 'resume_unavailable' }
++            return { type: 'error', message: 'Safe restart requires a connected runner and a session with suspend support. Nothing was stopped.', code: 'resume_unavailable' }
+         }
+         if (!force && !this.canRestartOnNewBuild(session)) return { type: 'busy' }
+-        return await this.archiveAndReopen(session)
++        return await this.suspendAndReopen(session)
+     }
+ 
+-    private archiveAndReopen(session: Session): Promise<ReopenSessionResult> {
+-        const running = this.restartTails.get(session.id)
++    /** Restart is a suspension, never an archive. Older clients do not have
++     * this RPC: leave them alone rather than falling back to KillSession. */
++    private suspendAndReopen(session: Session): Promise<ReopenSessionResult> {
++        const { id, namespace, metadata } = session
++        const running = this.restartTails.get(id)
+         if (running) return running
+-        const restart = (async () => {
+-            for (let attempt = 1; ; attempt += 1) {
+-                try {
+-                    await this.archiveSession(session.id)
+-                    break
+-                } catch (error) {
+-                    // The old process often needs about ten seconds to exit.
+-                    if (attempt === 20) throw error
+-                    await new Promise((resolve) => setTimeout(resolve, this.stopRetryMs))
+-                }
+-            }
+-            return await this.reopenSessionNow(session.id, session.namespace)
+-        })().finally(() => this.restartTails.delete(session.id))
+-        this.restartTails.set(session.id, restart)
++        const pid = metadata?.hostPid
++        const marker = metadata?.hostStartMarker
++        if (!pid || !marker || this.historyActionsInFlight.has(id) || this.archivedForkPending(id, namespace)
++            || this.openCodeRewindPending(id) || metadata.codexResumePending || metadata.ptyResumeAttempt || metadata.piResumeAttempt) {
++            return Promise.resolve({ type: 'error', code: 'resume_unavailable', message: 'Session is not ready for a safe restart.' })
++        }
++
++        this.historyActionsInFlight.add(id)
++        const restart = this.suspendForRestart(id, pid, marker).then(async (exited): Promise<ReopenSessionResult> => {
++            const current = this.sessionCache.getSessionByNamespace(id, namespace)
++            if (!exited || !current || current.active || current.metadata?.hostPid !== pid
++                || current.metadata.hostStartMarker !== marker || current.metadata.lifecycleState === 'archived') {
++                return { type: 'error', code: 'resume_failed', message: 'Session exit was not confirmed. No replacement was started.' }
++            }
++            return await this.reopenSessionUnlocked(id, namespace)
++        }).finally(() => {
++            this.historyActionsInFlight.delete(id)
++            this.restartTails.delete(id)
++        })
++        this.restartTails.set(id, restart)
+         return restart
+     }
+ 
++    private async suspendForRestart(id: string, pid: number, marker: string): Promise<boolean> {
++        // An inactive socket or a CLI acknowledgement is not proof of process
++        // exit. Wait for the runner's generation-checked child-exit notice.
++        let timer: ReturnType<typeof setTimeout> | undefined
++        const exited = new Promise<boolean>(resolve => {
++            this.restartExits.set(id, { pid, marker, confirm: () => resolve(true) })
++            timer = setTimeout(() => resolve(false), this.restartExitTimeoutMs)
++        })
++        try {
++            const requested = this.rpcGateway.suspendForRestart(id, pid, marker)
++                // A disconnected CLI may have already accepted the request.
++                // Keep the job admission fence up until the runner confirms.
++                .then(accepted => accepted ? exited : false, error => error instanceof RpcTargetMissingError ? false : exited)
++            return await Promise.race([requested, exited])
++        } finally {
++            clearTimeout(timer)
++            this.restartExits.delete(id)
++        }
++    }
++
++    isSessionRestarting(id: string): boolean {
++        return this.restartTails.has(id)
++    }
++
+     private canBringBack(session: Session): boolean {
+         const { id, metadata, namespace } = session
+         if (!session.active || (metadata?.startedBy !== 'runner' && metadata?.startedFromRunner !== true)) return false
++        if (!metadata.machineId || !metadata.hostPid || !metadata.hostStartMarker
++            || !this.rpcGateway.canSuspendForRestart(id, metadata.machineId)) return false
+         return this.resolveLocalResumeTarget(id, namespace).type === 'success'
+             || this.canFreshSpawnNeverStartedSession(session, id, namespace)
+     }
+@@ -6756,12 +6798,24 @@ export class SyncEngine {
+                 || metadata.supersededBySessionId !== undefined)
+     }
+ 
++    // Pi/PTY and reserved OpenCode recovery sometimes clean up a failed
++    // child in place. Recheck after awaits: a job may have registered since
++    // the spawn. Keep the existing quarantine rather than killing its owner.
++    private async stopResumeChild(machineId: string, sessionId: string) {
++        const job = this.store.sessionJobs.getPrimaryRunning(sessionId)
++        if (job) {
++            console.warn('[resume] cleanup deferred to protect a running job', { sessionId, jobKey: job.key })
++            return 'still_alive' as const
++        }
++        return await this.rpcGateway.stopRunnerSession(machineId, sessionId)
++    }
++
+     private async recoverInactiveReservedClear(session: Session, namespace: string): Promise<boolean> {
+         const operation = session.metadata?.opencodeClearOperation
+         const machineId = session.metadata?.machineId
+         if (session.active || operation?.state !== 'reserved' || !machineId) return false
+         try {
+-            const status = await this.rpcGateway.stopRunnerSession(machineId, session.id)
++            const status = await this.stopResumeChild(machineId, session.id)
+             if (status === 'still_alive' || status === 'unknown') return false
+             return this.abortOpenCodeClearSession(
+                 session.id, namespace, operation.replacementSessionId, 'reserved', true
+@@ -6771,19 +6825,14 @@ export class SyncEngine {
+         }
+     }
+ 
+-    /**
+-     * A session that is being restarted comes back by itself. Starting it a second
+-     * time would leave the restart's next stop to end the new process, and lose the
+-     * message it was started for. Null when there is no restart, or it failed.
+-     */
+-    private async restartedSession(sessionId: string): Promise<{ type: 'success'; sessionId: string } | null> {
+-        const result = await this.restartTails.get(sessionId)?.catch(() => null)
+-        return result?.type === 'success' ? { type: 'success', sessionId: result.sessionId } : null
+-    }
+-
+     async resumeSession(sessionId: string, namespace: string, opts?: { permissionMode?: PermissionMode }): Promise<ResumeSessionResult> {
+-        const restarted = await this.restartedSession(sessionId)
+-        if (restarted) return restarted
++        // Join failures too: a timed-out suspension is not proof of exit.
++        const restart = this.restartTails.get(sessionId)
++        if (restart && this.sessionCache.getSessionByNamespace(sessionId, namespace)) {
++            const result = await restart
++            return result.type === 'success' ? { type: 'success', sessionId: result.sessionId }
++                : { type: 'error', code: 'resume_failed', message: result.message, rollbackSafe: false }
++        }
+         if (this.archivedForkPending(sessionId, namespace)) {
+             return { type: 'error', message: 'Archived fork is in progress; retry the fork before reopening', code: 'resume_failed' }
+         }
+@@ -7131,7 +7180,7 @@ export class SyncEngine {
+                     if (resumedStartingMode === 'pty' && readyResult === 'timeout') {
+                         let status: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+                         try {
+-                            status = await this.rpcGateway.stopRunnerSession(
++                            status = await this.stopResumeChild(
+                                 targetMachine.id,
+                                 spawnResult.sessionId
+                             )
+@@ -7294,8 +7343,8 @@ export class SyncEngine {
+      * needed to resume is missing.
+      */
+     async reopenSession(sessionId: string, namespace: string): Promise<ReopenSessionResult> {
+-        const restarted = await this.restartedSession(sessionId)
+-        if (restarted) return { ...restarted, resumed: true }
++        const restart = this.restartTails.get(sessionId)
++        if (restart && this.sessionCache.getSessionByNamespace(sessionId, namespace)) return await restart
+         return await this.reopenSessionNow(sessionId, namespace)
+     }
+ 
+@@ -7709,7 +7758,7 @@ export class SyncEngine {
+         })
+         let status: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+         try {
+-            status = await this.rpcGateway.stopRunnerSession(machineId, sessionId)
++            status = await this.stopResumeChild(machineId, sessionId)
+         } catch {
+             status = 'still_alive'
+         }
+@@ -7743,7 +7792,7 @@ export class SyncEngine {
+         })
+         let status: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+         try {
+-            status = await this.rpcGateway.stopRunnerSession(machineId, sessionId)
++            status = await this.stopResumeChild(machineId, sessionId)
+         } catch {
+             status = 'still_alive'
+         }
+@@ -7889,7 +7938,7 @@ export class SyncEngine {
+         if (!attempt) return true
+         let status: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+         try {
+-            status = await this.rpcGateway.stopRunnerSession(attempt.machineId, session.id)
++            status = await this.stopResumeChild(attempt.machineId, session.id)
+         } catch {
+             return false
+         }
+@@ -7917,7 +7966,7 @@ export class SyncEngine {
+         const childSessionId = attempt.childSessionId ?? session.id
+         let status: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+         try {
+-            status = await this.rpcGateway.stopRunnerSession(attempt.machineId, childSessionId)
++            status = await this.stopResumeChild(attempt.machineId, childSessionId)
+         } catch {
+             return false
+         }
+diff --git a/hub/src/web/routes/sessions-jobs.test.ts b/hub/src/web/routes/sessions-jobs.test.ts
+index e8d4907ffd9cf1d41c22e7b9758a18ef7671607b..622d9399c0325f849c8a9f040d7246ebd7af1bf7 100644
+--- a/hub/src/web/routes/sessions-jobs.test.ts
++++ b/hub/src/web/routes/sessions-jobs.test.ts
+@@ -30,6 +30,28 @@ function createSession(overrides?: Partial<Session>): Session {
+ }
+ 
+ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
++    it('refuses a new job on either route while a restart is in flight', async () => {
++        const session = createSession()
++        const engine = {
++            resolveSessionAccess: () => ({ ok: true, sessionId: session.id, session }),
++            resolveAttachedJobSessionId: () => session.id,
++            resolveAttachedJobKey: () => 'job',
++            resolveAttachedJobKeyForUpsert: () => 'job',
++            isSessionRestarting: () => true
++        } as unknown as SyncEngine
++        const app = new Hono<WebAppEnv>()
++        app.use('*', async (c, next) => { c.set('namespace', 'default'); await next() })
++        app.route('/api', createSessionsRoutes(() => engine))
++        for (const method of ['PUT', 'PATCH']) {
++            const res = await app.request(`/api/sessions/${session.id}/jobs/job`, {
++                method, headers: { 'Content-Type': 'application/json' },
++                body: JSON.stringify(method === 'PUT' ? { label: 'batch' } : { status: 'running' })
++            })
++            expect(res.status).toBe(409)
++            expect(await res.text()).toContain('restarting')
++        }
++    })
++
+     it('lists attachedJob on GET /sessions for inactive session', async () => {
+         const session = createSession()
+         const jobs = new Map<string, AttachedJob>()
+@@ -65,6 +87,7 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
+                 }
+             })(),
+             listSessionJobs: () => [...jobs.values()],
++            isSessionRestarting: () => false,
+             upsertSessionJob: (_sid: string, key: string, body: AttachedJobUpsert) => {
+                 const now = Date.now()
+                 const job: AttachedJob = {
+diff --git a/hub/src/web/routes/sessions.ts b/hub/src/web/routes/sessions.ts
+index 4662b308001bfb57891ca46f1adbffc3b58f18e4..30c8a24daa0a58e7f784125263fee00d482e5d41 100644
+--- a/hub/src/web/routes/sessions.ts
++++ b/hub/src/web/routes/sessions.ts
+@@ -2458,6 +2458,11 @@ export function createSessionsRoutes(
+             c.get('namespace'),
+             parsed.data.runId
+         )
++        // Close the other side of the restart race before the supervisor's
++        // registration ACK can release a new workload.
++        if ((parsed.data.status ?? 'running') === 'running' && engine.isSessionRestarting(sessionResult.sessionId)) {
++            return c.json({ error: 'Session is restarting; retry job registration after it reconnects.' }, 409)
++        }
+         const result = engine.upsertSessionJob(sessionResult.sessionId, jobKey, parsed.data)
+         if (result.outcome === 'session-not-found') {
+             return c.json({ error: 'Session not found' }, 404)
+@@ -2494,6 +2499,9 @@ export function createSessionsRoutes(
+             return sessionResult
+         }
+         const jobKey = resolveJobKey(c, engine, sessionResult, rawJobKey)
++        if (parsed.data.status === 'running' && engine.isSessionRestarting(sessionResult.sessionId)) {
++            return c.json({ error: 'Session is restarting; retry job registration after it reconnects.' }, 409)
++        }
+         const result = engine.patchSessionJob(sessionResult.sessionId, jobKey, parsed.data)
+         if (result.outcome === 'not-found') {
+             return c.json({ error: 'Job not found' }, 404)
+diff --git a/shared/src/rpcMethods.ts b/shared/src/rpcMethods.ts
+index d702b3bbe3232566bf2da6f9a3bc233758e2d9b5..b5b3575f7af0dfc9e0856f559069bbafc9485911 100644
+--- a/shared/src/rpcMethods.ts
++++ b/shared/src/rpcMethods.ts
+@@ -9,6 +9,7 @@ export const RPC_METHODS = {
+     Switch: 'switch',
+     SetSessionConfig: 'set-session-config',
+     KillSession: 'killSession',
++    SuspendForRestart: 'suspend-for-restart',
+     HandoffLocal: 'handoff-local',
+     SpawnHappySession: 'spawn-happy-session',
+     StopSession: 'stop-session',

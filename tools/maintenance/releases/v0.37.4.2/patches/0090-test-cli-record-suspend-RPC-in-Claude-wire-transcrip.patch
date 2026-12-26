@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sat, 26 Dec 2026 22:52:32 +0800
+Subject: [PATCH 90/96] test(cli): record suspend RPC in Claude wire
+ transcripts
+
+---
+ cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json | 1 +
+ cli/src/parity/corpus/claude/ask-user-question/golden.ts.json   | 1 +
+ cli/src/parity/corpus/claude/attachment/golden.ts.json          | 1 +
+ .../parity/corpus/claude/cas-version-mismatch/golden.ts.json    | 1 +
+ cli/src/parity/corpus/claude/compact/golden.ts.json             | 1 +
+ .../corpus/claude/disconnect-reconnect-backfill/golden.ts.json  | 2 ++
+ cli/src/parity/corpus/claude/fork/golden.ts.json                | 1 +
+ cli/src/parity/corpus/claude/hub-archived/golden.ts.json        | 1 +
+ cli/src/parity/corpus/claude/interrupt/golden.ts.json           | 1 +
+ cli/src/parity/corpus/claude/kill-session/golden.ts.json        | 1 +
+ cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json | 1 +
+ cli/src/parity/corpus/claude/plain-turn/golden.ts.json          | 1 +
+ cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json   | 1 +
+ cli/src/parity/corpus/claude/queue-cancel/golden.ts.json        | 1 +
+ cli/src/parity/corpus/claude/sigterm/golden.ts.json             | 1 +
+ cli/src/parity/corpus/claude/steer/golden.ts.json               | 1 +
+ cli/src/parity/corpus/claude/tool-approve/golden.ts.json        | 1 +
+ cli/src/parity/corpus/claude/tool-deny/golden.ts.json           | 1 +
+ 18 files changed, 19 insertions(+)
+
+diff --git a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+index 218226031dac2bd9bf61615ab3c4020d1455d5fa..89cdd83408fd92debc8fce9ad9481c3fcf87485b 100644
+--- a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+index faeb18ce356b8e5ede664ed7cd7e5ad76870f619..9a20b955d6577a1d169bd996bf5d93a8a282875e 100644
+--- a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
++++ b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/attachment/golden.ts.json b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+index 50b228e111af1a85e25b8c39114702c32210f895..863ef58e12d2882f25fe4d69f14a1d331e88b96c 100644
+--- a/cli/src/parity/corpus/claude/attachment/golden.ts.json
++++ b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+index 901e511fe7f4b216b2bb783baf92ec7246e38ada..6b8ee7cdfc9bd575f55581abfd1c91254f0c1eba 100644
+--- a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/compact/golden.ts.json b/cli/src/parity/corpus/claude/compact/golden.ts.json
+index 570b1e54fa834a69d27a1f23421a90aa30ce0f5d..b7ce8adc34ec2c9048ddfc0a0103835f6f65cb68 100644
+--- a/cli/src/parity/corpus/claude/compact/golden.ts.json
++++ b/cli/src/parity/corpus/claude/compact/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+index a0a614a3020336ec7a0c51fcb6a94c3ae74b49c2..0da0fdfd33027a9647bbe0aa541137ce70515e0d 100644
+--- a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
++++ b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+@@ -74,6 +75,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/fork/golden.ts.json b/cli/src/parity/corpus/claude/fork/golden.ts.json
+index af66399b897c7f02a9bb1db5e5402258ad8e2eab..8c97a0abb7efdecd046ca55b4cf96e2fbba00dc6 100644
+--- a/cli/src/parity/corpus/claude/fork/golden.ts.json
++++ b/cli/src/parity/corpus/claude/fork/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/hub-archived/golden.ts.json b/cli/src/parity/corpus/claude/hub-archived/golden.ts.json
+index ad7c0f2660f6d632fd5805f1c77b8a1475f910ba..2abe216d443a0123011ec6cc832b8fc668dd14fd 100644
+--- a/cli/src/parity/corpus/claude/hub-archived/golden.ts.json
++++ b/cli/src/parity/corpus/claude/hub-archived/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/interrupt/golden.ts.json b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+index 328fd3bc870b1bb4f6cc8b761b94704553aaa4ae..3747825d0907fe0d9cf5a35d609f8b24dc29e3dd 100644
+--- a/cli/src/parity/corpus/claude/interrupt/golden.ts.json
++++ b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/kill-session/golden.ts.json b/cli/src/parity/corpus/claude/kill-session/golden.ts.json
+index 26700aed891da801221f46d3866f96e86cc30cce..289b27934cbfb25b69c378d79d21ee153f3c3667 100644
+--- a/cli/src/parity/corpus/claude/kill-session/golden.ts.json
++++ b/cli/src/parity/corpus/claude/kill-session/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+index bdf3469d9181dbe7471ec88b3209b2d3d4aba684..acc97730d0fbd119f0b428ac1596247182d8bd5c 100644
+--- a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+index 77e85619857b33f55dd70167902ed4d923b35573..75608786320dc2cf7b354df482e4183d66214c59 100644
+--- a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+index 98b030b83bffa01810b624436423eaf88d28eac5..ef4b69e3c0b56f80d978ef79007fae5e2cc5af50 100644
+--- a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+index 4cbe24cd4f31c724ab4fc87229386459e83c0a8e..dc1032f59324c6874f31f69e4e523ada1bc2fbbc 100644
+--- a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
++++ b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/sigterm/golden.ts.json b/cli/src/parity/corpus/claude/sigterm/golden.ts.json
+index 60da394eba20a76f630a0069e18184eac0d55228..ba3427764ea41f55de0b73fa7e7c1aa2c6acfb41 100644
+--- a/cli/src/parity/corpus/claude/sigterm/golden.ts.json
++++ b/cli/src/parity/corpus/claude/sigterm/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/steer/golden.ts.json b/cli/src/parity/corpus/claude/steer/golden.ts.json
+index c0a21d2d0c019e462719ef87201068f2dc54af8c..f1eb84e45e3c8c50ea0839eec2682076812af7e0 100644
+--- a/cli/src/parity/corpus/claude/steer/golden.ts.json
++++ b/cli/src/parity/corpus/claude/steer/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+index 81db171c914cc03fa1ac19192249cc126b339d3b..1f353100a363780fceb01c1f7f7d6b0497e13c99 100644
+--- a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",
+diff --git a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+index a3e72d98c0007a0b97e02b562859010c55bdb13f..b8b0329f3cfac0a9d995b511319f188584a0965a 100644
+--- a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+@@ -33,6 +33,7 @@
+       "<uuid:1>:set-session-config",
+       "<uuid:1>:statFiles",
+       "<uuid:1>:steer-queued-message",
++      "<uuid:1>:suspend-for-restart",
+       "<uuid:1>:switch",
+       "<uuid:1>:uploadAbort",
+       "<uuid:1>:uploadChunk",

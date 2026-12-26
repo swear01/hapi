@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 18:10:36 +0800
+Subject: [PATCH 74/96] Carry upstream PR #3094: fix(hub): honor an explicit
+ Default when resuming a yolo session
+
+Upstream-PR: tiann/hapi#3094
+Source-head: 93fb0a413ce994d5b06a7686d0aa948bf33d4f22
+---
+ .../sync/permissionModePersistence.test.ts    | 25 +++++++++++++++++++
+ hub/src/sync/sessionCache.ts                  |  6 ++++-
+ hub/src/sync/sessionModel.test.ts             |  4 +--
+ hub/src/sync/syncEngine.ts                    |  9 +++----
+ web/src/components/NewSession/index.tsx       |  4 +--
+ 5 files changed, 36 insertions(+), 12 deletions(-)
+
+diff --git a/hub/src/sync/permissionModePersistence.test.ts b/hub/src/sync/permissionModePersistence.test.ts
+index 396cda4b8bd076ebdbf085fb117adc330b167d1c..063c83d3ebc4a9dffb6b2f513bbe89d4da9bb2de 100644
+--- a/hub/src/sync/permissionModePersistence.test.ts
++++ b/hub/src/sync/permissionModePersistence.test.ts
+@@ -63,6 +63,31 @@ describe('permission mode persistence', () => {
+         expect(reloadedSession?.permissionMode).toBe('yolo')
+     })
+ 
++    it('shows a stored mode written while the session is inactive', () => {
++        const store = new Store(':memory:')
++        const engine = createEngine(store)
++        const session = engine.getOrCreateSession(
++            'permission-mode-reimport',
++            { path: '/tmp/project', host: 'localhost', flavor: 'codex' },
++            { requests: {}, completedRequests: {} },
++            'default'
++        )
++        engine.handleSessionAlive({ sid: session.id, time: Date.now(), permissionMode: 'default' })
++        engine.handleSessionEnd({ sid: session.id, time: Date.now() })
++
++        // A Codex re-import stores the chosen mode straight in the metadata.
++        const stored = store.sessions.getSession(session.id)!
++        store.sessions.updateSessionMetadata(
++            session.id,
++            { ...(stored.metadata as Record<string, unknown>), preferredPermissionMode: 'yolo' },
++            stored.metadataVersion,
++            'default'
++        )
++        engine.handleRealtimeEvent({ type: 'session-updated', sessionId: session.id })
++
++        expect(engine.getSession(session.id)?.permissionMode).toBe('yolo')
++    })
++
+     it('shows persisted permission mode before keepalive after hub restart', () => {
+         const store = new Store(':memory:')
+         const engine = createEngine(store)
+diff --git a/hub/src/sync/sessionCache.ts b/hub/src/sync/sessionCache.ts
+index 039211d82d94ddec677c3ecfc310607b5fe7a9a6..abefa4a99d2891ab7fea3547157af76993e35f32 100644
+--- a/hub/src/sync/sessionCache.ts
++++ b/hub/src/sync/sessionCache.ts
+@@ -630,7 +630,11 @@ export class SessionCache {
+             modelReasoningEffort: stored.modelReasoningEffort,
+             effort: stored.effort,
+             serviceTier: stored.serviceTier,
+-            permissionMode: existing?.permissionMode ?? metadata?.preferredPermissionMode,
++            // No process owns the mode while inactive, so the stored choice wins:
++            // a Codex re-import changes it there, and clients send back what they see.
++            permissionMode: existing?.active
++                ? existing.permissionMode ?? metadata?.preferredPermissionMode
++                : metadata?.preferredPermissionMode ?? existing?.permissionMode,
+             collaborationMode: existing?.collaborationMode,
+             copilotAgentMode: existing?.copilotAgentMode ?? metadata?.preferredCopilotAgentMode
+         }
+diff --git a/hub/src/sync/sessionModel.test.ts b/hub/src/sync/sessionModel.test.ts
+index cbb11d2c8dd1e6d25299d2c6fa25939f6d47fe61..345e498308ba149b7fc7e411d5d3227cc79e7ea6 100644
+--- a/hub/src/sync/sessionModel.test.ts
++++ b/hub/src/sync/sessionModel.test.ts
+@@ -2271,7 +2271,7 @@ describe('session model', () => {
+         ]).toEqual([[], undefined, outcome.before.metadataVersion, outcome.before.updatedAt])
+     })
+ 
+-    it('does not let stale default resume option override persisted Codex yolo', async () => {
++    it('lets an explicit default resume option override persisted Codex yolo', async () => {
+         const store = new Store(':memory:')
+         const engine = new SyncEngine(
+             store,
+@@ -2325,7 +2325,7 @@ describe('session model', () => {
+             const result = await engine.resumeSession(session.id, 'default', { permissionMode: 'default' })
+ 
+             expect(result).toEqual({ type: 'success', sessionId: session.id })
+-            expect(capturedPermissionMode).toBe('yolo')
++            expect(capturedPermissionMode).toBe('default')
+         } finally {
+             engine.stop()
+         }
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index 638660f532848480bddad5fee313d0a5495cd403..b01f6ce694ab7911206bc15bd0c793f93bb30f8d 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -6965,12 +6965,9 @@ export class SyncEngine {
+             }
+         }
+ 
+-        const metadataPermissionMode = session.metadata?.preferredPermissionMode
+-        const preferredPermissionMode = metadataPermissionMode === 'yolo' && opts?.permissionMode === 'default'
+-            ? metadataPermissionMode
+-            : opts?.permissionMode
+-                ?? session.permissionMode
+-                ?? metadataPermissionMode
++        const preferredPermissionMode = opts?.permissionMode
++            ?? session.permissionMode
++            ?? session.metadata?.preferredPermissionMode
+         const resumedStartingMode =
+             (session.agentState as { startingMode?: 'local' | 'remote' | 'pty' } | null)?.startingMode === 'pty'
+                 ? 'pty'
+diff --git a/web/src/components/NewSession/index.tsx b/web/src/components/NewSession/index.tsx
+index 1c4d5c40edde863578978700df35bda553932bf9..82822f8798be299d55b262931888ef4e4013a3fd 100644
+--- a/web/src/components/NewSession/index.tsx
++++ b/web/src/components/NewSession/index.tsx
+@@ -2113,9 +2113,7 @@ export function NewSession(props: {
+                     // 这里立刻 resume，避免进入会话页时先看到离线，等首条消息才触发启动。
+                     const resumedSessionId = await props.api.resumeSession(
+                         importedSessionId,
+-                        nativePermissionMode !== 'default'
+-                            ? { permissionMode: nativePermissionMode }
+-                            : undefined
++                        { permissionMode: nativePermissionMode }
+                     )
+                     haptic.notification('success')
+                     markCodexSessionsImported([selectedCodexImportSession.id])

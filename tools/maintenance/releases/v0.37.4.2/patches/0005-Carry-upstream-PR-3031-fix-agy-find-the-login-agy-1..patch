@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 05/96] Carry upstream PR #3031: fix(agy): find the login agy
+ 1.6 saves without a keyring
+
+Upstream-PR: tiann/hapi#3031
+Source-head: 3ad6305a510dbc78231f5f7e7e5331665a893e74
+---
+ cli/src/agent/agentQuotas.ts                  |  18 +++-
+ cli/src/agy/agyAcpRemoteLauncher.ts           |   8 +-
+ cli/src/agy/agyRemoteLauncher.ts              |   6 +-
+ .../agy/legacyStreamJson/agyHeadlessDriver.ts |   8 +-
+ cli/src/agy/utils/agyAcpBackend.ts            |  13 ++-
+ cli/src/agy/utils/agyTokenStorage.test.ts     | 101 ++++++++++++++++++
+ cli/src/agy/utils/agyTokenStorage.ts          |  58 ++++++++++
+ cli/src/modules/common/agyModels.ts           |  36 +++++--
+ cli/src/test/setup.ts                         |   3 +
+ 9 files changed, 228 insertions(+), 23 deletions(-)
+ create mode 100644 cli/src/agy/utils/agyTokenStorage.test.ts
+ create mode 100644 cli/src/agy/utils/agyTokenStorage.ts
+
+diff --git a/cli/src/agent/agentQuotas.ts b/cli/src/agent/agentQuotas.ts
+index aabaea1770a97631a3d8545b2c531a03420b36f2..d2c3d2d3b41be2cd35c11db09b9b6c6f3485ce08 100644
+--- a/cli/src/agent/agentQuotas.ts
++++ b/cli/src/agent/agentQuotas.ts
+@@ -9,6 +9,7 @@ import type {
+     AgentQuotasResponse
+ } from '@hapi/protocol/apiTypes'
+ import { buildAgyAcpEnv } from '@/agy/utils/agyAcpBackend'
++import { checkAgyTokenStorages } from '@/agy/utils/agyTokenStorage'
+ import { getDefaultClaudeCodePath } from '@/claude/sdk/utils'
+ import { CodexAppServerClient } from '@/codex/codexAppServerClient'
+ import type {
+@@ -740,13 +741,14 @@ async function runAgyCommand(
+     args: string[],
+     label: string,
+     env: NodeJS.ProcessEnv,
+-    timeoutMs: number = AGY_PROBE_TIMEOUT_MS
++    timeoutMs: number = AGY_PROBE_TIMEOUT_MS,
++    useTokenFile?: boolean
+ ): Promise<AgyCommandOutput> {
+     return new Promise((resolve, reject) => {
+         const useProcessGroup = process.platform !== 'win32'
+         const child = spawn(command, args, {
+             cwd: homedir(),
+-            env: buildAgyAcpEnv(env),
++            env: buildAgyAcpEnv(env, useTokenFile),
+             stdio: ['ignore', 'pipe', 'pipe'],
+             shell: false,
+             windowsHide: process.platform === 'win32',
+@@ -839,8 +841,16 @@ async function checkAgyAuthentication(
+         if (agyErrorUntil > Date.now() && agyErrorNote) return { outcome: 'error', note: agyErrorNote }
+     }
+     try {
+-        const result = await runAgyCommand(command, ['models'], 'models', env, options?.timeoutMs)
+-        const classified = classifyAgyAuthCheck(result)
++        // Both token storages share one time budget.
++        const deadlineAt = Date.now() + (options?.timeoutMs ?? AGY_PROBE_TIMEOUT_MS)
++        const classified = await checkAgyTokenStorages(
++            env,
++            async (useTokenFile) => classifyAgyAuthCheck(await runAgyCommand(
++                command, ['models'], 'models', env, Math.max(0, deadlineAt - Date.now()), useTokenFile
++            )),
++            ({ outcome }) => outcome === 'authenticated' ? 'signed-in'
++                : outcome === 'unauthenticated' ? 'signed-out' : 'inconclusive'
++        )
+         if (classified.outcome === 'unauthenticated') clearAgyErrorCache()
+         if (classified.outcome === 'error') cacheAgyError(classified.note)
+         return classified
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index 73c9dcd000524f39fd0f2de479d61e32a6a860ea..dbf2597840eaf9e3562d842016d94f6fb6dd42a2 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -68,7 +68,7 @@ import {
+ } from './agyReactiveWakeup';
+ import type { AgyMode, PermissionMode } from './types';
+ import { AGY_SIGN_IN_REQUIRED_MESSAGE } from './agySignIn';
+-import { probeAgySignIn } from '@/modules/common/agyModels';
++import { chooseAgyTokenStorage, probeAgySignIn } from '@/modules/common/agyModels';
+ import { createAgyAcpBackend } from './utils/agyAcpBackend';
+ import { buildAgyPromptContent } from './utils/agyPromptContent';
+ import { AGY_SAFE_HAPI_MCP_TOOLS, agyHapiMcpToolsFor, getAgySystemPromptAppend } from './utils/systemPrompt';
+@@ -1265,6 +1265,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
+     }
+ 
+     private async startBackendInner(resumeSessionId: string | null, signal: AbortSignal, freshRetry: boolean): Promise<void> {
++        if (this.shouldExit || signal.aborted) {
++            throw new Error('ACP start aborted');
++        }
++        await chooseAgyTokenStorage(signal).catch((error) => {
++            logger.debug('[agy-acp] Failed to choose the agy token storage', error);
++        });
+         if (this.shouldExit || signal.aborted) {
+             throw new Error('ACP start aborted');
+         }
+diff --git a/cli/src/agy/agyRemoteLauncher.ts b/cli/src/agy/agyRemoteLauncher.ts
+index a1ec826178186dd7bf804cbaad25a32d10a575bd..bcbf945a25c4188ae706faa977e741a5a5d91519 100644
+--- a/cli/src/agy/agyRemoteLauncher.ts
++++ b/cli/src/agy/agyRemoteLauncher.ts
+@@ -1,10 +1,14 @@
++import { chooseAgyTokenStorage } from '@/modules/common/agyModels';
+ import type { AgySession } from './session';
+ import { AgyAcpStartError, agyAcpRemoteLauncher } from './agyAcpRemoteLauncher';
+ import { runStreamJsonAgyAfterAcpFailure, selectLegacyStreamJsonAgy } from './legacyStreamJson';
+ 
+ export async function agyRemoteLauncher(session: AgySession): Promise<'switch' | 'exit'> {
+     const legacy = await selectLegacyStreamJsonAgy();
+-    if (legacy) return legacy(session);
++    if (legacy) {
++        await chooseAgyTokenStorage().catch(() => {});
++        return legacy(session);
++    }
+     try {
+         return await agyAcpRemoteLauncher(session);
+     } catch (error) {
+diff --git a/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts b/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
+index addf4c5ec1e8f32f141fc611a9a9de5cfb9b40fa..4e33e3865c3c697b9801bd928b4b2e18ba380c39 100644
+--- a/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
++++ b/cli/src/agy/legacyStreamJson/agyHeadlessDriver.ts
+@@ -22,6 +22,7 @@ import { sendAgyTranscriptEntry } from './agyTranscript';
+ import { AGY_EFFORT_LEVELS, AGY_MODEL_LABELS, splitAgyModelSelection, type AgyEffortLevel } from '@hapi/protocol';
+ import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
+ import { AGY_KEYRING_FAILURE_MESSAGE, agySignInGuidance } from '../agySignIn';
++import { applyAgyFileTokenStorage } from '../utils/agyTokenStorage';
+ 
+ const AGY_PRINT_TIMEOUT = '30m';
+ 
+@@ -64,8 +65,8 @@ export function buildAgyHeadlessArgs(opts: {
+ 
+ /**
+  * Build the spawn env for the persistent agy process. Mirrors the model-probe
+- * hardening (agyModels.ts): GEMINI_FORCE_FILE_STORAGE makes agy read the saved
+- * OAuth file token directly instead of the keyring.
++ * hardening (agyModels.ts): applyAgyFileTokenStorage makes agy read the saved
++ * OAuth file token directly when it is needed.
+  *
+  * SSH handling differs from the removed PTY wrapper: the TUI path stripped
+  * EVERY SSH_* var (the keyring auth path degraded on SSH sessions), but the
+@@ -75,7 +76,8 @@ export function buildAgyHeadlessArgs(opts: {
+  * SSH_AGENT_PID are kept for tool subprocesses.
+  */
+ function buildAgySpawnEnv(): NodeJS.ProcessEnv {
+-    const env: NodeJS.ProcessEnv = { ...process.env, GEMINI_FORCE_FILE_STORAGE: 'true' }
++    const env: NodeJS.ProcessEnv = { ...process.env }
++    applyAgyFileTokenStorage(env)
+     for (const key of ['SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY']) {
+         delete env[key]
+     }
+diff --git a/cli/src/agy/utils/agyAcpBackend.ts b/cli/src/agy/utils/agyAcpBackend.ts
+index 986a522d0a927d7ebc8cd1d889ea9f13bea18c93..a4e510bec3ad16746be7daf7415ef9bbb93509eb 100644
+--- a/cli/src/agy/utils/agyAcpBackend.ts
++++ b/cli/src/agy/utils/agyAcpBackend.ts
+@@ -1,17 +1,20 @@
+ import { AcpSdkBackend } from '@/agent/backends/acp';
+ import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand';
++import { applyAgyFileTokenStorage } from './agyTokenStorage';
+ 
+ /**
+- * GEMINI_FORCE_FILE_STORAGE reads the saved OAuth token instead of a flaky
+- * keyring. SSH session markers would switch agy to a degraded auth path, but
+- * the agent socket stays for tool subprocesses.
++ * SSH session markers would switch agy to a degraded auth path, but the agent
++ * socket stays for tool subprocesses.
+  */
+-export function buildAgyAcpEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
++export function buildAgyAcpEnv(
++    source: NodeJS.ProcessEnv = process.env,
++    useTokenFile?: boolean
++): Record<string, string> {
+     const env: Record<string, string> = {};
+     for (const [key, value] of Object.entries(source)) {
+         if (value !== undefined) env[key] = value;
+     }
+-    env.GEMINI_FORCE_FILE_STORAGE = 'true';
++    applyAgyFileTokenStorage(env, useTokenFile);
+     for (const key of ['SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY']) {
+         delete env[key];
+     }
+diff --git a/cli/src/agy/utils/agyTokenStorage.test.ts b/cli/src/agy/utils/agyTokenStorage.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b82ff779edb35b23f8a1933afb464adde9bef23
+--- /dev/null
++++ b/cli/src/agy/utils/agyTokenStorage.test.ts
+@@ -0,0 +1,101 @@
++import { EventEmitter } from 'node:events'
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++const spawnMock = vi.hoisted(() => vi.fn())
++vi.mock('node:child_process', async (importOriginal) => ({
++    ...await importOriginal<typeof import('node:child_process')>(),
++    spawn: spawnMock
++}))
++
++const home = vi.hoisted(() => ({ path: '/nonexistent' }))
++vi.mock('node:os', async (importOriginal) => ({
++    ...await importOriginal<typeof import('node:os')>(),
++    homedir: () => home.path
++}))
++
++import { chooseAgyTokenStorage, probeAgySignIn } from '@/modules/common/agyModels'
++import { buildAgyAcpEnv } from './agyAcpBackend'
++
++describe('agy token storage choice', () => {
++    beforeEach(() => {
++        home.path = mkdtempSync(join(tmpdir(), 'hapi-agy-token-'))
++        const directory = join(home.path, '.gemini', 'antigravity-cli')
++        mkdirSync(directory, { recursive: true })
++        writeFileSync(join(directory, 'antigravity-oauth-token-unified'), '{}')
++        vi.stubEnv('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', undefined)
++        vi.stubEnv('SSH_CONNECTION', 'client')
++        spawnMock.mockReset()
++    })
++
++    afterEach(() => {
++        vi.unstubAllEnvs()
++        rmSync(home.path, { recursive: true, force: true })
++    })
++
++    // Fake agy: signed in only through the listed storages.
++    function fakeAgy(...signedIn: Array<'file' | 'default'>) {
++        spawnMock.mockImplementation((_command, _args, options) => {
++            const child = Object.assign(new EventEmitter(), {
++                stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn()
++            })
++            const works = signedIn.includes(options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ? 'file' : 'default')
++            queueMicrotask(() => {
++                if (works) child.stdout.emit('data', Buffer.from('gemini-pro\tGemini Pro\n'))
++                else child.stderr.emit('data', Buffer.from('Error: Please sign in to view available models.'))
++                child.emit('close', works ? 0 : 1)
++            })
++            return child
++        })
++    }
++    const signal = () => new AbortController().signal
++
++    it('does not ask agy without a token file', async () => {
++        rmSync(join(home.path, '.gemini'), { recursive: true })
++        await chooseAgyTokenStorage(signal())
++        expect(spawnMock).not.toHaveBeenCalled()
++        expect(buildAgyAcpEnv().AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
++    })
++
++    it('chooses once before the first agy start', async () => {
++        fakeAgy('file')
++        await chooseAgyTokenStorage(signal())
++        await chooseAgyTokenStorage(signal())
++        expect(spawnMock).toHaveBeenCalledTimes(1)
++        expect(buildAgyAcpEnv().AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('true')
++    })
++
++    it.each([
++        { signedIn: ['file'] as const, status: 'signed-in', file: 'true' },
++        { signedIn: ['default'] as const, status: 'signed-in', file: undefined },
++        // The file may hold another account than the keyring agy uses by default.
++        { signedIn: ['file', 'default'] as const, status: 'signed-in', file: undefined },
++        { signedIn: [] as const, status: 'signed-out', file: undefined },
++    ])('after a sign-in check, $signedIn', async ({ signedIn, status, file }) => {
++        fakeAgy(...signedIn)
++        expect(await probeAgySignIn(signal())).toBe(status)
++        const env = buildAgyAcpEnv()
++        expect(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe(file)
++        expect(env.GEMINI_FORCE_FILE_STORAGE).toBe('true')
++        expect(env.SSH_CONNECTION).toBeUndefined()
++    })
++
++    it('does not report signed out when the token file check is inconclusive', async () => {
++        fakeAgy()
++        const signedOut = spawnMock.getMockImplementation()!
++        spawnMock.mockImplementation((command, args, options) => {
++            if (options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE) throw new Error('spawn failed')
++            return signedOut(command, args, options)
++        })
++        expect(await probeAgySignIn(signal())).toBe('inconclusive')
++    })
++
++    it('keeps an explicit user override', async () => {
++        vi.stubEnv('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'true')
++        fakeAgy('default')
++        expect(await probeAgySignIn(signal())).toBe('signed-out')
++        expect(spawnMock).toHaveBeenCalledTimes(1)
++    })
++})
+diff --git a/cli/src/agy/utils/agyTokenStorage.ts b/cli/src/agy/utils/agyTokenStorage.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3266b7bc9010792d1abf0c596966e1e336b9be1
+--- /dev/null
++++ b/cli/src/agy/utils/agyTokenStorage.ts
+@@ -0,0 +1,58 @@
++import { existsSync } from 'node:fs';
++import { homedir } from 'node:os';
++import { join } from 'node:path';
++
++/** Set when agy is signed out of its default storage; the latest check wins. */
++let useTokenFile = false;
++/** Whether a check has settled useTokenFile, so the first agy start need not. */
++let chosen = false;
++
++function hasTokenFile(env: NodeJS.ProcessEnv): boolean {
++    return env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === undefined
++        && existsSync(join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'));
++}
++
++/**
++ * agy 1.6 ignores GEMINI_FORCE_FILE_STORAGE and saves file logins in a new
++ * unified file, which it reads only in SSH sessions or with
++ * AGY_CLI_FORCE_FILE_TOKEN_STORAGE. That flag also stops it from trying the
++ * keyring, and the file can be stale or hold another account, so the file is
++ * used only when agy is signed out of its default storage.
++ */
++export function applyAgyFileTokenStorage(env: NodeJS.ProcessEnv, tokenFile = useTokenFile): void {
++    env.GEMINI_FORCE_FILE_STORAGE = 'true';
++    if (tokenFile && hasTokenFile(env)) {
++        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = 'true';
++    }
++}
++
++/** Run a sign-in check on agy's default storage, then on its token file when signed out. */
++export async function checkAgyTokenStorages<T>(
++    env: NodeJS.ProcessEnv,
++    check: (tokenFile: boolean) => Promise<T>,
++    status: (result: T) => 'signed-in' | 'signed-out' | 'inconclusive'
++): Promise<T> {
++    const result = await check(false);
++    if (status(result) === 'signed-in') {
++        useTokenFile = false;
++        chosen = true;
++    }
++    if (status(result) !== 'signed-out' || !hasTokenFile(env)) return result;
++
++    // An inconclusive or failed file check must not read as signed out.
++    useTokenFile = true;
++    chosen = true;
++    const fromFile = await check(true);
++    useTokenFile = status(fromFile) !== 'signed-out';
++    return fromFile;
++}
++
++/** Only the default storage is asked: a rejected file surfaces as a failed start. */
++export async function chooseAgyTokenStorageOnce(
++    env: NodeJS.ProcessEnv,
++    isDefaultSignedOut: () => Promise<boolean>
++): Promise<void> {
++    if (chosen || !hasTokenFile(env)) return;
++    useTokenFile = await isDefaultSignedOut();
++    chosen = true;
++}
+diff --git a/cli/src/modules/common/agyModels.ts b/cli/src/modules/common/agyModels.ts
+index 37a5b45e259133dc1cd6e1c73bcdabc59a39bd1d..b1b7154e383835a1fbd410306a509c41222478f9 100644
+--- a/cli/src/modules/common/agyModels.ts
++++ b/cli/src/modules/common/agyModels.ts
+@@ -1,5 +1,6 @@
+ import { spawn, type ChildProcess } from 'node:child_process'
+ import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand'
++import { applyAgyFileTokenStorage, checkAgyTokenStorages, chooseAgyTokenStorageOnce } from '@/agy/utils/agyTokenStorage'
+ import { windowsSystemTool } from '@/utils/windowsSystemTools'
+ import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS } from '@hapi/protocol'
+ import type { AgyModelsResponse } from '@hapi/protocol/apiTypes'
+@@ -205,13 +206,14 @@ function checkOutputForAuthError(output: string): string | null {
+ // Build the env for the one-shot `agy models` probe. Auth must be as robust as
+ // the headless transport's, or the probe fails on hosts where the OS keyring is
+ // flaky or locked (headless runners):
+-//  - GEMINI_FORCE_FILE_STORAGE makes agy read the saved OAuth file token directly
+-//    instead of the keyring — the same hardening the headless spawn applies.
++//  - applyAgyFileTokenStorage makes agy read the saved OAuth file token directly
++//    when it is needed — the same hardening the headless spawn applies.
+ //    Without it the probe spins for ~12 s and exits with "Please sign in to view available
+ //    models" even when the user IS signed in, which surfaces as a failed fetch.
+ //  - SSH_* is stripped so agy doesn't fall into a degraded SSH-session auth path.
+-function buildAgyProbeEnv(): NodeJS.ProcessEnv {
+-    const env: NodeJS.ProcessEnv = { ...process.env, GEMINI_FORCE_FILE_STORAGE: 'true' }
++function buildAgyProbeEnv(useTokenFile: boolean): NodeJS.ProcessEnv {
++    const env: NodeJS.ProcessEnv = { ...process.env }
++    applyAgyFileTokenStorage(env, useTokenFile)
+     for (const key of Object.keys(env)) {
+         if (key.startsWith('SSH_')) delete env[key]
+     }
+@@ -286,7 +288,7 @@ function stopStartupProbe(child: ChildProcess): void {
+ // Run one `agy` invocation and hand back everything it wrote. Both streams are
+ // joined because agy splits the listing (stdout) from its progress line
+ // (stderr), and the auth failure can surface on either.
+-function probeAgyModels(args: string[], signal?: AbortSignal): Promise<AgyModelsProbe> {
++function probeAgyModels(args: string[], useTokenFile: boolean, signal?: AbortSignal): Promise<AgyModelsProbe> {
+     return new Promise((resolve) => {
+         if (signal?.aborted) {
+             resolve({ unreachable: true })
+@@ -294,7 +296,7 @@ function probeAgyModels(args: string[], signal?: AbortSignal): Promise<AgyModels
+         }
+         const child = spawn(getAgentLaunchCommand('agy'), args, {
+             stdio: ['ignore', 'pipe', 'pipe'],
+-            env: buildAgyProbeEnv(),
++            env: buildAgyProbeEnv(useTokenFile),
+             windowsHide: process.platform === 'win32',
+             ...(signal && process.platform !== 'win32' ? { detached: true } : {}),
+         })
+@@ -356,11 +358,19 @@ function probeAgyModels(args: string[], signal?: AbortSignal): Promise<AgyModels
+ // picker always matches what agy currently offers — no redeploy when agy changes
+ // models. The hardcoded mirror is only a fallback (timeout / spawn error /
+ // unparseable output). An auth failure is surfaced so the UI can prompt sign-in.
+-async function fetchAgyCatalog(signal?: AbortSignal): Promise<AgyCatalogFetch> {
++function fetchAgyCatalog(signal?: AbortSignal): Promise<AgyCatalogFetch> {
++    return checkAgyTokenStorages(
++        process.env,
++        (useTokenFile) => fetchAgyCatalogFrom(useTokenFile, signal),
++        ({ kind }) => kind === 'live' ? 'signed-in' : kind === 'auth-error' ? 'signed-out' : 'inconclusive'
++    )
++}
++
++async function fetchAgyCatalogFrom(useTokenFile: boolean, signal?: AbortSignal): Promise<AgyCatalogFetch> {
+     // `--output-format` is a global flag: it has to come before the subcommand,
+     // and agy only accepts the `=` form here. Releases that predate it ignore
+     // the flag and print the table, which the text parser still understands.
+-    const probe = await probeAgyModels(['--output-format=json', 'models'], signal)
++    const probe = await probeAgyModels(['--output-format=json', 'models'], useTokenFile, signal)
+     if ('unreachable' in probe) {
+         return { kind: 'unavailable' }
+     }
+@@ -384,7 +394,7 @@ async function fetchAgyCatalog(signal?: AbortSignal): Promise<AgyCatalogFetch> {
+     // it would emit no models at all and leave the picker on the mirror, so ask
+     // once more without the flag before giving up on the live list. This only
+     // costs a second invocation on builds that produced nothing usable.
+-    const retry = await probeAgyModels(['models'], signal)
++    const retry = await probeAgyModels(['models'], useTokenFile, signal)
+     if ('unreachable' in retry) {
+         return { kind: 'unavailable' }
+     }
+@@ -409,6 +419,14 @@ export async function probeAgySignIn(signal: AbortSignal): Promise<'signed-in' |
+     return 'inconclusive'
+ }
+ 
++/** Settles which token storage agy uses, before its first start in this process. */
++export function chooseAgyTokenStorage(signal?: AbortSignal): Promise<void> {
++    return chooseAgyTokenStorageOnce(
++        process.env,
++        async () => (await fetchAgyCatalogFrom(false, signal)).kind === 'auth-error'
++    )
++}
++
+ function startProbe(): Promise<AgyCatalogFetch> {
+     const servedBefore = servedAnswerSignature()
+     inflight = (async (): Promise<AgyCatalogFetch> => {
+diff --git a/cli/src/test/setup.ts b/cli/src/test/setup.ts
+index 2471fb7158452fb2db9796959ab5a5f799c5597c..a942a930ce30fb94d9e89f96619a795e6c069ed0 100644
+--- a/cli/src/test/setup.ts
++++ b/cli/src/test/setup.ts
+@@ -37,3 +37,6 @@ if (config.stubClaudePath) process.env.HAPI_CLAUDE_PATH = config.stubClaudePath
+ process.env.HAPI_RUNNER_HTTP_TIMEOUT ??= '60000'
+ // Keep heartbeat short so the version-mismatch test doesn't need to wait 60s
+ process.env.HAPI_RUNNER_HEARTBEAT_INTERVAL ??= '30000'
++
++// Tests that count agy launches must not depend on this machine's agy login.
++process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = 'true'

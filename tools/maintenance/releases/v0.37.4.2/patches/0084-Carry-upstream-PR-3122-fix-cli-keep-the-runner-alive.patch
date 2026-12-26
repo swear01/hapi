@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 04:07:33 +0800
+Subject: [PATCH 84/96] Carry upstream PR #3122: fix(cli): keep the runner
+ alive when Copilot is not installed
+
+Source: https://github.com/tiann/hapi/pull/3122 by Nicholasjl
+Source-head: 8a7890cb2e095ff7fb2e8cde5e9eab6ae32c914c
+---
+ cli/src/modules/common/copilotModels.test.ts | 116 +++++++++++++++++++
+ cli/src/modules/common/copilotModels.ts      |  33 +++++-
+ 2 files changed, 143 insertions(+), 6 deletions(-)
+ create mode 100644 cli/src/modules/common/copilotModels.test.ts
+
+diff --git a/cli/src/modules/common/copilotModels.test.ts b/cli/src/modules/common/copilotModels.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd6ebd6aa9978034f3cf73968e639fae07ea837b
+--- /dev/null
++++ b/cli/src/modules/common/copilotModels.test.ts
+@@ -0,0 +1,116 @@
++import { EventEmitter } from 'node:events';
++import { PassThrough, Writable } from 'node:stream';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++const { spawnMock, initializeMock } = vi.hoisted(() => ({
++    spawnMock: vi.fn(),
++    initializeMock: vi.fn()
++}));
++
++vi.mock('node:child_process', async (importOriginal) => ({
++    ...await importOriginal<typeof import('node:child_process')>(),
++    spawn: spawnMock
++}));
++
++vi.mock('@/copilot/utils/copilotBackend', () => ({
++    createCopilotBackend: () => ({
++        initialize: initializeMock,
++        disconnect: async () => {}
++    })
++}));
++
++import { listCopilotModelsForCwd } from './copilotModels';
++
++function createFakeChild(stdin: Writable) {
++    return Object.assign(new EventEmitter(), {
++        stdin,
++        stdout: new PassThrough(),
++        stderr: new PassThrough(),
++        killed: false,
++        kill: vi.fn(() => true)
++    });
++}
++
++describe('listCopilotModelsForCwd headless probe', () => {
++    const unhandled: unknown[] = [];
++    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
++
++    beforeEach(() => {
++        unhandled.length = 0;
++        spawnMock.mockReset();
++        initializeMock.mockReset().mockRejectedValue(new Error('copilot unavailable'));
++        process.on('unhandledRejection', onUnhandled);
++    });
++
++    afterEach(() => {
++        process.off('unhandledRejection', onUnhandled);
++        vi.useRealTimers();
++    });
++
++    async function settleRejections() {
++        // unhandledRejection is emitted after the microtask queue drains.
++        await new Promise((resolve) => setTimeout(resolve, 20));
++    }
++
++    it('returns an error without an unhandled rejection when the binary is missing', async () => {
++        spawnMock.mockImplementation(() => {
++            // A failed spawn destroys stdin before the first write reaches it.
++            const stdin = new PassThrough();
++            stdin.destroy();
++            const child = createFakeChild(stdin);
++            setImmediate(() => child.emit('error', new Error('spawn copilot ENOENT')));
++            return child;
++        });
++
++        const response = await listCopilotModelsForCwd('/probe/missing');
++        await settleRejections();
++
++        expect(response).toEqual({
++            success: false,
++            error: 'copilot unavailable',
++            availableModels: [],
++            currentModelId: null
++        });
++        expect(unhandled).toEqual([]);
++    });
++
++    it('fails fast without an unhandled rejection when stdin breaks but the process lingers', async () => {
++        spawnMock.mockImplementation(() => createFakeChild(new Writable({
++            write(_chunk, _encoding, callback) {
++                callback(new Error('write EPIPE'));
++            }
++        })));
++
++        const response = await listCopilotModelsForCwd('/probe/epipe');
++        await settleRejections();
++
++        expect(response.success).toBe(false);
++        expect(unhandled).toEqual([]);
++    });
++
++    it('returns the models from a working headless server and clears the timeout', async () => {
++        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
++        spawnMock.mockImplementation(() => {
++            const child = createFakeChild(new PassThrough());
++            let input = '';
++            child.stdin.on('data', (chunk: Buffer) => {
++                input += chunk.toString();
++                const body = input.split('\r\n\r\n')[1];
++                if (!body) return;
++                const { id, method } = JSON.parse(body) as { id: number; method: string };
++                expect(method).toBe('models.list');
++                const reply = JSON.stringify({ jsonrpc: '2.0', id, result: { models: [{ id: 'auto', name: 'Auto' }] } });
++                child.stdout.write(`Content-Length: ${reply.length}\r\n\r\n${reply}`);
++            });
++            return child;
++        });
++
++        await expect(listCopilotModelsForCwd('/probe/ok')).resolves.toEqual({
++            success: true,
++            availableModels: [{ modelId: 'auto', name: 'Auto' }],
++            currentModelId: 'auto'
++        });
++        expect(initializeMock).not.toHaveBeenCalled();
++        expect(vi.getTimerCount()).toBe(0);
++    });
++});
+diff --git a/cli/src/modules/common/copilotModels.ts b/cli/src/modules/common/copilotModels.ts
+index 5eb7340221a67ae4f47cfa633cef4ce5a33ddc3c..5754de34bd3bbbc737c50b69c8e239c51c362c65 100644
+--- a/cli/src/modules/common/copilotModels.ts
++++ b/cli/src/modules/common/copilotModels.ts
+@@ -1,5 +1,5 @@
+ import { spawn } from 'node:child_process';
+-import { createMessageConnection, StreamMessageReader, StreamMessageWriter } from 'vscode-jsonrpc/node';
++import { createMessageConnection, StreamMessageReader, StreamMessageWriter, type Message } from 'vscode-jsonrpc/node';
+ import { asString, isObject } from '@hapi/protocol';
+ import type { CopilotModelsResponse, CopilotModelSummary } from '@hapi/protocol/apiTypes';
+ import { createCopilotBackend } from '@/copilot/utils/copilotBackend';
+@@ -84,6 +84,26 @@ function extractModelsFromAcpResponse(response: unknown): {
+     };
+ }
+ 
++/**
++ * vscode-jsonrpc's sendRequest rethrows write failures inside an async Promise
++ * executor, which surfaces as an unhandled rejection callers cannot catch (and
++ * shuts the runner down). Never reject from write(); report through `failed`.
++ */
++class ProbeMessageWriter extends StreamMessageWriter {
++    private reportFailure!: (error: unknown) => void;
++    readonly failed = new Promise<never>((_, reject) => {
++        this.reportFailure = reject;
++    });
++
++    override async write(message: Message): Promise<void> {
++        try {
++            await super.write(message);
++        } catch (error) {
++            this.reportFailure(error);
++        }
++    }
++}
++
+ /**
+  * Copilot ACP session/new does not advertise a model catalog (only mode +
+  * permissions). The SDK headless protocol exposes subscription-aware models
+@@ -101,10 +121,8 @@ async function listModelsViaSdkHeadless(): Promise<CopilotModelSummary[]> {
+         throw new Error('Failed to open Copilot headless stdio pipes');
+     }
+ 
+-    const connection = createMessageConnection(
+-        new StreamMessageReader(child.stdout),
+-        new StreamMessageWriter(child.stdin)
+-    );
++    const writer = new ProbeMessageWriter(child.stdin);
++    const connection = createMessageConnection(new StreamMessageReader(child.stdout), writer);
+     connection.listen();
+ 
+     const exitPromise = new Promise<never>((_, reject) => {
+@@ -116,12 +134,14 @@ async function listModelsViaSdkHeadless(): Promise<CopilotModelSummary[]> {
+         });
+     });
+ 
++    let timeout: ReturnType<typeof setTimeout> | undefined;
+     try {
+         const result = await Promise.race([
+             connection.sendRequest('models.list', {}),
+             exitPromise,
++            writer.failed,
+             new Promise<never>((_, reject) => {
+-                setTimeout(() => reject(new Error('Timed out listing Copilot models')), PROBE_TIMEOUT_MS);
++                timeout = setTimeout(() => reject(new Error('Timed out listing Copilot models')), PROBE_TIMEOUT_MS);
+             })
+         ]);
+         const models = isObject(result) && Array.isArray(result.models)
+@@ -131,6 +151,7 @@ async function listModelsViaSdkHeadless(): Promise<CopilotModelSummary[]> {
+                 : [];
+         return normalizeAvailableModels(models);
+     } finally {
++        clearTimeout(timeout);
+         try {
+             connection.dispose();
+         } catch {
