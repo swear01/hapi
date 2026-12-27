@@ -274,6 +274,10 @@ export function SessionHeader(props: {
     const [groupOpen, setGroupOpen] = useState(false)
     const [dissolveOpen, setDissolveOpen] = useState(false)
     const { sessions: groupSessions, isLoading: groupSessionsLoading, error: groupSessionsError } = useSessions(api, { enabled: groupOpen || dissolveOpen })
+    const dissolveLeader = dissolveOpen ? groupSessions.find(row => row.id === session.id) ?? null : null
+    useEffect(() => {
+        if (dissolveOpen && !groupSessionsLoading && !dissolveLeader) setDissolveOpen(false)
+    }, [dissolveOpen, groupSessionsLoading, dissolveLeader])
     const [exportOpen, setExportOpen] = useState(false)
     const [archiveOpen, setArchiveOpen] = useState(false)
     const [deleteOpen, setDeleteOpen] = useState(false)
@@ -767,9 +771,9 @@ export function SessionHeader(props: {
                 />
             ) : null}
 
-            {dissolveOpen && groupSessions.some(row => row.id === session.id) ? (
+            {dissolveLeader ? (
                 <DissolveGroupDialog
-                    leader={groupSessions.find(row => row.id === session.id)!}
+                    leader={dissolveLeader}
                     members={collectGroupMembers(groupSessions).get(session.id) ?? []}
                     leaderTitle={title}
                     api={api}
