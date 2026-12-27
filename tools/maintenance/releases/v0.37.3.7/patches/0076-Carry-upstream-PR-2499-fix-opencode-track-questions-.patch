@@ -1,0 +1,970 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:09:42 +0800
+Subject: [PATCH 76/87] Carry upstream PR #2499: fix(opencode): track questions
+ by ACP request lifetime
+
+Upstream head: 2bcbf05b03d8564a5e84fcfb31c1ba9c11349d1f
+---
+ .../acp/AcpSdkBackend.elicitation.test.ts     |   5 +-
+ .../acp/AcpSdkBackend.initialize.test.ts      |  23 +++-
+ .../AcpSdkBackend.toolCallLifetimes.test.ts   |  26 +++-
+ cli/src/agent/backends/acp/AcpSdkBackend.ts   |  29 +++--
+ .../backends/acp/AcpStdioTransport.test.ts    | 114 ++++++++++++++++++
+ .../agent/backends/acp/AcpStdioTransport.ts   |  57 +++++++--
+ cli/src/agent/types.ts                        |   8 ++
+ .../permission/BasePermissionHandler.ts       |   6 +-
+ .../opencode/opencodeRemoteLauncher.test.ts   |  44 +++++--
+ cli/src/opencode/opencodeRemoteLauncher.ts    |   4 +-
+ .../utils/permissionHandler.question.test.ts  |  58 +++++++--
+ cli/src/opencode/utils/permissionHandler.ts   |  42 ++++---
+ .../HappyComposer.modelEffortButtons.test.tsx |  26 ++++
+ .../AssistantChat/HappyComposer.tsx           |  11 +-
+ 14 files changed, 391 insertions(+), 62 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts
+index 490b38c2d..a5d98e9b9 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.elicitation.test.ts
+@@ -3,6 +3,7 @@ import { AcpSdkBackend } from './AcpSdkBackend';
+ 
+ type Internal = {
+     handleElicitationRequest: (params: unknown) => Promise<unknown>;
++    toolCallLifetimes: { settleRequest: (toolCallId: string) => void };
+     transport: { sendNotification: (method: string, params: unknown) => void; close: () => Promise<void> } | null;
+ };
+ 
+@@ -114,8 +115,9 @@ describe('AcpSdkBackend form elicitation', () => {
+         await expect(pending).resolves.toEqual({ action: 'cancel' });
+     });
+ 
+-    it('does not let a late handler answer overwrite the cancel', async () => {
++    it('releases the tool call request once when a late handler answers after Stop', async () => {
+         const { backend, internal } = createBackend();
++        const settleRequest = vi.spyOn(internal.toolCallLifetimes, 'settleRequest');
+         let answer!: (value: { action: 'accept'; content: Record<string, string> }) => void;
+         backend.onFormElicitation(() => new Promise((resolve) => {
+             answer = resolve;
+@@ -126,5 +128,6 @@ describe('AcpSdkBackend form elicitation', () => {
+         answer({ action: 'accept', content: { q0: '승인' } });
+ 
+         await expect(pending).resolves.toEqual({ action: 'cancel' });
++        expect(settleRequest).toHaveBeenCalledOnce();
+     });
+ });
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.initialize.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.initialize.test.ts
+index 5655db7a8..bb20ca3f6 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.initialize.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.initialize.test.ts
+@@ -1,6 +1,8 @@
+ import { describe, expect, it, vi } from 'vitest';
++import type { AcpStdioTransport } from './AcpStdioTransport';
+ 
+ const transportState = vi.hoisted(() => ({
++    registerRequestHandler: vi.fn<AcpStdioTransport['registerRequestHandler']>(),
+     calls: [] as Array<{ method: string; params?: unknown }>
+ }));
+ 
+@@ -11,7 +13,7 @@ vi.mock('./AcpStdioTransport', () => {
+         }
+         onNotification = vi.fn();
+         onStderrError = vi.fn();
+-        registerRequestHandler = vi.fn();
++        registerRequestHandler = transportState.registerRequestHandler;
+         sendRequest = vi.fn(async (method: string, params?: unknown) => {
+             transportState.calls.push({ method, params });
+             if (method === 'initialize') {
+@@ -64,6 +66,25 @@ describe('AcpSdkBackend.initialize', () => {
+         expect(metas[0]).not.toHaveProperty(['opencode/child-session-updates']);
+         expect(metas[1]).toMatchObject({ 'opencode/child-session-updates': true, parameterizedModelPicker: true });
+     });
++    it.each(['opencode', 'agy'] as const)('wires form request lifetime for %s only as supported', async (flavor) => {
++        transportState.registerRequestHandler.mockClear();
++        const backend = new AcpSdkBackend({ command: flavor, flavor, elicitationForm: true });
++        const receiveForm = vi.fn(async (_request: { signal?: AbortSignal }) => ({ action: 'cancel' as const }));
++        backend.onFormElicitation(receiveForm);
++        await backend.initialize();
++
++        const registration = transportState.registerRequestHandler.mock.calls.find(([method]) => method === 'elicitation/create');
++        expect(registration?.[2]).toEqual({ cancellable: flavor === 'opencode' });
++        if (flavor === 'opencode') {
++            const withdrawal = new AbortController();
++            await registration![1]({ mode: 'form', sessionId: 'session-1', requestedSchema: {} }, 0, withdrawal.signal);
++            const signal = receiveForm.mock.calls[0]?.[0].signal;
++            expect(signal?.aborted).toBe(false);
++            withdrawal.abort();
++            expect(signal?.aborted).toBe(true);
++        }
++    });
++
+     it('advertises form elicitation only when enabled', async () => {
+         transportState.calls.length = 0;
+         await new AcpSdkBackend({ command: 'opencode', args: ['acp'] }).initialize();
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts
+index 1225b7c67..5a8c7b0a8 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.toolCallLifetimes.test.ts
+@@ -24,7 +24,7 @@ type BackendInternal = {
+     } | null;
+     handleNotification: (method: string, params: unknown) => void;
+     handlePermissionRequest: (params: unknown, requestId: string | number | null) => Promise<unknown>;
+-    handleElicitationRequest: (params: unknown) => Promise<FormElicitationResponse>;
++    handleElicitationRequest: (params: unknown, signal?: AbortSignal) => Promise<FormElicitationResponse>;
+ };
+ 
+ type BackendStatics = Record<
+@@ -199,6 +199,28 @@ function makeAgentStateSession(): { session: ApiSessionClient; state: () => Agen
+ }
+ 
+ describe('AcpSdkBackend tool call lifetimes', () => {
++    it('retires a locally cancelled form before prompt cleanup without retiring a form from another session', async () => {
++        const { backend, internal } = makeBackend({ flavor: 'opencode', elicitationForm: true });
++        const { session, state, answer } = makeAgentStateSession();
++        const permissions = new OpencodePermissionHandler(session, backend, () => 'default');
++        const wire = new AbortController();
++        const form = internal.handleElicitationRequest(questionForm('local-cancel'), wire.signal);
++        const [id] = Object.keys(state().requests ?? {});
++        const other = internal.handleElicitationRequest({ ...questionForm('other'), sessionId: 'other-session' });
++        const otherId = Object.keys(state().requests ?? {}).find(key => key !== id)!;
++
++        await backend.cancelPrompt(SESSION);
++        await expect(form).resolves.toEqual({ action: 'cancel' });
++        expect(wire.signal.aborted).toBe(false);
++        await permissions.cancelAll('Prompt finished', { preserveQuestions: true });
++        await answer({ id, approved: true, answers: { '0': ['a'] } });
++
++        expect(state().requests).toEqual({ [otherId]: expect.anything() });
++        expect(state().completedRequests?.[id]).toMatchObject({ status: 'canceled', reason: 'User aborted' });
++        await permissions.cancelAll('Session ended');
++        await expect(other).resolves.toEqual({ action: 'cancel' });
++    });
++
+     it('makes a reused question:0 answerable after an aborted one, keeping the old answer record', async () => {
+         const { backend, internal, notify, scriptPrompts } = makeBackend({ flavor: 'opencode', elicitationForm: true });
+         const { session, state, answer } = makeAgentStateSession();
+@@ -219,8 +241,6 @@ describe('AcpSdkBackend tool call lifetimes', () => {
+                 return 'cancelled';
+             },
+             async () => {
+-                // The launcher reopens questions for every prompt.
+-                permissions.beginTurn();
+                 notify(toolCall('question:0', { kind: 'other', title: 'question' }));
+                 reusedForm = internal.handleElicitationRequest(questionForm('question:0'));
+                 await sleep(5);
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.ts b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+index fbd2e0ef2..99a1a0da8 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+@@ -1,5 +1,6 @@
+ import type { AgentFlavor } from '@hapi/protocol';
+ import type { AgentBackend, AgentMessage, AgentSessionConfig, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
++import { ACP_REQUEST_ABORT_REASON } from '@/agent/types';
+ import { asString, isObject } from '@hapi/protocol';
+ import { AcpStdioTransport, isAcpIndeterminateError, type AcpStderrError } from './AcpStdioTransport';
+ import { AcpMessageHandler, type AcpTextChunkMode } from './AcpMessageHandler';
+@@ -35,6 +36,7 @@ type PendingPermission = {
+ type PendingElicitation = {
+     sessionId: string;
+     settle: (response: FormElicitationResponse) => void;
++    cancelLocally: (reason: string) => void;
+ };
+ 
+ type AcpPromptUsage = {
+@@ -337,9 +339,9 @@ export class AcpSdkBackend implements AgentBackend {
+         });
+ 
+         if (this.options.elicitationForm) {
+-            this.transport.registerRequestHandler('elicitation/create', async (params) => {
+-                return await this.handleElicitationRequest(params);
+-            });
++            this.transport.registerRequestHandler('elicitation/create', (params, _id, signal) => {
++                return this.handleElicitationRequest(params, signal);
++            }, { cancellable: this.options.flavor === 'opencode' });
+         }
+ 
+         const response = await withRetry(
+@@ -1194,12 +1196,14 @@ export class AcpSdkBackend implements AgentBackend {
+     private settlePendingElicitations(sessionId?: string): void {
+         for (const pending of Array.from(this.pendingElicitations)) {
+             if (sessionId === undefined || pending.sessionId === sessionId) {
+-                pending.settle({ action: 'cancel' });
++                pending.cancelLocally(sessionId === undefined
++                    ? ACP_REQUEST_ABORT_REASON.connectionClosed
++                    : ACP_REQUEST_ABORT_REASON.locallyCancelled);
+             }
+         }
+     }
+ 
+-    private async handleElicitationRequest(params: unknown): Promise<FormElicitationResponse> {
++    private async handleElicitationRequest(params: unknown, signal?: AbortSignal): Promise<FormElicitationResponse> {
+         const cancel: FormElicitationResponse = { action: 'cancel' };
+         if (!isObject(params) || params.mode !== 'form' || !this.formElicitationHandler) {
+             return cancel;
+@@ -1214,21 +1218,32 @@ export class AcpSdkBackend implements AgentBackend {
+             ? this.resolveToolCallLifetimeId(agentToolCallId, 'request', sessionId)
+             : null;
+         const requestId = toolCallId ? this.toolCallLifetimes.allocateRequestId(toolCallId) : null;
++        const localCancellation = this.options.flavor === 'opencode' ? new AbortController() : undefined;
++        // A local cancellation still needs to send a reply over ACP. Only the
++        // downstream form handler sees the combined signal.
++        const formSignal = localCancellation
++            ? signal ? AbortSignal.any([signal, localCancellation.signal]) : localCancellation.signal
++            : signal;
+         const request: FormElicitationRequest = {
+             sessionId,
+             ...(toolCallId && requestId ? { toolCallId, requestId } : {}),
+             message: asString(params.message) ?? '',
+-            requestedSchema: params.requestedSchema
++            requestedSchema: params.requestedSchema,
++            ...(formSignal ? { signal: formSignal } : {})
+         };
+ 
+         return await new Promise<FormElicitationResponse>((resolve) => {
+             const pending: PendingElicitation = {
+                 sessionId,
+                 settle: (response) => {
+-                    this.pendingElicitations.delete(pending);
++                    if (!this.pendingElicitations.delete(pending)) return;
+                     if (requestId) this.liveRequestIds.delete(requestId);
+                     if (toolCallId) this.toolCallLifetimes.settleRequest(toolCallId);
+                     resolve(response);
++                },
++                cancelLocally: (reason) => {
++                    pending.settle(cancel);
++                    localCancellation?.abort(reason);
+                 }
+             };
+             this.pendingElicitations.add(pending);
+diff --git a/cli/src/agent/backends/acp/AcpStdioTransport.test.ts b/cli/src/agent/backends/acp/AcpStdioTransport.test.ts
+index df31d2837..87340ac21 100644
+--- a/cli/src/agent/backends/acp/AcpStdioTransport.test.ts
++++ b/cli/src/agent/backends/acp/AcpStdioTransport.test.ts
+@@ -98,6 +98,7 @@ vi.mock('node:child_process', () => ({
+ 
+ import { AcpStdioTransport, isAcpIndeterminateError } from './AcpStdioTransport';
+ import { killProcessByChildProcess } from '@/utils/process';
++import { logger } from '@/ui/logger';
+ 
+ function emitStdout(chunk: string): void {
+     for (const handler of spawnState.stdoutDataHandlers) {
+@@ -671,3 +672,116 @@ describe('AcpStdioTransport closed stdin writes', () => {
+         await expect(transport.sendRequest('session/new')).rejects.toThrow('WritableIterable is closed');
+     });
+ });
++
++describe('AcpStdioTransport inbound request lifetime', () => {
++    afterEach(() => {
++        spawnState.stdinWrite.mockClear();
++        spawnState.exitCode = null;
++    });
++
++    const frame = (message: object) => emitStdout(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
++
++    test('acknowledges withdrawal of only the matching inbound request once', async () => {
++        const transport = await AcpStdioTransport.create({ command: 'opencode' });
++        const signals = new Map<unknown, AbortSignal>();
++        transport.registerRequestHandler('elicitation/create', async (_params, id, signal) => {
++            if (!signal) return;
++            signals.set(id, signal);
++            await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
++            return { action: 'cancel' };
++        }, { cancellable: true });
++        frame({ method: 'elicitation/create', id: 0 });
++        frame({ method: 'elicitation/create', id: '0' });
++
++        frame({ method: '$/cancel_request', params: { requestId: 0 } });
++        frame({ method: '$/cancel_request', params: { requestId: 0 } });
++
++        expect(signals.get(0)?.reason).toBe('agent-cancelled');
++        expect(signals.get('0')?.aborted).toBe(false);
++        await new Promise<void>(resolve => setImmediate(resolve));
++        expect(spawnState.stdinWrite.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
++            { jsonrpc: '2.0', id: 0, error: { code: -32800, message: 'Request cancelled' } }
++        ]);
++        spawnState.closeHandlers[0]!(0, null);
++    });
++
++    test('closes all pending inbound requests when the serving connection closes', async () => {
++        const transport = await AcpStdioTransport.create({ command: 'opencode' });
++        const signals: AbortSignal[] = [];
++        transport.registerRequestHandler('elicitation/create', async (_params, _id, signal) => {
++            if (!signal) return;
++            signals.push(signal);
++            await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
++        }, { cancellable: true });
++        frame({ method: 'elicitation/create', id: 1 });
++        frame({ method: 'elicitation/create', id: 2 });
++
++        spawnState.closeHandlers[0]!(0, null);
++        frame({ method: '$/cancel_request', params: { requestId: 1 } });
++
++        expect(signals.map(signal => signal.reason)).toEqual(['connection-closed', 'connection-closed']);
++        await Promise.resolve();
++        expect(spawnState.stdinWrite).not.toHaveBeenCalled();
++    });
++
++    test('leaves a non-cancellable inbound request unaffected by withdrawal', async () => {
++        const transport = await AcpStdioTransport.create({ command: 'opencode' });
++        let complete!: () => void;
++        const handler = vi.fn(async () => {
++            await new Promise<void>(resolve => { complete = resolve; });
++            return { action: 'accept' };
++        });
++        transport.registerRequestHandler('elicitation/create', handler);
++        frame({ method: 'elicitation/create', id: 0 });
++        frame({ method: '$/cancel_request', params: { requestId: 0 } });
++        expect(handler).toHaveBeenCalledWith(null, 0, undefined);
++        complete();
++        await vi.waitFor(() => expect(spawnState.stdinWrite).toHaveBeenCalledTimes(1));
++        expect(JSON.parse(spawnState.stdinWrite.mock.calls[0]![0])).toEqual({
++            jsonrpc: '2.0', id: 0, result: { action: 'accept' }
++        });
++        spawnState.closeHandlers[0]!(0, null);
++    });
++
++    test('logs requests discarded on duplicate id or after connection close', async () => {
++        const debug = vi.spyOn(logger, 'debug');
++        const transport = await AcpStdioTransport.create({ command: 'opencode' });
++        const handler = vi.fn(async (_params, _id, signal?: AbortSignal) => {
++            await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }));
++        });
++        transport.registerRequestHandler('elicitation/create', handler, { cancellable: true });
++        try {
++            frame({ method: 'elicitation/create', id: 0 });
++            frame({ method: 'elicitation/create', id: 0 });
++            spawnState.closeHandlers[0]!(0, null);
++            frame({ method: 'elicitation/create', id: 1 });
++
++            expect(handler).toHaveBeenCalledOnce();
++            expect(debug).toHaveBeenCalledWith(expect.stringContaining('duplicate inbound request'), { id: 0 });
++            expect(debug).toHaveBeenCalledWith(expect.stringContaining('closed connection'), { id: 1 });
++        } finally {
++            debug.mockRestore();
++        }
++    });
++
++    test('ignores late withdrawal after HAPI replied with cancel', async () => {
++        const transport = await AcpStdioTransport.create({ command: 'opencode' });
++        const signals: AbortSignal[] = [];
++        transport.registerRequestHandler('elicitation/create', async (_params, _id, signal) => {
++            if (signal) signals.push(signal);
++            return { action: 'cancel' };
++        }, { cancellable: true });
++        frame({ method: 'elicitation/create', id: 0 });
++        await vi.waitFor(() => expect(spawnState.stdinWrite).toHaveBeenCalledTimes(1));
++        frame({ method: '$/cancel_request', params: { requestId: 0 } });
++        frame({ method: 'elicitation/create', id: 0 });
++        await vi.waitFor(() => expect(spawnState.stdinWrite).toHaveBeenCalledTimes(2));
++
++        expect(signals.map(signal => signal.aborted)).toEqual([false, false]);
++        expect(spawnState.stdinWrite.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
++            { jsonrpc: '2.0', id: 0, result: { action: 'cancel' } },
++            { jsonrpc: '2.0', id: 0, result: { action: 'cancel' } }
++        ]);
++        spawnState.closeHandlers[0]!(0, null);
++    });
++});
+diff --git a/cli/src/agent/backends/acp/AcpStdioTransport.ts b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+index 7d238125d..15b3ac366 100644
+--- a/cli/src/agent/backends/acp/AcpStdioTransport.ts
++++ b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+@@ -6,6 +6,7 @@ import {
+ } from '@hapi/protocol/agentCliSpawnLease';
+ import { resolveHapiHomeDir } from '@/configuration';
+ import { logger } from '@/ui/logger';
++import { ACP_REQUEST_ABORT_REASON } from '@/agent/types';
+ import { killProcessByChildProcess } from '@/utils/process';
+ import { GEMINI_MODEL_PRESETS } from '@hapi/protocol';
+ import {
+@@ -55,7 +56,7 @@ interface JsonRpcResponse {
+     };
+ }
+ 
+-type RequestHandler = (params: unknown, requestId: string | number | null) => Promise<unknown>;
++type RequestHandler = (params: unknown, requestId: string | number | null, signal?: AbortSignal) => Promise<unknown>;
+ 
+ export type AcpStderrErrorType = 'rate_limit' | 'model_not_found' | 'authentication' | 'quota_exceeded' | 'unknown';
+ 
+@@ -86,7 +87,8 @@ export class AcpStdioTransport {
+         reject: (error: Error) => void;
+         rejectDispatched: (error: Error) => void;
+     }>();
+-    private readonly requestHandlers = new Map<string, RequestHandler>();
++    private readonly requestHandlers = new Map<string, { handler: RequestHandler; cancellable: boolean }>();
++    private readonly inboundRequests = new Map<string | number, AbortController>();
+     private notificationHandler: ((method: string, params: unknown) => void) | null = null;
+     private stderrErrorHandler: ((error: AcpStderrError) => void) | null = null;
+     private buffer = '';
+@@ -273,8 +275,8 @@ export class AcpStdioTransport {
+         this.stderrErrorHandler = handler;
+     }
+ 
+-    registerRequestHandler(method: string, handler: RequestHandler): void {
+-        this.requestHandlers.set(method, handler);
++    registerRequestHandler(method: string, handler: RequestHandler, { cancellable = false } = {}): void {
++        this.requestHandlers.set(method, { handler, cancellable });
+     }
+ 
+     /** Default timeout for requests in milliseconds (2 minutes) */
+@@ -509,6 +511,25 @@ export class AcpStdioTransport {
+                 });
+                 return;
+             }
++            if (message.method === '$/cancel_request') {
++                const params = message.params as { requestId?: unknown } | null | undefined;
++                const id = params?.requestId;
++                if (typeof id === 'number' || typeof id === 'string') {
++                    const request = this.inboundRequests.get(id);
++                    if (request && !request.signal.aborted) {
++                        request.abort(ACP_REQUEST_ABORT_REASON.agentCancelled);
++                        // ACP cancellation still requires a response to the original
++                        // request. The aborted handler cannot send a second reply.
++                        if (this.isAlive()) {
++                            this.writePayload({
++                                jsonrpc: '2.0',
++                                id,
++                                error: { code: -32800, message: 'Request cancelled' }
++                            } satisfies JsonRpcResponse);
++                        }
++                    }
++                }
++            }
+             this.notificationHandler?.(message.method, message.params ?? null);
+             return;
+         }
+@@ -519,8 +540,12 @@ export class AcpStdioTransport {
+     }
+ 
+     private async handleIncomingRequest(request: JsonRpcRequest): Promise<void> {
+-        const handler = this.requestHandlers.get(request.method);
+-        if (!handler) {
++        if (this.closed) {
++            logger.debug('[ACP] Ignoring inbound request on a closed connection', { id: request.id });
++            return;
++        }
++        const registration = this.requestHandlers.get(request.method);
++        if (!registration) {
+             this.writePayload({
+                 jsonrpc: '2.0',
+                 id: request.id,
+@@ -532,14 +557,28 @@ export class AcpStdioTransport {
+             return;
+         }
+ 
++        const id = request.id;
++        const controller = registration.cancellable && (typeof id === 'number' || typeof id === 'string')
++            ? new AbortController()
++            : undefined;
++        if (controller && id !== null) {
++            if (this.inboundRequests.has(id)) {
++                logger.debug('[ACP] Ignoring duplicate inbound request id', { id });
++                return;
++            }
++            this.inboundRequests.set(id, controller);
++        }
++
+         try {
+-            const result = await handler(request.params ?? null, request.id ?? null);
++            const result = await registration.handler(request.params ?? null, id ?? null, controller?.signal);
++            if (controller?.signal.aborted) return;
+             this.writePayload({
+                 jsonrpc: '2.0',
+                 id: request.id,
+                 result
+             } satisfies JsonRpcResponse);
+         } catch (error) {
++            if (controller?.signal.aborted) return;
+             this.writePayload({
+                 jsonrpc: '2.0',
+                 id: request.id,
+@@ -548,6 +587,8 @@ export class AcpStdioTransport {
+                     message: error instanceof Error ? error.message : 'Internal error'
+                 }
+             } satisfies JsonRpcResponse);
++        } finally {
++            if (controller && id !== null) this.inboundRequests.delete(id);
+         }
+     }
+ 
+@@ -597,6 +638,8 @@ export class AcpStdioTransport {
+ 
+         this.closed = true;
+         this.closeError = error;
++        for (const request of this.inboundRequests.values()) request.abort(ACP_REQUEST_ABORT_REASON.connectionClosed);
++        this.inboundRequests.clear();
+         this.rejectAllPending(error);
+     }
+ 
+diff --git a/cli/src/agent/types.ts b/cli/src/agent/types.ts
+index 1f177e559..06caf5f5b 100644
+--- a/cli/src/agent/types.ts
++++ b/cli/src/agent/types.ts
+@@ -117,6 +117,12 @@ export type PermissionResponse =
+     | { outcome: 'selected'; optionId: string }
+     | { outcome: 'cancelled' };
+ 
++export const ACP_REQUEST_ABORT_REASON = {
++    agentCancelled: 'agent-cancelled',
++    locallyCancelled: 'locally-cancelled',
++    connectionClosed: 'connection-closed'
++} as const;
++
+ /** Agent-initiated `elicitation/create` in form mode (structured user input). */
+ export type FormElicitationRequest = {
+     sessionId: string;
+@@ -130,6 +136,8 @@ export type FormElicitationRequest = {
+     message: string;
+     /** JSON-Schema-like object schema; shape is owned by the agent. */
+     requestedSchema: unknown;
++    /** Aborted if the request is withdrawn, cancelled locally, or its ACP connection closes. */
++    signal?: AbortSignal;
+ };
+ 
+ export type FormElicitationContent = Record<string, string | number | boolean | string[]>;
+diff --git a/cli/src/modules/common/permission/BasePermissionHandler.ts b/cli/src/modules/common/permission/BasePermissionHandler.ts
+index 6d0587ba9..3926bbe50 100644
+--- a/cli/src/modules/common/permission/BasePermissionHandler.ts
++++ b/cli/src/modules/common/permission/BasePermissionHandler.ts
+@@ -181,7 +181,7 @@ export type CancelPendingRequestOptions = {
+      * unscoped behavior every existing caller (session-teardown cancelAll)
+      * relies on.
+      */
+-    filter?: (toolName: string) => boolean;
++    filter?: (toolName: string, id: string) => boolean;
+ };
+ 
+ export abstract class BasePermissionHandler<TResponse extends { id: string }, TResult> {
+@@ -286,7 +286,7 @@ export abstract class BasePermissionHandler<TResponse extends { id: string }, TR
+         const { filter } = options;
+ 
+         for (const [id, pending] of this.pendingRequests.entries()) {
+-            if (filter && !filter(pending.toolName)) continue;
++            if (filter && !filter(pending.toolName, id)) continue;
+             pending.reject(new Error(options.rejectMessage));
+             this.pendingRequests.delete(id);
+         }
+@@ -297,7 +297,7 @@ export abstract class BasePermissionHandler<TResponse extends { id: string }, TR
+             const nextRequests: typeof pendingRequests = {};
+ 
+             for (const [id, request] of Object.entries(pendingRequests)) {
+-                if (filter && !filter(request.tool)) {
++                if (filter && !filter(request.tool, id)) {
+                     nextRequests[id] = request;
+                     continue;
+                 }
+diff --git a/cli/src/opencode/opencodeRemoteLauncher.test.ts b/cli/src/opencode/opencodeRemoteLauncher.test.ts
+index 4f7b2700c..b3873292b 100644
+--- a/cli/src/opencode/opencodeRemoteLauncher.test.ts
++++ b/cli/src/opencode/opencodeRemoteLauncher.test.ts
+@@ -70,7 +70,8 @@ const harness = vi.hoisted(() => ({
+     metadataUpdates: [] as Array<Record<string, unknown>>,
+     disconnectImpl: null as null | (() => Promise<void>),
+     permissionCancelError: null as Error | null,
+-    permissionCancelReasons: [] as string[],
++    permissionCancelCalls: [] as Array<[string, { preserveQuestions?: boolean }?]>,
++    pendingQuestions: false,
+     serverStopError: null as Error | null,
+     eventStreamOptions: [] as Array<{
+         baseUrl: string;
+@@ -277,8 +278,8 @@ vi.mock('@/codex/utils/buildHapiMcpBridge', () => ({
+ 
+ vi.mock('./utils/permissionHandler', () => ({
+     OpencodePermissionHandler: class {
+-        beginTurn(): void {}
+-        async cancelAll(reason?: string): Promise<void> { harness.permissionCancelReasons.push(String(reason)); harness.cleanupEvents.push('cleanup:permission'); if (harness.permissionCancelError) throw harness.permissionCancelError; }
++        hasPendingQuestions(): boolean { return harness.pendingQuestions; }
++        async cancelAll(reason: string, options?: { preserveQuestions?: boolean }): Promise<void> { harness.permissionCancelCalls.push([reason, options]); harness.cleanupEvents.push('cleanup:permission'); if (harness.permissionCancelError) throw harness.permissionCancelError; }
+     }
+ }));
+ 
+@@ -776,7 +777,8 @@ afterEach(async () => {
+     harness.metadataUpdates.length = 0;
+     harness.disconnectImpl = null;
+     harness.permissionCancelError = null;
+-    harness.permissionCancelReasons = [];
++    harness.permissionCancelCalls = [];
++    harness.pendingQuestions = false;
+     harness.serverStopError = null;
+     harness.eventStreamOptions = [];
+     harness.eventStreamCloseCount = 0;
+@@ -4882,13 +4884,13 @@ describe('opencodeRemoteLauncher inline model switch', () => {
+         await launcherPromise;
+     });
+ 
+-    describe('pending question forms are cancelled', () => {
+-        it('when the turn ends', async () => {
++    describe('permission cleanup', () => {
++        it('runs when the turn ends', async () => {
+             const { session } = createSessionStub([{ message: 'first', mode: createMode() }]);
+ 
+             await opencodeRemoteLauncher(session as never);
+ 
+-            expect(harness.permissionCancelReasons).toContain('Prompt finished');
++            expect(harness.permissionCancelCalls).toContainEqual(['Prompt finished', { preserveQuestions: true }]);
+         });
+ 
+         it('when the user aborts the turn', async () => {
+@@ -4899,7 +4901,7 @@ describe('opencodeRemoteLauncher inline model switch', () => {
+ 
+             await (rpcHandlers.get('abort') as () => Promise<void>)();
+ 
+-            expect(harness.permissionCancelReasons).toContain('User aborted');
++            expect(harness.permissionCancelCalls.map(([reason]) => reason)).toContain('User aborted');
+             harness.resolvePrompt!();
+             session.queue.close();
+             await launcherPromise;
+@@ -4910,7 +4912,7 @@ describe('opencodeRemoteLauncher inline model switch', () => {
+ 
+             await opencodeRemoteLauncher(session as never);
+ 
+-            expect(harness.permissionCancelReasons).toContain('Session ended');
++            expect(harness.permissionCancelCalls.map(([reason]) => reason)).toContain('Session ended');
+         });
+ 
+         it('when the process is asked to shut down (archive, SIGTERM)', async () => {
+@@ -4922,7 +4924,7 @@ describe('opencodeRemoteLauncher inline model switch', () => {
+ 
+             await killHandlers[0]!();
+ 
+-            expect(harness.permissionCancelReasons).toContain('Session terminated');
++            expect(harness.permissionCancelCalls.map(([reason]) => reason)).toContain('Session terminated');
+             harness.resolvePrompt!();
+             session.queue.close();
+             await launcherPromise;
+@@ -5169,6 +5171,28 @@ describe('selectAbortStatusMessage', () => {
+         addMessage.mockRestore();
+     });
+ 
++    it('routes Stop to pending autonomous questions during post-prompt settlement', async () => {
++        roundSummaryHarness.summaryImpl = () => new Promise<unknown>(() => {});
++        const { session, rpcHandlers } = createSessionStub([
++            { message: 'foreground prompt', mode: createMode() }
++        ], { keepOpen: true });
++        const launchPromise = opencodeRemoteLauncher(session as never);
++
++        try {
++            await vi.waitFor(() => expect(roundSummaryHarness.summaryCalls).toHaveLength(1));
++            expect(harness.events).toContain('prompt:end');
++            harness.pendingQuestions = true;
++
++            await (rpcHandlers.get(RPC_METHODS.Abort) as () => Promise<void>)();
++
++            expect(harness.cancelPrompt).toHaveBeenCalledOnce();
++            expect(harness.permissionCancelCalls).toContainEqual(['User aborted', undefined]);
++        } finally {
++            session.queue.close();
++            await launchPromise;
++        }
++    });
++
+     it('plain Stop during post-prompt summary settlement does not leave the dequeue loop spinning on an aborted signal', async () => {
+         roundSummaryHarness.summaryImpl = ({ promptText }) => {
+             return promptText.includes('completed first prompt')
+diff --git a/cli/src/opencode/opencodeRemoteLauncher.ts b/cli/src/opencode/opencodeRemoteLauncher.ts
+index 31fda9f2e..033e25cf0 100644
+--- a/cli/src/opencode/opencodeRemoteLauncher.ts
++++ b/cli/src/opencode/opencodeRemoteLauncher.ts
+@@ -1601,7 +1601,6 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
+                 // injected into a turn the agent is not running.
+                 this.lastAcpRetryAttempt = 0;
+                 this.promptInFlight = true;
+-                this.permissionHandler?.beginTurn();
+                 this.activePromptModeHash = session.queue.modeHasher({ ...batch.mode, model: steeringModel });
+                 this.activePromptText = messageText;
+                 this.steerTurnEpoch += 1;
+@@ -1735,7 +1734,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
+                     }
+                     try {
+                         session.onThinkingChange(false);
+-                        await this.permissionHandler?.cancelAll('Prompt finished');
++                        await this.permissionHandler?.cancelAll('Prompt finished', { preserveQuestions: true });
+                         if (session.queue.size() === 0 && !this.shouldExit) {
+                             sendReady();
+                         }
+@@ -3177,6 +3176,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
+         if (
+             !leavingRemote
+             && this.roundSummaryPhase === 'settle'
++            && !this.permissionHandler?.hasPendingQuestions()
+             && this.pendingSteerOperations.size === 0
+             && this.v2Steers.size === 0
+             && !Array.from(this.backendSoftSteerOwnership).some(entry =>
+diff --git a/cli/src/opencode/utils/permissionHandler.question.test.ts b/cli/src/opencode/utils/permissionHandler.question.test.ts
+index ed912cf9c..335bbf4e4 100644
+--- a/cli/src/opencode/utils/permissionHandler.question.test.ts
++++ b/cli/src/opencode/utils/permissionHandler.question.test.ts
+@@ -202,7 +202,7 @@ describe('OpencodePermissionHandler question forms', () => {
+         await expect(pending).resolves.toEqual({ action: 'cancel' });
+     });
+ 
+-    it('cancels every pending form when the session aborts, ends or the turn finishes', async () => {
++    it('answers each pending form with cancel on Stop', async () => {
+         const harness = createHarness();
+         const first = harness.ask();
+         const second = harness.ask(elicitation({ toolCallId: 'call-2' }));
+@@ -221,7 +221,7 @@ describe('OpencodePermissionHandler question forms', () => {
+     it('ignores a late web answer after the form was cancelled', async () => {
+         const harness = createHarness();
+         const pending = harness.ask();
+-        await harness.handler.cancelAll('Prompt finished');
++        await harness.handler.cancelAll('User aborted');
+ 
+         await harness.respond({ id: 'call-question', approved: true, answers: { '0': ['승인'] } });
+ 
+@@ -249,6 +249,20 @@ describe('OpencodePermissionHandler question forms', () => {
+         await expect(second).resolves.toEqual({ action: 'accept', content: { q0: '승인' } });
+     });
+ 
++    it('keeps the replacement card when its old request is later withdrawn', async () => {
++        const harness = createHarness();
++        const cancellation = new AbortController();
++        const old = harness.ask(elicitation({ signal: cancellation.signal }));
++        const replacement = harness.ask();
++
++        await expect(old).resolves.toEqual({ action: 'cancel' });
++        cancellation.abort();
++        expect(harness.getAgentState().requests['call-question']).toBeDefined();
++
++        await harness.respond({ id: 'call-question', approved: true, answers: { '0': ['승인'] } });
++        await expect(replacement).resolves.toEqual({ action: 'accept', content: { q0: '승인' } });
++    });
++
+     it('generates an id when the agent links no tool call', async () => {
+         const harness = createHarness();
+ 
+@@ -259,24 +273,50 @@ describe('OpencodePermissionHandler question forms', () => {
+         expect(ids[0]).toMatch(/^opencode-question-/);
+     });
+ 
+-    it('cancels a form that arrives after Stop without queuing a card', async () => {
++    it('shows a fresh form that arrives after Stop', async () => {
+         const harness = createHarness();
+ 
+         await harness.handler.cancelAll('User aborted');
+-        const late = harness.ask();
++        const next = harness.ask();
+ 
+-        await expect(late).resolves.toEqual({ action: 'cancel' });
+-        expect(harness.getAgentState().requests).toEqual({});
++        expect(harness.getAgentState().requests['call-question']).toBeDefined();
++        await harness.handler.cancelAll('User aborted');
++        await expect(next).resolves.toEqual({ action: 'cancel' });
+     });
+ 
+-    it('shows questions again once a new turn begins', async () => {
++    it('accepts a form after prompt completion', async () => {
+         const harness = createHarness();
++        await harness.handler.cancelAll('Prompt finished', { preserveQuestions: true });
++
++        void harness.ask();
++
++        expect(harness.getAgentState().requests['call-question']).toBeDefined();
+         await harness.handler.cancelAll('User aborted');
+-        harness.handler.beginTurn();
++    });
+ 
++    it('keeps an unanswered form through prompt cleanup', async () => {
++        const harness = createHarness();
+         const pending = harness.ask();
++        await harness.handler.cancelAll('Prompt finished', { preserveQuestions: true });
+ 
+-        expect(await settled(pending)).toBe(false);
+         expect(harness.getAgentState().requests['call-question']).toBeDefined();
++
++        await harness.respond({ id: 'call-question', approved: true, answers: { '0': ['승인'] } });
++        await expect(pending).resolves.toEqual({ action: 'accept', content: { q0: '승인' } });
++    });
++
++    it('removes only the card whose ACP request was withdrawn', async () => {
++        const harness = createHarness();
++        const cancellation = new AbortController();
++        const withdrawn = harness.ask(elicitation({ signal: cancellation.signal }));
++        const other = harness.ask(elicitation({ toolCallId: 'call-other' }));
++
++        cancellation.abort('agent-cancelled');
++        expect(harness.getAgentState().requests['call-question']).toBeUndefined();
++        expect(harness.getAgentState().completedRequests['call-question']).toMatchObject({ status: 'canceled' });
++        expect(harness.getAgentState().requests['call-other']).toBeDefined();
++        await expect(withdrawn).resolves.toEqual({ action: 'cancel' });
++        await harness.handler.cancelAll('User aborted');
++        await expect(other).resolves.toEqual({ action: 'cancel' });
+     });
+ });
+diff --git a/cli/src/opencode/utils/permissionHandler.ts b/cli/src/opencode/utils/permissionHandler.ts
+index 141c9a403..cefc179eb 100644
+--- a/cli/src/opencode/utils/permissionHandler.ts
++++ b/cli/src/opencode/utils/permissionHandler.ts
+@@ -1,5 +1,6 @@
+ import type { ApiSessionClient } from '@/api/apiSession';
+ import type { AgentBackend, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse } from '@/agent/types';
++import { ACP_REQUEST_ABORT_REASON } from '@/agent/types';
+ import { randomUUID } from 'node:crypto';
+ import { isObject } from '@hapi/protocol';
+ import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
+@@ -90,10 +91,6 @@ function mapDecisionToOutcome(request: PermissionRequest, decision: PermissionRe
+ export class OpencodePermissionHandler extends BasePermissionHandler<PermissionResponseMessage, void> {
+     private readonly pendingBackendRequests = new Map<string, PermissionRequest>();
+     private readonly pendingQuestions = new Map<string, PendingQuestion>();
+-    // Closed by cancelAll (Stop, prompt end, teardown) so a form that reaches
+-    // us afterwards is declined instead of queued as a card nobody can settle;
+-    // beginTurn reopens it for the next prompt.
+-    private acceptingQuestions = true;
+ 
+     constructor(
+         session: ApiSessionClient,
+@@ -113,10 +110,8 @@ export class OpencodePermissionHandler extends BasePermissionHandler<PermissionR
+      * every permission mode (yolo included) waits for the human's answer.
+      */
+     private handleFormElicitation(request: FormElicitationRequest): Promise<FormElicitationResponse> {
+-        if (!this.acceptingQuestions) {
+-            logger.debug('[Opencode] Dismissing form elicitation received outside an active turn');
+-            return Promise.resolve({ action: 'cancel' });
+-        }
++        const { signal } = request;
++        if (signal?.aborted) return Promise.resolve({ action: 'cancel' });
+         const questions = parseQuestionSchema(request.requestedSchema);
+         if (!questions) {
+             logger.warn('[Opencode] Dismissing form elicitation with an unsupported schema');
+@@ -132,8 +127,24 @@ export class OpencodePermissionHandler extends BasePermissionHandler<PermissionR
+                 if (this.pendingQuestions.get(id)?.settle === settle) {
+                     this.pendingQuestions.delete(id);
+                 }
++                signal?.removeEventListener('abort', onWithdrawn);
+                 resolve(response);
+             };
++            const onWithdrawn = () => {
++                if (this.pendingQuestions.get(id)?.settle !== settle) return;
++                this.pendingRequests.delete(id);
++                settle({ action: 'cancel' });
++                this.finalizeRequest(id, {
++                    status: 'canceled',
++                    decision: 'abort',
++                    reason: signal?.reason === ACP_REQUEST_ABORT_REASON.connectionClosed
++                        ? 'OpenCode connection closed'
++                        : signal?.reason === ACP_REQUEST_ABORT_REASON.locallyCancelled
++                            ? 'User aborted'
++                            : 'OpenCode withdrew the question'
++                });
++            };
++            signal?.addEventListener('abort', onWithdrawn, { once: true });
+             this.pendingQuestions.set(id, { questions, settle });
+             this.addPendingRequest(id, QUESTION_DISPLAY_TOOL_NAME, toAskUserQuestionInput(questions), {
+                 resolve: () => {},
+@@ -294,15 +305,11 @@ export class OpencodePermissionHandler extends BasePermissionHandler<PermissionR
+         logger.debug('[Opencode] Permission response received for unknown request', response.id);
+     }
+ 
+-    /** Start accepting questions again; call when a new prompt begins. */
+-    beginTurn(): void {
+-        this.acceptingQuestions = true;
++    hasPendingQuestions(): boolean {
++        return this.pendingQuestions.size > 0;
+     }
+ 
+-    async cancelAll(reason: string): Promise<void> {
+-        // Close synchronously, before any await, so a form delivered while the
+-        // cleanup below is still running is already declined.
+-        this.acceptingQuestions = false;
++    async cancelAll(reason: string, { preserveQuestions = false } = {}): Promise<void> {
+         const pending = Array.from(this.pendingBackendRequests.values());
+         this.pendingBackendRequests.clear();
+ 
+@@ -310,10 +317,13 @@ export class OpencodePermissionHandler extends BasePermissionHandler<PermissionR
+             await this.backend.respondToPermission(request.sessionId, request, { outcome: 'cancelled' });
+         }
+ 
++        // Agent state updates can apply later, after one of these questions settles.
++        const preservedQuestionIds = preserveQuestions ? new Set(this.pendingQuestions.keys()) : undefined;
+         this.cancelPendingRequests({
+             completedReason: reason,
+             rejectMessage: reason,
+-            decision: 'abort'
++            decision: 'abort',
++            filter: preservedQuestionIds ? (_toolName, id) => !preservedQuestionIds.has(id) : undefined
+         });
+     }
+ }
+diff --git a/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx b/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx
+index 6bdefe3ba..7cfe8090c 100644
+--- a/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.modelEffortButtons.test.tsx
+@@ -647,6 +647,21 @@ describe('HappyComposer generic model/effort value buttons', () => {
+         expect(runtime.cancelRun).not.toHaveBeenCalled()
+     })
+ 
++    it('disables Stop and Escape for an offline OpenCode session with a retained question', () => {
++        localStorage.setItem('hapi.fue.v1.rich-composer-mentions', '1')
++        renderComposer('opencode', {
++            active: false,
++            allowSendWhenInactive: true,
++            agentState: { requests: { question: { tool: 'AskUserQuestion', arguments: {}, createdAt: 1 } } }
++        })
++
++        const stop = screen.getByRole('button', { name: 'Abort' })
++        expect(stop).toBeDisabled()
++        fireEvent.click(stop)
++        fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' })
++        expect(runtime.cancelRun).not.toHaveBeenCalled()
++    })
++
+     it('keeps settings and input focus during IME Escape', () => {
+         localStorage.setItem('hapi.fue.v1.rich-composer-mentions', '1')
+         runtime.snapshot.thread.isRunning = true
+@@ -663,3 +678,14 @@ describe('HappyComposer generic model/effort value buttons', () => {
+     })
+ 
+ })
++
++it('lets the user stop an OpenCode session that is waiting on an autonomous question', () => {
++    renderComposer('opencode', {
++        agentState: { requests: { question: { tool: 'AskUserQuestion', arguments: {}, createdAt: 1 } } }
++    })
++
++    const stop = screen.getByRole('button', { name: 'Abort' }) as HTMLButtonElement
++    expect(stop.disabled).toBe(false)
++    fireEvent.click(stop)
++    expect(runtime.cancelRun).toHaveBeenCalledOnce()
++})
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index 172d66f97..0d498c2d5 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -79,6 +79,7 @@ import { resolveMessageDeliveryMode, type ComposerSendIntent } from '@/lib/messa
+ import type { MessageDeliveryMode } from '@hapi/protocol'
+ import { moveAttachmentId, orderItemsById, reconcileAttachmentOrder, replaceAttachmentId, type AttachmentDropPosition } from '@/lib/attachmentOrder'
+ import type { AttachmentRetryHandler } from './AttachmentItem'
++import { isAskUserQuestionToolName } from '@/components/ToolCard/askUserQuestion'
+ 
+ export interface TextInputState {
+     text: string
+@@ -1091,7 +1092,11 @@ export function HappyComposer(props: {
+         richInputRef.current?.insertSessionMention(mention, [])
+     }, [handleUserEdit, sessionId])
+ 
+-    const abortDisabled = controlsDisabled || isAborting || !threadIsRunning
++    const canAbortRun = threadIsRunning || (
++        active && agentFlavor === 'opencode'
++        && Object.values(agentState?.requests ?? {}).some(request => isAskUserQuestionToolName(request.tool))
++    )
++    const abortDisabled = controlsDisabled || isAborting || !canAbortRun
+     const switchDisabled = controlsDisabled || isSwitching || !controlledByUser
+     const showSwitchButton = Boolean(controlledByUser && onSwitchToRemote)
+     const showTerminalButton = Boolean(onTerminal || terminalUnsupported)
+@@ -1516,7 +1521,7 @@ export function HappyComposer(props: {
+             const action = getComposerEscapeAction({
+                 showSettings,
+                 hasSuggestions: suggestions.length > 0,
+-                threadIsRunning,
++                threadIsRunning: canAbortRun,
+                 isExpanded,
+             })
+             if (action) {
+@@ -1547,7 +1552,7 @@ export function HappyComposer(props: {
+         moveDown,
+         clearSuggestions,
+         handleSuggestionSelect,
+-        threadIsRunning,
++        canAbortRun,
+         handleAbort,
+         onPermissionModeChange,
+         permissionMode,

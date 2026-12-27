@@ -1,0 +1,225 @@
+From 23e11d56d1276f5b1bb7bbd45d21cffcc31c02bc Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:32 +0800
+Subject: [PATCH 25/72] Carry upstream PR #2627: fix(cursor): publish
+ advertised slash commands and isolate slash turns
+
+Upstream head: b4258603078987b3a50960b68f06b78f57b3a9d3
+---
+ .../cursor/cursorAcpRemoteLauncher.test.ts    | 23 ++++++++++++++++++
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     | 24 ++++++++++++++++---
+ cli/src/cursor/cursorSpecialCommands.ts       | 10 ++++++++
+ cli/src/cursor/cursorUserMessageQueue.test.ts | 15 ++++++++++++
+ cli/src/cursor/cursorUserMessageQueue.ts      |  7 +++---
+ docs/guide/agents.md                          |  2 ++
+ 6 files changed, 74 insertions(+), 7 deletions(-)
+
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index 80b747c14..1a8e8b2a0 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -318,6 +318,7 @@ vi.mock('./utils/cursorAcpBackend', () => ({
+                 harness.stderrErrorHandler = handler;
+             }),
+             setUsageUpdateListener: vi.fn(),
++            setAvailableCommandsUpdateListener: vi.fn(),
+             setAgentActivityListener: vi.fn((listener: ((thinking: boolean, source?: string) => void) | null) => {
+                 harness.agentActivityListener = listener;
+             }),
+@@ -538,6 +539,28 @@ describe('cursorAcpRemoteLauncher', () => {
+         }
+     });
+ 
++    it('publishes the slash commands the ACP session advertises', async () => {
++        const session = makeSession(null, { keepQueueOpen: true });
++        const waiting = vi.spyOn(session.queue, 'waitForMessagesAndGetAsString');
++        const running = cursorAcpRemoteLauncher(session);
++        try {
++            await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
++            const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
++            const advertise = vi.mocked(backend.setAvailableCommandsUpdateListener).mock.calls.at(-1)![0]!;
++            const updateMetadata = vi.mocked(session.client.updateMetadata);
++            const published = () => updateMetadata.mock.calls.at(-1)![0]({ slashCommands: ['stale'] } as never).slashCommands;
++
++            advertise('acp-session', [{ name: 'rename-chat', description: 'Rename' }]);
++            expect(published()).toEqual(['rename-chat']);
++            // An explicitly empty list clears the menu.
++            advertise('acp-session', []);
++            expect(published()).toEqual([]);
++        } finally {
++            session.queue.close();
++            await running.catch(() => undefined);
++        }
++    });
++
+     it('ends an active prompt and wins over a pending switch to local', async () => {
+         const session = makeSession(null, { keepQueueOpen: true });
+         const waiting = vi.spyOn(session.queue, 'waitForMessagesAndGetAsString');
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index d4a74e45c..c9450f018 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -36,7 +36,7 @@ import {
+ } from './utils/cursorModeConfig';
+ import { CURSOR_AUTO_MODEL_ID, cursorSpawnModelId, isCursorAutoModelId } from '@hapi/protocol';
+ import { CURSOR_PLAN_CONTINUE } from './utils/cursorPlanContinue';
+-import { cursorPassThroughStatusMessage, parseCursorSpecialCommand } from './cursorSpecialCommands';
++import { cursorPassThroughStatusMessage, isCursorSlashCommand, parseCursorSpecialCommand } from './cursorSpecialCommands';
+ import { buildCursorModelsSeedPayload, seedCursorModelsCache } from '@/modules/common/cursorModels';
+ import { readSharedCursorModelsCache } from '@/modules/common/cursorModelsSharedCache';
+ import type { AcpSdkBackend } from '@/agent/backends/acp';
+@@ -327,6 +327,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             // go through HAPI's prompt() window — bump thinking so the hub list
+             // matches reality (#1470).
+             this.wireAgentActivityThinking(backend, session);
++            this.wireAdvertisedCommands(backend);
+ 
+             recentStderrHint = null;
+             this.wireStderrErrorListener(backend, (hint) => {
+@@ -441,6 +442,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                         registerAcpSessionTitleSync(backend, session.client, titleSync);
+                         backend.setUsageUpdateListener((message) => this.handleAgentMessage(message));
+                         this.wireAgentActivityThinking(backend, session);
++                        this.wireAdvertisedCommands(backend);
+                         recentStderrHint = null;
+                         this.wireStderrErrorListener(backend, (hint) => {
+                             recentStderrHint = hint;
+@@ -503,6 +505,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                         registerAcpSessionTitleSync(backend, session.client, titleSync);
+                         backend.setUsageUpdateListener((message) => this.handleAgentMessage(message));
+                         this.wireAgentActivityThinking(backend, session);
++                        this.wireAdvertisedCommands(backend);
+                         recentStderrHint = null;
+                         this.wireStderrErrorListener(backend, (hint) => {
+                             recentStderrHint = hint;
+@@ -623,7 +626,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                     return { steered: false, error: 'Message not in queue' };
+                 }
+                 const isControlCommand = Boolean(taken.item.isolate)
+-                    || parseCursorSpecialCommand(taken.item.message).type !== null;
++                    || isCursorSlashCommand(taken.item.message);
+                 if (isControlCommand) {
+                     session.queue.restoreReservation(taken);
+                     return { steered: false, error: 'Control commands cannot be steered' };
+@@ -1648,6 +1651,20 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         return this.softSteerWaiters.length > 0;
+     }
+ 
++    /**
++     * Publish the slash commands the live ACP session advertises; the hub merges
++     * `metadata.slashCommands` into the slash menu. A backend that advertises
++     * nothing (silent reconnect) leaves the previous list in place.
++     */
++    private wireAdvertisedCommands(backend: AcpSdkBackend): void {
++        backend.setAvailableCommandsUpdateListener((_sessionId, commands) => {
++            this.session.client.updateMetadata((metadata) => ({
++                ...metadata,
++                slashCommands: commands.map((command) => command.name)
++            }));
++        });
++    }
++
+     private wireAgentActivityThinking(backend: AcpSdkBackend, session: CursorSession): void {
+         backend.setAgentActivityListener((thinking, source) => {
+             if (source === 'state_update_running' && !this.promptInFlight) {
+@@ -1908,7 +1925,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         // and would re-run completed shell/edit tools (same gate as ordinary retry).
+         const fullMessage = this.lastUserMessage ?? '';
+         const fitsBridgeLimit = fullMessage.length <= MAX_LAST_USER_MESSAGE_CHARS;
+-        const isPassThroughCommand = parseCursorSpecialCommand(fullMessage).type === 'pass-through';
++        const isPassThroughCommand = isCursorSlashCommand(fullMessage);
+         const bridgeable = opts?.bridgeable !== false
+             && fitsBridgeLimit
+             && !isPassThroughCommand
+@@ -2555,6 +2572,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         registerAcpSessionTitleSync(backend, session.client, this.titleSync);
+         backend.setUsageUpdateListener((message) => this.handleAgentMessage(message));
+         this.wireAgentActivityThinking(backend, session);
++        this.wireAdvertisedCommands(backend);
+         this.wireStderrErrorListener(backend, (hint) => {
+             recentStderrHint = hint;
+         });
+diff --git a/cli/src/cursor/cursorSpecialCommands.ts b/cli/src/cursor/cursorSpecialCommands.ts
+index e55708376..e765c1bdb 100644
+--- a/cli/src/cursor/cursorSpecialCommands.ts
++++ b/cli/src/cursor/cursorSpecialCommands.ts
+@@ -58,6 +58,16 @@ export function parseCursorSpecialCommand(message: string): CursorSpecialCommand
+     return { type: null };
+ }
+ 
++/**
++ * True for any message shaped like a slash command (`/name` or `/name args`).
++ * Cursor advertises its commands over ACP at any time, so isolation is decided
++ * by shape rather than by a catalog that may not have arrived yet. A path such
++ * as `/tmp/x` is not a command.
++ */
++export function isCursorSlashCommand(message: string): boolean {
++    return /^\/[^\s/]+(\s|$)/.test(message.trim());
++}
++
+ export function cursorPassThroughStatusMessage(command: CursorPassThroughCommand): string {
+     switch (command) {
+         case 'compress':
+diff --git a/cli/src/cursor/cursorUserMessageQueue.test.ts b/cli/src/cursor/cursorUserMessageQueue.test.ts
+index 830544eec..12d5c2989 100644
+--- a/cli/src/cursor/cursorUserMessageQueue.test.ts
++++ b/cli/src/cursor/cursorUserMessageQueue.test.ts
+@@ -57,4 +57,19 @@ describe('enqueueCursorUserMessage', () => {
+         const third = await queue.waitForMessagesAndGetAsString();
+         expect(third?.message).toBe('after compress');
+     });
++
++    it('isolates a slash command Cursor has not advertised yet, but not a path', async () => {
++        const queue = new MessageQueue2<EnhancedMode>((m) => m.permissionMode);
++        enqueueCursorUserMessage(queue, '/rename-chat New title', mode, 'a');
++        enqueueCursorUserMessage(queue, '/tmp/x is full', mode, 'b');
++        enqueueCursorUserMessage(queue, 'next task', mode, 'c');
++
++        const first = await queue.waitForMessagesAndGetAsString();
++        expect(first?.message).toBe('/rename-chat New title');
++        expect(first?.isolate).toBe(true);
++
++        const second = await queue.waitForMessagesAndGetAsString();
++        expect(second?.message).toBe('/tmp/x is full\nnext task');
++        expect(second?.isolate).toBe(false);
++    });
+ });
+diff --git a/cli/src/cursor/cursorUserMessageQueue.ts b/cli/src/cursor/cursorUserMessageQueue.ts
+index c39f8577f..9ec3166df 100644
+--- a/cli/src/cursor/cursorUserMessageQueue.ts
++++ b/cli/src/cursor/cursorUserMessageQueue.ts
+@@ -1,9 +1,9 @@
+ import type { EnhancedMode } from './loop';
+-import { parseCursorSpecialCommand } from './cursorSpecialCommands';
++import { isCursorSlashCommand } from './cursorSpecialCommands';
+ import type { MessageQueue2 } from '@/utils/MessageQueue2';
+ 
+ /**
+- * Enqueue a Cursor user message. Special slash commands are isolated so they are
++ * Enqueue a Cursor user message. Slash commands are isolated so they are
+  * never newline-batched with adjacent same-mode prompts.
+  */
+ export function enqueueCursorUserMessage(
+@@ -15,8 +15,7 @@ export function enqueueCursorUserMessage(
+     // Preserve caller localId for messages-consumed / cancel. Bridge provenance
+     // is queue-owned (`internal.kind === 'model-error-bridge'`), so a forged
+     // `bridge:*` localId cannot impersonate a Bridge turn.
+-    const specialCommand = parseCursorSpecialCommand(formattedText);
+-    if (specialCommand.type !== null) {
++    if (isCursorSlashCommand(formattedText)) {
+         messageQueue.pushIsolated(formattedText.trim(), enhancedMode, localId);
+         return;
+     }
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index 08a9f2586..0dbc28726 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -232,6 +232,8 @@ These commands are isolated in the queue and forwarded to the agent (ACP prompt
+ 
+ `/compress` `/summarize` `/compact` `/model` `/multitask` `/best-of-n` `/worktree` `/apply-worktree` `/delete-worktree` `/add-dir` `/context` `/fork` `/auto-review`
+ 
++On ACP, the `/` menu also lists the commands the live Cursor session advertises. Any message shaped like a slash command (`/name` or `/name args`) is sent in its own turn, never batched with, steered into, or Bridge-replayed alongside other prompts.
++
+ Interactive TUI-only commands (`/config`, `/mcp`, `/sandbox`, `/btw`, `/rewind`, …) are not supported remotely.
+ 
+ ### Modes

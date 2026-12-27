@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 25 Dec 2026 02:34:05 +0800
+Subject: [PATCH 83/86] fix(codex): give Codex 90 seconds to start, resume or
+ fork a thread
+
+On a slow network home Codex needed 20 to 45 seconds for thread/resume, so
+HAPI gave up after 20 seconds and the session could not be opened again. The
+runner already accepts a Codex session that reports in late.
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/src/codex/codexAppServerClient.test.ts | 21 +++++++++++++++++++++
+ cli/src/codex/codexAppServerClient.ts      |  8 +++++++-
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/cli/src/codex/codexAppServerClient.test.ts b/cli/src/codex/codexAppServerClient.test.ts
+index 2fb08fbc7d3cb4871be22e3da0a447d8040d0dd5..9c77f0fe3b081331952fde590e1a53a4c87d3e6f 100644
+--- a/cli/src/codex/codexAppServerClient.test.ts
++++ b/cli/src/codex/codexAppServerClient.test.ts
+@@ -178,6 +178,27 @@ describe('CodexAppServerClient process cwd', () => {
+         }
+     });
+ 
++    it.each([['thread/resume', 90_000], ['thread/read', 20_000]])('gives %s %i ms', async (method, timeoutMs) => {
++        vi.useFakeTimers();
++        try {
++            const child = fakeChild();
++            spawnMock.mockReturnValue(child);
++            const client = new CodexAppServerClient({ cwd: '/neutral-home' });
++
++            await client.connect();
++            let settled = false;
++            const response = client.request(method, {}).finally(() => { settled = true; });
++            const rejected = expect(response).rejects.toThrow(`timed out after ${timeoutMs}ms`);
++            await vi.advanceTimersByTimeAsync(timeoutMs - 1);
++            expect(settled).toBe(false);
++            await vi.advanceTimersByTimeAsync(1);
++            await rejected;
++            await client.disconnect();
++        } finally {
++            vi.useRealTimers();
++        }
++    });
++
+     it('steerTurn rejects dispatch when stdin write fails', async () => {
+         const child = fakeChild();
+         child.stdin.write = vi.fn((_data: unknown, cb?: (error?: Error | null) => void) => {
+diff --git a/cli/src/codex/codexAppServerClient.ts b/cli/src/codex/codexAppServerClient.ts
+index 77da85b61a58422a76a910fe45732e4b3b491fff..38cfd31b9661ede405c6c80fbe4075bf2c0d725c 100644
+--- a/cli/src/codex/codexAppServerClient.ts
++++ b/cli/src/codex/codexAppServerClient.ts
+@@ -211,6 +211,8 @@ export class CodexAppServerClient extends JsonLineParser {
+     private protocolError: Error | null = null;
+ 
+     static readonly DEFAULT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000;
++    /** Codex reads its config, plugins and skills first, which takes long on a slow home directory. */
++    private static readonly SLOW_METHODS = ['thread/start', 'thread/resume', 'thread/fork'];
+ 
+     constructor(private readonly options: CodexAppServerClientOptions = {}) {
+         super();
+@@ -347,7 +349,11 @@ export class CodexAppServerClient extends JsonLineParser {
+         this.writePayload({ id, result });
+     }
+ 
+-    async request<T = unknown>(method: string, params?: unknown, timeoutMs = 20_000): Promise<T> {
++    async request<T = unknown>(
++        method: string,
++        params?: unknown,
++        timeoutMs = CodexAppServerClient.SLOW_METHODS.includes(method) ? 90_000 : 20_000
++    ): Promise<T> {
+         return await this.sendRequest(method, params, { timeoutMs }) as T;
+     }
+ 

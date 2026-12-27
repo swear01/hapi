@@ -1,0 +1,288 @@
+From 53dc8a00f26effa5358b8e0490e038169834957e Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:33 +0800
+Subject: [PATCH 36/72] Carry upstream PR #2647: iOS: align Cursor permissions,
+ model controls and error recovery
+
+Upstream head: eda6294ffd613d68e11c9bc26030f9fdaa730689
+---
+ .../Features/Chat/SessionConfigModel.swift    |  6 +--
+ .../Features/Chat/SessionConfigView.swift     | 39 ++++++++++----
+ .../Catalog/AgentModelCatalog.swift           | 51 ++++++++++++++++++-
+ .../HapiProtocol/Catalog/ModelCatalog.swift   | 13 ++++-
+ .../HapiProtocol/Models/AgentModels.swift     |  2 +-
+ .../AgentModelCatalogTests.swift              | 39 ++++++++++++++
+ ios/README.md                                 |  5 +-
+ 7 files changed, 136 insertions(+), 19 deletions(-)
+
+diff --git a/ios/Hapi/Features/Chat/SessionConfigModel.swift b/ios/Hapi/Features/Chat/SessionConfigModel.swift
+index ab2bcdaf6..f7756155d 100644
+--- a/ios/Hapi/Features/Chat/SessionConfigModel.swift
++++ b/ios/Hapi/Features/Chat/SessionConfigModel.swift
+@@ -35,14 +35,14 @@ final class SessionConfigModel {
+     }
+ 
+     var modelLabel: String {
+-        config.modelOptions?.first { $0.value == currentModel }?.label
++        config.modelOptions?.selectable.first { $0.value == currentModel }?.label
+             ?? currentModel ?? "Default"
+     }
+ 
+     /// Give the menu a read-only matching tag, even when Codex has neither an
+     /// explicit selection nor a catalog default. Never imply its first model.
+     var unlistedModelOption: CatalogOption? {
+-        guard config.modelOptions?.contains(where: { $0.value == currentModel }) != true else { return nil }
++        guard config.modelOptions?.selectable.contains(where: { $0.value == currentModel }) != true else { return nil }
+         return CatalogOption(value: currentModel, label: modelLabel)
+     }
+ 
+@@ -70,7 +70,7 @@ final class SessionConfigModel {
+     }
+ 
+     func selectModel(_ value: String?) {
+-        guard !isApplying, config.modelOptions?.contains(where: { $0.value == value }) == true else { return }
++        guard !isApplying, config.modelOptions?.selectable.contains(where: { $0.value == value }) == true else { return }
+         if value != currentModel { interactor.setModel(value) }
+     }
+ 
+diff --git a/ios/Hapi/Features/Chat/SessionConfigView.swift b/ios/Hapi/Features/Chat/SessionConfigView.swift
+index 34391ab89..2cbb70d86 100644
+--- a/ios/Hapi/Features/Chat/SessionConfigView.swift
++++ b/ios/Hapi/Features/Chat/SessionConfigView.swift
+@@ -183,19 +183,27 @@ struct SessionConfigView: View {
+     private var modelRow: some View {
+         VStack(alignment: .leading, spacing: 8) {
+             SessionConfigMenu(title: "Model", value: Text(verbatim: model.modelLabel)) {
+-                Picker("Model", selection: Binding(
+-                    get: { model.currentModel }, set: { model.selectModel($0) }
+-                )) {
+-                    if let current = model.unlistedModelOption {
+-                        Text(verbatim: current.label).tag(current.value).disabled(true)
+-                    }
+-                    ForEach(model.config.modelOptions ?? [], id: \.value) { option in
+-                        Text(verbatim: option.label)
+-                            .tag(option.value)
+-                            .accessibilityIdentifier("session-config-model-\(option.value ?? "default")")
++                // Toggles, not a Picker: a Cursor base with several variants
++                // is a submenu, and opening it must not select anything.
++                if let current = model.unlistedModelOption {
++                    modelOption(current).disabled(true)
++                }
++                ForEach(model.config.modelOptions ?? [], id: \.self) { option in
++                    if option.variants.isEmpty {
++                        modelOption(option)
++                    } else {
++                        Menu {
++                            ForEach(option.variants, id: \.value) { modelOption($0) }
++                        } label: {
++                            if option.variants.contains(where: { $0.value == model.currentModel }) {
++                                Label { Text(verbatim: option.label) } icon: { Image(systemName: "checkmark") }
++                            } else {
++                                Text(verbatim: option.label)
++                            }
++                        }
++                        .accessibilityIdentifier("session-config-model-\(option.value ?? "default")")
+                     }
+                 }
+-                .pickerStyle(.inline)
+             }
+             .disabled(model.config.modelOptionsLoading || model.modelLoadFailed || model.config.modelOptions?.isEmpty != false)
+             .accessibilityIdentifier("session-config-model")
+@@ -218,6 +226,15 @@ struct SessionConfigView: View {
+         }
+     }
+ 
++    private func modelOption(_ option: CatalogOption) -> some View {
++        Toggle(isOn: Binding(
++            get: { option.value == model.currentModel }, set: { _ in model.selectModel(option.value) }
++        )) {
++            Text(verbatim: option.label)
++        }
++        .accessibilityIdentifier("session-config-model-\(option.value ?? "default")")
++    }
++
+     @ToolbarContentBuilder
+     private var doneButton: some ToolbarContent {
+         ToolbarItem(placement: .confirmationAction) {
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/AgentModelCatalog.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/AgentModelCatalog.swift
+index 68474fe72..0938e2b2e 100644
+--- a/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/AgentModelCatalog.swift
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/AgentModelCatalog.swift
+@@ -194,7 +194,7 @@ public enum AgentModelCatalog {
+             options = [CatalogOption(value: nil, label: "Auto")] + rows
+         case .cursor:
+             // Cursor's Auto is an explicit wire id.
+-            options = rows.isEmpty ? [] : [CatalogOption(value: "auto", label: "Auto")] + rows
++            options = rows.isEmpty ? [] : [CatalogOption(value: "auto", label: "Auto")] + cursorModelGroups(response)
+         case .grok, .kimi:
+             options = [CatalogOption(value: nil, label: "Default")] + rows
+         default:
+@@ -207,7 +207,7 @@ public enum AgentModelCatalog {
+     /// right after the Default/Auto row.
+     public static func withCurrentModelOption(_ options: [CatalogOption], current: String?) -> [CatalogOption] {
+         guard !options.isEmpty, let current, !current.isEmpty, current != "auto",
+-              !options.contains(where: { $0.value == current }) else { return options }
++              !options.selectable.contains(where: { $0.value == current }) else { return options }
+         let first = options[0].value
+         var next = options
+         next.insert(CatalogOption(value: current, label: current), at: first == nil || first == "auto" ? 1 : 0)
+@@ -295,6 +295,53 @@ public enum AgentModelCatalog {
+         return cursorCliSkuBaseId(trimmed) == trimmed
+     }
+ 
++    /// Web `buildCursorCatalogFromSources` + `resolveCursorVariantOptions`:
++    /// ACP ids grouped by base, with the CLI SKUs of that base as variants
++    /// (they replace raw `base[params]` rows). A base with one variant is a
++    /// plain row carrying that exact id; several become a group, so a model
++    /// change is only ever sent for an id the user picked.
++    static func cursorModelGroups(_ response: AgentModelsResponse) -> [CatalogOption] {
++        func family(_ base: String) -> String {
++            base.hasPrefix("cursor-") ? String(base.dropFirst("cursor-".count)) : base
++        }
++        var bases: [String] = []
++        var rows: [String: [AgentModelSummary]] = [:]
++        for model in listedModels(response, flavor: .cursor) {
++            let base = String(model.modelId.prefix { $0 != "[" })
++            if rows[base] == nil { bases.append(base) }
++            rows[base, default: []].append(model)
++        }
++        for sku in response.cliModelSkus ?? [] where !sku.modelId.contains("[") {
++            let skuBase = cursorCliSkuBaseId(sku.modelId)
++            // The CLI keeps a legacy `cursor-` prefix on some families.
++            guard let base = bases.first(where: { $0 == skuBase })
++                    ?? bases.first(where: { family($0) == family(skuBase) }),
++                  rows[base]?.contains(where: { $0.modelId == sku.modelId }) == false else { continue }
++            rows[base]?.append(sku)
++        }
++        return bases.map { base -> CatalogOption in
++            var variants = rows[base] ?? []
++            let skus = variants.filter { !$0.modelId.contains("[") }
++            if !skus.isEmpty { variants = skus }
++            if variants.count == 1 {
++                return CatalogOption(value: variants[0].modelId, label: modelLabel(variants[0], flavor: .cursor))
++            }
++            return CatalogOption(
++                value: base,
++                label: variants.first { $0.modelId == base }?.name ?? base,
++                variants: variants.map { variant in
++                    // `base[params]` rows show their params; SKUs their name.
++                    let params = variant.modelId.contains("[")
++                        ? variant.modelId.dropFirst(base.count).trimmingCharacters(in: ["[", "]"]) : ""
++                    return CatalogOption(
++                        value: variant.modelId,
++                        label: params.isEmpty ? modelLabel(variant, flavor: .cursor) : params
++                    )
++                }
++            )
++        }
++    }
++
+     private static func cursorCliSkuBaseId(_ slug: String) -> String {
+         var base = slug
+         var changed = true
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/ModelCatalog.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/ModelCatalog.swift
+index c4b2d3e57..a23a8a92d 100644
+--- a/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/ModelCatalog.swift
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Catalog/ModelCatalog.swift
+@@ -56,10 +56,21 @@ public enum ClaudeEfforts {
+ public struct CatalogOption: Equatable, Hashable, Sendable {
+     public let value: String?
+     public let label: String
++    /// Cursor only: a base with several variants. The row itself is not
++    /// selectable; `value` is the base id and each variant is an exact id.
++    public let variants: [CatalogOption]
+ 
+-    public init(value: String?, label: String) {
++    public init(value: String?, label: String, variants: [CatalogOption] = []) {
+         self.value = value
+         self.label = label
++        self.variants = variants
++    }
++}
++
++extension Sequence<CatalogOption> {
++    /// The selectable rows: a group contributes its variants, not itself.
++    public var selectable: [CatalogOption] {
++        flatMap { $0.variants.isEmpty ? [$0] : $0.variants }
+     }
+ }
+ 
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Models/AgentModels.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Models/AgentModels.swift
+index 791fd6a07..ec46ce2cc 100644
+--- a/ios/Packages/HapiKit/Sources/HapiProtocol/Models/AgentModels.swift
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Models/AgentModels.swift
+@@ -53,7 +53,7 @@ public struct AgentReasoningEffortOption: Codable, Equatable, Sendable {
+ public struct AgentModelsResponse: Codable, Equatable, Sendable {
+     public var success: Bool
+     public var availableModels: [AgentModelSummary]?
+-    /// Cursor CLI SKUs (variant rows); the flat iOS picker does not use them.
++    /// Cursor CLI SKUs: the variant rows of the session model menu.
+     public var cliModelSkus: [AgentModelSummary]?
+     /// The agent's own default (opencode/grok/copilot/kimi/dsh probes) or
+     /// the running model (session routes).
+diff --git a/ios/Packages/HapiKit/Tests/HapiClientTests/AgentModelCatalogTests.swift b/ios/Packages/HapiKit/Tests/HapiClientTests/AgentModelCatalogTests.swift
+index 323a84793..b8f938f6b 100644
+--- a/ios/Packages/HapiKit/Tests/HapiClientTests/AgentModelCatalogTests.swift
++++ b/ios/Packages/HapiKit/Tests/HapiClientTests/AgentModelCatalogTests.swift
+@@ -190,6 +190,45 @@ struct AgentSessionConfigTests {
+             == "b")
+     }
+ 
++    @Test func cursorBasesWithSeveralVariantsBecomeGroupsOfExactIds() {
++        let response = AgentModelsResponse(success: true, availableModels: [
++            AgentModelSummary(modelId: "composer-2.5", name: "Composer 2.5"),
++            AgentModelSummary(modelId: "gpt-5.5", name: "GPT-5.5"),
++            AgentModelSummary(modelId: "opus[fast=true]"),
++            AgentModelSummary(modelId: "opus[]"),
++            AgentModelSummary(modelId: "grok-4.6"),
++        ], cliModelSkus: [
++            AgentModelSummary(modelId: "auto", name: "Auto"),
++            AgentModelSummary(modelId: "composer-2.5"),
++            AgentModelSummary(modelId: "gpt-5.5-high-fast", name: "GPT-5.5 High Fast"),
++            AgentModelSummary(modelId: "cursor-grok-4.6-high"),
++            AgentModelSummary(modelId: "unlisted-high"),
++        ])
++        let options = AgentModelCatalog.sessionModelOptions(flavor: .cursor, response: response, currentModel: "gpt-5.5-high-fast")
++        #expect(options == [
++            CatalogOption(value: "auto", label: "Auto"),
++            // One variant: the row applies that exact id.
++            CatalogOption(value: "composer-2.5", label: "Composer 2.5"),
++            // Several: a group, whose own value is never selectable.
++            CatalogOption(value: "gpt-5.5", label: "GPT-5.5", variants: [
++                CatalogOption(value: "gpt-5.5", label: "GPT-5.5"),
++                CatalogOption(value: "gpt-5.5-high-fast", label: "GPT-5.5 High Fast"),
++            ]),
++            CatalogOption(value: "opus", label: "opus", variants: [
++                CatalogOption(value: "opus[fast=true]", label: "fast=true"),
++                CatalogOption(value: "opus[]", label: "opus[]"),
++            ]),
++            CatalogOption(value: "grok-4.6", label: "grok-4.6", variants: [
++                CatalogOption(value: "grok-4.6", label: "grok-4.6"),
++                CatalogOption(value: "cursor-grok-4.6-high", label: "cursor-grok-4.6-high"),
++            ]),
++        ])
++        #expect(options.selectable.map(\.value) == [
++            "auto", "composer-2.5", "gpt-5.5", "gpt-5.5-high-fast", "opus[fast=true]", "opus[]",
++            "grok-4.6", "cursor-grok-4.6-high",
++        ])
++    }
++
+     @Test func discoveredFlavorsStayHiddenUntilLoadedAndWhileInactive() {
+         let idle = buildSessionConfigState(detail: detail(flavor: "kimi"), summary: nil, codexModels: .idle)
+         #expect(idle.modelOptions == nil)
+diff --git a/ios/README.md b/ios/README.md
+index 74d854074..5b2305447 100644
+--- a/ios/README.md
++++ b/ios/README.md
+@@ -575,7 +575,10 @@ catalog: Claude presets, the Codex session catalog, and for live sessions the
+ `/api/sessions/:id/<flavor>-models` routes (agy uses its machine catalog; grok
+ and copilot skip terminal-controlled sessions). Copilot, cursor, dsh, grok and
+ kimi offer a Default/Auto row; opencode, agy and pi switch between listed
+-models only, and Pi switches with a `{provider, modelId}` reference. Grok and
++models only, and Pi switches with a `{provider, modelId}` reference. A Cursor
++model with several variants (its CLI SKUs, else its `base[params]` ids) is a
++submenu: opening it sends nothing, and picking a variant sends that exact id.
++Grok and
+ OpenCode efforts come from their `*-reasoning-effort-options` routes (OpenCode
+ hides options that still describe the previous model); Pi shows the current
+ model's thinking levels. On regular-width windows the

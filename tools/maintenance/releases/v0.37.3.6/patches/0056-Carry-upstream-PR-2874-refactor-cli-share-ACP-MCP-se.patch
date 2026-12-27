@@ -1,0 +1,214 @@
+From 53e4c385c4aa8e8542f69b90e8f4763b74339e75 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 11 Dec 2026 12:13:05 +0800
+Subject: [PATCH 56/62] Carry upstream PR #2874: refactor(cli): share ACP MCP
+ server conversion
+
+Source-PR: tiann/hapi#2874 @ a5c324cc47d9888a14c61975397f9f949b478e77
+---
+ cli/src/agent/backends/acp/toAcpMcpServers.ts | 10 ++++++++++
+ cli/src/agy/agyAcpRemoteLauncher.ts           | 10 +---------
+ cli/src/copilot/copilotRemoteLauncher.ts      | 12 ++----------
+ cli/src/dsh/dshRemoteLauncher.ts              | 10 +---------
+ cli/src/grok/grokRemoteLauncher.ts            | 12 ++----------
+ cli/src/kimi/kimiRemoteLauncher.ts            | 12 ++----------
+ cli/src/opencode/opencodeRemoteLauncher.ts    | 12 ++----------
+ 7 files changed, 20 insertions(+), 58 deletions(-)
+ create mode 100644 cli/src/agent/backends/acp/toAcpMcpServers.ts
+
+diff --git a/cli/src/agent/backends/acp/toAcpMcpServers.ts b/cli/src/agent/backends/acp/toAcpMcpServers.ts
+new file mode 100644
+index 000000000..868e7f56a
+--- /dev/null
++++ b/cli/src/agent/backends/acp/toAcpMcpServers.ts
+@@ -0,0 +1,10 @@
++import type { McpServerStdio } from '@/agent/types';
++
++export function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
++    return Object.entries(config).map(([name, entry]) => ({
++        name,
++        command: entry.command,
++        args: entry.args,
++        env: []
++    }));
++}
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.ts b/cli/src/agy/agyAcpRemoteLauncher.ts
+index 02868f881..e222b6921 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.ts
+@@ -15,6 +15,7 @@ import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSession
+ import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
+ import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
+ import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
++import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
+ import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
+ import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
+@@ -182,15 +183,6 @@ const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
+     [...AGY_SAFE_HAPI_MCP_TOOL_NAMES].map((tool) => `mcp__hapi__${tool}`)
+ );
+ 
+-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
+-    return Object.entries(config).map(([name, entry]) => ({
+-        name,
+-        command: entry.command,
+-        args: entry.args,
+-        env: []
+-    }));
+-}
+-
+ /**
+  * Auto-approves only verified safe HAPI MCP tools on the `hapi` server while
+  * never matching free-text `run_command` titles or mutating/peer tools
+diff --git a/cli/src/copilot/copilotRemoteLauncher.ts b/cli/src/copilot/copilotRemoteLauncher.ts
+index c9b439895..de52ab737 100644
+--- a/cli/src/copilot/copilotRemoteLauncher.ts
++++ b/cli/src/copilot/copilotRemoteLauncher.ts
+@@ -5,7 +5,8 @@ import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+-import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types';
++import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
++import type { AgentMessage, PromptContent } from '@/agent/types';
+ import { RemoteLauncherBase, type RemoteLauncherDisplayContext, type RemoteLauncherExitReason } from '@/modules/common/remote/RemoteLauncherBase';
+ import { CopilotDisplay } from '@/ui/ink/CopilotDisplay';
+ import type { CopilotSession } from './session';
+@@ -663,15 +664,6 @@ export class CopilotRemoteLauncher extends RemoteLauncherBase {
+     }
+ }
+ 
+-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
+-    return Object.entries(config).map(([name, entry]) => ({
+-        name,
+-        command: entry.command,
+-        args: entry.args,
+-        env: []
+-    }));
+-}
+-
+ export async function copilotRemoteLauncher(
+     session: CopilotSession,
+     opts: ConstructorParameters<typeof CopilotRemoteLauncher>[1]
+diff --git a/cli/src/dsh/dshRemoteLauncher.ts b/cli/src/dsh/dshRemoteLauncher.ts
+index d84070aca..77132d0ee 100644
+--- a/cli/src/dsh/dshRemoteLauncher.ts
++++ b/cli/src/dsh/dshRemoteLauncher.ts
+@@ -12,6 +12,7 @@ import {
+ import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay'
+ import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler'
+ import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport'
++import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers'
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
+ import { createDshBackend } from './utils/dshBackend'
+ import { buildDshPromptContent } from './utils/dshPromptContent'
+@@ -1129,15 +1130,6 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+     }
+ }
+ 
+-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
+-    return Object.entries(config).map(([name, entry]) => ({
+-        name,
+-        command: entry.command,
+-        args: entry.args,
+-        env: []
+-    }))
+-}
+-
+ /** Terminal session-gone JSON-RPC rejection phrasings, matched on the error
+  * message: the ACP transport drops the JSON-RPC error code and rejects with
+  * `new Error(message)`, so the phrasing is the only identity available.
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+index 1d61e8032..8eba15dcc 100644
+--- a/cli/src/grok/grokRemoteLauncher.ts
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -5,7 +5,8 @@ import { logger } from '@/ui/logger'
+ import { emitReadyIfIdle } from '@/agent/readyPolicy'
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
+ import { convertAgentMessage } from '@/agent/messageConverter'
+-import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types'
++import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers'
++import type { AgentMessage, PromptContent } from '@/agent/types'
+ import {
+     RemoteLauncherBase,
+     type RemoteLauncherDisplayContext,
+@@ -666,15 +667,6 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+     }
+ }
+ 
+-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
+-    return Object.entries(config).map(([name, entry]) => ({
+-        name,
+-        command: entry.command,
+-        args: entry.args,
+-        env: []
+-    }))
+-}
+-
+ export async function grokRemoteLauncher(
+     session: GrokSession,
+     opts: GrokRemoteLauncherOptions
+diff --git a/cli/src/kimi/kimiRemoteLauncher.ts b/cli/src/kimi/kimiRemoteLauncher.ts
+index b2ea0b649..9183614c7 100644
+--- a/cli/src/kimi/kimiRemoteLauncher.ts
++++ b/cli/src/kimi/kimiRemoteLauncher.ts
+@@ -5,7 +5,8 @@ import { emitReadyIfIdle } from '@/agent/readyPolicy';
+ import { logger } from '@/ui/logger';
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+-import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types';
++import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
++import type { AgentMessage, PromptContent } from '@/agent/types';
+ import { RemoteLauncherBase, type RemoteLauncherDisplayContext, type RemoteLauncherExitReason } from '@/modules/common/remote/RemoteLauncherBase';
+ import { KimiDisplay } from '@/ui/ink/KimiDisplay';
+ import type { KimiSession } from './session';
+@@ -520,15 +521,6 @@ class KimiRemoteLauncher extends RemoteLauncherBase {
+     }
+ }
+ 
+-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
+-    return Object.entries(config).map(([name, entry]) => ({
+-        name,
+-        command: entry.command,
+-        args: entry.args,
+-        env: []
+-    }));
+-}
+-
+ export async function kimiRemoteLauncher(
+     session: KimiSession,
+     opts: ConstructorParameters<typeof KimiRemoteLauncher>[1]
+diff --git a/cli/src/opencode/opencodeRemoteLauncher.ts b/cli/src/opencode/opencodeRemoteLauncher.ts
+index b4684430c..31fda9f2e 100644
+--- a/cli/src/opencode/opencodeRemoteLauncher.ts
++++ b/cli/src/opencode/opencodeRemoteLauncher.ts
+@@ -10,8 +10,9 @@ import type { AcpSdkBackend } from '@/agent/backends/acp';
+ import type { AcpStderrError } from '@/agent/backends/acp/AcpStdioTransport';
+ import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
+ import { isAcpStallStderrError } from '@/agent/backends/acp/acpStderrErrors';
++import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
+ import { convertAgentMessage } from '@/agent/messageConverter';
+-import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types';
++import type { AgentMessage, PromptContent } from '@/agent/types';
+ import { RemoteLauncherBase, type RemoteLauncherDisplayContext, type RemoteLauncherExitReason } from '@/modules/common/remote/RemoteLauncherBase';
+ import type { OpencodeSession } from './session';
+ import type { OpencodeMode, PermissionMode } from './types';
+@@ -3399,15 +3400,6 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
+     }
+ }
+ 
+-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
+-    return Object.entries(config).map(([name, entry]) => ({
+-        name,
+-        command: entry.command,
+-        args: entry.args,
+-        env: []
+-    }));
+-}
+-
+ export async function opencodeRemoteLauncher(
+     session: OpencodeSession,
+     options: OpencodeRemoteLauncherOptions = {}
+-- 
+2.54.0 (Apple Git-157)
+

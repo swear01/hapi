@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:36:44 +0800
+Subject: [PATCH 59/87] Carry upstream PR #2897: fix(cli): allow concurrent
+ fresh Codex thread binding
+
+Upstream head: a47b44addabb47c8d20fd649852203f89b2e7207
+---
+ cli/src/codex/shared/registry.test.ts | 27 +++++++++++++++++++++++++++
+ cli/src/codex/shared/registry.ts      |  9 ++++++---
+ cli/src/codex/shared/runtime.ts       | 13 ++++++++-----
+ 3 files changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/cli/src/codex/shared/registry.test.ts b/cli/src/codex/shared/registry.test.ts
+index 888d4875d..0879c3c8f 100644
+--- a/cli/src/codex/shared/registry.test.ts
++++ b/cli/src/codex/shared/registry.test.ts
+@@ -17,6 +17,33 @@ async function fixture(): Promise<CodexRuntimeRecord> {
+         sessions: { sid: { threadId: 'thread', namespace: 'ns', active: true } } };
+ }
+ describe('shared runtime ownership', () => {
++    it('binds simultaneous successful fresh allocations while preserving cold recovery fences', async () => {
++        const first = await fixture(); first.sessions = {}; first.pendingCreations = ['root-a'];
++        const second = { ...first, id: 'other', pid: 3333, pendingCreations: ['root-b'], sessions: {} };
++        state.processes.set(first.pid, first.marker); state.processes.set(second.pid, second.marker);
++        await Promise.all([saveRuntime(first), saveRuntime(second)]);
++        // Both native mutations have returned distinct IDs, but neither root
++        // has yet completed its binding. This was the mutual-rejection window.
++        const bind = (owner: CodexRuntimeRecord, sid: string, threadId: string) => withThreadOwnership(
++            owner.codexHome, threadId, owner.id, async () => {
++                owner.sessions[sid] = { threadId, namespace: 'ns', active: true };
++                owner.pendingCreations = [];
++                await saveRuntime(owner);
++            }, undefined, 'fresh');
++        await expect(withThreadOwnership(first.codexHome, 'unknown', 'cold', async () => {})).rejects.toThrow('unconfirmed creation');
++        await Promise.all([bind(first, 'root-a', 'thread-a'), bind(second, 'root-b', 'thread-b')]);
++        expect((await readRuntimes()).map(owner => Object.values(owner.sessions)[0].threadId).sort()).toEqual(['thread-a', 'thread-b']);
++        await expect(withThreadOwnership(first.codexHome, 'thread-a', second.id, async () => {}, undefined, 'fresh'))
++            .rejects.toThrow('hapi resume root-a');
++    });
++    it('does not erase an unknown native outcome when another fresh allocation binds', async () => {
++        const owner = await fixture(); owner.pendingCreations = ['unknown-result'];
++        state.processes.set(owner.pid, undefined); await saveRuntime(owner);
++        await expect(withThreadOwnership(owner.codexHome, 'new-id', 'new', async () => 'bound', undefined, 'fresh')).resolves.toBe('bound');
++        await expect(withThreadOwnership(owner.codexHome, 'maybe-created', 'cold', async () => {})).rejects.toThrow('unconfirmed creation');
++        await expect(withThreadOwnership(owner.codexHome, 'thread', 'new', async () => {}, undefined, 'fresh')).rejects.toThrow('hapi resume sid');
++        expect((await readRuntimes())[0].pendingCreations).toEqual(['unknown-result']);
++    });
+     it('uses one complete process snapshot without per-record OS probes', async () => {
+         const owner = await fixture();
+         const probe = vi.spyOn(state.processes, 'has');
+diff --git a/cli/src/codex/shared/registry.ts b/cli/src/codex/shared/registry.ts
+index 5315a0362..fd1362967 100644
+--- a/cli/src/codex/shared/registry.ts
++++ b/cli/src/codex/shared/registry.ts
+@@ -85,20 +85,23 @@ export async function saveRuntime(record: CodexRuntimeRecord): Promise<void> {
+ 
+ /** The store-wide lock spans cold resume, not merely registry writes. */
+ export async function withThreadOwnership<T>(home: string, threadId: string, ownId: string, work: () => Promise<T>,
+-    onPreflightRejected?: (error: unknown) => Promise<T>, intent: 'owned' | 'attached' = 'owned'): Promise<T> {
++    onPreflightRejected?: (error: unknown) => Promise<T>, intent: 'owned' | 'attached' | 'fresh' = 'owned'): Promise<T> {
+     const directory = join(home, 'hapi-runtime-owners');
+     await mkdir(directory, { recursive: true, mode: 0o700 });
+     return withSettingsFileLock(join(directory, 'ownership'), async () => {
+         try {
+             for (const owner of await readRecords(directory, true)) {
+                 if (owner.id === ownId || owner.codexHome !== home) continue;
+-                if (owner.pendingCreations?.length && runtimeMayBeAlive(owner)) {
++                // Only a successful native start/fork response proves a new ID.
++                // Other pending creations cannot own that allocation, but still
++                // fence cold resume/attach whose ID may be their unknown result.
++                if (intent !== 'fresh' && owner.pendingCreations?.length && runtimeMayBeAlive(owner)) {
+                     throw new Error(`Codex runtime ${owner.id} has an unconfirmed creation. Inspect/stop that runtime before cold resume; its thread ID may be unknown.`);
+                 }
+                 const match = Object.entries(owner.sessions).find(([, session]) => session.threadId === threadId
+                     && (session.active || owner.kind === 'attached' || intent === 'attached'));
+                 if (!match) continue;
+-                if (owner.kind === 'attached' && intent === 'owned') {
++                if (owner.kind === 'attached' && intent !== 'attached') {
+                     throw new Error('Externally attached thread: use hapi attach, never cold-resume it into an owned runtime');
+                 }
+                 if (owner.kind !== 'attached' && intent === 'attached') {
+diff --git a/cli/src/codex/shared/runtime.ts b/cli/src/codex/shared/runtime.ts
+index 11edc7bbe..4f415da02 100644
+--- a/cli/src/codex/shared/runtime.ts
++++ b/cli/src/codex/shared/runtime.ts
+@@ -213,14 +213,16 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+         runtime.sessions[root.session.sessionId] = { threadId, namespace: root.bootstrap.sessionInfo.namespace, active: true };
+         runtime.pendingCreations = runtime.pendingCreations?.filter(sid => sid !== root.session.sessionId); await persist();
+     };
+-    const reserve = async (root: SharedCodexRoot, threadId: string) => withThreadOwnership(home, threadId, id, () => reserveRecord(root, threadId));
+-    const bind = async (root: SharedCodexRoot, response: Record<string, unknown>, subscribe: boolean, initialOptions?: SharedLaunchOptions, freshThread = false) => {
++    const reserve = async (root: SharedCodexRoot, threadId: string, newlyAllocated: boolean) => withThreadOwnership(home, threadId, id,
++        () => reserveRecord(root, threadId), undefined, newlyAllocated ? 'fresh' : 'owned');
++    const bind = async (root: SharedCodexRoot, response: Record<string, unknown>, subscribe: boolean, initialOptions?: SharedLaunchOptions,
++        freshThread = false, newlyAllocated = false) => {
+         assertRunning();
+         const threadId = string(record(response.thread).id);
+         if (!threadId) throw new Error('Codex lifecycle response has no thread ID');
+         const reserved = runtime.sessions[root.session.sessionId];
+         if (reserved && reserved.threadId !== threadId) throw new Error('Codex retargeted a reserved thread');
+-        if (!reserved) await reserve(root, threadId);
++        if (!reserved) await reserve(root, threadId, newlyAllocated);
+         // No fake user turn/name. Metadata write materializes an empty legacy rollout for native resume.
+         await control.request('thread/metadata/update', { threadId, gitInfo: gitInfo(string(record(response.thread).cwd) ?? root.bootstrap.workingDirectory) });
+         assertRunning();
+@@ -253,7 +255,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+             runtime.pendingCreations = [...runtime.pendingCreations ?? [], root.session.sessionId]; await persist();
+             const response = record(await root.client.request(method, root.config({ ...params, ...(method === 'thread/fork' ? { deferGoalContinuation: true } : {}) })));
+             nativeSucceeded = true;
+-            await bind(root, response, true, initialOptions, method === 'thread/start');
++            await bind(root, response, true, initialOptions, method === 'thread/start', true);
+             return root;
+         } catch (error) {
+             // A timed-out native mutation may have succeeded. Never replay it or kill unrelated roots.
+@@ -321,7 +323,8 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+                 runtime.pendingCreations = runtime.pendingCreations?.filter(sid => sid !== reservation.root.session.sessionId);
+                 await persist(); prepared.delete(reservation.root); await reservation.root.close(true); return;
+             }
+-            await bind(reservation.root, record(response.result), true, undefined, request.method === 'thread/start');
++            await bind(reservation.root, record(response.result), true, undefined, request.method === 'thread/start',
++                request.method === 'thread/start' || request.method === 'thread/fork');
+         } else if (request.method === 'thread/archive' && !response.error) {
+             const root = roots.get(string(record(request.params).threadId) ?? ''); if (root) await end(root, false);
+         } else if (request.method === 'thread/queue/delete' && !response.error && record(response.result).deleted === true) {

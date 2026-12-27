@@ -1,0 +1,1225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:28:40 +0800
+Subject: [PATCH 62/85] Carry upstream PR #3055: feat: stream live text for ACP
+ agents and Pi
+
+Upstream-PR: tiann/hapi#3055
+Source-head: 357eb646c42ba036203922b5679bee78c6e16739
+---
+ .../backends/acp/AcpMessageHandler.test.ts    | 122 +++-------
+ .../agent/backends/acp/AcpMessageHandler.ts   | 215 +++++-------------
+ .../agent/backends/acp/AcpSdkBackend.test.ts  |   2 +-
+ cli/src/agy/agyReactiveWakeup.test.ts         |   4 +-
+ cli/src/api/apiSession.test.ts                |  62 ++++-
+ cli/src/api/apiSession.ts                     |  81 ++++++-
+ cli/src/api/liveText.test.ts                  |  13 ++
+ cli/src/api/liveText.ts                       |  12 +
+ cli/src/copilot/copilotRemoteLauncher.ts      |   5 +-
+ .../cursor/cursorAcpRemoteLauncher.test.ts    |   6 +-
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     |   7 +-
+ cli/src/dsh/dshRemoteLauncher.ts              |   2 +-
+ cli/src/grok/grokRemoteLauncher.ts            |   2 +-
+ cli/src/kimi/kimiRemoteLauncher.ts            |   5 +-
+ cli/src/opencode/opencodeRemoteLauncher.ts    |   2 +-
+ cli/src/pi/piMessageAccumulator.test.ts       |   4 +-
+ cli/src/pi/piMessageAccumulator.ts            |  18 +-
+ web/src/components/AssistantChat/LiveText.tsx |   4 +-
+ web/src/lib/live-text-store.test.ts           |   7 +-
+ web/src/lib/live-text-store.ts                |  12 +-
+ 20 files changed, 294 insertions(+), 291 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/AcpMessageHandler.test.ts b/cli/src/agent/backends/acp/AcpMessageHandler.test.ts
+index ec34577db6dce597aefea5b18a1ce635062db90e..907666c6956e4aa923ee7b83ad888faa8b385fb7 100644
+--- a/cli/src/agent/backends/acp/AcpMessageHandler.test.ts
++++ b/cli/src/agent/backends/acp/AcpMessageHandler.test.ts
+@@ -1548,8 +1548,7 @@ describe('AcpMessageHandler', () => {
+     });
+ 
+     it('streams throttled reasoning snapshots with a stable id before final flush', () => {
+-        let now = 0;
+-        vi.spyOn(Date, 'now').mockImplementation(() => now);
++        vi.useFakeTimers();
+ 
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message));
+@@ -1560,11 +1559,12 @@ describe('AcpMessageHandler', () => {
+         });
+         expect(messages).toEqual([]);
+ 
+-        now = 300;
+         handler.handleUpdate({
+             sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentThoughtChunk,
+             content: { type: 'text', text: 'second' }
+         });
++        vi.advanceTimersByTime(100);
++        vi.useRealTimers();
+ 
+         expect(messages).toHaveLength(1);
+         expect(messages[0]).toMatchObject({
+@@ -3083,7 +3083,7 @@ describe('AcpMessageHandler', () => {
+     });
+ });
+ 
+-describe('AcpMessageHandler idle text flush', () => {
++describe('AcpMessageHandler live snapshots', () => {
+     beforeEach(() => {
+         vi.useFakeTimers();
+     });
+@@ -3098,11 +3098,10 @@ describe('AcpMessageHandler idle text flush', () => {
+         );
+     }
+ 
+-    it('flushes buffered text after the idle interval without a boundary event', async () => {
++    it('shows buffered text after the snapshot interval without a boundary event', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3110,7 +3109,7 @@ describe('AcpMessageHandler idle text flush', () => {
+             content: { type: 'text', text: 'hello world' }
+         });
+ 
+-        await vi.advanceTimersByTimeAsync(999);
++        await vi.advanceTimersByTimeAsync(99);
+         expect(messages).toEqual([]);
+ 
+         await vi.advanceTimersByTimeAsync(1);
+@@ -3120,36 +3119,10 @@ describe('AcpMessageHandler idle text flush', () => {
+         expect(textMessages(messages)).toHaveLength(1);
+     });
+ 
+-    it('postpones the idle flush while updates keep arriving', async () => {
++    it('settles a shown segment under the same stream id at the boundary', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
+-        });
+-
+-        await handler.handleUpdate({
+-            sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentMessageChunk,
+-            content: { type: 'text', text: 'hello ' }
+-        });
+-
+-        await vi.advanceTimersByTimeAsync(600);
+-        await handler.handleUpdate({
+-            sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentMessageChunk,
+-            content: { type: 'text', text: 'world' }
+-        });
+-
+-        await vi.advanceTimersByTimeAsync(600);
+-        expect(messages).toEqual([]);
+-
+-        await vi.advanceTimersByTimeAsync(400);
+-        expect(messages).toEqual([{ type: 'text', text: 'hello world', id: expect.any(String), streamSnapshot: true, live: true }]);
+-    });
+-
+-    it('finalizes an idled segment under the same stream id at the boundary', async () => {
+-        const messages: AgentMessage[] = [];
+-        const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3181,11 +3154,10 @@ describe('AcpMessageHandler idle text flush', () => {
+         expect(textMessages(messages)).toHaveLength(2);
+     });
+ 
+-    it('cancels the idle timer when a tool call closes the text segment', async () => {
++    it('sends no snapshot after a tool call closes the text segment', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3209,9 +3181,7 @@ describe('AcpMessageHandler idle text flush', () => {
+ 
+     it('dedupe mode streams full-text snapshots under one stream id', async () => {
+         const messages: AgentMessage[] = [];
+-        const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textIdleFlushMs: 1000
+-        });
++        const handler = new AcpMessageHandler((message) => messages.push(message));
+ 
+         await handler.handleUpdate({
+             sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentMessageChunk,
+@@ -3240,9 +3210,7 @@ describe('AcpMessageHandler idle text flush', () => {
+ 
+     it('stays silent when no text is buffered', async () => {
+         const messages: AgentMessage[] = [];
+-        const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textIdleFlushMs: 1000
+-        });
++        const handler = new AcpMessageHandler((message) => messages.push(message));
+ 
+         await handler.handleUpdate({
+             sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentThoughtChunk,
+@@ -3253,30 +3221,9 @@ describe('AcpMessageHandler idle text flush', () => {
+         expect(messages.filter((m) => m.type === 'text')).toEqual([]);
+     });
+ 
+-    it('is disabled when textIdleFlushMs is zero', async () => {
++    it('does not repeat the snapshot for a repeated cumulative chunk', async () => {
+         const messages: AgentMessage[] = [];
+-        const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 0
+-        });
+-
+-        await handler.handleUpdate({
+-            sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentMessageChunk,
+-            content: { type: 'text', text: 'hello' }
+-        });
+-
+-        await vi.advanceTimersByTimeAsync(10000);
+-        expect(textMessages(messages)).toHaveLength(0);
+-
+-        handler.flushText();
+-        expect(messages).toEqual([{ type: 'text', text: 'hello' }]);
+-    });
+-
+-    it('re-asserts the same snapshot for a repeated cumulative chunk', async () => {
+-        const messages: AgentMessage[] = [];
+-        const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textIdleFlushMs: 1000
+-        });
++        const handler = new AcpMessageHandler((message) => messages.push(message));
+ 
+         await handler.handleUpdate({
+             sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentMessageChunk,
+@@ -3291,17 +3238,12 @@ describe('AcpMessageHandler idle text flush', () => {
+         await vi.advanceTimersByTimeAsync(1000);
+ 
+         const text = textMessages(messages);
+-        expect(text).toHaveLength(2);
+-        expect(text[0].id).toEqual(expect.any(String));
+-        expect(text[1].id).toEqual(text[0].id);
+-        expect(text[1].text).toEqual('abc');
++        expect(text).toHaveLength(1);
+     });
+ 
+     it('settles a prepend-then-append rewrite on the full answer under one stream id', async () => {
+         const messages: AgentMessage[] = [];
+-        const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textIdleFlushMs: 1000
+-        });
++        const handler = new AcpMessageHandler((message) => messages.push(message));
+ 
+         await handler.handleUpdate({
+             sessionUpdate: ACP_SESSION_UPDATE_TYPES.agentMessageChunk,
+@@ -3337,8 +3279,7 @@ describe('AcpMessageHandler idle text flush', () => {
+     it('defers an incomplete internal envelope until a boundary flush drops it', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3356,11 +3297,10 @@ describe('AcpMessageHandler idle text flush', () => {
+         expect(textMessages(messages)).toEqual([]);
+     });
+ 
+-    it('still flushes a complete JSON answer at idle', async () => {
++    it('still shows a complete JSON answer', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3374,8 +3314,7 @@ describe('AcpMessageHandler idle text flush', () => {
+     it('keeps reasoning above the answer when a trailing thought arrives after text', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3389,25 +3328,22 @@ describe('AcpMessageHandler idle text flush', () => {
+         });
+ 
+         await vi.advanceTimersByTimeAsync(1000);
+-        expect(textMessages(messages)).toEqual([]);
+-
+         handler.drainBuffers();
+ 
+-        const ordered = messages.filter((message) => message.type === 'text' || message.type === 'reasoning');
++        const ordered = messages.filter((message) => (message.type === 'text' || message.type === 'reasoning') && !message.live);
+         const reasoningIndex = ordered.findIndex(
+             (message) => message.type === 'reasoning' && message.text.includes('trailing thought')
+         );
+         const textIndex = ordered.findIndex((message) => message.type === 'text');
+         expect(reasoningIndex).toBeGreaterThanOrEqual(0);
+         expect(textIndex).toBeGreaterThan(reasoningIndex);
+-        expect(ordered[textIndex]).toEqual({ type: 'text', text: 'the answer' });
++        expect(ordered[textIndex]).toMatchObject({ type: 'text', text: 'the answer' });
+     });
+ 
+-    it('still flushes brace-leading text that cannot be a control envelope', async () => {
++    it('still shows brace-leading text that cannot be a control envelope', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3422,8 +3358,7 @@ describe('AcpMessageHandler idle text flush', () => {
+     it('defers a control envelope whose data key arrives before type', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+@@ -3444,11 +3379,10 @@ describe('AcpMessageHandler idle text flush', () => {
+         expect(textMessages(messages)).toEqual([]);
+     });
+ 
+-    it('keeps one stream id across an idle gap inside an open code fence', async () => {
++    it('keeps one stream id across a pause inside an open code fence', async () => {
+         const messages: AgentMessage[] = [];
+         const handler = new AcpMessageHandler((message) => messages.push(message), {
+-            textChunkMode: 'delta',
+-            textIdleFlushMs: 1000
++            textChunkMode: 'delta'
+         });
+ 
+         await handler.handleUpdate({
+diff --git a/cli/src/agent/backends/acp/AcpMessageHandler.ts b/cli/src/agent/backends/acp/AcpMessageHandler.ts
+index c2982b5e117090578e940f778318ed8f0b09969c..157ba6b9e71e8cbfe3415e716d048541760697df 100644
+--- a/cli/src/agent/backends/acp/AcpMessageHandler.ts
++++ b/cli/src/agent/backends/acp/AcpMessageHandler.ts
+@@ -46,14 +46,9 @@ function resolveToolInputFallbacks(
+ 
+ type DerivedToolName = ReturnType<typeof deriveToolNameWithSource>;
+ 
+-const REASONING_SNAPSHOT_INTERVAL_MS = 250;
+-
+-// ACP gives no "message finished" signal for a turn's last text segment. HAPI
+-// buffers assistant text and only emits it at explicit boundaries (tool_call /
+-// plan / image / rate-limit) or at turn-boundary drains; when neither arrives
+-// the segment would sit in the buffer until the next user prompt. This idle
+-// timer closes that gap without touching the turn lifecycle.
+-const TEXT_IDLE_FLUSH_INTERVAL_MS = 1000;
++// Text and reasoning that are still being written go out as `live` snapshots of
++// the whole buffer, at most this often. They are only shown, never stored.
++const LIVE_SNAPSHOT_INTERVAL_MS = 100;
+ 
+ /**
+  * Extracts _meta.kind from the first diff block in a content array.
+@@ -479,11 +474,11 @@ function getSuffixPrefixOverlap(base: string, next: string): number {
+ // Control envelopes this codebase must never surface as visible assistant text
+ // (see isInternalEventJson / parseRateLimitText). They arrive in pieces - delta
+ // mode sends one fragment per chunk and cumulative dedupe can also hold a
+-// partial one - so an early idle flush cannot tell a partial envelope from a
++// partial one - so a live snapshot cannot tell a partial envelope from a
+ // partial answer. A partial object stays deferred only while its first key (or
+ // its `type` value) can still turn out to be an envelope, so property order is
+ // not assumed and brace-leading text that is ruled out immediately (e.g.
+-// `{"name":...`) still flushes at idle.
++// `{"name":...`) is still shown live.
+ const CONTROL_ENVELOPE_KEYS = ['data', 'rate_limit_info', 'type'];
+ const CONTROL_ENVELOPE_TYPES = ['output', 'rate_limit_event'];
+ 
+@@ -500,10 +495,10 @@ function isCompleteJsonObject(text: string): boolean {
+  * True when `text` may be a control envelope that has not been fully received
+  * yet. A complete object is never a candidate: a fully received envelope is
+  * filtered by isInternalEventJson / the rate-limit parser instead, and a
+- * genuine JSON answer must be able to flush at idle. For a partial object the
++ * genuine JSON answer must be shown. For a partial object the
+  * answer is decided from the first key as far as it has arrived: once the key
+  * (or a `type` value) can no longer become an envelope shape, the text is
+- * ordinary content and may be emitted. Whitespace is ignored so leading
++ * ordinary content and may be shown. Whitespace is ignored so leading
+  * indentation or embedded newlines do not hide the shape. The boundary flush
+  * is where a split envelope is reassembled and filtered.
+  */
+@@ -536,31 +531,25 @@ export class AcpMessageHandler {
+     private readonly nativeTools = new Map<string, { nativeName: string; nativeArgs: unknown }>();
+     private acceptingUpdates = true;
+     private bufferedText = '';
+-    // Stable stream id for a text segment that has already been emitted by an
+-    // idle flush. Mirrors the reasoning snapshot scheme (see flushReasoning):
+-    // the web reducer replaces a text block in place when a repeated stream id
+-    // arrives, so later snapshots settle the segment without duplicating or
+-    // reordering what is already rendered. Null until the first idle emission
+-    // of the current segment; a boundary that never saw one keeps the upstream
+-    // message shape (no id).
++    // Id of the open segment once a live snapshot of it went out. The settled
++    // message carries the same id and so takes the live text's place.
+     private textStreamId: string | null = null;
+-    private textIdleTimer: ReturnType<typeof setTimeout> | null = null;
++    private lastTextSnapshot = '';
+     // Array buffer avoids the O(N²) string concatenation that per-token
+     // ACP streams (OpenCode/Zen emits one chunk per generated token) would
+     // otherwise incur — a 10k-token reasoning trace allocates 10k full-buffer
+     // copies if we use `+=`.
+     private bufferedReasoning: string[] = [];
+     private reasoningStreamId: string | null = null;
+-    private lastReasoningSnapshotAt: number | null = null;
+-    private lastReasoningSnapshotText = '';
+-    private reasoningSnapshotEmitted = false;
++    private reasoningChanged = false;
++    private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+     private readonly textChunkMode: AcpTextChunkMode;
+ 
+     private readonly onMessage: (message: AgentMessage) => void;
+ 
+     constructor(
+         onMessage: (message: AgentMessage) => void,
+-        private readonly options: { textChunkMode?: AcpTextChunkMode; flavor?: string; textIdleFlushMs?: number } = {}
++        private readonly options: { textChunkMode?: AcpTextChunkMode; flavor?: string } = {}
+     ) {
+         this.onMessage = (message) => {
+             if (this.acceptingUpdates) onMessage(message);
+@@ -571,72 +560,25 @@ export class AcpMessageHandler {
+     /** Drop late updates from a cancelled prompt before the next handler exists. */
+     deactivate(): void {
+         this.acceptingUpdates = false;
+-        this.bufferedText = '';
+-        this.textStreamId = null;
+-        this.clearTextIdleFlushTimer();
+-        this.bufferedReasoning = [];
+-        this.resetReasoningState();
++        this.discardBuffers();
+     }
+ 
+     /**
+-     * Emits buffered assistant text. A true segment boundary clears the buffer
+-     * and is invoked internally before tool_call / plan events and externally
+-     * at turn boundaries by AcpSdkBackend; `mode: 'idle'` is the idle timer's
+-     * opportunistic flush (see refreshTextIdleFlushTimer).
++     * Emits the buffered assistant text as one settled message and closes the
++     * segment. Invoked internally before tool_call / plan events and externally
++     * at turn boundaries by AcpSdkBackend.
+      *
+      * The internal-event check in `handleUpdate` only sees one chunk at a
+      * time, so it cannot recognise an envelope that arrived in pieces - in
+      * `delta` mode (OpenCode) every chunk is a fragment and none of them
+-     * parses as JSON on its own. This flush (or the boundary) is the first
+-     * place the reassembled text exists, so it is the only place a split
+-     * envelope can be caught. Re-checking here is what makes the filter
+-     * complete rather than merely likely to fire.
+-     *
+-     * Idle emissions stream full-text snapshots under a stable id, matching
+-     * flushReasoning: the reducer replaces a text block in place for a
+-     * repeated stream id, so a pause inside an open Markdown fence does not
+-     * split the rendered answer, and a dedupe rewrite settles on the full text
+-     * instead of emitting a reordered prefix. The boundary then emits one
+-     * final message with the same id, or the plain upstream shape when no idle
+-     * emission happened.
+-     *
+-     * Idle flushes defer, keeping the buffer open, while a reasoning block is
+-     * still open (the boundary drain exists to keep Reasoning above the
+-     * answer - see drainBuffers) or while the buffer may still be a control
+-     * envelope (see mayBeUnfinishedControlEnvelope).
++     * parses as JSON on its own. Re-checking the reassembled text here is what
++     * makes the filter complete rather than merely likely to fire.
+      */
+-    flushText(mode: 'boundary' | 'idle' = 'boundary'): void {
++    flushText(): void {
+         const text = this.bufferedText;
+-        if (!text) {
+-            if (mode === 'boundary') {
+-                this.textStreamId = null;
+-                this.clearTextIdleFlushTimer();
+-            }
+-            return;
+-        }
+-        if (mode === 'idle') {
+-            if (this.bufferedReasoning.length > 0) return;
+-            if (mayBeUnfinishedControlEnvelope(text)) return;
+-            // A complete envelope can only reach this point unchecked by the
+-            // guard; never let one become visible text.
+-            if (isInternalEventJson(text)) return;
+-            if (!this.textStreamId) {
+-                this.textStreamId = randomUUID();
+-            }
+-            this.onMessage({
+-                type: 'text',
+-                text,
+-                id: this.textStreamId,
+-                streamSnapshot: true,
+-                live: true
+-            });
+-            return;
+-        }
+         const id = this.textStreamId;
+-        this.bufferedText = '';
+-        this.textStreamId = null;
+-        this.clearTextIdleFlushTimer();
+-        if (isInternalEventJson(text)) {
++        this.resetTextState();
++        if (!text || isInternalEventJson(text)) {
+             return;
+         }
+         this.onMessage(id
+@@ -644,13 +586,18 @@ export class AcpMessageHandler {
+             : { type: 'text', text });
+     }
+ 
++    private resetTextState(): void {
++        this.bufferedText = '';
++        this.textStreamId = null;
++        this.lastTextSnapshot = '';
++    }
++
+     /**
+      * Emits buffered thought chunks as a single reasoning message and clears
+      * the buffer. ACP agents (notably OpenCode/Zen) stream thoughts at the
+      * granularity of one chunk per token; raw per-token messages would make
+-     * the web reducer render one row per token. We stream throttled full-text
+-     * snapshots with a stable id while the buffer is open, then emit one final
+-     * message with the same id at the boundary.
++     * the web reducer render one row per token. Live snapshots show the buffer
++     * while it is open; the boundary emits one settled message with their id.
+      *
+      * Called automatically before visible boundaries inside `handleUpdate`
+      * (assistant text, tool lifecycle, plan), and externally at turn
+@@ -665,7 +612,7 @@ export class AcpMessageHandler {
+             return;
+         }
+         const text = this.bufferedReasoning.join('');
+-        const id = this.reasoningSnapshotEmitted ? this.reasoningStreamId ?? undefined : undefined;
++        const id = this.reasoningStreamId;
+         this.resetReasoningState();
+         if (text.trim().length === 0) {
+             return;
+@@ -691,14 +638,12 @@ export class AcpMessageHandler {
+ 
+     /**
+      * Drop buffered speech/reasoning without emitting. Used when a post-done
+-     * harness resume was suppressed as live snapshots (#2267): idle flush keeps
+-     * the text in the buffer, and the next prompt()'s pre-swap drain would
+-     * otherwise forward it once the silence gate reopens.
++     * harness resume was suppressed as live snapshots (#2267): the text stays
++     * in the buffer, and the next prompt()'s pre-swap drain would otherwise
++     * forward it once the silence gate reopens.
+      */
+     discardBuffers(): void {
+-        this.bufferedText = '';
+-        this.textStreamId = null;
+-        this.clearTextIdleFlushTimer();
++        this.resetTextState();
+         this.resetReasoningState();
+     }
+ 
+@@ -717,36 +662,35 @@ export class AcpMessageHandler {
+         return true;
+     }
+ 
+-    private clearTextIdleFlushTimer(): void {
+-        if (this.textIdleTimer !== null) {
+-            clearTimeout(this.textIdleTimer);
+-            this.textIdleTimer = null;
+-        }
++    private scheduleLiveSnapshot(): void {
++        if (this.snapshotTimer) return;
++        this.snapshotTimer = setTimeout(() => {
++            this.snapshotTimer = null;
++            this.emitLiveSnapshots();
++        }, LIVE_SNAPSHOT_INTERVAL_MS);
++        this.snapshotTimer.unref?.();
+     }
+ 
+-    /**
+-     * (Re)arms the idle text flush. Called on every incoming update and after
+-     * each appended text chunk so the timer only fires once the stream has been
+-     * silent for a full interval. A non-positive `textIdleFlushMs` disables the
+-     * timer entirely.
+-     */
+-    private refreshTextIdleFlushTimer(): void {
+-        this.clearTextIdleFlushTimer();
+-        const idleFlushMs = this.options.textIdleFlushMs ?? TEXT_IDLE_FLUSH_INTERVAL_MS;
+-        if (idleFlushMs <= 0 || !this.bufferedText) {
+-            return;
++    private emitLiveSnapshots(): void {
++        if (this.reasoningChanged) {
++            this.reasoningChanged = false;
++            const text = this.bufferedReasoning.join('');
++            if (text.trim()) {
++                this.reasoningStreamId ??= randomUUID();
++                this.onMessage({ type: 'reasoning', text, id: this.reasoningStreamId, live: true });
++            }
+         }
+-        const timer = setTimeout(() => {
+-            this.textIdleTimer = null;
+-            this.flushText('idle');
+-        }, idleFlushMs);
+-        timer.unref?.();
+-        this.textIdleTimer = timer;
++        const text = this.bufferedText;
++        if (text === this.lastTextSnapshot || !text.trim()) return;
++        if (mayBeUnfinishedControlEnvelope(text) || isInternalEventJson(text)) return;
++        this.lastTextSnapshot = text;
++        this.textStreamId ??= randomUUID();
++        this.onMessage({ type: 'text', text, id: this.textStreamId, streamSnapshot: true, live: true });
+     }
+ 
+     private appendTextChunk(text: string): void {
+         this.appendTextChunkContent(text);
+-        this.refreshTextIdleFlushTimer();
++        this.scheduleLiveSnapshot();
+     }
+ 
+     private appendTextChunkContent(text: string): void {
+@@ -796,49 +740,14 @@ export class AcpMessageHandler {
+             return;
+         }
+         this.bufferedReasoning.push(text);
+-        if (!this.reasoningStreamId) {
+-            this.reasoningStreamId = randomUUID();
+-        }
+-        this.emitReasoningSnapshotIfDue();
+-    }
+-
+-    private emitReasoningSnapshotIfDue(): void {
+-        if (!this.reasoningStreamId) {
+-            return;
+-        }
+-
+-        const now = Date.now();
+-        if (this.lastReasoningSnapshotAt === null) {
+-            this.lastReasoningSnapshotAt = now;
+-            return;
+-        }
+-        if (now - this.lastReasoningSnapshotAt < REASONING_SNAPSHOT_INTERVAL_MS) {
+-            return;
+-        }
+-
+-        const text = this.bufferedReasoning.join('');
+-        if (text.trim().length === 0 || text === this.lastReasoningSnapshotText) {
+-            this.lastReasoningSnapshotAt = now;
+-            return;
+-        }
+-
+-        this.lastReasoningSnapshotAt = now;
+-        this.lastReasoningSnapshotText = text;
+-        this.reasoningSnapshotEmitted = true;
+-        this.onMessage({
+-            type: 'reasoning',
+-            text,
+-            id: this.reasoningStreamId,
+-            live: true
+-        });
++        this.reasoningChanged = true;
++        this.scheduleLiveSnapshot();
+     }
+ 
+     private resetReasoningState(): void {
+         this.bufferedReasoning = [];
+         this.reasoningStreamId = null;
+-        this.lastReasoningSnapshotAt = null;
+-        this.lastReasoningSnapshotText = '';
+-        this.reasoningSnapshotEmitted = false;
++        this.reasoningChanged = false;
+     }
+ 
+     async handleUpdate(update: unknown): Promise<void> {
+@@ -846,10 +755,6 @@ export class AcpMessageHandler {
+         const updateType = asString(update.sessionUpdate);
+         if (!updateType) return;
+ 
+-        // Any activity postpones the idle text flush so a segment is not split
+-        // while the agent is still working.
+-        this.refreshTextIdleFlushTimer();
+-
+         if (updateType === ACP_SESSION_UPDATE_TYPES.agentThoughtChunk) {
+             // Thought chunks do not participate in intra-turn ordering and
+             // must not flush the text buffer (that would split a live text
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+index 84f49c8f7566445b6be72bfbb56a7f307a3755ec..471f3497bec307c4ff5d856e6daccb3e72ad7250 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+@@ -2909,7 +2909,7 @@ describe('AcpSdkBackend OpenCode child session updates', () => {
+     }
+ 
+     function texts(messages: AgentMessage[]): string[] {
+-        return messages.flatMap((m) => (m.type === 'text' ? [m.text] : []));
++        return messages.flatMap((m) => (m.type === 'text' && !m.live ? [m.text] : []));
+     }
+ 
+     function makeBackend(childSessionUpdates = true): {
+diff --git a/cli/src/agy/agyReactiveWakeup.test.ts b/cli/src/agy/agyReactiveWakeup.test.ts
+index 56f0d56766a12fb7f4f955b1f4649866cfaab8b8..6a2fcb547d36a99d878e37284e9083c2972f6af8 100644
+--- a/cli/src/agy/agyReactiveWakeup.test.ts
++++ b/cli/src/agy/agyReactiveWakeup.test.ts
+@@ -4512,8 +4512,8 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
+             await new Promise((r) => setTimeout(r, 60));
+ 
+             const texts = client.sendAgentMessage.mock.calls
+-                .map(([msg]) => msg as { type?: string; message?: string })
+-                .filter((m) => m.type === 'message')
++                .map(([msg]) => msg as { type?: string; message?: string; live?: boolean })
++                .filter((m) => m.type === 'message' && !m.live)
+                 .map((m) => m.message?.trim());
+             expect(texts).toEqual(['FINISHED:DURING_CONFIG\n\nFINISHED:QUIET_WINDOW', 'OK']);
+ 
+diff --git a/cli/src/api/apiSession.test.ts b/cli/src/api/apiSession.test.ts
+index 3e394a1e27249b24aa267d9eea29a7546dfc6dce..472897f2174e767990f68f77de5b3ff312eed583 100644
+--- a/cli/src/api/apiSession.test.ts
++++ b/cli/src/api/apiSession.test.ts
+@@ -1,4 +1,4 @@
+-import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ import type { Session } from './types'
+ import { mkdtempSync, readFileSync } from 'node:fs'
+ import { tmpdir } from 'node:os'
+@@ -695,6 +695,66 @@ describe('ApiSessionClient lazy materialization', () => {
+     })
+ })
+ 
++describe('ApiSessionClient live snapshots', () => {
++    beforeEach(() => { vi.useFakeTimers() })
++    afterEach(() => { vi.useRealTimers() })
++
++    function setup() {
++        socketHarness.sockets.length = 0
++        const client = new ApiSessionClient('token', createSession())
++        const stored = () => socketHarness.sockets[0]!.emitted
++            .filter((entry) => entry.event === 'message')
++            .map((entry) => (entry.args[0] as { message: { content: { data: { message: string; live?: boolean } } } }).message.content.data)
++            .map((data) => [data.message, data.live === true])
++        const send = (message: string, live: boolean) =>
++            client.sendAgentMessage({ type: 'message', id: 'a', message, streamSnapshot: true, ...(live ? { live } : {}) })
++        return { client, stored, send }
++    }
++
++    it('stores only the settled message', () => {
++        const { client, stored, send } = setup()
++        client.keepAlive(true, 'remote')
++        send('Hel', true)
++        send('Hello', true)
++        vi.advanceTimersByTime(5_000)
++        expect(stored()).toEqual([])
++        send('Hello!', false)
++        client.keepAlive(false, 'remote')
++        expect(stored()).toEqual([['Hello!', false]])
++        client.close()
++    })
++
++    it('stores text the turn never settled, unless it was taken back', () => {
++        const { client, stored, send } = setup()
++        client.keepAlive(true, 'remote')
++        send('Error: Retri', true)
++        send('', true)
++        client.keepAlive(false, 'remote')
++        expect(stored()).toEqual([])
++        client.keepAlive(true, 'remote')
++        send('partial', true)
++        client.keepAlive(false, 'remote')
++        expect(stored()).toEqual([['partial', true]])
++        client.close()
++    })
++
++    it('stores text written outside a turn once it pauses', () => {
++        const { client, stored, send } = setup()
++        client.keepAlive(false, 'remote')
++        send('Background', true)
++        send('Background job done', true)
++        vi.advanceTimersByTime(1_000)
++        expect(stored()).toEqual([['Background job done', true]])
++        // The stored copy is on screen now, so later text must not show up live next to it.
++        const live = vi.spyOn(client.liveText, 'update')
++        send('Background job done.', true)
++        expect(live).not.toHaveBeenCalled()
++        send('Background job done.', false)
++        expect(stored().at(-1)).toEqual(['Background job done.', false])
++        client.close()
++    })
++})
++
+ describe('ApiSessionClient incoming user messages', () => {
+     for (const fault of ['version-race', 'persisted-ack-loss'] as const) {
+         it.each([false, true])(`recovers a prepared report ${fault} through the real Hub (${fault}, reconstructed=%s)`, async reconstructed => {
+diff --git a/cli/src/api/apiSession.ts b/cli/src/api/apiSession.ts
+index 93bffc9dd7a29681d59fd6f1fedf766e60044c76..335dc4e60b4afd05124d4ce365b31d2e434d272f 100644
+--- a/cli/src/api/apiSession.ts
++++ b/cli/src/api/apiSession.ts
+@@ -11,7 +11,9 @@ import { apiValidationError } from '@/utils/errorUtils'
+ import { AsyncLock } from '@/utils/lock'
+ import type { RawJSONLines } from '@/claude/types'
+ import { configuration } from '@/configuration'
+-import { AGENT_MESSAGE_PAYLOAD_TYPE } from "@hapi/protocol"
++import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject } from "@hapi/protocol"
++import { getCompletedLiveStreamIds } from '@hapi/protocol/liveText'
++import { getLiveReasoningStreamId, getTextLiveStreamId } from '@hapi/protocol/messages'
+ import type { SessionEndReason } from '@hapi/protocol'
+ import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
+ import {
+@@ -139,10 +141,24 @@ export { SESSION_KEEP_ALIVE_INTERVAL_MS }
+ const MAX_PENDING_DROPPABLE_EVENTS = 256
+ /** Socket frames still waiting to go out before live text pauses. */
+ const MAX_LIVE_TEXT_BACKLOG = 16
++const IDLE_SNAPSHOT_STORE_MS = 1_000
+ const MATERIALIZATION_RETRY_MIN_MS = 1_000
+ const MATERIALIZATION_RETRY_MAX_MS = 30_000
+ const UPDATE_METADATA_ACK_TIMEOUT_MS = 5_000
+ 
++function buildAgentMessageContent(body: unknown) {
++    return {
++        role: 'agent',
++        content: {
++            type: AGENT_MESSAGE_PAYLOAD_TYPE,
++            data: body
++        },
++        meta: {
++            sentFrom: 'cli'
++        }
++    }
++}
++
+ function isTransientMaterializationError(error: unknown): boolean {
+     if (!axios.isAxiosError(error)) {
+         return false
+@@ -237,6 +253,11 @@ export class ApiSessionClient extends EventEmitter {
+     readonly rpcHandlerManager: RpcHandlerManager
+     private readonly terminalManager: TerminalManager
+     readonly liveText: LiveTextPublisher
++    /** Newest live body per message that has not settled yet. */
++    private readonly openSnapshots = new Map<string, unknown>()
++    /** Messages that were stored before they settled. */
++    private readonly storedSnapshotIds = new Set<string>()
++    private idleSnapshotTimer: ReturnType<typeof setTimeout> | null = null
+     private agentTerminalResize: ((cols: number, rows: number) => void) | null = null
+     // Writes raw keystroke(s) from a web viewer into the agent PTY (interactive
+     // TUI navigation). Null until the agent is spawned and after it exits.
+@@ -1265,17 +1286,56 @@ if (isReconnect) {
+         void this.materialize()
+     }
+ 
++    /**
++     * A `live: true` body is the text so far of a message still being written:
++     * it is shown live and not stored. The settled body with the same id is.
++     * An empty live body takes back what was shown.
++     */
+     sendAgentMessage(body: unknown, localId?: string): void {
+-        const content = {
+-            role: 'agent',
+-            content: {
+-                type: AGENT_MESSAGE_PAYLOAD_TYPE,
+-                data: body
+-            },
+-            meta: {
+-                sentFrom: 'cli'
++        const content = buildAgentMessageContent(body)
++        const textId = getTextLiveStreamId(content)
++        const liveId = textId ?? getLiveReasoningStreamId(content)
++        if (liveId !== null) {
++            const text = isObject(body) && typeof body.message === 'string' ? body.message : ''
++            if (text) {
++                this.openSnapshots.set(liveId, body)
++                // Once stored, showing it live as well would show it twice.
++                if (!this.storedSnapshotIds.has(liveId)) {
++                    this.liveText.update(liveId, textId === null ? 'reasoning' : 'text', text)
++                }
++                // Outside a turn (a background wakeup) nothing may settle the text for hours.
++                if (this.idleSnapshotTimer) clearTimeout(this.idleSnapshotTimer)
++                this.idleSnapshotTimer = setTimeout(() => {
++                    if (!this.latestKeepAlive?.thinking) this.storeOpenSnapshots()
++                }, IDLE_SNAPSHOT_STORE_MS)
++                this.idleSnapshotTimer.unref?.()
++            } else {
++                this.openSnapshots.delete(liveId)
++                this.liveText.discard(liveId)
+             }
++            return
+         }
++        const completed = getCompletedLiveStreamIds(content)
++        for (const id of completed) {
++            this.openSnapshots.delete(id)
++            this.storedSnapshotIds.delete(id)
++        }
++        this.liveText.complete(completed)
++        this.storeAgentMessage(content, localId)
++    }
++
++    /** Store text that was shown live but never settled, so that it stays in the chat. */
++    private storeOpenSnapshots(): void {
++        if (this.idleSnapshotTimer) clearTimeout(this.idleSnapshotTimer)
++        for (const [id, body] of this.openSnapshots) {
++            this.liveText.complete([id])
++            this.storedSnapshotIds.add(id)
++            this.storeAgentMessage(buildAgentMessageContent(body))
++        }
++        this.openSnapshots.clear()
++    }
++
++    private storeAgentMessage(content: ReturnType<typeof buildAgentMessageContent>, localId?: string): void {
+         this.emitOrQueue(() => {
+             this.socket.emit('message', {
+                 sid: this.sessionId,
+@@ -1430,6 +1490,7 @@ if (isReconnect) {
+             copilotAgentMode?: import('@hapi/protocol').CopilotAgentMode
+         }
+     ): void {
++        if (this.latestKeepAlive?.thinking && !thinking) this.storeOpenSnapshots()
+         this.latestKeepAlive = { thinking, mode, ...(runtime ?? {}) }
+         if (this.sessionEnded || this.state !== 'active' || !this.socket.connected) {
+             return
+@@ -1517,6 +1578,7 @@ if (isReconnect) {
+             if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
+             else void cleanupUploadDir(this.sessionId)
+         }
++        this.storeOpenSnapshots()
+         this.sessionEnded = true
+         this.emitOrQueue(() => {
+             this.socket.emit('session-end', { sid: this.sessionId, time: Date.now(), reason })
+@@ -1839,6 +1901,7 @@ if (isReconnect) {
+         if (this.state === 'closed') {
+             return
+         }
++        this.storeOpenSnapshots()
+         this.state = 'closed'
+         this.materializationAbortController?.abort()
+         this.materializationAbortController = null
+diff --git a/cli/src/api/liveText.test.ts b/cli/src/api/liveText.test.ts
+index 90692f3eae29e7bea80862ad82e0a783a400b0ef..3732d6744148c4fdd656b7fa7b40b8e772992718 100644
+--- a/cli/src/api/liveText.test.ts
++++ b/cli/src/api/liveText.test.ts
+@@ -30,6 +30,19 @@ describe('LiveTextPublisher', () => {
+         expect(received()).toBe('One two three four!')
+     })
+ 
++    it('sends only what an updated full text adds, and starts over when it was rewritten', () => {
++        const { sent, end, live, received } = setup()
++        live.setWatched(true)
++        for (const text of ['world', 'world!', 'hello world!', 'hello']) {
++            live.update('a', 'text', text)
++            vi.advanceTimersByTime(100)
++        }
++        expect(sent.map((delta) => [delta.offset, delta.text])).toEqual([[0, 'world'], [5, '!'], [0, 'hello world!'], [0, 'hello']])
++        // Without an end the hub would keep the longer text.
++        expect(end).toHaveBeenCalledTimes(2)
++        expect(received()).toBe('hello')
++    })
++
+     it('merges while the socket is backed up and never splits a surrogate pair', () => {
+         const { sent, state, live, received } = setup()
+         live.setWatched(true)
+diff --git a/cli/src/api/liveText.ts b/cli/src/api/liveText.ts
+index 5897812b1aaa5a0e25f471c7c7877b15443ba2a6..6a10286079a4ec38521c90158642bb960bb6c229 100644
+--- a/cli/src/api/liveText.ts
++++ b/cli/src/api/liveText.ts
+@@ -67,6 +67,18 @@ export class LiveTextPublisher {
+         return this.streams.has(streamId)
+     }
+ 
++    /** Like `append`, for agents that hand over the whole text so far, which may also be rewritten. */
++    update(streamId: string, kind: LiveTextKind, text: string): void {
++        const stream = this.streams.get(streamId)
++        if (stream?.muted) return
++        if (stream && !text.startsWith(stream.text)) {
++            // The hub keeps the longer copy of a stream, so close its copy just before the new text.
++            if (stream.announced) this.pendingEnds.add(streamId)
++            Object.assign(stream, { text: '', pending: '', sent: null, announced: false })
++        }
++        this.append(streamId, kind, text.slice(stream?.text.length ?? 0))
++    }
++
+     /** The completed message is on its way and replaces these streams. */
+     complete(streamIds: Iterable<string>): void {
+         for (const streamId of streamIds) {
+diff --git a/cli/src/copilot/copilotRemoteLauncher.ts b/cli/src/copilot/copilotRemoteLauncher.ts
+index de52ab737be611960eea857c80fbe50824b6f880..b6268545536ae5dd7757ff1dae4d5e24e10e6891 100644
+--- a/cli/src/copilot/copilotRemoteLauncher.ts
++++ b/cli/src/copilot/copilotRemoteLauncher.ts
+@@ -373,7 +373,7 @@ export class CopilotRemoteLauncher extends RemoteLauncherBase {
+ 
+         switch (message.type) {
+             case 'text':
+-                // Interim idle snapshots; the settled text arrives at the
++                // Live snapshots; the settled text arrives at the
+                 // segment boundary, which is what belongs in the local log.
+                 if (message.live) {
+                     break;
+@@ -381,6 +381,9 @@ export class CopilotRemoteLauncher extends RemoteLauncherBase {
+                 this.messageBuffer.addMessage(message.text, 'assistant');
+                 break;
+             case 'reasoning':
++                if (message.live) {
++                    break;
++                }
+                 this.messageBuffer.addMessage(`[Thinking] ${message.text.substring(0, 100)}...`, 'system');
+                 break;
+             case 'tool_call': {
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index 7fcdde17613c3e8187470ee58233db2a9aded11a..6ee9a9d951bfc8c1ae01be9dff77065f65319c05 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -5571,8 +5571,12 @@ describe('cursorAcpRemoteLauncher', () => {
+ 
+         previousOnUpdate!({
+             type: 'text',
+-            text: 'Error: RetriableError: [canceled] Error'
++            text: 'Error: RetriableError: [canceled] Error',
++            id: 'shown'
+         } as AgentMessage);
++        // Its beginning may be on screen; the empty live copy takes it back.
++        expect(vi.mocked(session.client.sendAgentMessage).mock.calls.at(-1)?.[0])
++            .toEqual({ type: 'message', message: '', id: 'shown', live: true });
+ 
+         harness.deferBeforeSend = null;
+         releaseSend();
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index 06888a133b7266b7e5d7f45043b66fd115c4bdba..e4823fbe1ee9a9ee7e59a5e7436725ca76cb06db 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -1750,8 +1750,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                     this.pendingRetryableError = message.text;
+                     this.pendingInlineRetryableError = true;
+                 }
+-                if (!visibleText) return;
+-                message = { ...message, text: visibleText };
++                // Part of the error may already be shown live; an empty live text takes it back.
++                if (!visibleText && !message.id) return;
++                message = visibleText ? { ...message, text: visibleText } : { ...message, text: '', live: true };
+             }
+         }
+         // Classify the settled text BEFORE the footer truncation and post-close
+@@ -1799,7 +1800,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+ 
+         switch (message.type) {
+             case 'text':
+-                // Interim idle snapshots; the settled text arrives at the
++                // Live snapshots; the settled text arrives at the
+                 // segment boundary, which is what belongs in the local log.
+                 if (message.live) {
+                     break;
+diff --git a/cli/src/dsh/dshRemoteLauncher.ts b/cli/src/dsh/dshRemoteLauncher.ts
+index 77132d0ee7a43f36275c0dd4e2e9c6222e5d990b..ea57f849bf88beb71ad302c12ad588f3f917955a 100644
+--- a/cli/src/dsh/dshRemoteLauncher.ts
++++ b/cli/src/dsh/dshRemoteLauncher.ts
+@@ -921,7 +921,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
+ 
+         switch (message.type) {
+             case 'text':
+-                // Interim idle snapshots; the settled text arrives at the
++                // Live snapshots; the settled text arrives at the
+                 // segment boundary, which is what belongs in the local log.
+                 if (message.live) break
+                 this.messageBuffer.addMessage(message.text, 'assistant')
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+index 58aec3c7c7601ee0a19015dc4dfeab946cb2dcf2..4cdde4d713abe91b1eb67f8497e892292791d18a 100644
+--- a/cli/src/grok/grokRemoteLauncher.ts
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -589,7 +589,7 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+ 
+         switch (message.type) {
+             case 'text':
+-                // Interim idle snapshots; the settled text arrives at the
++                // Live snapshots; the settled text arrives at the
+                 // segment boundary, which is what belongs in the local log.
+                 if (message.live) break
+                 this.messageBuffer.addMessage(message.text, 'assistant')
+diff --git a/cli/src/kimi/kimiRemoteLauncher.ts b/cli/src/kimi/kimiRemoteLauncher.ts
+index 9183614c774bc3ef54b6e583ffb665b2df85e5f9..f6dbb6a4f7bbaaa9ff7a4b77d63a221607756534 100644
+--- a/cli/src/kimi/kimiRemoteLauncher.ts
++++ b/cli/src/kimi/kimiRemoteLauncher.ts
+@@ -382,7 +382,7 @@ class KimiRemoteLauncher extends RemoteLauncherBase {
+ 
+         switch (message.type) {
+             case 'text':
+-                // Interim idle snapshots; the settled text arrives at the
++                // Live snapshots; the settled text arrives at the
+                 // segment boundary, which is what belongs in the local log.
+                 if (message.live) {
+                     break;
+@@ -390,6 +390,9 @@ class KimiRemoteLauncher extends RemoteLauncherBase {
+                 this.messageBuffer.addMessage(message.text, 'assistant');
+                 break;
+             case 'reasoning':
++                if (message.live) {
++                    break;
++                }
+                 this.messageBuffer.addMessage(`[Thinking] ${message.text.substring(0, 100)}...`, 'system');
+                 break;
+             case 'tool_call': {
+diff --git a/cli/src/opencode/opencodeRemoteLauncher.ts b/cli/src/opencode/opencodeRemoteLauncher.ts
+index 033e25cf08d2b5a1e557d2d1e54e7622820a218b..5642c55224113adc933095d62ce2a4fc600ef9b9 100644
+--- a/cli/src/opencode/opencodeRemoteLauncher.ts
++++ b/cli/src/opencode/opencodeRemoteLauncher.ts
+@@ -3097,7 +3097,7 @@ class OpencodeRemoteLauncher extends RemoteLauncherBase {
+ 
+         switch (message.type) {
+             case 'text':
+-                // Interim idle snapshots; the settled text arrives at the
++                // Live snapshots; the settled text arrives at the
+                 // segment boundary, which is what belongs in the local log.
+                 if (message.live) {
+                     break;
+diff --git a/cli/src/pi/piMessageAccumulator.test.ts b/cli/src/pi/piMessageAccumulator.test.ts
+index e93213b4855b6faeab19efa8f81107a2a0693cff..4868464f177a1154fccb0dd0b4dfa7196080647d 100644
+--- a/cli/src/pi/piMessageAccumulator.test.ts
++++ b/cli/src/pi/piMessageAccumulator.test.ts
+@@ -17,7 +17,7 @@ describe('PiMessageAccumulator', () => {
+             type: 'reasoning', text: 'think ', id: 'pi-nonce-turn-1-message-1-reasoning-0', live: true,
+         }]);
+ 
+-        now = 100;
++        now = 50;
+         expect(accumulator.handleEvent(event('message_update', {
+             assistantMessageEvent: { type: 'text_delta', delta: 'answer' },
+         }))).toEqual([]);
+@@ -37,7 +37,7 @@ describe('PiMessageAccumulator', () => {
+         accumulator.handleEvent(event('message_update', {
+             assistantMessageEvent: { type: 'text_delta', delta: 'first' },
+         }));
+-        now = 100;
++        now = 50;
+         expect(accumulator.handleEvent(event('message_update', {
+             assistantMessageEvent: { type: 'text_delta', delta: ' second' },
+         }))).toEqual([]);
+diff --git a/cli/src/pi/piMessageAccumulator.ts b/cli/src/pi/piMessageAccumulator.ts
+index cccad7128ee51b8a2672d3c2a75bcf677783123d..b459974ecc2016237493aa8da3d2738911191aeb 100644
+--- a/cli/src/pi/piMessageAccumulator.ts
++++ b/cli/src/pi/piMessageAccumulator.ts
+@@ -3,7 +3,7 @@ import type { AgentMessage } from '@/agent/types';
+ import { PiAssistantMessageEventSchema } from './schemas';
+ import type { PiAgentEvent } from './types';
+ 
+-const DEFAULT_SNAPSHOT_INTERVAL_MS = 250;
++const DEFAULT_SNAPSHOT_INTERVAL_MS = 100;
+ 
+ type PiMessageAccumulatorOptions = {
+     snapshotIntervalMs?: number;
+@@ -111,9 +111,9 @@ export class PiMessageAccumulator {
+     }
+ 
+     /** Explicit transport-close/error safety net. Idempotent after a flush. */
+-    flush(emitUnchangedTerminalText = true): AgentMessage[] {
++    flush(): AgentMessage[] {
+         if (!this.active) return [];
+-        const snapshots = this.createSnapshots(false, emitUnchangedTerminalText);
++        const snapshots = this.createSnapshots(false);
+         this.resetMessage();
+         return snapshots;
+     }
+@@ -142,10 +142,10 @@ export class PiMessageAccumulator {
+         return this.createSnapshots(true);
+     }
+ 
+-    private createSnapshots(live: boolean, emitUnchangedTerminalText = true): AgentMessage[] {
++    private createSnapshots(live: boolean): AgentMessage[] {
+         const messages: AgentMessage[] = [];
+-        this.addSnapshots(messages, 'reasoning', this.reasoningSegments, live, emitUnchangedTerminalText);
+-        this.addSnapshots(messages, 'text', this.textSegments, live, emitUnchangedTerminalText);
++        this.addSnapshots(messages, 'reasoning', this.reasoningSegments, live);
++        this.addSnapshots(messages, 'text', this.textSegments, live);
+         return messages;
+     }
+ 
+@@ -154,12 +154,10 @@ export class PiMessageAccumulator {
+         kind: 'reasoning' | 'text',
+         segments: Map<number, Segment>,
+         live: boolean,
+-        emitUnchangedTerminalText: boolean,
+     ): void {
+         for (const [index, segment] of Array.from(segments.entries()).sort(([left], [right]) => left - right)) {
+-            const unchanged = segment.text === segment.lastSnapshot;
+-            const isUnchangedTerminalText = !live && kind === 'text' && emitUnchangedTerminalText;
+-            if (!segment.text.trim() || (unchanged && !isUnchangedTerminalText)) continue;
++            // Live snapshots are not stored, so the last one always settles.
++            if (!segment.text.trim() || (live && segment.text === segment.lastSnapshot)) continue;
+             segment.lastSnapshot = segment.text;
+             const id = `pi-${this.streamNonce}-turn-${this.turnSequence}-message-${this.messageSequence}-${kind}-${index}`;
+             output.push({
+diff --git a/web/src/components/AssistantChat/LiveText.tsx b/web/src/components/AssistantChat/LiveText.tsx
+index 7df9a535c646454fa1e35e8706ee958023925dea..f7c20ec0d3bfe45ce123c464e143e4083d7492b2 100644
+--- a/web/src/components/AssistantChat/LiveText.tsx
++++ b/web/src/components/AssistantChat/LiveText.tsx
+@@ -76,7 +76,7 @@ export function LiveText({ sessionId, hidden = false }: { sessionId: string; hid
+     )
+     // Hide a stream in the same render that shows its completed message.
+     const shownIds = useAuiState((state) => {
+-        const completed = views.flatMap((view) => view.completedBy ?? [])
++        const completed = views.flatMap((view) => view.completedBy)
+         if (completed.length === 0) return ''
+         const recent = state.thread.messages.slice(-10).flatMap((message) =>
+             (message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined)?.sourceMessageIds ?? [])
+@@ -99,7 +99,7 @@ export function LiveText({ sessionId, hidden = false }: { sessionId: string; hid
+     }, [views])
+ 
+     const shown = shownIds.split(' ')
+-    const visible = views.filter((view) => (!view.completedBy || !shown.includes(view.completedBy))
++    const visible = views.filter((view) => !view.completedBy.some((id) => shown.includes(id))
+         && !(conciseChatMode && view.kind === 'reasoning'))
+     if (hidden || visible.length === 0) return null
+     return (
+diff --git a/web/src/lib/live-text-store.test.ts b/web/src/lib/live-text-store.test.ts
+index eaaa9e3e331ffaa4ab5601e3acdc5fbd905dd48e..6953e76dae28fc219603c057c2cfcc49d1f5995c 100644
+--- a/web/src/lib/live-text-store.test.ts
++++ b/web/src/lib/live-text-store.test.ts
+@@ -38,7 +38,12 @@ describe('live text store', () => {
+     it('keeps completed text until its message is shown, with a time limit', () => {
+         applyLiveText('s', { streamId: 'a', kind: 'text', offset: 0, text: 'Hello' })
+         completeLiveText('s', { id: 'm1', content: { role: 'agent', content: { type: 'codex', data: { type: 'message', id: 'a', message: 'Hello' } } } })
+-        expect(getLiveText('s')[0]?.completedBy).toBe('m1')
++        // A partial copy was stored first and is still on screen when the settled one arrives.
++        completeLiveText('s', { id: 'm2', content: { role: 'agent', content: { type: 'codex', data: { type: 'message', id: 'a', message: 'Hello!' } } } })
++        expect(getLiveText('s')[0]?.completedBy).toEqual(['m1', 'm2'])
++        applyLiveText('s', { streamId: 'a', kind: 'text', offset: 0, text: 'Rewritten' })
++        vi.advanceTimersByTime(200)
++        expect(getLiveText('s')[0]?.completedBy).toEqual(['m1', 'm2'])
+         expect(wasShownLive('m1')).toBe(true)
+         vi.advanceTimersByTime(3_000)
+         expect(text()).toEqual([])
+diff --git a/web/src/lib/live-text-store.ts b/web/src/lib/live-text-store.ts
+index 93d4e39095e299c449f7d7cbb325d5b6585e8ff6..7132efb6687517f958f49c45214a034162c2b86b 100644
+--- a/web/src/lib/live-text-store.ts
++++ b/web/src/lib/live-text-store.ts
+@@ -9,11 +9,11 @@ export type LiveTextView = {
+     openInFence: boolean
+     /** Link reference definitions seen so far. */
+     definitions: string
+-    /** The message that replaces this stream, once it has arrived. */
+-    completedBy: string | null
++    /** Messages that replace this stream: the settled one, and maybe a partial copy stored before it. */
++    completedBy: readonly string[]
+ }
+ 
+-type LiveStream = { kind: LiveTextKind; text: string; markdown: MarkdownBlockSplitter; completedBy: string | null }
++type LiveStream = { kind: LiveTextKind; text: string; markdown: MarkdownBlockSplitter; completedBy: readonly string[] }
+ type LiveSession = { streams: Map<string, LiveStream>; views: readonly LiveTextView[]; listeners: Set<() => void> }
+ 
+ const MIN_PUBLISH_INTERVAL_MS = 100
+@@ -86,7 +86,9 @@ export function applyLiveText(sessionId: string, delta: LiveTextDelta): void {
+     } else {
+         const markdown = new MarkdownBlockSplitter()
+         markdown.append(text)
+-        streams.set(delta.streamId, { kind: delta.kind, text, markdown, completedBy: null })
++        // The same object, so that a message that already replaced this stream still hides and ends it.
++        if (current) Object.assign(current, { text, markdown })
++        else streams.set(delta.streamId, { kind: delta.kind, text, markdown, completedBy: [] })
+     }
+     schedulePublish(sessionId)
+ }
+@@ -112,7 +114,7 @@ export function completeLiveText(sessionId: string, message: { id: string; conte
+         const open = panelsOpen.get(streamId)
+         if (open !== undefined) rememberPanelOpen(message.id, open)
+         if (!stream) continue
+-        stream.completedBy = message.id
++        stream.completedBy = [...stream.completedBy, message.id]
+         setTimeout(() => {
+             if (session.streams.get(streamId) === stream) endLiveText(sessionId, streamId)
+         }, COMPLETED_LINGER_MS)

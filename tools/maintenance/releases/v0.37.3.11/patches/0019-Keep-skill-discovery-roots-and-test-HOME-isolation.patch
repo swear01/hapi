@@ -1,0 +1,104 @@
+From 6d30cb0631b30a1230db6aa0b68246525b4e3718 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:58:19 +0800
+Subject: [PATCH 19/72] Keep skill discovery roots and test HOME isolation
+
+Regenerated from origin/main commit 31695e032338cf22ae11e7e7a0f4073be824b213
+---
+ .../agent/backends/acp/agentCliGuard.test.ts  |  4 ++--
+ cli/src/modules/common/agentDirectories.ts    | 22 +++++++++++++++----
+ cli/src/test/setup.ts                         |  9 +++++++-
+ 3 files changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/cli/src/agent/backends/acp/agentCliGuard.test.ts b/cli/src/agent/backends/acp/agentCliGuard.test.ts
+index f885d5c56..a65e42563 100644
+--- a/cli/src/agent/backends/acp/agentCliGuard.test.ts
++++ b/cli/src/agent/backends/acp/agentCliGuard.test.ts
+@@ -1,5 +1,5 @@
+ import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+-import { join } from 'node:path';
++import { join, sep } from 'node:path';
+ import { homedir, tmpdir } from 'node:os';
+ import { afterEach, describe, expect, test } from 'vitest';
+ import {
+@@ -190,7 +190,7 @@ describe('agentCliGuard', () => {
+         try {
+             const expected = join(homedir(), '.hapi', 'locks', 'agent-acp-active');
+             expect(getAgentAcpLockDir()).toBe(expected);
+-            expect(getAgentAcpLockDir()).not.toContain(join(tmpdir(), 'hapi'));
++            expect(getAgentAcpLockDir()).not.toContain(join(tmpdir(), 'hapi') + sep);
+         } finally {
+             // Restore isolated home before afterEach reset (belt + suspenders).
+             process.env.HAPI_HOME = testHome;
+diff --git a/cli/src/modules/common/agentDirectories.ts b/cli/src/modules/common/agentDirectories.ts
+index ac2074f6f..62bba0e7b 100644
+--- a/cli/src/modules/common/agentDirectories.ts
++++ b/cli/src/modules/common/agentDirectories.ts
+@@ -50,6 +50,15 @@ function defaultTraits(flavor: string): AgentDirectoryTraits {
+     };
+ }
+ 
++/** The `~/.<flavor>` convention for flavors that also keep skills in their config home and project directory. */
++function skillTraits(flavor: string): AgentDirectoryTraits {
++    return {
++        ...defaultTraits(flavor),
++        userSkillRoots: [{ base: 'configDir', segments: ['skills'] }],
++        projectSkillRoots: [[`.${flavor}`, 'skills']],
++    };
++}
++
+ const AGENT_DIRECTORIES = {
+     agy: {
+         // agy keeps its config home in the gemini config directory.
+@@ -106,7 +115,7 @@ const AGENT_DIRECTORIES = {
+         projectCommandsDirSegments: null,
+         supportsCommandPlugins: false,
+     },
+-    cursor: defaultTraits('cursor'),
++    cursor: skillTraits('cursor'),
+     gemini: defaultTraits('gemini'),
+     grok: {
+         configDirEnvVar: 'GROK_HOME',
+@@ -119,10 +128,15 @@ const AGENT_DIRECTORIES = {
+         projectCommandsDirSegments: ['.grok', 'commands'],
+         supportsCommandPlugins: false,
+     },
+-    kimi: defaultTraits('kimi'),
++    kimi: skillTraits('kimi'),
+     // opencode resolves its user commands from the XDG config home in slashCommands.ts.
+-    opencode: { ...defaultTraits('opencode'), projectCommandsDirSegments: ['.opencode', 'command'] },
+-    pi: defaultTraits('pi'),
++    opencode: {
++        ...skillTraits('opencode'),
++        configDirEnvVar: 'OPENCODE_CONFIG_DIR',
++        configDirSegments: ['.config', 'opencode'],
++        projectCommandsDirSegments: ['.opencode', 'command'],
++    },
++    pi: { ...skillTraits('pi'), configDirSegments: ['.pi', 'agent'] },
+ } satisfies Record<AgentFlavor, AgentDirectoryTraits>;
+ 
+ /** Directory traits for a flavor id; unknown ids fall back to the `~/.<flavor>` convention with no extra roots. */
+diff --git a/cli/src/test/setup.ts b/cli/src/test/setup.ts
+index 11b109a22..7a5eec27d 100644
+--- a/cli/src/test/setup.ts
++++ b/cli/src/test/setup.ts
+@@ -1,4 +1,5 @@
+-import { readFileSync, existsSync } from 'node:fs'
++import { mkdirSync, readFileSync, existsSync } from 'node:fs'
++import { join } from 'node:path'
+ import { inject } from 'vitest'
+ import { HAPI_TEST_CONFIG_PROVIDE_KEY, requireInjectedTestConfigFile } from './testConfigPath'
+ import { installOrchestratorWatchdog } from './orchestratorWatchdog'
+@@ -29,6 +30,12 @@ try {
+ process.env.HAPI_API_URL = `http://127.0.0.1:${config.port}`
+ process.env.CLI_API_TOKEN = config.token
+ process.env.HAPI_HOME = config.tmpHome
++// Keep agent config writes out of the real home.
++const isolatedHome = join(config.tmpHome, 'home')
++mkdirSync(isolatedHome, { recursive: true })
++process.env.HOME = isolatedHome
++delete process.env.CLAUDE_CONFIG_DIR
++delete process.env.CODEX_HOME
+ process.env.HAPI_BUN_EXEC = config.bunExec
+ // The runner agent-availability preflight must see an installable Claude CLI
+ // even on machines (CI) without one; globalSetup provides a stub binary.

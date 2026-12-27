@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:09:41 +0800
+Subject: [PATCH 75/87] Carry upstream PR #2904: fix(web): FUE dots pulse three
+ times instead of forever
+
+Upstream head: b9b4965a62d49574f57b4de61e829c7b319de297
+---
+ web/src/components/Fue.tsx                      | 12 +++++++++---
+ web/src/components/RenameSessionDialog.test.tsx |  5 ++++-
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/web/src/components/Fue.tsx b/web/src/components/Fue.tsx
+index 3f5dacfaf..4acc71c0f 100644
+--- a/web/src/components/Fue.tsx
++++ b/web/src/components/Fue.tsx
+@@ -7,9 +7,12 @@ import { createPortal } from 'react-dom'
+  *
+  * Goes on top of an existing affordance (button, link, icon). The host
+  * element should be `position: relative` so this absolute child anchors
+- * to it. Pulses while `pulsing` is true to draw the eye, then settles
+- * to a static dot once the user has engaged with it (the parent's
+- * useFue hook flips `pulsing` to false during the acknowledge window).
++ * to it. Pulses a few times while `pulsing` is true to draw the eye,
++ * then holds still; it stays a static dot once the user has engaged with
++ * it (the parent's useFue hook flips `pulsing` to false during the
++ * acknowledge window). The pulse does not loop: an unacknowledged dot can
++ * sit on screen for days, often over a blurred toolbar, and a looping
++ * pulse keeps the whole page repainting every frame for that long.
+  *
+  * Visual: 8px circle, defaulting to amber. Caller can override `color`
+  * with any Tailwind bg-* class to match the feature's theme.
+@@ -19,6 +22,8 @@ import { createPortal } from 'react-dom'
+  * the wiring in ComposerButtons): user is either being onboarded OR
+  * being told how many items they have stashed, never both.
+  */
++export const FUE_PULSE_CYCLES = 3
++
+ export function FueDot(props: {
+     pulsing?: boolean
+     color?: string
+@@ -32,6 +37,7 @@ export function FueDot(props: {
+             aria-label={props.ariaLabel}
+             aria-hidden={props.ariaLabel ? undefined : true}
+             className={`absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ${color} shadow-sm ${props.pulsing ? 'animate-pulse' : ''} ${props.className ?? ''}`.trim()}
++            style={props.pulsing ? { animationIterationCount: FUE_PULSE_CYCLES } : undefined}
+         />
+     )
+ }
+diff --git a/web/src/components/RenameSessionDialog.test.tsx b/web/src/components/RenameSessionDialog.test.tsx
+index aca5b43c3..7281257db 100644
+--- a/web/src/components/RenameSessionDialog.test.tsx
++++ b/web/src/components/RenameSessionDialog.test.tsx
+@@ -29,7 +29,10 @@ describe('RenameSessionDialog title-lock FUE', () => {
+         renderDialog()
+ 
+         const lockButton = screen.getByRole('button', { name: 'Lock title against agent updates' })
+-        expect(within(lockButton).getByRole('status', { name: 'New feature available' })).toBeInTheDocument()
++        const dot = within(lockButton).getByRole('status', { name: 'New feature available' })
++        expect(dot).toHaveClass('animate-pulse')
++        // A few pulses, not a loop: an unacknowledged dot would otherwise repaint the page every frame.
++        expect(dot.style.animationIterationCount).toBe('3')
+     })
+ 
+     it('toggles the lock and shows the explainer on first click', () => {

@@ -1,0 +1,697 @@
+From d4378c6b5b86d04ddb2bc97a367b8c2f447c2b96 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 23 Dec 2026 05:35:45 +0800
+Subject: [PATCH 69/72] Carry upstream PR #3048: feat: stream live text for
+ Codex
+
+Upstream-PR: tiann/hapi#3048
+Source-head: b423fcb20ca0a836e536c487e793d436ac1ada5c
+---
+ cli/src/api/liveText.ts                       |  12 +-
+ cli/src/codex/shared/projection.test.ts       | 135 +++++++++++++-----
+ cli/src/codex/shared/projection.title.test.ts |   3 +-
+ cli/src/codex/shared/projection.ts            | 115 ++++++++++++++-
+ cli/src/codex/shared/root.test.ts             |   3 +-
+ cli/src/codex/shared/root.ts                  |   3 +-
+ .../codex/shared/runtime.integration.test.ts  |   2 +
+ 7 files changed, 226 insertions(+), 47 deletions(-)
+
+diff --git a/cli/src/api/liveText.ts b/cli/src/api/liveText.ts
+index 39c587deb..15d1e50c1 100644
+--- a/cli/src/api/liveText.ts
++++ b/cli/src/api/liveText.ts
+@@ -63,6 +63,10 @@ export class LiveTextPublisher {
+         this.schedule()
+     }
+ 
++    has(streamId: string): boolean {
++        return this.streams.has(streamId)
++    }
++
+     /** The completed message is on its way and replaces these streams. */
+     complete(streamIds: Iterable<string>): void {
+         for (const streamId of streamIds) {
+@@ -80,12 +84,14 @@ export class LiveTextPublisher {
+     }
+ 
+     /**
+-     * Close the open streams because no completed message will come. Returns the
+-     * answer text that the caller must store so that it does not vanish.
++     * Close the open streams whose id starts with `prefix` because no completed
++     * message will come. Returns the answer text that the caller must store so
++     * that it does not vanish from the chat.
+      */
+-    interrupt(): Array<{ streamId: string; text: string }> {
++    interrupt(prefix = ''): Array<{ streamId: string; text: string }> {
+         const unfinished: Array<{ streamId: string; text: string }> = []
+         for (const [streamId, stream] of [...this.streams]) {
++            if (!streamId.startsWith(prefix)) continue
+             if (stream.kind === 'text' && stream.text.trim()) {
+                 unfinished.push({ streamId, text: stream.text })
+                 this.streams.delete(streamId)
+diff --git a/cli/src/codex/shared/projection.test.ts b/cli/src/codex/shared/projection.test.ts
+index 6589420f1..8e3175c34 100644
+--- a/cli/src/codex/shared/projection.test.ts
++++ b/cli/src/codex/shared/projection.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+ import { join } from 'node:path';
+ import { tmpdir } from 'node:os';
+@@ -13,7 +14,7 @@ describe('shared history projection', () => {
+         let metadata: Record<string, unknown> = { codexLegacyTurns: {} };
+         const user = vi.fn();
+         const session = { getMetadata: () => metadata, updateMetadata: vi.fn(), sendUserMessage: vi.fn(),
+-            sendAgentMessage: user } as unknown as ApiSessionClient;
++            liveText: idleLiveText(), sendAgentMessage: user } as unknown as ApiSessionClient;
+         const root = new SharedCodexProjection(session, 'thread', async () => []);
+         const child = new SharedCodexProjection(session, 'child', async () => [], 'thread');
+         const userTurn = (id: string, text: string) => ({ id, status: 'completed', items: [{ id: `${id}-answer`, type: 'agentMessage', text }] });
+@@ -47,7 +48,7 @@ describe('shared history projection', () => {
+         const session = {
+             getMetadata: () => metadata,
+             updateMetadata: (fn: (value: Record<string, unknown>) => Record<string, unknown>) => { metadata = fn(metadata); },
+-            sendUserMessage: user, sendAgentMessage: vi.fn()
++            sendUserMessage: user, liveText: idleLiveText(), sendAgentMessage: vi.fn()
+         } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', committed);
+         await projection.notification('item/completed', { threadId: 'thread', turnId: 'turn',
+@@ -61,7 +62,7 @@ describe('shared history projection', () => {
+     it('does not echo or create history points for an unproven batch version', async () => {
+         const user = vi.fn(); const update = vi.fn();
+         const session = { getMetadata: () => ({}), updateMetadata: update, sendUserMessage: user,
+-            sendAgentMessage: vi.fn() } as unknown as ApiSessionClient;
++            liveText: idleLiveText(), sendAgentMessage: vi.fn() } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => []);
+         await projection.notification('item/completed', { threadId: 'thread', turnId: 'turn',
+             item: { id: 'item', type: 'userMessage', clientId: 'native-batch', content: [{ type: 'text', text: 'unconfirmed' }] } });
+@@ -78,7 +79,7 @@ describe('shared history projection', () => {
+         const session = {
+             getMetadata: () => metadata,
+             updateMetadata: (fn: (value: Record<string, unknown>) => Record<string, unknown>) => { metadata = fn(metadata); },
+-            sendUserMessage: user, sendAgentMessage: agent
++            sendUserMessage: user, liveText: idleLiveText(), sendAgentMessage: agent
+         } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', committed);
+         const items = [
+@@ -129,7 +130,7 @@ describe('shared history projection', () => {
+         const committed = vi.fn(async () => aliases); const observe = vi.fn();
+         const session = { getMetadata: () => metadata,
+             updateMetadata: (fn: (value: Record<string, unknown>) => Record<string, unknown>) => { metadata = fn(metadata); },
+-            sendUserMessage: user, sendAgentMessage: vi.fn() } as unknown as ApiSessionClient;
++            sendUserMessage: user, liveText: idleLiveText(), sendAgentMessage: vi.fn() } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', committed, undefined, undefined, observe);
+         const item = { id: 'native-answer', type: 'userMessage', clientId: 'native-batch', content };
+         await projection.notification('item/completed', { threadId: 'thread', turnId: 'turn', item });
+@@ -139,10 +140,74 @@ describe('shared history projection', () => {
+         expect(metadata.conversationHistoryPoints).toEqual({ 'answer-original': true });
+         expect(observe).toHaveBeenCalledWith('thread', item);
+     });
++    it('streams an item under the id of its completed message, and stores it when the turn is interrupted', async () => {
++        const send = vi.fn();
++        const liveText = idleLiveText();
++        const session = { getMetadata: () => ({}), liveText, sendAgentMessage: send } as unknown as ApiSessionClient;
++        const projection = new SharedCodexProjection(session, 'thread', async () => {});
++        const notify = (method: string, params: object) => projection.notification(method, { threadId: 'thread', turnId: 'turn', ...params });
++        const start = (id: string) => notify('item/started', { item: { type: 'agentMessage', id, text: '' } });
++        const delta = (itemId: string, text: string) => notify('item/agentMessage/delta', { itemId, delta: text });
++        await start('one');
++        await delta('one', 'ha'); await delta('one', 'ha');
++        expect(liveText.has('codex:thread:turn:one:agent_message')).toBe(true);
++        await notify('item/completed', { item: { type: 'agentMessage', id: 'one', text: 'haha' } });
++        expect(send.mock.lastCall![0]).toMatchObject({ message: 'haha', id: 'codex:thread:turn:one:agent_message' });
++        expect(liveText.has('codex:thread:turn:one:agent_message')).toBe(false);
++
++        // After a reconnect the shown text stays, but later deltas may leave a hole.
++        await start('two');
++        await delta('two', 'shown');
++        projection.reset();
++        await notify('turn/started', { turn: { id: 'turn' } });
++        await delta('two', ' after a hole');
++        await projection.history({ turns: [{ id: 'turn', status: 'inProgress', items: [] }] });
++        expect(send).toHaveBeenCalledTimes(1);
++        await projection.history({ turns: [{ id: 'turn', status: 'interrupted', items: [] }] });
++        expect(send).toHaveBeenLastCalledWith({ type: 'message', message: 'shown', id: 'codex:thread:turn:two:agent_message', turn_id: 'turn',
++            streamSnapshot: true, live: true }, 'codex:thread:turn:two:agent_message:partial');
++
++        await start('three');
++        await delta('three', 'partial');
++        await notify('turn/completed', { turn: { id: 'turn', status: 'interrupted' } });
++        expect(send.mock.lastCall![1]).toBe('codex:thread:turn:three:agent_message:partial');
++        // The hub may have missed the snapshot when its connection dropped.
++        send.mockClear();
++        projection.resetAfterHubReconnect();
++        expect(send.mock.calls.map(([body]) => body.message)).toEqual(['shown', 'partial']);
++        // The end of the turn can arrive before the full item: the final id must stay free for it.
++        await projection.history({ turns: [{ id: 'turn', status: 'completed', items: [{ type: 'agentMessage', id: 'three', text: 'partial and the rest' }] }] });
++        expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'partial and the rest' }), 'codex:thread:turn:three:agent_message');
++        send.mockClear();
++        projection.resetAfterHubReconnect();
++        expect(send.mock.calls.map(([body]) => body.message)).toEqual(['shown']);
++
++        // The completed reasoning is whole even when some deltas were lost with the hub connection.
++        await notify('item/started', { item: { type: 'reasoning', id: 'four', summary: [], content: [] } });
++        await notify('item/reasoning/summaryTextDelta', { itemId: 'four', delta: 'First', summaryIndex: 0 });
++        projection.resetAfterHubReconnect();
++        await notify('item/completed', { item: { type: 'reasoning', id: 'four', summary: ['First', 'Second'], content: [] } });
++        expect(send.mock.lastCall![0]).toMatchObject({ type: 'reasoning', message: 'First\n\nSecond' });
++        expect(liveText.has('codex:thread:turn:four:agent_reasoning')).toBe(false);
++
++        // The same when it completed while the app-server was away. Reasoning nobody saw live is not added.
++        await notify('item/started', { item: { type: 'reasoning', id: 'five', summary: [], content: [] } });
++        await notify('item/reasoning/summaryTextDelta', { itemId: 'five', delta: 'Seen', summaryIndex: 0 });
++        projection.reset();
++        send.mockClear();
++        const reasoning = (id: string) => ({ type: 'reasoning', id, summary: ['Seen', id], content: [] });
++        await projection.history({ turns: [{ id: 'turn', status: 'completed', items: [reasoning('five'), reasoning('unseen')] }] });
++        expect(send.mock.calls.map(([body]) => body.message)).toEqual(['Seen\n\nfive']);
++        // And again when the hub may have missed that message.
++        projection.resetAfterHubReconnect();
++        send.mockClear();
++        await projection.history({ turns: [{ id: 'turn', status: 'completed', items: [reasoning('five')] }] });
++        expect(send.mock.calls.map(([body]) => body.message)).toEqual(['Seen\n\nfive']);
++    });
+     it.each([undefined, 'root'])('projects async questions as actionable cards, including active snapshots (parent: %s)', async parentThreadId => {
+         const send = vi.fn();
+         const observe = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {}, parentThreadId, undefined, observe);
+         const item = { type: 'agentMessage', id: 'call_async', delivery: 'async', phase: 'final_answer',
+             text: 'Which client?\n- Web\n- Terminal', questions: [{ title: 'Which client?', options: ['Web', 'Terminal'] }] };
+@@ -171,7 +236,7 @@ describe('shared history projection', () => {
+             const path = join(dir, 'shot.png');
+             await writeFile(path, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]));
+             const send = vi.fn();
+-            const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++            const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+             const projection = new SharedCodexProjection(session, 'thread', async () => {});
+             const item = { id: 'exec-view', type: 'imageView', path };
+             await projection.notification('item/started', { threadId: 'thread', turnId: 'turn', item });
+@@ -188,7 +253,7 @@ describe('shared history projection', () => {
+     });
+     it.each([undefined, 'root'])('projects command outcomes for live output and replay (parent: %s)', async parentThreadId => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {}, parentThreadId);
+         const items = [
+             { id: 'failed', type: 'commandExecution', command: 'sleep 100', status: 'failed', exitCode: -1, durationMs: 2000 },
+@@ -206,7 +271,7 @@ describe('shared history projection', () => {
+     });
+     it.each([undefined, 'root'])('publishes only final summaries in live output and history replay (parent: %s)', async parentThreadId => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {}, parentThreadId);
+         const footer = 'AGENT_NOTIFY_SUMMARY {"status":"done","summary":"Finished"}';
+         const items = [
+@@ -229,7 +294,7 @@ describe('shared history projection', () => {
+ 
+     it('keeps plan cards distinct across native turns and stable within each turn', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         for (const turnId of ['first', 'second']) {
+             for (const status of ['pending', 'completed']) {
+@@ -247,7 +312,7 @@ describe('shared history projection', () => {
+ 
+     it.each([undefined, 'root'])('persists proposals without approval and replays the same IDs (parent: %s)', async parentThreadId => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {}, parentThreadId);
+         const item = { id: 'plan', type: 'plan', text: '# Final plan' };
+         const params = { threadId: 'thread', turnId: 'turn', item };
+@@ -274,7 +339,7 @@ describe('shared history projection', () => {
+ 
+     it('waits for final proposal content after an active snapshot', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.history({ turns: [{ id: 'turn', status: 'inProgress', items: [{ id: 'plan', type: 'plan', text: 'partial' }] }] });
+         expect(send).not.toHaveBeenCalled();
+@@ -285,7 +350,7 @@ describe('shared history projection', () => {
+ 
+     it.each([undefined, 'root'])('emits canonical error flags for tools (parent: %s)', async parentThreadId => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {}, parentThreadId);
+         for (const failed of [true, false]) {
+             for (const type of ['mcpToolCall', 'collabAgentToolCall']) {
+@@ -306,7 +371,7 @@ describe('shared history projection', () => {
+         const session = {
+             getMetadata: () => metadata,
+             updateMetadata: (fn: (value: typeof metadata) => typeof metadata) => { metadata = fn(metadata) },
+-            sendAgentMessage: vi.fn()
++            liveText: idleLiveText(), sendAgentMessage: vi.fn()
+         } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'child', async () => {});
+ 
+@@ -327,7 +392,7 @@ describe('shared history projection', () => {
+ 
+     it('persists a live duration once and never times history snapshots', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.history({ turns: [{ id: 'old', status: 'completed', items: [{ id: 'old-answer', type: 'agentMessage', text: 'history' }] }] });
+         await projection.notification('turn/completed', { threadId: 'thread', turn: { id: 'old', status: 'completed' } }, undefined, 5000);
+@@ -347,7 +412,7 @@ describe('shared history projection', () => {
+ 
+     it('fills the live turn duration with generation time and round output tokens', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         // Pre-round cumulative usage: the token baseline for the round.
+         await projection.notification('thread/tokenUsage/updated', {
+@@ -374,7 +439,7 @@ describe('shared history projection', () => {
+ 
+     it('omits the generation pair without a pre-turn usage baseline', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('turn/started', { threadId: 'thread', turn: { id: 'turn' } }, undefined, 1_000);
+         await projection.notification('item/started', {
+@@ -400,7 +465,7 @@ describe('shared history projection', () => {
+         // thread/start; resumed or forked threads instead receive the
+         // app-server's attach-time usage replay.
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         projection.seedFreshUsage();
+         await projection.notification('turn/started', { threadId: 'thread', turn: { id: 'turn' } }, undefined, 1_000);
+@@ -423,7 +488,7 @@ describe('shared history projection', () => {
+         // turn keeps running without a new turn/started: the active round's
+         // identity, baseline and windows must survive the reset.
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('thread/tokenUsage/updated', {
+             threadId: 'thread', tokenUsage: { total: { output_tokens: 100 } }
+@@ -447,7 +512,7 @@ describe('shared history projection', () => {
+         // first mid-turn cumulative total already includes inherited
+         // history: counting it as this turn's output would overstate tok/s.
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('turn/started', { threadId: 'thread', turn: { id: 'turn' } }, undefined, 1_000);
+         await projection.notification('thread/tokenUsage/updated', {
+@@ -466,7 +531,7 @@ describe('shared history projection', () => {
+ 
+     it('does not let history replay feed the generation ledger', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.history({
+             turns: [{ id: 'old', status: 'completed', items: [{
+@@ -490,7 +555,7 @@ describe('shared history projection', () => {
+ 
+     it('resets the generation ledger when a turn fails and measures the next one', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('thread/tokenUsage/updated', {
+             threadId: 'thread', tokenUsage: { total: { output_tokens: 100 } }
+@@ -518,7 +583,7 @@ describe('shared history projection', () => {
+ 
+     it('resets the generation ledger when the projection resets on reconnect', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('thread/tokenUsage/updated', {
+             threadId: 'thread', tokenUsage: { total: { output_tokens: 100 } }
+@@ -549,7 +614,7 @@ describe('shared history projection', () => {
+ 
+     it('times an approval wait into the live round through the host hook', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('thread/tokenUsage/updated', {
+             threadId: 'thread', tokenUsage: { total: { output_tokens: 0 } }
+@@ -569,7 +634,7 @@ describe('shared history projection', () => {
+ 
+     it('keeps each turn model through settings changes, reconnect replay and rerouting', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('turn/started', { threadId: 'thread', turn: { id: 'old' } }, 'model-a');
+         await projection.notification('turn/started', { threadId: 'thread', turn: { id: 'new' } }, 'model-b');
+@@ -590,7 +655,7 @@ describe('shared history projection', () => {
+         expect(inputText([{ type: 'localImage', path: '/tmp/image.png' }])).toBe('[Image: /tmp/image.png]');
+     });
+     it('replays after hub reconnect using the same durable local id', async () => {
+-        const send = vi.fn(); const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const send = vi.fn(); const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         const snapshot = { turns: [{ id: 'turn', status: 'completed', items: [{ id: 'item', type: 'agentMessage', text: 'complete' }] }] };
+         await projection.history(snapshot); projection.reset(); await projection.history(snapshot);
+@@ -598,7 +663,7 @@ describe('shared history projection', () => {
+     });
+     it('does not settle an active snapshot under the final message id', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.history({ turns: [{ id: 'turn', status: 'inProgress', items: [{ id: 'item', type: 'agentMessage', text: 'partial' }] }] });
+         expect(send).not.toHaveBeenCalled();
+@@ -607,7 +672,7 @@ describe('shared history projection', () => {
+     });
+     it('routes descendant answers into a scoped agent trace, not a root message', async () => {
+         const send = vi.fn(); const user = vi.fn(); const committed = vi.fn(async () => {});
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: user } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: user } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'child', committed, 'root');
+         await projection.notification('item/completed', { threadId: 'child', turnId: 'turn', item: { id: 'item', type: 'agentMessage', text: 'child answer' } });
+         expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'agent-run-trace', agentId: 'child', message: expect.objectContaining({ message: 'child answer' }) }), expect.any(String));
+@@ -626,7 +691,7 @@ describe('shared history projection', () => {
+                 { type: 'event_msg', payload: { type: 'item_completed', thread_id: 'thread', turn_id: 'turn', item: { type: 'ContextCompaction', id: 'compact' } } }
+             ].map(x => JSON.stringify(x) + '\n').join(''));
+             const send = vi.fn();
+-            const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: vi.fn() } as unknown as ApiSessionClient;
++            const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendSessionEvent: vi.fn() } as unknown as ApiSessionClient;
+             const source = { id: 'thread', path };
+             const projection = new SharedCodexProjection(session, 'thread', async () => {}, undefined, async () => source);
+             const item = { type: 'contextCompaction', id: 'compact' };
+@@ -656,7 +721,7 @@ describe('shared history projection', () => {
+                 { type: 'event_msg', payload: { type: 'item_completed', thread_id: 'thread', turn_id: 'turn', item: { type: 'ContextCompaction', id: 'compact' } } }
+             ].map(x => JSON.stringify(x) + '\n').join(''));
+             const send = vi.fn();
+-            const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: vi.fn() } as unknown as ApiSessionClient;
++            const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendSessionEvent: vi.fn() } as unknown as ApiSessionClient;
+             const projection = new SharedCodexProjection(session, 'thread', async () => {}, undefined, async () => ({ id: 'thread', path }));
+             await projection.notification('item/completed', { threadId: 'thread', turnId: 'turn', item: { type: 'contextCompaction', id: 'compact' } });
+             expect(send.mock.calls[0][0]).toMatchObject({ type: 'compact-summary', summary: '', estimatedTokensAfter: 0, compactionId: 'codex:thread:turn:compact:context_compacted' });
+@@ -666,7 +731,7 @@ describe('shared history projection', () => {
+     });
+     it('keeps native completion identity across duplicates, reset and history, preserving adjacent output', async () => {
+         const send = vi.fn(); const sendEvent = vi.fn(); const user = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: sendEvent,
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendSessionEvent: sendEvent,
+             sendUserMessage: user, updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         const item = { type: 'contextCompaction', id: 'compact', startedAtMs: 10, completedAtMs: 20 };
+@@ -692,7 +757,7 @@ describe('shared history projection', () => {
+     });
+     it.each(['failed', 'interrupted'])('does not turn a failed or interrupted compaction into a completion (%s)', async status => {
+         const send = vi.fn(); const sendEvent = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.notification('item/started', { threadId: 'thread', turnId: 'failed', item: { type: 'contextCompaction', id: 'attempt' } });
+         await projection.notification('turn/completed', { threadId: 'thread', turn: { id: 'failed', status } });
+@@ -704,7 +769,7 @@ describe('shared history projection', () => {
+     });
+     it('announces parent compaction start via session event, deduping repeats', async () => {
+         const send = vi.fn(); const sendEvent = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         const params = { threadId: 'thread', turnId: 'turn', item: { id: 'c1', type: 'contextCompaction' } };
+         await projection.notification('item/started', params);
+@@ -718,7 +783,7 @@ describe('shared history projection', () => {
+     });
+     it('keeps child compaction start as trace with statusText, never a parent status', async () => {
+         const send = vi.fn(); const sendEvent = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'child', async () => {}, 'root');
+         await projection.notification('item/started', { threadId: 'child', turnId: 'turn', item: { id: 'c1', type: 'contextCompaction' } });
+         expect(sendEvent).not.toHaveBeenCalled();
+@@ -730,7 +795,7 @@ describe('shared history projection', () => {
+     });
+     it('emits live compaction start but not for completed history replay', async () => {
+         const send = vi.fn(); const sendEvent = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendSessionEvent: sendEvent } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         await projection.history({ turns: [{ id: 'turn', status: 'completed',
+             items: [{ id: 'c1', type: 'contextCompaction' }] }] });
+diff --git a/cli/src/codex/shared/projection.title.test.ts b/cli/src/codex/shared/projection.title.test.ts
+index a106b80ee..270897597 100644
+--- a/cli/src/codex/shared/projection.title.test.ts
++++ b/cli/src/codex/shared/projection.title.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { describe, expect, it, vi } from 'vitest';
+ import type { ApiSessionClient } from '@/api/apiSession';
+ import type { Metadata } from '@/api/types';
+@@ -13,7 +14,7 @@ function fixture(parentThreadId?: string, deferWrites = false) {
+     const send = vi.fn();
+     const committed = vi.fn(async (_id: string) => {});
+     const session = {
+-        getMetadata: () => metadata, updateMetadata: update, sendAgentMessage: send,
++        getMetadata: () => metadata, updateMetadata: update, liveText: idleLiveText(), sendAgentMessage: send,
+         sendUserMessage() {}
+     } as unknown as ApiSessionClient;
+     return {
+diff --git a/cli/src/codex/shared/projection.ts b/cli/src/codex/shared/projection.ts
+index b17ff4ec7..414d0998f 100644
+--- a/cli/src/codex/shared/projection.ts
++++ b/cli/src/codex/shared/projection.ts
+@@ -50,11 +50,34 @@ function turnTimestamp(value: unknown): number | undefined {
+ }
+ 
+ /** Canonical V2 stream only. Stable message IDs also deduplicate snapshot replay at the hub. */
++/** The hub does not confirm messages, so a few unfinished texts are kept for sending again. */
++const MAX_PARTIALS = 8;
++
++/**
++ * The converter only knows the deltas of native reasoning, and those can have a
++ * hole after a reconnect. The completed item has the whole text.
++ */
++function withReasoningText(item: Record<string, unknown>): Record<string, unknown> {
++    const text = [item.summary, item.content]
++        .map(parts => Array.isArray(parts) ? parts.filter(part => typeof part === 'string' && part).join('\n\n') : '')
++        .filter(Boolean).join('\n\n');
++    return text ? { ...item, text } : item;
++}
++
+ export class SharedCodexProjection {
+     private converter = new AppServerEventConverter();
+     private readonly roundDuration = new CodexRoundDuration();
+     private readonly generation = new CodexGenerationLedger();
+     private readonly emitted = new Set<string>();
++    /** Items whose start was seen live, so their deltas have no gap in front. */
++    private readonly liveItems = new Set<string>();
++    /** Reasoning that was streamed, so history may bring it (again) if its message was lost. */
++    private readonly streamedReasoning = new Set<string>();
++    /**
++     * Recent unfinished text by stream id, until its full item arrives. Native
++     * history cannot replay it.
++     */
++    private readonly partials = new Map<string, Record<string, unknown>>();
+     private readonly turns = new Map<string, string>();
+     private readonly turnModels = new Map<string, string>();
+     // Unlike transcript emission, title side effects survive reset/replay.
+@@ -78,7 +101,10 @@ export class SharedCodexProjection {
+     // Transport replay clears emission state, not child ordering: queued native
+     // events can drain before the replacement snapshot arrives. Reverted native
+     // history uses a new projection/view instead of this reconnect path.
+-    reset(): void { this.converter = new AppServerEventConverter(); this.emitted.clear(); this.generation.reset(); }
++    reset(): void {
++        this.converter = new AppServerEventConverter(); this.emitted.clear(); this.generation.reset();
++        this.freezeLiveText();
++    }
+ 
+     /**
+      * Hub-only reconnect variant: replay final history with stable IDs, but
+@@ -87,17 +113,83 @@ export class SharedCodexProjection {
+      * Only an app-server reconnect may drop the ledger (reset), because the
+      * resumed turn re-announces itself and re-measures from its own start.
+      */
+-    resetAfterHubReconnect(): void { this.converter = new AppServerEventConverter(); this.emitted.clear(); }
++    resetAfterHubReconnect(): void {
++        this.converter = new AppServerEventConverter(); this.emitted.clear();
++        for (const streamId of this.partials.keys()) this.sendPartial(streamId);
++    }
++    /** Deltas may be lost from here on, so open streams keep their text but stop growing. */
++    freezeLiveText(): void { this.liveItems.clear(); }
++    private sendPartial(streamId: string): void {
++        this.session.sendAgentMessage(this.partials.get(streamId), `${streamId}:partial`);
++    }
+     private send(body: Record<string, unknown>, key: string): void {
+         if (this.emitted.has(key)) return;
+         this.emitted.add(key);
+-        const id = `codex:${this.threadId}:${key}`;
++        const id = this.messageId(key);
++        this.partials.delete(id);
++        if (!this.parentThreadId) this.session.liveText.complete([id]);
+         this.session.sendAgentMessage(this.parentThreadId && !String(body.type).startsWith('agent-run-') ? {
+             type: 'agent-run-trace', agentId: this.threadId, cardId: `codex-agent:${this.threadId}`, message: { ...body, id }, id,
+             scope: { role: 'child', threadId: this.threadId, parentThreadId: this.parentThreadId }, scope_role: 'child'
+         } : { ...body, id }, id);
+     }
+ 
++    /** A live stream uses the id of the message that will complete it. */
++    private messageId(key: string): string { return `codex:${this.threadId}:${key}`; }
++
++    private streamLiveText(method: string, params: Record<string, unknown>, turnId: string | undefined): void {
++        const live = this.session.liveText;
++        const item = record(params.item);
++        const itemId = string(item.id) ?? string(params.itemId);
++        if (!itemId) return;
++        const streamId = (type: 'agent_message' | 'agent_reasoning') => this.messageId(`${turnId ?? 'thread'}:${itemId}:${type}`);
++        if (method === 'item/started') {
++            if (item.type === 'agentMessage' || item.type === 'reasoning') this.liveItems.add(itemId);
++        } else if (!this.liveItems.has(itemId)) {
++            return;
++        } else if (method === 'item/agentMessage/delta') {
++            live.append(streamId('agent_message'), 'text', string(params.delta) ?? '');
++        } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
++            this.streamedReasoning.add(streamId('agent_reasoning'));
++            live.append(streamId('agent_reasoning'), 'reasoning', string(params.delta) ?? '');
++        } else if (method === 'item/reasoning/summaryPartAdded' && live.has(streamId('agent_reasoning'))) {
++            live.append(streamId('agent_reasoning'), 'reasoning', '\n\n');
++        }
++    }
++
++    /** Runs after the item or turn produced its messages, which complete their own streams. */
++    private closeLiveText(method: string, params: Record<string, unknown>, turnId: string | undefined): void {
++        const item = record(params.item);
++        const itemId = string(item.id);
++        if (method === 'item/completed' && itemId && (item.type === 'agentMessage' || item.type === 'reasoning')) {
++            this.liveItems.delete(itemId);
++            for (const type of ['agent_message', 'agent_reasoning']) {
++                this.session.liveText.discard(this.messageId(`${turnId ?? 'thread'}:${itemId}:${type}`));
++            }
++        } else if (method === 'turn/completed') {
++            this.freezeLiveText();
++            this.storeUnfinishedText();
++        }
++    }
++
++    /**
++     * Store text that was shown but whose item has not completed: the turn was
++     * interrupted, or HAPI stops watching it. Native history may still bring
++     * the full item, so this is a live snapshot under its own local id, which
++     * the completed message replaces.
++     */
++    storeUnfinishedText(turnPrefix = ''): void {
++        if (this.parentThreadId) return;
++        const prefix = this.messageId('');
++        for (const { streamId, text } of this.session.liveText.interrupt(prefix + turnPrefix)) {
++            const turnId = streamId.slice(prefix.length, streamId.indexOf(':', prefix.length));
++            this.partials.set(streamId, { type: 'message', message: text, id: streamId, streamSnapshot: true, live: true,
++                ...(turnId !== 'thread' ? { turn_id: turnId } : {}) });
++            if (this.partials.size > MAX_PARTIALS) this.partials.delete(this.partials.keys().next().value!);
++            this.sendPartial(streamId);
++        }
++    }
++
+     private projectChildLifecycle(method: 'turn/started' | 'turn/completed', turn: Record<string, unknown>, turnId: string | undefined, fromHistory: boolean): void {
+         // Recovery is a watermark: queued older turns cannot replace it,
+         // and a terminal snapshot cannot be reopened by its delayed start.
+@@ -220,12 +312,17 @@ export class SharedCodexProjection {
+         if (this.parentThreadId && (method === 'turn/started' || method === 'turn/completed')) {
+             this.projectChildLifecycle(method, record(p.turn), turnId, fromHistory);
+         }
+-        const events = this.converter.handleNotification(method, params);
++        const liveRoot = !fromHistory && !this.parentThreadId;
++        if (liveRoot) this.streamLiveText(method, p, turnId);
++        // Other reasoning from history stays out: it would land at the end of an existing chat.
++        const reasoningSeen = !this.parentThreadId && item.type === 'reasoning'
++            && (liveRoot || this.streamedReasoning.has(this.messageId(`${turnId ?? 'thread'}:${itemId}:agent_reasoning`)));
++        const events = this.converter.handleNotification(method, reasoningSeen && method === 'item/completed'
++            ? { ...p, item: withReasoningText(item) } : params);
+         // Only a live root-turn feed reaches the generation ledger: history
+         // replays re-project old items, and child threads summarize nowhere.
+-        const liveRound = !fromHistory && !this.parentThreadId;
+         for (const event of events) {
+-            if (liveRound) this.observeGenerationEvent(event, receivedAt);
++            if (liveRoot) this.observeGenerationEvent(event, receivedAt);
+             const callId = string(event.call_id);
+             const key = `${turnId ?? 'thread'}:${itemId ?? callId ?? createHash('sha256').update(JSON.stringify(event)).digest('hex')}:${event.type}`;
+             if (event.type === 'agent_message') send({ type: 'message', message: event.message }, key);
+@@ -310,6 +407,7 @@ export class SharedCodexProjection {
+                 send({ type: 'message', message }, errorKey);
+             }
+         }
++        if (liveRoot) this.closeLiveText(method, p, turnId);
+         if (item.type === 'collabAgentToolCall') {
+             const states = record(item.agentsStates);
+             for (const [agentId, state] of Object.entries(states)) {
+@@ -413,6 +511,11 @@ export class SharedCodexProjection {
+                     await this.project('item/completed', params, undefined, true);
+                 }
+             }
++            // The turn ended while HAPI was disconnected, and its history lacks
++            // an item whose text was already shown.
++            if (string(turn.id) && ['completed', 'interrupted', 'failed'].includes(String(turn.status))) {
++                this.storeUnfinishedText(`${turn.id}:`);
++            }
+         }
+         // Trace replay creates an agent card even when its engine is unloaded.
+         // Restore the latest active/terminal state without overriding newer live events.
+diff --git a/cli/src/codex/shared/root.test.ts b/cli/src/codex/shared/root.test.ts
+index a8871ec13..343dd3ef8 100644
+--- a/cli/src/codex/shared/root.test.ts
++++ b/cli/src/codex/shared/root.test.ts
+@@ -1,3 +1,4 @@
++import { idleLiveText } from '@/test/idleLiveText'
+ import { afterEach, describe, expect, it, vi } from 'vitest';
+ import { mkdtemp, readFile, rm } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+@@ -113,7 +114,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; co
+             if (event === 'hub-archived') hubArchivedListeners.push(listener);
+         },
+         rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
+-        sendSessionEvent: events, sendAgentMessage: send, emitSessionReady: sessionReady,
++        sendSessionEvent: events, liveText: idleLiveText(), sendAgentMessage: send, emitSessionReady: sessionReady,
+         sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
+         sendSessionDeath() {}, async flush() {}, async flushMetadata() { return opts?.metadataFlushed ?? true; }, close() {}
+     } as unknown as ApiSessionClient;
+diff --git a/cli/src/codex/shared/root.ts b/cli/src/codex/shared/root.ts
+index bad48a4d1..489c945ef 100644
+--- a/cli/src/codex/shared/root.ts
++++ b/cli/src/codex/shared/root.ts
+@@ -889,7 +889,7 @@ export class SharedCodexRoot {
+     }
+     private async reconnect(): Promise<void> {
+         if (this.closed || this.stopping || this.reconnecting || !this.threadId) return;
+-        this.reconnecting = true;
++        this.reconnecting = true; this.projection?.freezeLiveText();
+         this.resetReadyCheck();
+         // A lazy snapshot can miss the turn that was active before the drop, so its
+         // id is cleared here, as main cleared its delivery turn.
+@@ -1304,6 +1304,7 @@ export class SharedCodexRoot {
+             await this.client.disconnect();
+             if (this.host.attached) { await this.work.catch(() => {}); await Promise.allSettled([...this.controls]); }
+             await this.notifications; await this.queue?.flush(); this.bridge?.server.stop();
++            this.projection?.storeUnfinishedText();
+             if (archived) this.session.updateMetadata(metadata => ({ ...metadata, lifecycleState: 'archived', lifecycleStateSince: Date.now() }));
+             // Inactive is resumable; uploads referenced by pending input must survive.
+             this.session.sendSessionDeath(undefined, { preserveUploads: !archived });
+diff --git a/cli/src/codex/shared/runtime.integration.test.ts b/cli/src/codex/shared/runtime.integration.test.ts
+index 3adcc11c1..d5d77eb78 100644
+--- a/cli/src/codex/shared/runtime.integration.test.ts
++++ b/cli/src/codex/shared/runtime.integration.test.ts
+@@ -12,6 +12,7 @@ import { record } from './gateway';
+ import { isProcessAlive } from '@/utils/process';
+ import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+ import { asyncQuestionsForItem } from './asyncQuestions';
++import { idleLiveText } from '@/test/idleLiveText';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ 
+ const state = vi.hoisted(() => ({ home: '', sessions: new Map<string, MockSession>(), beforeBootstrap: undefined as (() => Promise<void>) | undefined }));
+@@ -30,6 +31,7 @@ class MockSession extends EventEmitter {
+     onUserMessage(fn: MockSession['user']) { this.user = fn; }
+     onCancelQueuedMessage() {} onRetryQueuedMessage() {} onReconnect() {}
+     sendUserMessage(text: string) { this.messages.push({ user: text }); }
++    liveText = idleLiveText();
+     sendAgentMessage(body: unknown) { this.messages.push(body); }
+     sendSessionEvent(body: unknown) { this.messages.push(body); }
+     emitMessagesConsumed(ids: string[]) { this.consumed.push(...ids); }

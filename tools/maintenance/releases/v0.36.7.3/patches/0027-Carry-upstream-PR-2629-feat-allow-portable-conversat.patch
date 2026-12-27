@@ -1,0 +1,267 @@
+From 9ab223338d71a8cfb97c628ef0cec21f1daaf08e Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:32 +0800
+Subject: [PATCH 27/72] Carry upstream PR #2629: feat: allow portable
+ conversation branches to and from Cursor
+
+Upstream head: dc5a86fea7d78817831d3caeec33be670836e8a6
+---
+ docs/api/client-contract/rest.md              |  2 +-
+ docs/guide/agents.md                          |  2 +-
+ docs/guide/conversation-history.md            |  9 +++---
+ hub/src/sync/branchConversation.test.ts       | 18 ++++++++++++
+ hub/src/sync/syncEngine.ts                    | 29 ++++++++++++-------
+ shared/src/apiTypes.ts                        |  2 +-
+ .../BranchConversationDialog.test.tsx         | 13 ++++++++-
+ .../components/BranchConversationDialog.tsx   | 13 +++++++--
+ web/src/components/SessionChat.tsx            |  2 +-
+ 9 files changed, 67 insertions(+), 23 deletions(-)
+
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 291015f08..1a5a1f92d 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -100,7 +100,7 @@ Conversation history APIs (iOS has UI for them; Android does not): `POST /api/se
+ 
+ Source: `hub/src/web/routes/sessions.ts`; schema `BranchConversationRequestSchema` (`shared/src/apiTypes.ts`).
+ 
+-`POST /api/sessions/:id/branch` accepts `{requestId, messageLocalId? | messageId?, boundary?: 'before'|'after', agent: 'claude'|'codex', model?, workspace?: 'current'|'worktree', worktreeName?, instruction}`. Invalid options return `400`; a rejected launch returns `409 {error}`.
++`POST /api/sessions/:id/branch` accepts `{requestId, messageLocalId? | messageId?, boundary?: 'before'|'after', agent: 'claude'|'codex'|'cursor', model?, workspace?: 'current'|'worktree', worktreeName?, instruction}`. Invalid options return `400`; a rejected launch returns `409 {error}`.
+ 
+ - `requestId` is a UUID. Reusing it with identical options returns the same child, including after a hub restart; different options are rejected. Keep it when retrying a lost response.
+ - The source may be active or inactive, but must be idle, have no queued input, and belong to the authenticated namespace. Its machine must be online for a new launch. Initial sources and targets are Claude Code and Codex.
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index 0dbc28726..d91839bc0 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -48,7 +48,7 @@ Steer, effort and history controls apply to sessions under remote control. The w
+ | Pi | ✓ | ✓ | Probed | — | ✓ |
+ 
+ - **Steer** delivers a queued message into the running turn instead of waiting for it to end. See [Composer](./composer.md).
+-- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code or Codex session from a Claude Code or Codex conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
++- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code, Codex or Cursor session from a Claude Code, Codex or Cursor conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
+ - **Import local history** brings sessions started outside HAPI into the session list. See [Import local sessions](./import-local-sessions.md).
+ 
+ Source: `STEERING_SUPPORTED_FLAVORS` in `shared/src/modes.ts`, `shared/src/flavors.ts`, and the per-agent history capabilities in `shared/src/conversationHistory.ts`.
+diff --git a/docs/guide/conversation-history.md b/docs/guide/conversation-history.md
+index db7299e2e..848f717fe 100644
+--- a/docs/guide/conversation-history.md
++++ b/docs/guide/conversation-history.md
+@@ -10,7 +10,7 @@ HAPI gives you four ways to work with a conversation's history:
+ |--------|--------------|----------------|
+ | **Fork** | Creates a new session that continues from a point in the agent's own (native) history | Unchanged |
+ | **Rewind** | Removes history from a user message onward, in place | Shortened permanently |
+-| **Branch with options** | Starts a fresh Claude Code or Codex session that gets the visible conversation text as reference, with a harness, model and workspace you choose | Unchanged |
++| **Branch with options** | Starts a fresh Claude Code, Codex or Cursor session that gets the visible conversation text as reference, with a harness, model and workspace you choose | Unchanged |
+ | **Export** | Downloads the conversation as JSON or Markdown | Unchanged |
+ 
+ None of these touch your files. A fork or rewind changes only the conversation; your working tree stays as it is. To get a clean copy of the code, branch into a Git worktree (see [Branch with options](#branch-with-options)).
+@@ -26,7 +26,8 @@ Fork and rewind use each agent's own history API, so support depends on the agen
+ | Grok Build | Yes¹ | Yes¹ | Yes¹ | — | — |
+ | OpenCode | v2 only¹ | v2 only¹ | v2 only¹ | — | — |
+ | Pi | Yes¹ | Yes¹ | Yes¹ | — | — |
+-| Gemini, Kimi, Copilot, Cursor, Antigravity, DeepSeek Harness | — | — | — | — | — |
++| Cursor | — | — | — | — | Yes |
++| Gemini, Kimi, Copilot, Antigravity, DeepSeek Harness | — | — | — | — | — |
+ 
+ ¹ Detected when the session starts. HAPI shows the control only if the installed agent version provides the API:
+ 
+@@ -82,7 +83,7 @@ You can't rewind while the agent is working, while messages are queued, in local
+ 
+ ## Branch with options
+ 
+-**Branch with options** starts a brand-new session in a harness you choose, seeded with the conversation's visible text. A fork copies the agent's internal state. A branch doesn't, so it works across harnesses: you can branch a Claude conversation into Codex, or the other way round.
++**Branch with options** starts a brand-new session in a harness you choose, seeded with the conversation's visible text. A fork copies the agent's internal state. A branch doesn't, so it works across harnesses: you can branch a Claude conversation into Codex or Cursor, or the other way round.
+ 
+ **Where:** web app only. Use the **Options** button (fork icon) in a message's action row:
+ 
+@@ -95,7 +96,7 @@ You can't rewind while the agent is working, while messages are queued, in local
+ 
+ | Option | Choices |
+ |--------|---------|
+-| Harness | Claude Code or Codex |
++| Harness | Claude Code, Codex or Cursor |
+ | Model | **Harness default**, or a model from the source machine's catalog for that harness |
+ | Workspace | **Use the current directory**, or **Create a Git worktree from current HEAD**. A new worktree doesn't copy uncommitted changes. |
+ | First instruction | Required, up to 16,000 characters |
+diff --git a/hub/src/sync/branchConversation.test.ts b/hub/src/sync/branchConversation.test.ts
+index 3d4c44270..964f62efa 100644
+--- a/hub/src/sync/branchConversation.test.ts
++++ b/hub/src/sync/branchConversation.test.ts
+@@ -29,6 +29,24 @@ function fixture() {
+     return { store, engine, source, rpc }
+ }
+ describe('portable branch lifecycle', () => {
++    it('branches a Cursor native worktree into Cursor with the Cursor catalog', async () => {
++        const { engine, rpc } = fixture()
++        const source = engine.getOrCreateSession('cursor-source', {
++            path: '/tmp/work', host: 'test', machineId: 'machine', flavor: 'cursor',
++            worktree: { basePath: '/tmp/work', branch: 'wt', name: 'wt', worktreePath: '/tmp/cursor-wt', createdAt: 1 }
++        }, { controlledByUser: false }, 'default')
++        engine.handleSessionAlive({ sid: source.id, time: Date.now(), thinking: false, mode: 'remote' })
++        rpc.listCursorModelsForMachine = async () => ({ success: true, availableModels: [{ modelId: 'composer-2', name: 'Composer 2' }] })
++        let spawned: unknown[] = []
++        rpc.spawnSession = async (...args) => { spawned = args; return { type: 'success', sessionId: args[17]! } }
++        try {
++            const result = await engine.branchConversation(source.id, 'default', {
++                ...request, messageLocalId: undefined, agent: 'cursor', model: 'composer-2', workspace: 'current'
++            })
++            expect(result.type).toBe('success')
++            expect(spawned.slice(1, 4)).toEqual(['/tmp/cursor-wt', 'cursor', 'composer-2'])
++        } finally { engine.stop() }
++    })
+     it('accepts one stored or local boundary identifier, but not both', () => {
+         expect(BranchConversationRequestSchema.safeParse({ ...request, messageLocalId: undefined, messageId: 'stored' }).success).toBe(true)
+         expect(BranchConversationRequestSchema.safeParse({ ...request, messageId: 'stored' }).success).toBe(false)
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index b7af1bd16..c8ecb9415 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -2683,27 +2683,34 @@ export class SyncEngine {
+                         ? { warning: 'Launch outcome is uncertain. Inspect this child before starting another branch.' } : {}) }
+             }
+             this.assertConversationHistoryIdle(source, false, false)
+-            if (!['claude', 'codex'].includes(source.metadata?.flavor ?? 'claude')) {
+-                throw new Error('Portable branches currently support Claude Code and Codex source sessions')
++            if (!['claude', 'codex', 'cursor'].includes(source.metadata?.flavor ?? 'claude')) {
++                throw new Error('Portable branches currently support Claude Code, Codex, and Cursor source sessions')
+             }
+             const machineId = source.metadata?.machineId
+-            const directory = source.metadata?.path
++            // Cursor-native worktrees keep metadata.path at the base checkout.
++            const sourceDirectory = (metadata: typeof source.metadata) => metadata?.worktree?.worktreePath ?? metadata?.path
++            const directory = sourceDirectory(source.metadata)
+             const machine = machineId ? this.getMachineByNamespace(machineId, namespace) : undefined
+             if (!machineId || !directory || !machine?.active) throw new Error('Source machine must be online')
+             if (request.model) {
+-                const catalog = request.agent === 'claude'
+-                    ? await this.listClaudeModelsForMachine(machineId)
+-                    : await this.listCodexModelsForMachine(machineId)
+-                const models = 'availableModels' in catalog
+-                    ? catalog.availableModels?.map(model => model.value)
+-                    : 'models' in catalog ? catalog.models?.map(model => model.id) : []
+-                if (!catalog.success || !models?.includes(request.model)) throw new Error('Selected model is not available on the source machine')
++                let models: string[] | undefined
++                if (request.agent === 'claude') {
++                    const catalog = await this.listClaudeModelsForMachine(machineId)
++                    if (catalog.success) models = catalog.availableModels?.map(model => model.value)
++                } else if (request.agent === 'cursor') {
++                    const catalog = await this.listCursorModelsForMachine(machineId)
++                    if (catalog.success) models = catalog.availableModels?.map(model => model.modelId)
++                } else {
++                    const catalog = await this.listCodexModelsForMachine(machineId)
++                    if (catalog.success) models = catalog.models?.map(model => model.id)
++                }
++                if (!models?.includes(request.model)) throw new Error('Selected model is not available on the source machine')
+             }
+             // Catalog discovery is asynchronous; reject if a new turn began meanwhile.
+             const latestSource = this.getSessionByNamespace(sessionId, namespace)
+             if (!latestSource) throw new Error('Source session no longer exists')
+             this.assertConversationHistoryIdle(latestSource, false, false)
+-            if (latestSource.metadata?.machineId !== machineId || latestSource.metadata?.path !== directory) {
++            if (latestSource.metadata?.machineId !== machineId || sourceDirectory(latestSource.metadata) !== directory) {
+                 throw new Error('Source location changed; reopen the branch dialog')
+             }
+             // Freeze the invoked prefix before any asynchronous spawn work. Pending
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index 02d326e17..89228a932 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -829,7 +829,7 @@ export const BranchConversationRequestSchema = z.object({
+     messageLocalId: z.string().min(1).optional(),
+     messageId: z.string().min(1).optional(),
+     boundary: z.enum(['before', 'after']).default('before'),
+-    agent: z.enum(['claude', 'codex']),
++    agent: z.enum(['claude', 'codex', 'cursor']),
+     model: z.string().trim().min(1).max(256).optional(),
+     workspace: z.enum(['current', 'worktree']).default('current'),
+     worktreeName: z.string().trim().min(1).max(100).optional(),
+diff --git a/web/src/components/BranchConversationDialog.test.tsx b/web/src/components/BranchConversationDialog.test.tsx
+index 69dd6b3ac..e093f1b39 100644
+--- a/web/src/components/BranchConversationDialog.test.tsx
++++ b/web/src/components/BranchConversationDialog.test.tsx
+@@ -8,7 +8,8 @@ import { BranchConversationDialog } from './BranchConversationDialog'
+ function mount(onSubmit = vi.fn().mockResolvedValue(undefined), boundary: { messageLocalId?: string; messageId?: string } = { messageLocalId: 'turn-two' }) {
+     const api = {
+         getMachineClaudeModels: vi.fn().mockResolvedValue({ success: true, availableModels: [{ value: 'claude-opus-test', displayName: 'Opus test' }] }),
+-        getMachineCodexModels: vi.fn().mockResolvedValue({ success: true, models: [{ id: 'codex-test', displayName: 'Codex test' }] })
++        getMachineCodexModels: vi.fn().mockResolvedValue({ success: true, models: [{ id: 'codex-test', displayName: 'Codex test' }] }),
++        getMachineCursorModels: vi.fn().mockResolvedValue({ success: true, availableModels: [{ modelId: 'composer-2', name: 'Composer 2' }] })
+     } as unknown as ApiClient
+     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+         <I18nProvider><BranchConversationDialog api={api} machineId="machine" sourceAgent="claude"
+@@ -47,6 +48,16 @@ describe('BranchConversationDialog', () => {
+             workspace: 'worktree', messageLocalId: 'turn-two', instruction: 'Try another approach' })
+         expect(screen.getByText(/Files are not rolled back/)).toBeInTheDocument()
+     })
++    it('branches into Cursor with a model from the Cursor catalog', async () => {
++        const { onSubmit } = mount()
++        fireEvent.change(screen.getByLabelText('Harness'), { target: { value: 'cursor' } })
++        await waitFor(() => expect(screen.getByLabelText('Model').querySelectorAll('option').length).toBeGreaterThan(1))
++        fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'composer-2' } })
++        fireEvent.change(screen.getByLabelText('First instruction in the new branch'), { target: { value: 'Continue' } })
++        fireEvent.click(screen.getByRole('button', { name: 'Create branch' }))
++        await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
++        expect(onSubmit.mock.calls[0][0]).toMatchObject({ agent: 'cursor', model: 'composer-2' })
++    })
+     it('retains request identity after a lost response and requires a new instruction', async () => {
+         const onSubmit = vi.fn().mockRejectedValue(new Error('Response lost'))
+         mount(onSubmit)
+diff --git a/web/src/components/BranchConversationDialog.tsx b/web/src/components/BranchConversationDialog.tsx
+index f79375064..297eb6305 100644
+--- a/web/src/components/BranchConversationDialog.tsx
++++ b/web/src/components/BranchConversationDialog.tsx
+@@ -6,6 +6,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
+ import { Button } from '@/components/ui/button'
+ import { SelectControl } from '@/components/ui/select-control'
+ import { randomId } from '@/lib/randomId'
++import { formatCursorModelPickerLabel } from '@/lib/cursorModelOptions'
+ import { useTranslation } from '@/lib/use-translation'
+ 
+ export function BranchConversationDialog(props: {
+@@ -18,7 +19,8 @@ export function BranchConversationDialog(props: {
+     onSubmit: (options: BranchConversationRequest) => Promise<void>
+ }) {
+     const { t } = useTranslation()
+-    const [agent, setAgent] = useState<'claude' | 'codex'>(props.sourceAgent === 'codex' ? 'codex' : 'claude')
++    const [agent, setAgent] = useState<BranchConversationRequest['agent']>(
++        props.sourceAgent === 'codex' || props.sourceAgent === 'cursor' ? props.sourceAgent : 'claude')
+     const [model, setModel] = useState('')
+     const [boundary, setBoundary] = useState<'before' | 'after'>('before')
+     const [workspace, setWorkspace] = useState<'current' | 'worktree'>('current')
+@@ -36,6 +38,11 @@ export function BranchConversationDialog(props: {
+                 if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
+                 return (result.availableModels ?? []).map(item => ({ value: item.value, label: item.displayName ?? item.value }))
+             }
++            if (agent === 'cursor') {
++                const result = await props.api.getMachineCursorModels(props.machineId)
++                if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
++                return (result.availableModels ?? []).map(item => ({ value: item.modelId, label: formatCursorModelPickerLabel(item.modelId) }))
++            }
+             const result = await props.api.getMachineCodexModels(props.machineId)
+             if (!result.success) throw new Error(result.error ?? t('branch.modelsError'))
+             return (result.models ?? []).map(item => ({ value: item.id, label: item.displayName }))
+@@ -72,8 +79,8 @@ export function BranchConversationDialog(props: {
+                 </label> : <p className="text-sm">{t('branch.current')}</p>}
+                 <label className="text-sm">Harness
+                     <SelectControl aria-label="Harness" className={control} value={agent} disabled={pending}
+-                        onChange={event => { setAgent(event.target.value as 'claude' | 'codex'); setModel('') }}>
+-                        <option value="claude">Claude Code</option><option value="codex">Codex</option>
++                        onChange={event => { setAgent(event.target.value as BranchConversationRequest['agent']); setModel('') }}>
++                        <option value="claude">Claude Code</option><option value="codex">Codex</option><option value="cursor">Cursor</option>
+                     </SelectControl>
+                 </label>
+                 <label className="text-sm">{t('newSession.model')}
+diff --git a/web/src/components/SessionChat.tsx b/web/src/components/SessionChat.tsx
+index e397d2e08..1677bea8e 100644
+--- a/web/src/components/SessionChat.tsx
++++ b/web/src/components/SessionChat.tsx
+@@ -2496,7 +2496,7 @@ function SessionChatInner(props: SessionChatProps) {
+                         onRetryMessage={props.onRetryMessage}
+                         onContinuePlan={() => focusComposerRef.current?.()}
+                         historyActionPending={forkFlow.loading || historyActionPending}
+-                        onBranchConversation={Boolean(props.session.metadata?.machineId) && (!props.session.active || !controlledByUser) && ['claude', 'codex'].includes(props.session.metadata?.flavor ?? 'claude')
++                        onBranchConversation={Boolean(props.session.metadata?.machineId) && (!props.session.active || !controlledByUser) && ['claude', 'codex', 'cursor'].includes(props.session.metadata?.flavor ?? 'claude')
+                             ? (messageLocalId, messageId) => setBranchPoint({ messageLocalId, messageId }) : undefined}
+                         onForkConversation={controlledByUser && !sessionInactive ? undefined : onForkConversation}
+                         onRewindConversation={controlledByUser ? undefined : onRewindConversation}

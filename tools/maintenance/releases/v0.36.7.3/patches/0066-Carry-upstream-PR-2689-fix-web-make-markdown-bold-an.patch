@@ -1,0 +1,92 @@
+From ee08a1f9559447c3a93ac0265f3a05e771a5e952 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:36 +0800
+Subject: [PATCH 66/72] Carry upstream PR #2689: fix(web): make markdown bold
+ and headings visibly emphasized
+
+Upstream head: 93252a9dc858699a60d02cf9b285577d102af07c
+---
+ .../assistant-ui/markdown-emphasis.test.tsx   | 30 +++++++++++++++++++
+ .../components/assistant-ui/markdown-text.tsx | 14 ++++-----
+ 2 files changed, 37 insertions(+), 7 deletions(-)
+ create mode 100644 web/src/components/assistant-ui/markdown-emphasis.test.tsx
+
+diff --git a/web/src/components/assistant-ui/markdown-emphasis.test.tsx b/web/src/components/assistant-ui/markdown-emphasis.test.tsx
+new file mode 100644
+index 000000000..e74a5641d
+--- /dev/null
++++ b/web/src/components/assistant-ui/markdown-emphasis.test.tsx
+@@ -0,0 +1,30 @@
++// Regression for tiann/hapi#1697: on Android system fonts, weight 600 can
++// render identical to 400, so emphasis must use 700 and headings must not
++// fall back to body size.
++import { describe, expect, it } from 'vitest'
++import { render } from '@testing-library/react'
++import React from 'react'
++import { defaultComponents } from '@/components/assistant-ui/markdown-text'
++
++const components = defaultComponents as Record<string, React.ComponentType<{ children?: React.ReactNode }>>
++
++describe('markdown emphasis', () => {
++    for (const tag of ['strong', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']) {
++        it(`${tag} renders bold (700), not semibold`, () => {
++            const Component = components[tag]
++            const { container } = render(<Component>x</Component>)
++            const className = container.firstElementChild?.className ?? ''
++            expect(className).toContain('font-bold')
++            expect(className).not.toContain('font-semibold')
++        })
++    }
++
++    it('h1-h3 are sized above body text', () => {
++        for (const tag of ['h1', 'h2', 'h3']) {
++            const Component = components[tag]
++            const { container } = render(<Component>x</Component>)
++            const size = container.firstElementChild?.className.match(/text-\[([\d.]+)em\]/)?.[1]
++            expect(Number(size), tag).toBeGreaterThan(1)
++        }
++    })
++})
+diff --git a/web/src/components/assistant-ui/markdown-text.tsx b/web/src/components/assistant-ui/markdown-text.tsx
+index d48641485..17631cffc 100644
+--- a/web/src/components/assistant-ui/markdown-text.tsx
++++ b/web/src/components/assistant-ui/markdown-text.tsx
+@@ -968,31 +968,31 @@ function Td(props: ComponentPropsWithoutRef<'td'>) {
+ }
+ 
+ function H1(props: ComponentPropsWithoutRef<'h1'>) {
+-    return <h1 {...props} className={cn('aui-md-h1 mt-4 text-[1.05rem] font-semibold tracking-[-0.01em] first:mt-0', props.className)} />
++    return <h1 {...props} className={cn('aui-md-h1 mt-4 text-[1.4em] font-bold tracking-[-0.01em] first:mt-0', props.className)} />
+ }
+ 
+ function H2(props: ComponentPropsWithoutRef<'h2'>) {
+-    return <h2 {...props} className={cn('aui-md-h2 mt-4 text-base font-semibold tracking-[-0.01em] first:mt-0', props.className)} />
++    return <h2 {...props} className={cn('aui-md-h2 mt-4 text-[1.2em] font-bold tracking-[-0.01em] first:mt-0', props.className)} />
+ }
+ 
+ function H3(props: ComponentPropsWithoutRef<'h3'>) {
+-    return <h3 {...props} className={cn('aui-md-h3 mt-3 text-[0.95rem] font-semibold first:mt-0', props.className)} />
++    return <h3 {...props} className={cn('aui-md-h3 mt-3 text-[1.1em] font-bold first:mt-0', props.className)} />
+ }
+ 
+ function H4(props: ComponentPropsWithoutRef<'h4'>) {
+-    return <h4 {...props} className={cn('aui-md-h4 mt-3 text-[0.92rem] font-semibold first:mt-0', props.className)} />
++    return <h4 {...props} className={cn('aui-md-h4 mt-3 font-bold first:mt-0', props.className)} />
+ }
+ 
+ function H5(props: ComponentPropsWithoutRef<'h5'>) {
+-    return <h5 {...props} className={cn('aui-md-h5 mt-2.5 text-[0.9rem] font-semibold first:mt-0', props.className)} />
++    return <h5 {...props} className={cn('aui-md-h5 mt-2.5 font-bold first:mt-0', props.className)} />
+ }
+ 
+ function H6(props: ComponentPropsWithoutRef<'h6'>) {
+-    return <h6 {...props} className={cn('aui-md-h6 mt-2.5 text-[0.88rem] font-semibold first:mt-0', props.className)} />
++    return <h6 {...props} className={cn('aui-md-h6 mt-2.5 font-bold first:mt-0', props.className)} />
+ }
+ 
+ function Strong(props: ComponentPropsWithoutRef<'strong'>) {
+-    return <strong {...props} className={cn('aui-md-strong font-semibold text-[var(--app-fg)]', props.className)} />
++    return <strong {...props} className={cn('aui-md-strong font-bold text-[var(--app-fg)]', props.className)} />
+ }
+ 
+ function Em(props: ComponentPropsWithoutRef<'em'>) {

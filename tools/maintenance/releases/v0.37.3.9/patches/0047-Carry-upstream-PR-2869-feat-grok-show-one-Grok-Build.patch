@@ -1,0 +1,258 @@
+From 6b1f5c4ea1f04a487c3b024f3284712054391379 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:42:10 +0800
+Subject: [PATCH 47/74] Carry upstream PR #2869: feat(grok): show one Grok
+ Build choice when unified Grok replaced Cursor
+
+Upstream head: 73910ca6e79d96bed00ac72fe314e3c7e9d39402
+
+Integration: Ported onto #2771's synchronous resolver instead of the async cache: isNewSessionChoice hides Cursor when its launch command resolves (via resolveGrokExecutable) to a binary that isUnifiedGrokCli (now exported) reports as Grok 2.x; used by selectAgent and getAgentAvailabilityResponse. Also folds in the fork overlay: web NewSession omits agents the machine leaves out, and the ACP agent-CLI spawn lease matches absolute agent paths. The cache-refresh catch was dropped as #2771 has no cache.
+---
+ cli/src/agent/agentAvailability.ts            | 34 +++++++++++++++++--
+ .../agent/backends/acp/AcpStdioTransport.ts   |  4 ++-
+ cli/src/agent/grokCommand.test.ts             | 13 ++++++-
+ cli/src/agent/grokCommand.ts                  |  2 +-
+ cli/src/ui/selectAgent.test.ts                | 17 ++++++++--
+ cli/src/ui/selectAgent.ts                     |  4 +--
+ docs/guide/agents.md                          |  2 +-
+ web/src/components/NewSession/index.test.tsx  |  2 ++
+ web/src/components/NewSession/index.tsx       |  8 ++---
+ 9 files changed, 70 insertions(+), 16 deletions(-)
+
+diff --git a/cli/src/agent/agentAvailability.ts b/cli/src/agent/agentAvailability.ts
+index 243c58329..d60a65311 100644
+--- a/cli/src/agent/agentAvailability.ts
++++ b/cli/src/agent/agentAvailability.ts
+@@ -10,7 +10,7 @@ import { getDefaultClaudeCodePath } from '@/claude/sdk/utils'
+ import { resolveCodexCommand } from '@/codex/utils/codexExecutable'
+ import { resolveDshAcpCommand } from '@/dsh/utils/dshBackend'
+ import { getAgentLaunchCommand, resolveExecutable } from './agentLaunchCommand'
+-import { resolveGrokExecutable, resolveNewGrokCommand } from './grokCommand'
++import { isUnifiedGrokCli, resolveGrokExecutable, resolveNewGrokCommand } from './grokCommand'
+ 
+ type LaunchEnvironment = Record<string, string | undefined>
+ type LaunchContext = 'runner' | 'terminal'
+@@ -109,11 +109,41 @@ export function getAgentAvailability(
+     }
+ }
+ 
++/**
++ * Unified Grok Build 2.x replaces Cursor's `agent` in place, so both choices
++ * would start the same CLI. New-session pickers then offer only Grok Build;
++ * the runner still launches Cursor to reopen existing Cursor chats.
++ */
++// The picker RPC must not block on a `--version` spawn each time; re-probe only
++// when the resolved file changes.
++const unifiedCursorProbe = new Map<string, { stamp: string; unified: boolean }>()
++
++export function isNewSessionChoice(agent: AgentFlavor, env: LaunchEnvironment = process.env): boolean {
++    if (agent !== 'cursor') return true
++    const executable = resolveGrokExecutable(getAgentLaunchCommand('cursor', env), env)
++    if (!executable) return true
++    let stamp: string
++    try {
++        const stats = statSync(executable)
++        stamp = `${stats.mtimeMs}:${stats.size}`
++    } catch {
++        return true
++    }
++    let cached = unifiedCursorProbe.get(executable)
++    if (cached?.stamp !== stamp) {
++        cached = { stamp, unified: isUnifiedGrokCli(executable, env) }
++        unifiedCursorProbe.set(executable, cached)
++    }
++    return !cached.unified
++}
++
+ export function getAgentAvailabilityResponse(
+     env: LaunchEnvironment = process.env,
+ ): AgentAvailabilityResponse {
+     return {
+-        agents: CREATABLE_AGENT_FLAVORS.map((agent) => getAgentAvailability(agent, env)),
++        agents: CREATABLE_AGENT_FLAVORS
++            .filter((agent) => isNewSessionChoice(agent, env))
++            .map((agent) => getAgentAvailability(agent, env)),
+     }
+ }
+ 
+diff --git a/cli/src/agent/backends/acp/AcpStdioTransport.ts b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+index 3bd3a1645..d4cf72a97 100644
+--- a/cli/src/agent/backends/acp/AcpStdioTransport.ts
++++ b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+@@ -1,4 +1,5 @@
+ import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
++import { basename } from 'node:path';
+ import {
+     acquireAgentCliSpawnLease,
+     releaseAgentCliSpawnLeaseFromAcpRegisterSync
+@@ -116,7 +117,8 @@ export class AcpStdioTransport {
+         cwd?: string;
+         spawnProcess?: typeof spawn;
+     }): Promise<AcpStdioTransport> {
+-        const shouldGuardAgentCli = options.command === 'agent';
++        // Grok resolves `agent` to an absolute path; it is still the same CLI that needs the lease.
++        const shouldGuardAgentCli = basename(options.command).replace(/\.(exe|cmd)$/i, '') === 'agent';
+         if (shouldGuardAgentCli) {
+             await acquireAgentCliSpawnLease(resolveHapiHomeDir());
+             try {
+diff --git a/cli/src/agent/grokCommand.test.ts b/cli/src/agent/grokCommand.test.ts
+index a1f1df849..f38ce6445 100644
+--- a/cli/src/agent/grokCommand.test.ts
++++ b/cli/src/agent/grokCommand.test.ts
+@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import spawn from 'cross-spawn'
+ import { afterEach, describe, expect, it, vi } from 'vitest'
+-import { getAgentAvailability } from './agentAvailability'
++import { getAgentAvailability, getAgentAvailabilityResponse } from './agentAvailability'
+ import * as launchCommand from './agentLaunchCommand'
+ import { resolveNewGrokCommand } from './grokCommand'
+ 
+@@ -33,6 +33,17 @@ afterEach(async () => {
+ })
+ 
+ describe.skipIf(process.platform === 'win32')('new Grok chat command', () => {
++    it.each([
++        ['unified', UNIFIED, false],
++        ['legacy Cursor', '2026.03.20-abc', true]
++    ])('lists Cursor for new sessions only when agent is not unified (%s)', async (_name, version, listed) => {
++        const env = await envWith({ agent: version })
++        const agents = getAgentAvailabilityResponse(env).agents.map(entry => entry.agent)
++        expect(agents.includes('cursor')).toBe(listed)
++        // Existing Cursor chats still pass the runner's launch preflight.
++        expect(getAgentAvailability('cursor', env)).toEqual({ agent: 'cursor', available: true })
++    })
++
+     it.each([
+         ['unified grok', { grok: UNIFIED, agent: UNIFIED }, undefined],
+         ['legacy grok beside a unified agent', { grok: 'grok 0.2.93', agent: UNIFIED }, 'agent'],
+diff --git a/cli/src/agent/grokCommand.ts b/cli/src/agent/grokCommand.ts
+index 2f320064b..cc42d2665 100644
+--- a/cli/src/agent/grokCommand.ts
++++ b/cli/src/agent/grokCommand.ts
+@@ -41,7 +41,7 @@ export function grokSubprocess(executable: string) {
+     return crossSpawn
+ }
+ 
+-function isUnifiedGrokCli(executable: string, env: NodeJS.ProcessEnv): boolean {
++export function isUnifiedGrokCli(executable: string, env: NodeJS.ProcessEnv): boolean {
+     try {
+         const result = grokSubprocess(executable).sync(executable, ['--version'], {
+             env,
+diff --git a/cli/src/ui/selectAgent.test.ts b/cli/src/ui/selectAgent.test.ts
+index cf1d6ef6d..76ec711f8 100644
+--- a/cli/src/ui/selectAgent.test.ts
++++ b/cli/src/ui/selectAgent.test.ts
+@@ -3,8 +3,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
+ import { CREATABLE_AGENT_FLAVORS, type AgentAvailabilityEntry, type AgentFlavor } from '@hapi/protocol'
+ import type { AgentPickerProps } from './ink/AgentPicker'
+ 
+-const { availabilityMock, renderMock, restoreMock } = vi.hoisted(() => ({
++const { availabilityMock, choiceMock, renderMock, restoreMock } = vi.hoisted(() => ({
+     availabilityMock: vi.fn<(agent: AgentFlavor) => AgentAvailabilityEntry>(),
++    choiceMock: vi.fn<(agent: AgentFlavor) => boolean>(),
+     renderMock: vi.fn<(element: React.ReactElement<AgentPickerProps>, options: unknown) => {
+         unmount: () => void
+         waitUntilExit: () => Promise<void>
+@@ -12,7 +13,7 @@ const { availabilityMock, renderMock, restoreMock } = vi.hoisted(() => ({
+     restoreMock: vi.fn()
+ }))
+ 
+-vi.mock('@/agent/agentAvailability', () => ({ getAgentAvailability: availabilityMock }))
++vi.mock('@/agent/agentAvailability', () => ({ getAgentAvailability: availabilityMock, isNewSessionChoice: choiceMock }))
+ vi.mock('./terminalState', () => ({ restoreTerminalState: restoreMock }))
+ vi.mock('ink', async (importOriginal) => ({
+     ...await importOriginal<typeof import('ink')>(),
+@@ -27,6 +28,7 @@ describe('agent selection lifecycle', () => {
+     beforeEach(() => {
+         vi.clearAllMocks()
+         availabilityMock.mockImplementation((agent) => ({ agent, available: agent === 'codex' }))
++        choiceMock.mockReturnValue(true)
+         renderMock.mockImplementation(() => {
+             let finish: () => void = () => {}
+             const exited = new Promise<void>((resolve) => { finish = resolve })
+@@ -50,6 +52,17 @@ describe('agent selection lifecycle', () => {
+         expect(unmount.mock.invocationCallOrder[0]).toBeLessThan(restoreMock.mock.invocationCallOrder[0])
+     })
+ 
++    it('omits Cursor when unified Grok Build replaced it', async () => {
++        choiceMock.mockImplementation((agent) => agent !== 'cursor')
++        const pending = selectAgent()
++        const props = renderMock.mock.calls[0][0].props
++        expect(props.agents.map((entry) => entry.agent)).toEqual(
++            [...CREATABLE_AGENT_FLAVORS].filter((agent) => agent !== 'cursor').sort()
++        )
++        props.onCancel(0)
++        await pending
++    })
++
+     it.each([0, 130] as const)('cleans up on cancellation with code %s', async (exitCode) => {
+         const pending = selectAgent()
+         renderMock.mock.calls[0][0].props.onCancel(exitCode)
+diff --git a/cli/src/ui/selectAgent.ts b/cli/src/ui/selectAgent.ts
+index 4536430ad..9a55ef93e 100644
+--- a/cli/src/ui/selectAgent.ts
++++ b/cli/src/ui/selectAgent.ts
+@@ -1,7 +1,7 @@
+ import React from 'react'
+ import { render } from 'ink'
+ import { CREATABLE_AGENT_FLAVORS, type AgentFlavor } from '@hapi/protocol'
+-import { getAgentAvailability } from '@/agent/agentAvailability'
++import { getAgentAvailability, isNewSessionChoice } from '@/agent/agentAvailability'
+ import { AgentPicker, formatAgentChoice } from './ink/AgentPicker'
+ import { restoreTerminalState } from './terminalState'
+ 
+@@ -10,7 +10,7 @@ export type AgentSelection =
+     | { type: 'exit'; exitCode: 0 | 1 | 130 }
+ 
+ export async function selectAgent(): Promise<AgentSelection> {
+-    const agents = [...CREATABLE_AGENT_FLAVORS].sort().map((agent) => (
++    const agents = CREATABLE_AGENT_FLAVORS.filter((agent) => isNewSessionChoice(agent)).sort().map((agent) => (
+         getAgentAvailability(agent, process.env, 'terminal')
+     ))
+     if (!agents.some((entry) => entry.available)) {
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index fae978834..68cd342d2 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -269,7 +269,7 @@ Tracking issue: [tiann/hapi#784](https://github.com/tiann/hapi/issues/784).
+ 
+ HAPI can run the official Grok Build CLI locally and control the same coding session remotely from the Web/PWA.
+ 
+-New sessions prefer unified Grok Build 2.x. If it replaced Cursor in place and is only reachable as `agent` or `cursor-agent`, HAPI uses that command and reopens the session with it. Existing sessions, including `hapi grok --resume <id>`, keep using `grok`.
++New sessions prefer unified Grok Build 2.x. If it replaced Cursor in place and is only reachable as `agent` or `cursor-agent`, HAPI uses that command and reopens the session with it. Existing sessions, including `hapi grok --resume <id>`, keep using `grok`. When `agent` is unified Grok Build, New Session lists only Grok Build; existing Cursor sessions still reopen and `hapi cursor` still works.
+ 
+ ### Install
+ 
+diff --git a/web/src/components/NewSession/index.test.tsx b/web/src/components/NewSession/index.test.tsx
+index 433d883ab..7409a158d 100644
+--- a/web/src/components/NewSession/index.test.tsx
++++ b/web/src/components/NewSession/index.test.tsx
+@@ -472,6 +472,8 @@ describe('NewSession launch preferences', () => {
+         fireEvent.click(screen.getByRole('button', { name: 'newSession.moreAgents' }))
+         await waitFor(() => expect(screen.getByDisplayValue('agy')).toBeDisabled())
+         expect(screen.getByDisplayValue('agy')).toHaveAccessibleName(/newSession\.agentUnavailableReason\.notFound/)
++        // An Agent the machine leaves out (Cursor hidden behind unified Grok Build) is not listed at all.
++        expect(screen.queryByDisplayValue('cursor')).not.toBeInTheDocument()
+         expect(screen.getByDisplayValue('claude')).toBeEnabled()
+         expect(screen.getByTestId('create')).toBeEnabled()
+     })
+diff --git a/web/src/components/NewSession/index.tsx b/web/src/components/NewSession/index.tsx
+index 3fc860b19..1473594f9 100644
+--- a/web/src/components/NewSession/index.tsx
++++ b/web/src/components/NewSession/index.tsx
+@@ -461,12 +461,8 @@ export function NewSession(props: {
+         const availabilityByAgent = new Map(
+             agentAvailability.agents.map((entry) => [entry.agent, entry])
+         )
+-        return CREATABLE_AGENT_FLAVORS
+-            .map((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? {
+-                agent: agentFlavor,
+-                available: false,
+-                reason: 'not_found' as const,
+-            })
++        // An agent the machine leaves out (Cursor replaced by unified Grok Build) is not offered at all.
++        return CREATABLE_AGENT_FLAVORS.flatMap((agentFlavor) => availabilityByAgent.get(agentFlavor) ?? [])
+     }, [agentAvailability.agents, agentAvailability.error, agentAvailability.isLoading, machineId])
+     const availableAgents = useMemo(
+         () => agentOptions

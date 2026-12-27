@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 18 Dec 2026 23:12:52 +0800
+Subject: [PATCH 73/84] Carry upstream PR #2952: fix(web): keep the default
+ icon size when a caller passes a colour-only className
+
+---
+ web/src/components/icons.test.tsx | 35 +++++++++++++++++++++++++++++++
+ web/src/components/icons.tsx      |  3 ++-
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+ create mode 100644 web/src/components/icons.test.tsx
+
+diff --git a/web/src/components/icons.test.tsx b/web/src/components/icons.test.tsx
+new file mode 100644
+index 000000000..653e73163
+--- /dev/null
++++ b/web/src/components/icons.test.tsx
+@@ -0,0 +1,35 @@
++import { describe, expect, it } from 'vitest'
++import { render } from '@testing-library/react'
++import { ArchiveIcon, CheckIcon, CloseIcon } from './icons'
++
++function svgClasses(node: React.ReactElement): string[] {
++    const { container } = render(node)
++    const svg = container.querySelector('svg')
++    if (!svg) throw new Error('icon did not render an <svg>')
++    return (svg.getAttribute('class') ?? '').split(/\s+/).filter(Boolean)
++}
++
++describe('shared icons sizing', () => {
++    it('defaults to h-4 w-4 without a className', () => {
++        const classes = svgClasses(<CheckIcon />)
++        expect(classes).toContain('h-4')
++        expect(classes).toContain('w-4')
++    })
++
++    it('keeps the default size when the className is colour-only', () => {
++        for (const icon of [<CheckIcon key="c" className="text-[var(--app-hint)]" />, <ArchiveIcon key="a" className="text-red-500" />]) {
++            const classes = svgClasses(icon)
++            expect(classes).toContain('h-4')
++            expect(classes).toContain('w-4')
++        }
++    })
++
++    it('lets an explicit size replace the default', () => {
++        const classes = svgClasses(<CloseIcon className="h-[18px] w-[18px] text-[var(--app-hint)]" />)
++        expect(classes).toContain('h-[18px]')
++        expect(classes).toContain('w-[18px]')
++        expect(classes).toContain('text-[var(--app-hint)]')
++        expect(classes).not.toContain('h-4')
++        expect(classes).not.toContain('w-4')
++    })
++})
+diff --git a/web/src/components/icons.tsx b/web/src/components/icons.tsx
+index 8d95b0a4a..df75fd831 100644
+--- a/web/src/components/icons.tsx
++++ b/web/src/components/icons.tsx
+@@ -1,4 +1,5 @@
+ import type { ReactNode, Ref } from 'react'
++import { cn } from '@/lib/utils'
+ 
+ type IconProps = {
+     className?: string
+@@ -10,7 +11,7 @@ function createIcon(paths: ReactNode, props: IconProps, strokeWidth = 1.5) {
+     return (
+         <svg
+             ref={props.ref}
+-            className={props.className ?? 'h-4 w-4'}
++            className={cn('h-4 w-4', props.className)}
+             viewBox="0 0 24 24"
+             fill="none"
+             stroke="currentColor"

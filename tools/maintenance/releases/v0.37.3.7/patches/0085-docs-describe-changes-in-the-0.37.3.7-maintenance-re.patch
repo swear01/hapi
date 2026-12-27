@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:46:25 +0800
+Subject: [PATCH 85/87] docs: describe changes in the 0.37.3.7 maintenance
+ release
+
+---
+ .github/release-notes/v0.37.3.7.md | 38 ++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.7.md
+
+diff --git a/.github/release-notes/v0.37.3.7.md b/.github/release-notes/v0.37.3.7.md
+new file mode 100644
+index 000000000..76ca9105e
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.7.md
+@@ -0,0 +1,38 @@
++# HAPI v0.37.3.7
++
++## Compared with the previous maintained release
++
++- New base: upstream `main` at `26e06e888`. It merges `#2737`, `#2839` and `#2854`, which this fork already carried; they now come from upstream. The hub database schema is unchanged.
++- Pi: default/yolo permission modes for the HAPI peer-tool confirmation (`#2902`), the display, session job/waiting and `link_pr` HAPI tools (`#2906`), a ready signal at turn end so `waitForReply` works for Pi peers (`#2907`), Pi extension custom messages shown in chat (`#2908`), and the Pi extension status line and widgets shown in the web composer (`#2909`).
++- Antigravity: the legacy stream-json transport is removed; agy 1.5.0+ with ACP is required (`#2870`). Always-proceed runs in agy's native auto mode (`#2721`).
++- Grok Build: unified Grok Build is preferred for new sessions, and new-session pickers show one Grok Build choice when it has replaced Cursor's `agent`. These now ship as their upstream PRs at the latest heads (`#2771`, `#2869`) instead of fork-only patches.
++- Cursor: legacy Cursor sessions from another host resume as ACP through the owning runner (`#2644`). On iOS, live sessions pick Cursor model variants from the model picker; this now ships as `#2647` instead of a fork-only patch.
++- Web composer: the Send button can send a single message as Queue or Steer (`#2684`), and dragging a session row into the composer inserts a mention (`#1418`).
++- Web: session list project previews keep recent, selected, unread and waiting sessions (`#2894`); scrolling inside a long message reuses the reading anchor (`#2884`); the OpenAI-compatible dictation provider can be set up before a credential exists (`#2893`).
++- Hub and CLI: ACP permission request ids are URL-safe (`#2892`); explicit DSH spawn-time permission modes are accepted (`#2879`); Codex runtimes sharing a `CODEX_HOME` each bind their own thread (`#2897`).
++- Upstream bug fixes from other contributors, re-reviewed for this release:
++  - Claude Code `/rename` now updates the HAPI session title (`#2882`).
++  - Peers spawned with permission mode `default` no longer stall on approval prompts, and picking an effort in New Session no longer swaps the agent (`#1892`).
++  - The Claude local-history picker streams transcripts, so a very large history no longer stalls the runner (`#2899`).
++  - Generating a title works in long sessions whose latest messages are all tool output (`#2316`).
++  - OpenCode questions raised by background work stay open until answered, and Stop/Escape can dismiss them (`#2499`).
++  - A fast upward swipe that loads older history no longer carries the view deep into old messages (`#2461`).
++  - Windows paths like `D:\Projects\demo\.front` keep their backslashes in sent web messages (`#2661`).
++  - Grok `ERROR tool_error` log lines and Electron/empty `Error:` stderr lines from ACP agents no longer show up in chat (`#2778`, `#2796`).
++  - The feature-discovery dots stop pulsing after three cycles, ending a constant idle repaint (`#2904`).
++- Updated heads: `#2841` and `#2876`.
++
++## Compared with the official release
++
++- Builds on upstream `main` at `26e06e88811e030413adffbe2d98500912d24e27`, fifteen commits past official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`), with 59 audited open upstream PRs (`#1158`, `#1418`, `#1695`, `#1702`, `#1711`, `#1729`, `#1892`, `#2316`, `#2342`, `#2459`, `#2461`, `#2499`, `#2628`, `#2629`, `#2631`, `#2644`, `#2645`, `#2647`, `#2649`, `#2661`, `#2684`, `#2721`, `#2735`, `#2771`, `#2778`, `#2780`, `#2781`, `#2784`, `#2790`, `#2796`, `#2815`, `#2816`, `#2841`, `#2843`, `#2855`, `#2856`, `#2858`, `#2868`, `#2869`, `#2870`, `#2872`, `#2873`, `#2874`, `#2875`, `#2876`, `#2879`, `#2882`, `#2884`, `#2892`, `#2893`, `#2894`, `#2897`, `#2899`, `#2902`, `#2904`, `#2906`, `#2907`, `#2908`, `#2909`) and reviewed maintenance overlays.
++- Every open upstream PR by the fork owner is included. Those that miss a carry gate (bot review not clean on the latest head, failing upstream CI, broad scope or a behavior change) are listed as `PERSONAL_PR_POLICY_EXCEPTION` in `tools/maintenance/releases/v0.37.3.7/pr-audit.tsv`. Known open concern: in `#2721`, the reset to Default after an always-proceed turn is not atomic, so a background wakeup in that window can run without the Request Review prompt.
++- Uses four-part version `0.37.3.7` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases reach schema `42` on first start. A maintained v38 database is still reconciled before it moves on. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- New: Pi's turn-end ready goes through the shared ready policy from `#2459`, so it is not sent while input is pending.
++- New: the Cursor-replaced-by-Grok check in the new-session picker remembers its `--version` probe until the binary changes, so opening the picker does not block the runner.
++- Removed with `#2870`: the fork's edits to the deleted legacy agy driver.
++- `#2819` is not carried separately: the always-visible per-directory "+" already covers touch devices.
++- Unchanged from `v0.37.3.6`: pinned rows' quick-action pending state, the always-visible per-directory "+", and the iOS chat window cache fix.

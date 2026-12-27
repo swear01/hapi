@@ -1,0 +1,43 @@
+From df1147986e00f9a3c6cf0221ec09fde17f5b948c Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 18:50:21 +0800
+Subject: [PATCH 63/65] docs: describe changes in the 0.37.3.8 maintenance
+ release
+
+---
+ .github/release-notes/v0.37.3.8.md | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.8.md
+
+diff --git a/.github/release-notes/v0.37.3.8.md b/.github/release-notes/v0.37.3.8.md
+new file mode 100644
+index 000000000..debc0fbcc
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.8.md
+@@ -0,0 +1,23 @@
++# HAPI v0.37.3.8
++
++## Compared with the previous maintained release
++
++- New base: upstream `main` at `4e171e54c`, 30 commits past the `v0.37.3.7` base. 25 PRs this fork carried are now merged upstream and come from the base instead of carry patches: `#1418`, `#2342`, `#2684`, `#2778`, `#2781`, `#2784`, `#2790`, `#2796`, `#2815`, `#2819`, `#2841`, `#2843`, `#2868`, `#2872`, `#2873`, `#2874`, `#2875`, `#2884`, `#2892`, `#2893`, `#2894`, `#2897`, `#2899`, `#2904`, `#2908`. The hub database schema is unchanged (`42`).
++- New from upstream: the hub waits for replies from peers that do not report turn ends (`#2914`); Antigravity forwards ACP context usage to the composer status bar (`#2917`); the session header has a separate Agent icon toggle (`#1704`); the tunwg download is pinned and checked by sha256 (`#2779`); native session ids are declared per agent and read through one query (`#2795`).
++- Pi: the done push is sent when Pi stops thinking (`#2915`). It replaces `#2907`, which was closed upstream in favor of `#2914` and is no longer carried. Switching to yolo approves an open peer-tool confirmation (`#2902`). The extension status line writes at most once per second, keeps long keys verbatim, caps widgets to the viewport and ignores prototype-named keys (`#2909`).
++- iOS CI: warm runs are faster with unchanged coverage (`#2921`).
++- Kimi: resume ids are published only after native ownership is confirmed (`#2912`).
++- Updated heads: `#2780`, `#2902`, `#2909`.
++
++## Compared with the official release
++
++- Builds on upstream `main` at `4e171e54c6828e4aac9b8e6bcfea080f2c285fc8`, 45 commits past official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`), with 37 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#1892`, `#2316`, `#2459`, `#2461`, `#2499`, `#2628`, `#2629`, `#2631`, `#2644`, `#2645`, `#2647`, `#2649`, `#2661`, `#2721`, `#2735`, `#2771`, `#2780`, `#2816`, `#2855`, `#2856`, `#2858`, `#2869`, `#2870`, `#2876`, `#2879`, `#2882`, `#2902`, `#2906`, `#2909`, `#2912`, `#2915`, `#2921`) and reviewed maintenance overlays.
++- Every open upstream PR by the fork owner is included. Those that miss a carry gate are listed as `PERSONAL_PR_POLICY_EXCEPTION` in `tools/maintenance/releases/v0.37.3.8/pr-audit.tsv`. Known open concerns: in `#2721`, the reset to Default after an always-proceed turn is not atomic; in `#2915`, the bot notes that the thinking edge it triggers on can come from an optimistic or rejected turn.
++- Uses four-part version `0.37.3.8` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases reach schema `42` on first start. A maintained v38 database is still reconciled before it moves on. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- Removed: the always-visible per-directory "+". Upstream `#2819` now shows it on touch devices and keeps the hover reveal on desktop.
++- Removed with `#2907`: the fork patch that routed Pi's turn-end ready through the shared ready policy.
++- Unchanged: pinned rows' quick-action pending state, the iOS chat window cache fix, and the Cursor-replaced-by-Grok `--version` memo.
+-- 
+2.54.0 (Apple Git-157)
+
