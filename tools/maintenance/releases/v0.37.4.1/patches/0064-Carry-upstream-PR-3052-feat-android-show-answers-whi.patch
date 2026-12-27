@@ -1,0 +1,696 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:29:03 +0800
+Subject: [PATCH 64/87] Carry upstream PR #3052: feat(android): show answers
+ while the agent writes them
+
+Upstream-PR: tiann/hapi#3052
+Source-head: 61c23b544b8a52cb860574eb241511feb3330f05
+---
+ .../companion/feature/chat/ChatBlockCard.kt   |   4 +-
+ .../hapi/companion/feature/chat/ChatScreen.kt |   2 +-
+ .../companion/feature/chat/ChatTranscript.kt  |  20 ++-
+ .../companion/feature/chat/ChatViewModel.kt   | 123 +++++++++++++++++-
+ .../feature/chat/blocks/AgentTextBlockView.kt |   4 +-
+ .../ui/markdown/MarkdownRenderCache.kt        |  24 +++-
+ .../feature/chat/ChatViewModelTest.kt         |  25 ++++
+ .../ui/markdown/MarkdownRenderCacheTest.kt    |  12 ++
+ .../app/hapi/data/sse/SyncEventRouter.kt      |   3 +
+ .../app/hapi/protocol/window/LiveText.kt      |  96 ++++++++++++++
+ .../app/hapi/protocol/wire/SyncEvent.kt       |  30 ++++-
+ .../app/hapi/protocol/window/LiveTextTest.kt  |  75 +++++++++++
+ 12 files changed, 395 insertions(+), 23 deletions(-)
+ create mode 100644 android/core/protocol/src/main/kotlin/app/hapi/protocol/window/LiveText.kt
+ create mode 100644 android/core/protocol/src/test/kotlin/app/hapi/protocol/window/LiveTextTest.kt
+
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatBlockCard.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatBlockCard.kt
+index 26d6be7210147a9e8549f27e824eefa2c197b38b..a841287b1d9dca870df11d5796be94a20580da41 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatBlockCard.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatBlockCard.kt
+@@ -91,11 +91,13 @@ fun ChatBlockCard(
+     basePath: String?,
+     modifier: Modifier = Modifier,
+     processSteps: Int? = null,
++    /** Identity of the row's saved state; it outlives the switch from live text to its message. */
++    rowKey: String = block.stableId,
+ ) {
+     when (block) {
+         is UserTextBlock -> UserTextBlockView(block, modifier)
+         is AgentTextBlock -> AgentTextBlockView(block, modifier)
+-        is AgentReasoningBlock -> AgentReasoningBlockView(block, modifier)
++        is AgentReasoningBlock -> AgentReasoningBlockView(block, modifier, rowKey)
+         is AgentEventBlock -> AgentEventBlockView(block, modifier)
+         is CliOutputBlock -> CliOutputBlockView(block, modifier)
+         is GeneratedImageBlock -> GeneratedImageBlockView(block, modifier)
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatScreen.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatScreen.kt
+index 6bd6573fa6eee0d817e21acb1a6d313824b6ae5d..08b0ee9f552a6e3c3d229cac19af4eff4e2ac31c 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatScreen.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatScreen.kt
+@@ -601,7 +601,7 @@ internal fun ChatScreen(
+                             onHide = { agentTerminalVisible = false },
+                             modifier = Modifier.fillMaxSize(),
+                         )
+-                        state.blocks.isEmpty() && !state.hasMore -> EmptyChat()
++                        state.blocks.isEmpty() && state.liveBlocks.isEmpty() && !state.hasMore -> EmptyChat()
+                         else -> ChatTranscript(
+                             state = state, paging = historyPaging, jumpToken = jumpToken,
+                             jumpingLatest = jumpingLatest,
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatTranscript.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatTranscript.kt
+index 30196b35f550e72303072970d954a1304761efec..52773daff323041892cffdfdd87ac22632d40260 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatTranscript.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatTranscript.kt
+@@ -60,9 +60,8 @@ import kotlinx.coroutines.withContext
+ 
+ private const val HISTORY_KEY = "chat-history-control"
+ 
+-private data class TranscriptItem(val block: VisibleChatBlock) {
+-    val id: String get() = block.stableId
+-}
++/** [id] is the block's own id, or that of the live text whose row it took over. */
++private data class TranscriptItem(val block: VisibleChatBlock, val id: String)
+ 
+ /** Positive-order keys preserve the TOP reading anchor, including tall rows
+  * whose bottom is still streaming. No prepend invokes scrollToItem. */
+@@ -87,7 +86,9 @@ internal fun ChatTranscript(
+ ) {
+     val rowState = rememberSaveableStateHolder()
+     val stateKeys = remember(state.sessionId) { mutableSetOf<String>() }
+-    val rows = remember(state.blocks) { state.blocks.map(::TranscriptItem) }
++    val rows = remember(state.blocks, state.liveBlocks, state.liveRowIds) {
++        (state.blocks + state.liveBlocks).map { TranscriptItem(it, state.liveRowIds[it.stableId] ?: it.stableId) }
++    }
+     val heights = remember(state.sessionId) { mutableMapOf<String, Int>() }
+     val responseFooters = remember(state.blocks, messageAggregates) {
+         buildResponseFooters(state.blocks, messageAggregates)
+@@ -295,18 +296,23 @@ internal fun ChatTranscript(
+                             horizontalAlignment =
+                                 if (historyRole == "user") Alignment.End else Alignment.Start,
+                         ) {
+-                            ChatBlockCard(block = row.block, basePath = state.basePath, processSteps = state.processSteps[row.id])
++                            ChatBlockCard(
++                                block = row.block,
++                                basePath = state.basePath,
++                                processSteps = state.processSteps[row.block.stableId],
++                                rowKey = row.id,
++                            )
+                             val shareable = remember(row.block) {
+                                 ShareTurnSelection.canAnchorShareTurn(row.block)
+                             }
+                             // One copy / share / details / time row closes each
+                             // agent response, under its last block (web card join).
+-                            responseFooters[row.id]?.let { footer ->
++                            responseFooters[row.block.stableId]?.let { footer ->
+                                 ResponseActions(
+                                     footer,
+                                     onShowDetails = onShowMessageInfo,
+                                     // Resolved on tap: the turn may still be streaming.
+-                                    onShare = { turnShareText(currentState.blocks, row.id)?.let(shareText) },
++                                    onShare = { turnShareText(currentState.blocks, row.block.stableId)?.let(shareText) },
+                                     // The image share sits beside the text share; only for
+                                     // blocks that can anchor a question-and-answer turn.
+                                     onShareImage = if (shareable) ({ onShareTurn(row.block) }) else null,
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt
+index 1781e18c63370fa6e0b3b7ec89c5341adbb676ae..2fe2584bd3d17a0ecdf56b98be230b3a38d1c53e 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt
+@@ -37,6 +37,7 @@ import app.hapi.companion.feature.sessions.resolveCursorReopenGate
+ import app.hapi.data.api.ApiError
+ import app.hapi.data.api.ChatSessionApi
+ import app.hapi.data.sse.ConnectionState
++import app.hapi.data.sse.EngineEvent
+ import app.hapi.data.sse.OutageNotice
+ import app.hapi.data.sse.SseEngine
+ import app.hapi.data.sse.SseSubscriptionKey
+@@ -76,12 +77,15 @@ import app.hapi.protocol.chat.getInputStringAny
+ import app.hapi.protocol.chat.normalizeDecryptedMessage
+ import app.hapi.protocol.chat.reduceChatBlocks
+ import app.hapi.protocol.chat.toTeamRosterModel
++import app.hapi.protocol.window.LiveText
++import app.hapi.protocol.window.LiveTextStream
+ import app.hapi.protocol.window.MessageStatus
+ import app.hapi.protocol.window.MessageWindowState
+ import app.hapi.protocol.window.MessageViewMode
+ import app.hapi.protocol.window.OlderLoadOutcome
+ import app.hapi.protocol.window.WindowMessage
+ import app.hapi.protocol.window.asWindowMessage
++import app.hapi.protocol.window.completedLiveStreamIds
+ import app.hapi.protocol.wire.AgentState
+ import app.hapi.protocol.wire.ApprovePermissionRequest
+ import app.hapi.protocol.wire.AttachmentMetadata
+@@ -96,6 +100,7 @@ import app.hapi.protocol.wire.Session
+ import app.hapi.protocol.wire.SessionReadState
+ import app.hapi.protocol.wire.SessionSummary
+ import app.hapi.protocol.wire.SlashCommand
++import app.hapi.protocol.wire.SyncEvent
+ import app.hapi.protocol.wire.ScratchlistAttachment
+ import app.hapi.protocol.wire.ScratchlistEntry
+ import app.hapi.protocol.wire.arrayOrNull
+@@ -198,6 +203,10 @@ data class ChatUiState(
+     /** Workspace root, for path display in tool cards. */
+     val basePath: String?,
+     val blocks: List<VisibleChatBlock>,
++    /** Text the agent is still writing, shown after [blocks]. Not part of the stored conversation. */
++    val liveBlocks: List<VisibleChatBlock> = emptyList(),
++    /** Block id → id of the live text whose transcript row it took over. */
++    val liveRowIds: Map<String, String> = emptyMap(),
+     /** Per-request optimistic permission state, keyed by request id. */
+     val permissionOverrides: Map<String, PermissionRowOverride>,
+     val hasMore: Boolean,
+@@ -955,6 +964,16 @@ class ChatViewModel(
+     private var previousGroups: List<ToolGroupBlock> = emptyList()
+     internal val markdownCache = MarkdownRenderCache()
+     private var previousMarkdownSources = emptySet<String>()
++    /** Fed by the session pipe; [buildUiState] turns it into transcript rows. */
++    private val liveText = MutableStateFlow(LiveText())
++    private var storedInputs: PipelineInputs? = null
++    private var storedState: ChatUiState? = null
++    private var replacedIn: MessageWindowState? = null
++    private var replacedOf = emptyList<String>()
++    private var replaced = emptyMap<String, String>()
++    private var liveStreams = emptyList<LiveTextStream>()
++    private var liveBlocks = emptyList<VisibleChatBlock>()
++    private var liveRowIds = emptyMap<String, String>()
+     // Latest fork boundary computed while the window reached the live tail
+     // (web `rememberedTailBoundary`); reused while browsing older pages.
+     private var rememberedTailBoundary: TailBoundaryMemory? = null
+@@ -985,16 +1004,26 @@ class ChatViewModel(
+                 permissionOverrides,
+                 translateInputByDefault,
+                 historyActionPending,
+-            ) { values: Array<Any?> -> pipelineInputs(values) }
++                liveText,
++            ) { values: Array<Any?> -> pipelineInputs(values) to values[8] as LiveText }
+         }
+         // The web samples pipeline runs through React batching; here: emit the
+         // first value immediately, then at most one (latest) run per interval.
+         .conflate()
+         .transform { inputs ->
+             emit(inputs)
+-            delay(pipelineIntervalMs)
++            // Long live text is parsed and laid out again as a whole, so it
++            // updates less often. A stored message or a user action ends the wait.
++            val (stored, live) = inputs
++            repeat(minOf(4, 1 + live.streams.sumOf { it.text.length } / 10_000)) {
++                delay(pipelineIntervalMs)
++                if (windowStore.value?.state?.value !== stored.window ||
++                    permissionOverrides.value !== stored.permissionOverrides ||
++                    historyActionPending.value != stored.historyActionPending
++                ) return@transform
++            }
+         }
+-        .map(::buildUiState)
++        .map { (inputs, live) -> buildUiState(inputs, live) }
+         .flowOn(pipelineDispatcher)
+         .stateIn(scope, SharingStarted.Eagerly, initialState())
+ 
+@@ -1334,7 +1363,10 @@ class ChatViewModel(
+             sseJob = scope.launch {
+                 sseEngine.events(subscriptionKey)
+                     .onSubscription { sseEngine.subscribe(subscriptionKey) }
+-                    .collect { router.route(subscriptionKey, it) }
++                    .collect {
++                        applyLiveText(it)
++                        router.route(subscriptionKey, it)
++                    }
+             }
+ 
+             launch(workerContext) {
+@@ -3665,7 +3697,84 @@ class ChatViewModel(
+         tailRevision = 0,
+     )
+ 
+-    private fun buildUiState(inputs: PipelineInputs): ChatUiState {
++    private fun applyLiveText(event: EngineEvent) {
++        if (event is EngineEvent.Handshake) {
++            if (liveText.value.streams.isEmpty()) return
++            liveText.update(LiveText::markStale)
++            updateLiveTextLater(LiveText::removeStale)
++            return
++        }
++        when (val sync = (event as EngineEvent.Sync).event) {
++            is SyncEvent.MessageDelta -> if (sync.sessionId == sessionId) liveText.update { it.apply(sync) }
++            is SyncEvent.MessageDeltaEnd -> if (sync.sessionId == sessionId) liveText.update { it.end(sync.streamId) }
++            is SyncEvent.MessageReceived -> if (sync.sessionId == sessionId) {
++                val replaced = completedLiveStreamIds(sync.message.content)
++                if (liveText.value.streams.any { it.id in replaced }) {
++                    updateLiveTextLater { live -> replaced.fold(live, LiveText::end) }
++                }
++            }
++            else -> Unit
++        }
++    }
++
++    /**
++     * The transcript hides live text in the same update that shows its
++     * message. This removes what is left, also when the window has no place
++     * for that message.
++     */
++    private fun updateLiveTextLater(change: (LiveText) -> LiveText) {
++        scope.launch {
++            delay(LIVE_TEXT_CLEANUP_MS)
++            liveText.update(change)
++        }
++    }
++
++    private fun buildUiState(inputs: PipelineInputs, live: LiveText): ChatUiState {
++        // Live text changes up to ten times a second; the stored part is reused.
++        val stored = storedState?.takeIf { storedInputs == inputs }
++            ?: buildStoredState(inputs).also { storedInputs = inputs; storedState = it }
++        // Only a new message or a new stream changes this, not the text itself.
++        val streamIds = live.streams.map { it.id }
++        if (replacedIn !== inputs.window || replacedOf != streamIds) {
++            replacedIn = inputs.window
++            replacedOf = streamIds
++            replaced = live.replacements(inputs.window.messages)
++        }
++        adoptLiveRows(replaced, stored.blocks)
++        // A trimmed window ends before the newest messages, so live text
++        // would follow the wrong row.
++        val streams = if (inputs.window.requiresLatestReset) emptyList()
++            else live.streams.filter { it.id !in replaced && it.text.isNotEmpty() }
++        if (streams != liveStreams) {
++            liveStreams = streams
++            liveBlocks = streams.map(LiveTextStream::toBlock)
++        }
++        // Also without a change, so that the cache lets go of the previous version.
++        markdownCache.prepareLive(streams.map { it.text })
++        return stored.copy(
++            liveBlocks = liveBlocks,
++            liveRowIds = liveRowIds,
++            isInitialLoading = stored.isInitialLoading && liveBlocks.isEmpty(),
++            loadFailed = stored.loadFailed && liveBlocks.isEmpty(),
++        )
++    }
++
++    /**
++     * Claude's message ids differ from its stream ids. The message takes over
++     * the live row, with its reading position and its open reasoning panel.
++     */
++    private fun adoptLiveRows(replaced: Map<String, String>, blocks: List<VisibleChatBlock>) {
++        for (live in liveBlocks) {
++            val messageId = replaced[live.stableId] ?: continue
++            val block = blocks.firstOrNull {
++                it.contentKind == live.contentKind && it.stableId.startsWith("$messageId:") && it.stableId !in liveRowIds
++            } ?: continue
++            val ids = blocks.mapTo(HashSet()) { it.stableId }
++            liveRowIds = liveRowIds.filterKeys { it in ids } + (block.stableId to live.stableId)
++        }
++    }
++
++    private fun buildStoredState(inputs: PipelineInputs): ChatUiState {
+         val window = inputs.window
+ 
+         // Queued-not-yet-invoked rows belong to the composer bar, not the
+@@ -3733,7 +3842,7 @@ class ChatViewModel(
+                 else -> null
+             }
+         }.toSet()
+-        // buildUiState runs on pipelineDispatcher, before these rows reach UI.
++        // buildStoredState runs on pipelineDispatcher, before these rows reach UI.
+         markdownCache.prepare(sources - previousMarkdownSources)
+         previousMarkdownSources = sources
+ 
+@@ -3947,6 +4056,8 @@ class ChatViewModel(
+         /** Web-equivalent render batching for the pipeline (the "sample(100ms)"). */
+         internal const val PIPELINE_INTERVAL_MS: Long = 100
+ 
++        private const val LIVE_TEXT_CLEANUP_MS: Long = 1_500
++
+         internal const val DRAFT_SAVE_DEBOUNCE_MS: Long = 300
+ 
+         /** Cold-open auto-retry exponential backoff ladder: 2s / 4s / 8s / 16s / 30s. */
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/AgentTextBlockView.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/AgentTextBlockView.kt
+index 57e97212b7348aa553b124301759301bbcdce917..eaea61e727fe2f04a614a0406a499c4a09efd3f2 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/AgentTextBlockView.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/blocks/AgentTextBlockView.kt
+@@ -60,8 +60,8 @@ fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
+  * not the answer.
+  */
+ @Composable
+-fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Modifier) {
+-    var expanded by rememberSaveable(block.id) { mutableStateOf(false) }
++fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Modifier, rowKey: String = block.id) {
++    var expanded by rememberSaveable(rowKey) { mutableStateOf(false) }
+     val secondary = MaterialTheme.hapi.textSecondary
+     val hairline = MaterialTheme.hapi.divider
+     val chevronRotation by animateFloatAsState(if (expanded) 90f else 0f, label = "reasoning-chevron")
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCache.kt b/android/app/src/main/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCache.kt
+index a1901ffe5c48201abb02175bd834f14c4d41e531..2dbd7805169e9421c41d3da5bcb24373554a526d 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCache.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCache.kt
+@@ -10,11 +10,25 @@ internal class MarkdownRenderCache(private val maxCost: Long = 8L * 1024 * 1024)
+     private val entries = LinkedHashMap<String, ParsedMarkdown>(16, 0.75f, true)
+     private var cost = 0L
+ 
+-    @Synchronized fun cached(text: String): ParsedMarkdown? = entries[text]
++    /** The two latest versions of the text still being written: a row can be one frame behind. */
++    private var live = emptyMap<String, ParsedMarkdown>()
++    private var previousLive = emptyMap<String, ParsedMarkdown>()
+ 
+-    fun document(text: String): ParsedMarkdown {
+-        cached(text)?.let { return it }
+-        val parsed = prepareDocument(text)
++    @Synchronized fun cached(text: String): ParsedMarkdown? = entries[text] ?: live[text] ?: previousLive[text]
++
++    /** Parses unfinished text outside the LRU, so its many versions evict nothing. */
++    fun prepareLive(texts: List<String>) {
++        if (texts.isEmpty() && live.isEmpty() && previousLive.isEmpty()) return
++        val next = texts.associateWith { cached(it) ?: prepareDocument(it) }
++        synchronized(this) {
++            previousLive = live
++            live = next
++        }
++    }
++
++    fun document(text: String): ParsedMarkdown = cached(text) ?: store(text, prepareDocument(text))
++
++    private fun store(text: String, parsed: ParsedMarkdown): ParsedMarkdown {
+         synchronized(this) {
+             entries[text]?.let { return it }
+             val size = costOf(text)
+@@ -34,7 +48,7 @@ internal class MarkdownRenderCache(private val maxCost: Long = 8L * 1024 * 1024)
+ 
+     fun prepare(sources: Set<String>) {
+         for (text in sources) {
+-            if (costOf(text) <= maxCost) document(text)
++            if (costOf(text) <= maxCost) store(text, cached(text) ?: prepareDocument(text))
+         }
+     }
+ 
+diff --git a/android/app/src/test/kotlin/app/hapi/companion/feature/chat/ChatViewModelTest.kt b/android/app/src/test/kotlin/app/hapi/companion/feature/chat/ChatViewModelTest.kt
+index c741c2137ff2019d28e398de23ef7b796a2c0b1b..a7043604076d426d0537d1b6ebea07cf150a971d 100644
+--- a/android/app/src/test/kotlin/app/hapi/companion/feature/chat/ChatViewModelTest.kt
++++ b/android/app/src/test/kotlin/app/hapi/companion/feature/chat/ChatViewModelTest.kt
+@@ -388,6 +388,31 @@ internal class Harness(
+ 
+ @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+ class ChatViewModelTest {
++    @Test
++    fun `a stored message takes over the row of its live text`() = runTest {
++        val transport = GatedTransport()
++        val h = Harness(this, transport)
++        h.api.tailResponses += MessagesResponse(listOf(agentMessage("m1", 1, 1_000, "before")), page("latest", false))
++        transport.frames.trySend("""{"type":"connection-changed","data":{"status":"connected","subscriptionId":"sub-1","resume":"ok"}}""")
++        h.viewModel.start()
++        h.viewModel.uiState.first { it.blocks.size == 1 }
++
++        val delta = """"type":"message-delta","sessionId":"$SESSION_ID","streamId":"stream","kind":"text""""
++        transport.frames.trySend("""{$delta,"offset":0,"text":"Hel"}""")
++        transport.frames.trySend("""{$delta,"offset":3,"text":"lo"}""")
++        val live = h.viewModel.uiState.first { (it.liveBlocks.singleOrNull() as? AgentTextBlock)?.text == "Hello" }
++        assertEquals(1, live.blocks.size)
++
++        val message = """{"id":"reply","seq":2,"createdAt":2000,"content":{"role":"agent","content":{"type":"output","data":{
++            "type":"assistant","uuid":"u1","liveStreamIds":["stream"],
++            "message":{"role":"assistant","content":[{"type":"text","text":"Hello."}]}}}}}""".replace("\n", "")
++        transport.frames.trySend("""{"type":"message-received","sessionId":"$SESSION_ID","message":$message}""")
++        val stored = h.viewModel.uiState.first { it.blocks.size == 2 }
++        assertEquals(emptyList(), stored.liveBlocks)
++        assertEquals(mapOf("reply:0" to "stream"), stored.liveRowIds)
++        h.viewModel.stop()
++    }
++
+     @Test
+     fun `inspection cancels hidden history demand and keeps one session subscription`() = runTest {
+         val transport = ScriptedTransport(listOf("ok"))
+diff --git a/android/app/src/test/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCacheTest.kt b/android/app/src/test/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCacheTest.kt
+index ae53966f2fa3616eb82fc34bdd969b9ed34d75bd..e530f26c2f1d1626ca086d14958b24b7393f1d12 100644
+--- a/android/app/src/test/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCacheTest.kt
++++ b/android/app/src/test/kotlin/app/hapi/companion/ui/markdown/MarkdownRenderCacheTest.kt
+@@ -15,6 +15,18 @@ class MarkdownRenderCacheTest {
+         assertNotSame(first, cache.document("one"))
+     }
+ 
++    @Test fun `text still being written evicts nothing until it is stored`() {
++        val cache = MarkdownRenderCache(maxCost = 32)
++        val stored = cache.document("one")
++        cache.prepareLive(listOf("two"))
++        val live = cache.document("two")
++        assertSame(stored, cache.cached("one"))
++        cache.prepare(setOf("two"))
++        cache.prepareLive(emptyList())
++        cache.prepareLive(emptyList())
++        assertSame(live, cache.cached("two"))
++    }
++
+     @Test fun `oversize trees render but do not enter the shared cache`() {
+         val cache = MarkdownRenderCache(maxCost = 8)
+         cache.document("long document")
+diff --git a/android/core/data/src/main/kotlin/app/hapi/data/sse/SyncEventRouter.kt b/android/core/data/src/main/kotlin/app/hapi/data/sse/SyncEventRouter.kt
+index d2f5fc344422a0b18a799b1710baf9ba70cde0bf..b49181db99517418ab97eb088b2b9d6f7e318cc7 100644
+--- a/android/core/data/src/main/kotlin/app/hapi/data/sse/SyncEventRouter.kt
++++ b/android/core/data/src/main/kotlin/app/hapi/data/sse/SyncEventRouter.kt
+@@ -101,6 +101,9 @@ class SyncEventRouter(private val targets: SyncTargets) {
+ 
+             is SyncEvent.Toast -> targets.onToast(event)
+ 
++            // Live text belongs to the open chat, which reads it itself.
++            is SyncEvent.MessageDelta,
++            is SyncEvent.MessageDeltaEnd,
+             is SyncEvent.Heartbeat,
+             is SyncEvent.ConnectionChanged,
+             is SyncEvent.Unknown,
+diff --git a/android/core/protocol/src/main/kotlin/app/hapi/protocol/window/LiveText.kt b/android/core/protocol/src/main/kotlin/app/hapi/protocol/window/LiveText.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..365f5cff5a7e2503d61e4966d04ff7b2fea6182a
+--- /dev/null
++++ b/android/core/protocol/src/main/kotlin/app/hapi/protocol/window/LiveText.kt
+@@ -0,0 +1,96 @@
++package app.hapi.protocol.window
++
++import app.hapi.protocol.chat.AGENT_MESSAGE_PAYLOAD_TYPE
++import app.hapi.protocol.chat.AgentReasoningBlock
++import app.hapi.protocol.chat.AgentTextBlock
++import app.hapi.protocol.chat.VisibleChatBlock
++import app.hapi.protocol.chat.unwrapRoleWrappedRecordEnvelope
++import app.hapi.protocol.wire.LiveTextKind
++import app.hapi.protocol.wire.SyncEvent
++import app.hapi.protocol.wire.arrayOrNull
++import app.hapi.protocol.wire.objOrNull
++import app.hapi.protocol.wire.stringOrNull
++import kotlinx.serialization.json.JsonElement
++
++/** One answer or reasoning block the agent is still writing. */
++data class LiveTextStream(
++    val id: String,
++    val kind: LiveTextKind,
++    val text: String,
++    /** Length received on this connection. After a reconnect [text] is longer until the hub has sent the old part again. */
++    val received: Int = text.length,
++    val isStale: Boolean = false,
++) {
++    /** The stream as a transcript block, under the stream's id. */
++    fun toBlock(): VisibleChatBlock = when (kind) {
++        LiveTextKind.Text ->
++            AgentTextBlock(id = id, localId = null, createdAt = 0, invokedAt = null, text = text, meta = null)
++        LiveTextKind.Reasoning ->
++            AgentReasoningBlock(id = id, localId = null, createdAt = 0, invokedAt = null, text = text, meta = null)
++    }
++}
++
++/**
++ * The open live streams of one session (`docs/api/client-contract/sse.md`,
++ * "Live text"). Never stored: the completed message is the only record.
++ */
++data class LiveText(val streams: List<LiveTextStream> = emptyList()) {
++    fun apply(delta: SyncEvent.MessageDelta): LiveText {
++        val index = streams.indexOfFirst { it.id == delta.streamId }
++        val current = streams.getOrNull(index)
++        if (delta.offset == 0) {
++            if (current != null && current.isStale && current.text.startsWith(delta.text)) {
++                return replace(index, current.copy(received = delta.text.length, isStale = false))
++            }
++            val stream = LiveTextStream(delta.streamId, delta.kind, delta.text)
++            return if (index < 0) copy(streams = streams + stream) else replace(index, stream)
++        }
++        if (current == null) return this
++        val known = current.received - delta.offset
++        // Text is missing: wait for the next full copy.
++        if (known < 0) return end(delta.streamId)
++        if (known >= delta.text.length) return this
++        val new = delta.text.substring(known)
++        val text = if (current.text.startsWith(new, current.received)) current.text
++            else current.text.substring(0, current.received) + new
++        return replace(index, current.copy(text = text, received = current.received + new.length))
++    }
++
++    fun end(streamId: String): LiveText = copy(streams = streams.filter { it.id != streamId })
++
++    /**
++     * After a reconnect the hub sends every open stream again. Keeping the
++     * old text until then avoids a blink; [removeStale] drops the rest.
++     */
++    fun markStale(): LiveText = copy(streams = streams.map { it.copy(isStale = true) })
++
++    fun removeStale(): LiveText = copy(streams = streams.filterNot { it.isStale })
++
++    /** Streams that [messages] replace, with the id of the message. */
++    fun replacements(messages: List<WindowMessage>): Map<String, String> {
++        if (streams.isEmpty()) return emptyMap()
++        val open = streams.mapTo(HashSet()) { it.id }
++        return buildMap {
++            for (message in messages) {
++                for (id in completedLiveStreamIds(message.wire.content)) if (id in open) put(id, message.id)
++            }
++        }
++    }
++
++    private fun replace(index: Int, stream: LiveTextStream): LiveText =
++        copy(streams = streams.toMutableList().also { it[index] = stream })
++}
++
++/** Port of `getCompletedLiveStreamIds`: the live streams this message replaces. */
++fun completedLiveStreamIds(content: JsonElement?): List<String> {
++    val record = unwrapRoleWrappedRecordEnvelope(content)?.takeIf { it.role == "agent" } ?: return emptyList()
++    val payload = record.content.objOrNull ?: return emptyList()
++    val data = payload["data"].objOrNull ?: return emptyList()
++    return when (payload["type"].stringOrNull) {
++        "output" -> data["liveStreamIds"].arrayOrNull?.mapNotNull { it.stringOrNull }.orEmpty()
++        AGENT_MESSAGE_PAYLOAD_TYPE ->
++            if (data["type"].stringOrNull !in setOf("message", "reasoning")) emptyList()
++            else listOfNotNull(data["id"].stringOrNull?.takeIf(String::isNotBlank))
++        else -> emptyList()
++    }
++}
+diff --git a/android/core/protocol/src/main/kotlin/app/hapi/protocol/wire/SyncEvent.kt b/android/core/protocol/src/main/kotlin/app/hapi/protocol/wire/SyncEvent.kt
+index bf26306fd865ddba098e70bdd571f26353d7d977..5010b6ab5309cf07c455ea6ddda22ed4c2fd88b5 100644
+--- a/android/core/protocol/src/main/kotlin/app/hapi/protocol/wire/SyncEvent.kt
++++ b/android/core/protocol/src/main/kotlin/app/hapi/protocol/wire/SyncEvent.kt
+@@ -1,13 +1,20 @@
+ package app.hapi.protocol.wire
+ 
+ import kotlinx.serialization.DeserializationStrategy
++import kotlinx.serialization.SerialName
+ import kotlinx.serialization.Serializable
+ import kotlinx.serialization.json.JsonElement
+ import kotlinx.serialization.json.JsonObject
+ 
++@Serializable
++enum class LiveTextKind {
++    @SerialName("text") Text,
++    @SerialName("reasoning") Reasoning,
++}
++
+ /**
+  * The SSE event union (`SyncEventSchema`, `shared/src/schemas.ts`;
+- * `docs/api/client-contract/sse.md` — 13 types, discriminated on `type`).
++ * `docs/api/client-contract/sse.md` — 18 types, discriminated on `type`).
+  * Decode with [SyncEvents.parse]; there is no polymorphic serializer because
+  * frames arrive one JSON document per SSE `data:` line and unknown /
+  * malformed frames must degrade to [Unknown] instead of throwing.
+@@ -138,6 +145,25 @@ sealed interface SyncEvent {
+         val localId: String? = null,
+     ) : SyncEvent
+ 
++    /** Text the agent is still writing; carries no SSE `id` and is never stored. */
++    @Serializable
++    data class MessageDelta(
++        override val namespace: String? = null,
++        val sessionId: String,
++        val streamId: String,
++        val kind: LiveTextKind,
++        /** Where [text] starts, in UTF-16 code units. 0 replaces the whole stream. */
++        val offset: Int,
++        val text: String,
++    ) : SyncEvent
++
++    @Serializable
++    data class MessageDeltaEnd(
++        override val namespace: String? = null,
++        val sessionId: String,
++        val streamId: String,
++    ) : SyncEvent
++
+     /** Staleness-watchdog food; carries no SSE `id`. */
+     @Serializable
+     data class Heartbeat(
+@@ -212,6 +238,8 @@ object SyncEvents {
+             "messages-indeterminate" -> SyncEvent.MessagesIndeterminate.serializer()
+             "messages-requeued" -> SyncEvent.MessagesRequeued.serializer()
+             "message-cancelled" -> SyncEvent.MessageCancelled.serializer()
++            "message-delta" -> SyncEvent.MessageDelta.serializer()
++            "message-delta-end" -> SyncEvent.MessageDeltaEnd.serializer()
+             "heartbeat" -> SyncEvent.Heartbeat.serializer()
+             "connection-changed" -> SyncEvent.ConnectionChanged.serializer()
+             else -> return SyncEvent.Unknown(type = type, raw = obj)
+diff --git a/android/core/protocol/src/test/kotlin/app/hapi/protocol/window/LiveTextTest.kt b/android/core/protocol/src/test/kotlin/app/hapi/protocol/window/LiveTextTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..69cb8b6674b583717a95ffad727cc43174f90563
+--- /dev/null
++++ b/android/core/protocol/src/test/kotlin/app/hapi/protocol/window/LiveTextTest.kt
+@@ -0,0 +1,75 @@
++package app.hapi.protocol.window
++
++import app.hapi.protocol.wire.DecryptedMessage
++import app.hapi.protocol.wire.HapiJson
++import app.hapi.protocol.wire.LiveTextKind
++import app.hapi.protocol.wire.SyncEvent
++import app.hapi.protocol.wire.SyncEvents
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertIs
++
++/** Client rules of the "Live text" section in `docs/api/client-contract/sse.md`. */
++class LiveTextTest {
++    private fun delta(offset: Int, text: String, id: String = "s1") =
++        SyncEvent.MessageDelta(sessionId = "s", streamId = id, kind = LiveTextKind.Text, offset = offset, text = text)
++
++    private fun LiveText.applyAll(vararg deltas: SyncEvent.MessageDelta) = deltas.fold(this) { live, delta -> live.apply(delta) }
++
++    private val LiveText.texts get() = streams.map { it.text }
++
++    @Test
++    fun `offsets count UTF-16 units and known text is skipped`() {
++        val live = LiveText().applyAll(delta(0, "a😀"), delta(3, "b"), delta(1, "😀bc"), delta(1, "😀"))
++        assertEquals(listOf("a😀bc"), live.texts)
++        assertEquals(listOf("new"), live.apply(delta(0, "new")).texts)
++    }
++
++    @Test
++    fun `a gap drops the stream until the next full copy`() {
++        val live = LiveText().applyAll(delta(0, "abc"), delta(5, "f"), delta(3, "d"))
++        assertEquals(emptyList(), live.texts)
++        assertEquals(listOf("abcdef"), live.apply(delta(0, "abcdef")).texts)
++    }
++
++    @Test
++    fun `a reconnect keeps only streams that the hub sends again`() {
++        val stale = LiveText().applyAll(delta(0, "gone"), delta(0, "open", "s2")).markStale()
++        assertEquals(2, stale.streams.size)
++        val open = stale.apply(delta(0, "open again", "s2")).removeStale()
++        assertEquals(listOf("open again"), open.texts)
++        // A long text comes back in several parts and never gets shorter.
++        val partial = open.markStale().apply(delta(0, "open", "s2"))
++        assertEquals(listOf("open again"), partial.texts)
++        assertEquals(listOf("open again, more"), partial.apply(delta(4, " again, more", "s2")).texts)
++    }
++
++    @Test
++    fun `stored messages name the streams they replace`() {
++        val live = LiveText().applyAll(delta(0, "x", "claude"), delta(0, "x", "codex"), delta(0, "x", "open"))
++        val messages = listOf(
++            """{"type":"output","data":{"type":"assistant","liveStreamIds":["claude"]}}""",
++            """{"type":"codex","data":{"type":"message","id":"codex","message":"x"}}""",
++            """{"type":"codex","data":{"type":"tool-call","id":"open"}}""",
++        ).mapIndexed { index, content ->
++            DecryptedMessage(
++                id = "m$index", seq = index.toLong(), createdAt = index.toLong(),
++                content = HapiJson.parseToJsonElement("""{"role":"agent","content":$content}"""),
++            ).asWindowMessage()
++        }
++        assertEquals(mapOf("claude" to "m0", "codex" to "m1"), live.replacements(messages))
++    }
++
++    @Test
++    fun `events decode and an unknown kind is ignored`() {
++        fun parse(kind: String) = SyncEvents.parse(
++            """{"type":"message-delta","sessionId":"s","streamId":"s1","kind":"$kind","offset":0,"text":"hi"}""",
++        )
++        assertEquals(delta(0, "hi"), parse("text"))
++        assertIs<SyncEvent.Unknown>(parse("plan"))
++        assertEquals(
++            SyncEvent.MessageDeltaEnd(sessionId = "s", streamId = "s1"),
++            SyncEvents.parse("""{"type":"message-delta-end","sessionId":"s","streamId":"s1"}"""),
++        )
++    }
++}

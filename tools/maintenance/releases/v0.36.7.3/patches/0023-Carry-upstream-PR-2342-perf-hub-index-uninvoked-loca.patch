@@ -1,0 +1,389 @@
+From ae678472526c15a35eaec9f7027951bb5f288118 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:32 +0800
+Subject: [PATCH 23/72] Carry upstream PR #2342: perf(hub): index uninvoked
+ local message lookup
+
+Upstream head: bf645d1cc0edc8ed58a9ba494b2fec4e6a0ac5a7
+---
+ hub/src/store/index.ts              | 19 +++++++++++--
+ hub/src/store/migration-v13.test.ts |  6 ++---
+ hub/src/store/migration-v15.test.ts |  6 ++---
+ hub/src/store/migration-v18.test.ts |  2 +-
+ hub/src/store/migration-v19.test.ts |  2 +-
+ hub/src/store/migration-v20.test.ts |  2 +-
+ hub/src/store/migration-v23.test.ts | 10 +++----
+ hub/src/store/migration-v24.test.ts |  4 +--
+ hub/src/store/migration-v25.test.ts |  2 +-
+ hub/src/store/migration-v26.test.ts |  2 +-
+ hub/src/store/migration-v28.test.ts |  2 +-
+ hub/src/store/migration-v30.test.ts |  4 +--
+ hub/src/store/migration-v36.test.ts |  6 ++---
+ hub/src/store/migration-v37.test.ts | 41 +++++++++++++++++++++++++++++
+ 14 files changed, 82 insertions(+), 26 deletions(-)
+ create mode 100644 hub/src/store/migration-v37.test.ts
+
+diff --git a/hub/src/store/index.ts b/hub/src/store/index.ts
+index 705057028..b48dfa876 100644
+--- a/hub/src/store/index.ts
++++ b/hub/src/store/index.ts
+@@ -60,7 +60,7 @@ export {
+     WorkGraphValidationError
+ } from './workGraph'
+ 
+-const SCHEMA_VERSION: number = 36
++const SCHEMA_VERSION: number = 37
+ const REQUIRED_TABLES = [
+     'sessions',
+     'machines',
+@@ -405,7 +405,7 @@ export class Store {
+             // upstream read-state at v29→v30;
+             // #1404 session_jobs at v31→v32 (after upstream FTS v30→v31); run_id fence at v32→v33;
+             // #1489 wake-on-terminal at v33→v34; session_redirects at v34→v35;
+-            // passkey_credentials at v35→v36
++            // passkey_credentials at v35→v36; uninvoked-local index at v36→v37
+             // (jobs remapped again after upstream took 28/29/30).
+             21: () => this.migrateFromV21ToV22(),
+             22: () => this.migrateFromV22ToV23(),
+@@ -422,6 +422,7 @@ export class Store {
+             33: () => this.migrateFromV33ToV34(),
+             34: () => this.migrateFromV34ToV35(),
+             35: () => this.migrateFromV35ToV36(),
++            36: () => this.migrateFromV36ToV37(),
+         }
+ 
+         if (currentVersion !== 0 && (currentVersion > SCHEMA_VERSION || !stepMigrations[currentVersion])) {
+@@ -452,6 +453,7 @@ export class Store {
+             this.migrateFromV33ToV34()
+             this.migrateFromV34ToV35()
+             this.migrateFromV35ToV36()
++            this.migrateFromV36ToV37()
+         } else {
+             for (let v = currentVersion; v < SCHEMA_VERSION; v++) {
+                 const step = stepMigrations[v]
+@@ -547,6 +549,9 @@ export class Store {
+                   AND local_id IS NOT NULL
+                   AND scheduled_at IS NOT NULL
+                   AND delivery_state = 'queued';
++            CREATE INDEX IF NOT EXISTS idx_messages_uninvoked_local
++                ON messages(session_id, seq)
++                WHERE invoked_at IS NULL AND local_id IS NOT NULL;
+ 
+             CREATE TABLE IF NOT EXISTS message_epochs (
+                 session_id TEXT PRIMARY KEY,
+@@ -1390,6 +1395,16 @@ export class Store {
+         this.db.exec(PASSKEY_CREDENTIALS_TABLE_SQL)
+     }
+ 
++    /** v36→v37: index the latest-page uninvoked-local-message lookup. */
++    private migrateFromV36ToV37(): void {
++        if (this.getMessageColumnNames().size === 0) return
++        this.db.exec(`
++            CREATE INDEX IF NOT EXISTS idx_messages_uninvoked_local
++                ON messages(session_id, seq)
++                WHERE invoked_at IS NULL AND local_id IS NOT NULL
++        `)
++    }
++
+     private ensureUsageScanParserVersion(): void {
+         const columns = this.db.prepare('PRAGMA table_info(usage_scan_state)').all() as Array<{ name: string }>
+         if (columns.length === 0) return
+diff --git a/hub/src/store/migration-v13.test.ts b/hub/src/store/migration-v13.test.ts
+index 7c9c50077..91a549a4b 100644
+--- a/hub/src/store/migration-v13.test.ts
++++ b/hub/src/store/migration-v13.test.ts
+@@ -10,7 +10,7 @@ describe('Store V12/V13→V14 schema reconciliation', () => {
+         const store = new Store(':memory:')
+         expect(tableExists(store, 'message_epochs')).toBe(true)
+         expect(tableExists(store, 'session_scratchlist')).toBe(true)
+-        expect(getUserVersion(store)).toBe(36)
++        expect(getUserVersion(store)).toBe(37)
+         store.close()
+     })
+ 
+@@ -34,7 +34,7 @@ describe('Store V12/V13→V14 schema reconciliation', () => {
+             store = new Store(dbPath)
+             expect(tableExists(store, 'message_epochs')).toBe(true)
+             expect(tableExists(store, 'session_scratchlist')).toBe(true)
+-            expect(getUserVersion(store)).toBe(36)
++            expect(getUserVersion(store)).toBe(37)
+             expect(store.messages.getMessageEpoch('session-1')).toBe(0)
+             expect(store.messages.getMessages('session-1')).toHaveLength(1)
+         } finally {
+@@ -72,7 +72,7 @@ describe('Store V12/V13→V14 schema reconciliation', () => {
+             store = new Store(dbPath)
+             expect(tableExists(store, 'message_epochs')).toBe(true)
+             expect(tableExists(store, 'session_scratchlist')).toBe(true)
+-            expect(getUserVersion(store)).toBe(36)
++            expect(getUserVersion(store)).toBe(37)
+             expect(store.messages.getMessages('session-1')).toHaveLength(1)
+         } finally {
+             store?.close()
+diff --git a/hub/src/store/migration-v15.test.ts b/hub/src/store/migration-v15.test.ts
+index 03f5bb420..ee47cc1d0 100644
+--- a/hub/src/store/migration-v15.test.ts
++++ b/hub/src/store/migration-v15.test.ts
+@@ -19,7 +19,7 @@ describe('Store V14→V15 migration: scratchlist attachments column', () => {
+         expect(cols).toContain('attachments')
+         expect(getColumns(store, 'usage_events')).toContain('last_input_tokens')
+         expect(getColumns(store, 'usage_scan_state')).toContain('last_seq')
+-        expect(getUserVersion(store)).toBe(36)
++        expect(getUserVersion(store)).toBe(37)
+         store.close()
+     })
+ 
+@@ -40,7 +40,7 @@ describe('Store V14→V15 migration: scratchlist attachments column', () => {
+             expect(cols).toContain('attachments')
+             expect(getColumns(store, 'usage_events')).toContain('last_input_tokens')
+             expect(getColumns(store, 'usage_scan_state')).toContain('last_seq')
+-            expect(getUserVersion(store)).toBe(36)
++            expect(getUserVersion(store)).toBe(37)
+         } finally {
+             store?.close()
+             rmSync(dir, { recursive: true, force: true })
+@@ -60,7 +60,7 @@ describe('Store V14→V15 migration: scratchlist attachments column', () => {
+             store2 = new Store(dbPath)
+             const cols2 = getColumns(store2, 'session_scratchlist')
+             expect(cols2).toEqual(cols1)
+-            expect(getUserVersion(store2)).toBe(36)
++            expect(getUserVersion(store2)).toBe(37)
+         } finally {
+             store2?.close()
+             store1?.close()
+diff --git a/hub/src/store/migration-v18.test.ts b/hub/src/store/migration-v18.test.ts
+index 1f177670e..88db7143e 100644
+--- a/hub/src/store/migration-v18.test.ts
++++ b/hub/src/store/migration-v18.test.ts
+@@ -38,7 +38,7 @@ describe('Store V18->V19 migration: usage scan state', () => {
+             const usageRows = internalDb.prepare('SELECT COUNT(*) AS count FROM usage_events').get() as { count: number }
+ 
+             expect(table?.name).toBe('usage_scan_state')
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+             expect(usageRows.count).toBe(0)
+         } finally {
+             store?.close()
+diff --git a/hub/src/store/migration-v19.test.ts b/hub/src/store/migration-v19.test.ts
+index 98967c802..aeecabd1e 100644
+--- a/hub/src/store/migration-v19.test.ts
++++ b/hub/src/store/migration-v19.test.ts
+@@ -37,7 +37,7 @@ describe('Store V19->current migration: usage re-index', () => {
+             const scanRows = internalDb.prepare('SELECT COUNT(*) AS count FROM usage_scan_state').get() as { count: number }
+             const usageRows = internalDb.prepare('SELECT COUNT(*) AS count FROM usage_events').get() as { count: number }
+ 
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+             expect(scanRows.count).toBe(0)
+             expect(usageRows.count).toBe(0)
+         } finally {
+diff --git a/hub/src/store/migration-v20.test.ts b/hub/src/store/migration-v20.test.ts
+index 510c049df..9fdbc9a8e 100644
+--- a/hub/src/store/migration-v20.test.ts
++++ b/hub/src/store/migration-v20.test.ts
+@@ -43,7 +43,7 @@ describe('Store V20->V21 migration: usage semantics re-index', () => {
+             store = new Store(dbPath)
+             const internalDb = (store as unknown as { db: Database }).db
+             const count = (table: string): number => (internalDb.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count
+-            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(36)
++            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
+             expect(count('usage_events')).toBe(0)
+             expect(count('usage_scan_state')).toBe(0)
+             expect(store.messages.getMessages(session.id)).toHaveLength(1)
+diff --git a/hub/src/store/migration-v23.test.ts b/hub/src/store/migration-v23.test.ts
+index 79319ec55..8079da9ae 100644
+--- a/hub/src/store/migration-v23.test.ts
++++ b/hub/src/store/migration-v23.test.ts
+@@ -45,7 +45,7 @@ describe('schema migrations through v33', () => {
+             expect(links?.name).toBe('event_links')
+             const columns = internalDb.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>
+             expect(columns.map((column) => column.name)).toContain('delivery_state')
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+         } finally {
+             migrated.close()
+         }
+@@ -78,7 +78,7 @@ describe('schema migrations through v33', () => {
+             expect(migrated.messages.searchContent('backfill this', 'default')[0]?.sessionId).toBe(session.id)
+             const internalDb = (migrated as unknown as { db: Database }).db
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+         } finally {
+             migrated.close()
+         }
+@@ -114,7 +114,7 @@ describe('schema migrations through v33', () => {
+             ).get() as { name: string } | null
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+             expect(lookup?.name).toBe('message_content_search_lookup')
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+         } finally {
+             migrated.close()
+         }
+@@ -177,7 +177,7 @@ describe('schema migrations through v33', () => {
+             expect(target?.target_message_id).toBe(message.id)
+             expect(indexed?.searchable_text.length).toBeLessThanOrEqual(MAX_INDEXED_MESSAGE_CHARACTERS)
+             expect(indexed?.searchable_text).toContain('tail-migration-needle')
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+         } finally {
+             migrated.close()
+         }
+@@ -239,7 +239,7 @@ describe('schema migrations through v33', () => {
+             expect(indexed?.searchable_text).toContain('v30-middle-needle')
+             expect(metadata?.is_truncated).toBe(1)
+             expect(metadata?.short_index_truncated).toBe(1)
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+         } finally {
+             migrated.close()
+         }
+diff --git a/hub/src/store/migration-v24.test.ts b/hub/src/store/migration-v24.test.ts
+index f954e9212..909f06a5f 100644
+--- a/hub/src/store/migration-v24.test.ts
++++ b/hub/src/store/migration-v24.test.ts
+@@ -41,7 +41,7 @@ describe('schema migrations through v33', () => {
+             expect(columns.some((col) => col.name === 'push_key')).toBe(true)
+             const messageColumns = messageColumnsStatement.all() as Array<{ name: string }>
+             expect(messageColumns.some((col) => col.name === 'delivery_state')).toBe(true)
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+ 
+             // Existing Android rows survive with a NULL push key.
+             const devices = migrated.fcm.getDevicesByNamespace('default')
+@@ -91,7 +91,7 @@ describe('schema migrations through v33', () => {
+             const version = versionStatement.get() as { user_version: number }
+             const indexes = indexesStatement.all() as Array<{ name: string }>
+             expect(columns.some((col) => col.name === 'delivery_state')).toBe(true)
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+             expect(indexes.map((index) => index.name)).toEqual(expect.arrayContaining([
+                 'idx_messages_immediate_queued',
+                 'idx_messages_future_scheduled_queued'
+diff --git a/hub/src/store/migration-v25.test.ts b/hub/src/store/migration-v25.test.ts
+index b96778d70..02e9c9087 100644
+--- a/hub/src/store/migration-v25.test.ts
++++ b/hub/src/store/migration-v25.test.ts
+@@ -41,7 +41,7 @@ describe('schema migration v25 to v26', () => {
+             ORDER BY seq ASC
+         `).all('session-id') as Array<{ detail: string }>
+ 
+-        expect(version.user_version).toBe(36)
++        expect(version.user_version).toBe(37)
+         expect(plan.some((row) => row.detail.includes('idx_messages_immediate_queued'))).toBe(true)
+         migrated.close()
+     })
+diff --git a/hub/src/store/migration-v26.test.ts b/hub/src/store/migration-v26.test.ts
+index 20f0b2c85..ed60b8bd5 100644
+--- a/hub/src/store/migration-v26.test.ts
++++ b/hub/src/store/migration-v26.test.ts
+@@ -59,7 +59,7 @@ describe('schema migration v26 to v27', () => {
+         const minPlan = minPlanStatement.all('a', 'b', 123) as Array<{ detail: string }>
+         minPlanStatement.finalize()
+ 
+-        expect(version.user_version).toBe(36)
++        expect(version.user_version).toBe(37)
+         expect(countPlan.some((row) => row.detail.includes('idx_messages_future_scheduled_queued'))).toBe(true)
+         expect(minPlan.some((row) => row.detail.includes('idx_messages_future_scheduled_queued'))).toBe(true)
+         migrated.close()
+diff --git a/hub/src/store/migration-v28.test.ts b/hub/src/store/migration-v28.test.ts
+index e792d1dca..75241c4ba 100644
+--- a/hub/src/store/migration-v28.test.ts
++++ b/hub/src/store/migration-v28.test.ts
+@@ -32,7 +32,7 @@ describe('schema migration v27 to v28', () => {
+         const migrated = new Store(dbPath)
+         const internalDb = (migrated as unknown as { db: Database }).db
+         const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-        expect(version.user_version).toBe(36)
++        expect(version.user_version).toBe(37)
+ 
+         expect(migrated.turns.open(session.id, 'default', 1_000, 'agent')).toBe(true)
+         expect(migrated.turns.open(session.id, 'default', 2_000, 'agent')).toBe(false)
+diff --git a/hub/src/store/migration-v30.test.ts b/hub/src/store/migration-v30.test.ts
+index 952442cb0..2e35d9368 100644
+--- a/hub/src/store/migration-v30.test.ts
++++ b/hub/src/store/migration-v30.test.ts
+@@ -52,7 +52,7 @@ it('creates and backfills search tables when upgrading a base v30 database', ()
+         try {
+             const internalDb = (migrated as unknown as { db: Database }).db
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+             expect(migrated.messages.searchContent('searchable', 'default')[0]?.sessionId).toBe(session.id)
+         } finally { migrated.close() }
+     } finally { Bun.gc(true); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
+@@ -84,7 +84,7 @@ it('upgrades a genuine v26 schema without read-state or search table shortcuts',
+         try {
+             const internalDb = (migrated as unknown as { db: Database }).db
+             const version = internalDb.prepare('PRAGMA user_version').get() as { user_version: number }
+-            expect(version.user_version).toBe(36)
++            expect(version.user_version).toBe(37)
+             expect(migrated.sessions.getSession(session.id)?.readState).toEqual({ readRevision: 0, manualUnread: false, version: 0 })
+             migrated.messages.addMessage(session.id, {
+                 role: 'user', content: { type: 'text', text: 'genuine v26 searchable text' }
+diff --git a/hub/src/store/migration-v36.test.ts b/hub/src/store/migration-v36.test.ts
+index 2008931ec..481ba8942 100644
+--- a/hub/src/store/migration-v36.test.ts
++++ b/hub/src/store/migration-v36.test.ts
+@@ -18,11 +18,11 @@ it('adds passkey_credentials when upgrading a v35 database', () => {
+         const migrated = new Store(path)
+         try {
+             expect(log.mock.calls).toEqual([
+-                ['[Store] Migrating database schema from v35 to v36...'],
+-                ['[Store] Database schema migration complete (v35 to v36).']
++                ['[Store] Migrating database schema from v35 to v37...'],
++                ['[Store] Database schema migration complete (v35 to v37).']
+             ])
+             const internalDb = (migrated as unknown as { db: Database }).db
+-            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(36)
++            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
+             migrated.passkeys.add({
+                 id: 'cred', namespace: 'default', rpId: 'localhost', publicKey: new Uint8Array([1, 2, 3]),
+                 counter: 0, transports: ['internal'], tokenFingerprint: 'fp', name: null, createdAt: 1
+diff --git a/hub/src/store/migration-v37.test.ts b/hub/src/store/migration-v37.test.ts
+new file mode 100644
+index 000000000..50e6c5f14
+--- /dev/null
++++ b/hub/src/store/migration-v37.test.ts
+@@ -0,0 +1,41 @@
++import { expect, it } from 'bun:test'
++import { Database } from 'bun:sqlite'
++import { mkdtempSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { Store } from '.'
++
++const UNINVOKED_LOCAL_SQL = `
++    EXPLAIN QUERY PLAN
++    SELECT * FROM messages
++    WHERE session_id = ? AND invoked_at IS NULL AND local_id IS NOT NULL
++    ORDER BY seq ASC
++`
++
++function planUsesUninvokedLocalIndex(db: Database): boolean {
++    const plan = db.prepare(UNINVOKED_LOCAL_SQL).all('s') as Array<{ detail: string }>
++    return plan.some((row) => row.detail.includes('idx_messages_uninvoked_local'))
++}
++
++it.each([26, 36])('indexes the uninvoked-local-message lookup on a fresh database and when upgrading from v%i', (version) => {
++    const dir = mkdtempSync(join(tmpdir(), 'hapi-migration-v37-'))
++    try {
++        const path = join(dir, 'hapi.db')
++        const fresh = new Store(path)
++        try {
++            const freshDb = (fresh as unknown as { db: Database }).db
++            expect(planUsesUninvokedLocalIndex(freshDb)).toBe(true)
++        } finally { fresh.close() }
++
++        const legacy = new Database(path)
++        legacy.exec(`DROP INDEX idx_messages_uninvoked_local; PRAGMA user_version = ${version};`)
++        legacy.close()
++
++        const migrated = new Store(path)
++        try {
++            const db = (migrated as unknown as { db: Database }).db
++            expect((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
++            expect(planUsesUninvokedLocalIndex(db)).toBe(true)
++        } finally { migrated.close() }
++    } finally { Bun.gc(true); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
++})

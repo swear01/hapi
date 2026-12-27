@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:58:19 +0800
+Subject: [PATCH 12/87] test: align cross-PR test mocks and labels
+
+Regenerated from origin/main commit 0bfb73d3e1ded608e67b44aa31ebf5903a4a72f4
+---
+ web/src/lib/settingsTransfer.test.ts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/web/src/lib/settingsTransfer.test.ts b/web/src/lib/settingsTransfer.test.ts
+index cb46bb8036b2ca7add0aff87f3f4e81d10cf1905..8517b8a311f0725fe35dd02bd1c45f75ce7babe3 100644
+--- a/web/src/lib/settingsTransfer.test.ts
++++ b/web/src/lib/settingsTransfer.test.ts
+@@ -63,6 +63,12 @@ const NOT_SETTINGS_KEYS = new Set([
+     'hapi-share-preview-root',
+     'hapi-share-preview-scroll',
+     // Not storage keys: event names and the export file format tag
++    // Share-preview CSS class names (#1695)
++    'hapi-share-preview-fullscreen',
++    'hapi-share-hidden-content-spacer',
++    'hapi-share-export-root',
++    'hapi-share-preview-scroll',
++    'hapi-share-preview-root',
+     'hapi-web-settings',
+     'hapi-chat-shortcuts-change',
+     'hapi-color-theme-change',

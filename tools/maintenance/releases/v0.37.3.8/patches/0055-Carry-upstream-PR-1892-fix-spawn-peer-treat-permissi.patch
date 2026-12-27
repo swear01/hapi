@@ -1,0 +1,354 @@
+From 89c1c3c7dd3c79eebade70dc0de2623f923578b8 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 05:10:39 +0800
+Subject: [PATCH 55/65] Carry upstream PR #1892: fix(spawn-peer): treat
+ permissionMode default as omit so stock yolo wins
+
+Upstream head: ff9bef872b3bb2161346186cb8405bd8c189cd8b
+
+Integration: stacked PR applied from its own diff (gh pr diff); spawnPeer validation keeps the release's getPermissionModesForFlavor with peerPermissionMode, help text keeps the worktree note, NewSession test keeps the release's EffortField mock.
+---
+ cli/src/claude/utils/startHappyServer.ts     |  4 +-
+ cli/src/codex/happyMcpStdioBridge.ts         |  4 +-
+ cli/src/commands/spawnPeer.ts                |  2 +-
+ cli/src/modules/spawnPeer/spawnPeer.test.ts  |  4 +-
+ cli/src/modules/spawnPeer/spawnPeer.ts       | 15 +++--
+ shared/src/peerSpawnDefaults.test.ts         | 23 ++++++++
+ shared/src/peerSpawnDefaults.ts              |  9 ++-
+ shared/src/sessionCitation.test.ts           | 11 +++-
+ shared/src/sessionCitation.ts                |  4 +-
+ web/src/components/NewSession/index.test.tsx | 58 ++++++++++++++++++++
+ web/src/components/NewSession/index.tsx      | 16 ++++--
+ 11 files changed, 132 insertions(+), 18 deletions(-)
+
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index 0bbf7cf3a..c3c90ea3b 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -348,7 +348,9 @@ function createHapiMcpServer(
+             .describe('simple or worktree. Default simple (use directory as cwd). worktree creates a new tree from directory, which must be a git repository.'),
+         permissionMode: PermissionModeSchema.optional()
+             .describe(
+-                'Permission mode for the new session. Omit to use hub/stock default (yolo). '
++                'Permission mode for the new session. Omit to inherit hub peerSpawnDefaults, '
++                + 'falling back to stock yolo only when the hub has no override. '
++                + 'Do not pass \"default\" — treated as omit (same hub-then-stock chain). '
+                 + 'Pass only to tighten or when the operator names a mode — do not clone the parent session.'
+             ),
+         waitForReply: z.boolean().optional().describe(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION),
+diff --git a/cli/src/codex/happyMcpStdioBridge.ts b/cli/src/codex/happyMcpStdioBridge.ts
+index 67d9a5a49..4bf367c54 100644
+--- a/cli/src/codex/happyMcpStdioBridge.ts
++++ b/cli/src/codex/happyMcpStdioBridge.ts
+@@ -422,7 +422,9 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
+         .describe('simple or worktree. Default simple (use directory as cwd). worktree creates a new tree from directory.'),
+       permissionMode: PermissionModeSchema.optional()
+         .describe(
+-          'Permission mode for the new session. Omit to use hub/stock default (yolo). '
++          'Permission mode for the new session. Omit to inherit hub peerSpawnDefaults, '
++          + 'falling back to stock yolo only when the hub has no override. '
++          + 'Do not pass \"default\" — treated as omit (same hub-then-stock chain). '
+           + 'Pass only to tighten or when the operator names a mode — do not clone the parent session.'
+         ),
+       waitForReply: z.boolean().optional().describe(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION),
+diff --git a/cli/src/commands/spawnPeer.ts b/cli/src/commands/spawnPeer.ts
+index d62bf0743..ab6f143cc 100644
+--- a/cli/src/commands/spawnPeer.ts
++++ b/cli/src/commands/spawnPeer.ts
+@@ -58,7 +58,7 @@ ${chalk.bold('Options:')}
+   --effort LEVEL          Effort override (flavor-dependent; e.g. claude high)
+   --session-type TYPE     simple | worktree (default: simple; worktree creates a new tree from PATH,
+                           which must be a git repository)
+-  --permission-mode MODE  Optional; omit = hub/stock default (yolo). Pass to tighten or when named; not cloned from parent
++  --permission-mode MODE  Optional; omit (or default) = hub peerSpawnDefaults, else stock yolo. Pass to tighten or when named; not cloned from parent
+   --wait SECONDS          Active/verify timeout (default 60, or HAPI_WAIT_ACTIVE_SECS)
+   ${PEER_RECEIPT_FLAG_HELP}
+ 
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.test.ts b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+index 3d4626468..d29cbd75c 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.test.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+@@ -1637,7 +1637,7 @@ it('resolves relative directory against cwd (MCP session working directory)', as
+         expect(spawnedBody).not.toHaveProperty('effort')
+     })
+ 
+-    it('passes an explicit permissionMode and does not clone yolo', async () => {
++    it('treats permissionMode default as omit so stock yolo (bypassPermissions) wins', async () => {
+         let spawnedBody: Record<string, unknown> | undefined
+         const http = createHttpMock({
+             post: (url, body) => {
+@@ -1702,7 +1702,7 @@ it('resolves relative directory against cwd (MCP session working directory)', as
+             directory: '/tmp/project',
+             agent: 'claude',
+             sessionType: 'simple',
+-            permissionMode: 'default',
++            permissionMode: 'bypassPermissions',
+             model: 'sonnet'
+         })
+         expect(spawnedBody).not.toHaveProperty('yolo')
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.ts b/cli/src/modules/spawnPeer/spawnPeer.ts
+index 6308eb3ea..1195e52fd 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.ts
+@@ -536,6 +536,12 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
+     if (options.agent && !(CREATABLE_AGENT_FLAVORS as readonly string[]).includes(options.agent)) {
+         throw new SpawnPeerError('bad_args', `unsupported agent: ${options.agent}`)
+     }
++    // Agents often pass MCP enum "default" from habit; treat as omit so hub/stock
++    // yolo wins. Do not put this in resolvePeerSpawnConfig — machine/New Session
++    // must keep an explicit native Default selection.
++    const peerPermissionMode = options.permissionMode === 'default'
++        ? undefined
++        : options.permissionMode
+ 
+     const waitActiveSecs = options.waitActiveSecs ?? DEFAULT_WAIT_ACTIVE_SECS
+     if (!Number.isFinite(waitActiveSecs) || waitActiveSecs <= 0) {
+@@ -586,20 +592,21 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
+         : await fetchHubPeerSpawnDefaults(apiUrl, jwt, http)
+     const resolved = resolvePeerSpawnConfig({
+         agent: options.agent,
+-        permissionMode: options.permissionMode,
++        permissionMode: peerPermissionMode,
+         model: options.model,
+         effort: options.effort
+     }, hubDefaults)
+ 
+     // Validate explicit permission against the resolved agent (hub default when
+     // agent is omitted) — not a Claude preview before settings load.
++    // Use peerPermissionMode so MCP "default" (treated as omit) skips validation.
+     if (
+-        options.permissionMode
+-        && !getPermissionModesForFlavor(resolved.agent).includes(options.permissionMode)
++        peerPermissionMode
++        && !getPermissionModesForFlavor(resolved.agent).includes(peerPermissionMode)
+     ) {
+         throw new SpawnPeerError(
+             'bad_args',
+-            `permission mode ${options.permissionMode} is not supported by ${resolved.agent}`
++            `permission mode ${peerPermissionMode} is not supported by ${resolved.agent}`
+         )
+     }
+ 
+diff --git a/shared/src/peerSpawnDefaults.test.ts b/shared/src/peerSpawnDefaults.test.ts
+index a8e3bac3c..4967e9a1a 100644
+--- a/shared/src/peerSpawnDefaults.test.ts
++++ b/shared/src/peerSpawnDefaults.test.ts
+@@ -133,6 +133,29 @@ describe('resolvePeerSpawnConfig', () => {
+             effort: 'high'
+         })
+     })
++
++    it('keeps explicit permissionMode default for machine/New Session callers', () => {
++        // Peer spawn normalizes default→omit in CLI spawnPeer, not here.
++        expect(resolvePeerSpawnConfig(
++            { permissionMode: 'default' },
++            { permissionMode: 'yolo' }
++        )).toEqual({
++            agent: 'claude',
++            permissionMode: 'default',
++            model: 'sonnet'
++        })
++    })
++
++    it('still honors explicit non-default permissionMode', () => {
++        expect(resolvePeerSpawnConfig(
++            { permissionMode: 'plan' },
++            { permissionMode: 'yolo' }
++        )).toEqual({
++            agent: 'claude',
++            permissionMode: 'plan',
++            model: 'sonnet'
++        })
++    })
+ })
+ 
+ describe('PeerSpawnDefaultsSchema', () => {
+diff --git a/shared/src/peerSpawnDefaults.ts b/shared/src/peerSpawnDefaults.ts
+index 240472e6f..10efaba42 100644
+--- a/shared/src/peerSpawnDefaults.ts
++++ b/shared/src/peerSpawnDefaults.ts
+@@ -129,8 +129,13 @@ export type ResolvedPeerSpawnConfig = {
+ }
+ 
+ /**
+- * Resolve spawn-peer agent / permission / model / effort:
+- * explicit CLI/MCP args → hub settings → stock defaults.
++ * Resolve spawn-peer / machine-spawn agent / permission / model / effort:
++ * explicit args → hub settings → stock defaults.
++ *
++ * Do **not** treat `permissionMode: "default"` as omit here — New Session and
++ * POST /machines/:id/spawn use this resolver and must keep an explicit native
++ * Default selection. CLI/MCP `spawnPeer` normalizes agent-habit `"default"` to
++ * omit before calling this function.
+  */
+ export function resolvePeerSpawnConfig(
+     overrides: PeerSpawnConfigOverrides,
+diff --git a/shared/src/sessionCitation.test.ts b/shared/src/sessionCitation.test.ts
+index 24b999ec5..a7aba05ad 100644
+--- a/shared/src/sessionCitation.test.ts
++++ b/shared/src/sessionCitation.test.ts
+@@ -203,14 +203,23 @@ describe('SPAWN_PEER_TOOL_DESCRIPTION', () => {
+         expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).not.toMatch(/strip/)
+     })
+ 
+-    it('teaches omit permissionMode = yolo default, not approval-gated default', () => {
++    it('teaches omit permissionMode = hub then stock yolo, not approval-gated default', () => {
+         expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/yolo/)
+         expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/omit/)
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/hub peerspawndefaults/)
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/falling back to stock yolo/)
+         expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).not.toMatch(
+             /pass permissionmode only when the operator asked/
+         )
+     })
+ 
++    it('warns agents not to pass permissionMode default (treated as omit / hub-then-stock)', () => {
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/do not pass permissionmode/)
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/"default"/)
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/hub-then-stock/)
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).not.toMatch(/use stock\)/)
++    })
++
+     it('forbids inventing peer titles and teaches Parent UUID stamp', () => {
+         expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/never invent/)
+         expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/parent/)
+diff --git a/shared/src/sessionCitation.ts b/shared/src/sessionCitation.ts
+index cd618fb9c..e997ae623 100644
+--- a/shared/src/sessionCitation.ts
++++ b/shared/src/sessionCitation.ts
+@@ -44,8 +44,8 @@ export const SPAWN_PEER_TOOL_DESCRIPTION =
+     'Returns the new sessionId + name. Fails if the remit does not land (a sessionId with 0 user messages is a failed spawn). ' +
+     'Do not call POST /api/machines/.../spawn with a message field - the hub rejects it. Use spawn_peer to create and deliver the remit. ' +
+     'Prefer this (or `hapi spawn-peer`) over JWT+curl. Same hub/namespace as this session. ' +
+-    'Default permissionMode is yolo via hub peerSpawnDefaults / stock - omit the field to keep that default so peers work without approval prompts. ' +
+-    'Pass permissionMode only to tighten (e.g. default/plan) or when the operator names a mode; do not clone the parent session\'s mode. ' +
++    'Omit permissionMode to inherit hub peerSpawnDefaults.permissionMode, falling back to stock yolo only when the hub has no override. ' +
++    'Do not pass permissionMode \"default\" (treated as omit — same hub-then-stock chain, not an unconditional stock yolo). Pass permissionMode only to tighten (e.g. plan/ask) or when the operator names a mode; do not clone the parent session\'s mode. ' +
+     'When agent/model are omitted, resolves from hub peerSpawnDefaults (Settings → General → Agents), then stock (claude + sonnet). ' +
+     'In-session calls auto-stamp a durable Parent [title](/sessions/<uuid>) chip for this session onto the remit (fail-closed if parent id is missing). ' +
+     PEER_IDENTITY_UUID_RULE
+diff --git a/web/src/components/NewSession/index.test.tsx b/web/src/components/NewSession/index.test.tsx
+index 7409a158d..12ffcc8a3 100644
+--- a/web/src/components/NewSession/index.test.tsx
++++ b/web/src/components/NewSession/index.test.tsx
+@@ -307,6 +307,9 @@ vi.mock('./EffortField', () => ({
+                 {props.agyOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+             </select> : null}
+             <div data-testid="opencode-variants">{props.opencodeVariantOptions?.join(',') ?? 'static'}</div>
++            <button type="button" data-testid="effort-high" onClick={() => props.onEffortChange('high')}>
++                high
++            </button>
+             <button type="button" data-testid="reasoning" onClick={() => props.onReasoningEffortChange('max')}>
+                 {props.reasoningEffort}
+             </button>
+@@ -2482,6 +2485,61 @@ describe('NewSession launch preferences', () => {
+         })
+     })
+ 
++    it('keeps Claude after an explicit effort pick when hub settings resolve late with Codex', async () => {
++        localStorage.clear()
++        let resolveSettings!: (value: unknown) => void
++        const deferred = new Promise((resolve) => {
++            resolveSettings = resolve
++        })
++        const slowApi = {
++            getHubSettings: vi.fn(() => deferred)
++        } as unknown as ApiClient
++        mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'session-1' })
++
++        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
++        render(
++            <QueryClientProvider client={client}>
++                <NewSession
++                    api={slowApi}
++                    machines={[machine]}
++                    initialMachineId="machine-1"
++                    initialDirectory="C:\\repo"
++                    onSuccess={mocks.onSuccess}
++                    onCancel={() => {}}
++                />
++            </QueryClientProvider>
++        )
++
++        expect(screen.getByDisplayValue('claude')).toBeChecked()
++        fireEvent.click(screen.getByTestId('effort-high'))
++        expect(screen.getByTestId('launch-effort')).toHaveTextContent('high')
++
++        await act(async () => {
++            resolveSettings({
++                sessionSummaryContract: false,
++                sessionSummaryInChat: false,
++                peerSpawnDefaults: {
++                    agent: 'codex',
++                    permissionMode: 'read-only',
++                    models: { codex: 'gpt-5' }
++                }
++            })
++            await deferred
++        })
++
++        await waitFor(() => {
++            expect(screen.getByDisplayValue('claude')).toBeChecked()
++            expect(screen.getByTestId('launch-effort')).toHaveTextContent('high')
++        })
++        await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
++        fireEvent.click(screen.getByTestId('create'))
++        await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('session-1'))
++        expect(mocks.spawnSession).toHaveBeenCalledWith(expect.objectContaining({
++            agent: 'claude',
++            effort: 'high'
++        }))
++    })
++
+     it('keeps an explicit Claude model when hub settings resolve late with Codex', async () => {
+         localStorage.clear()
+         let resolveSettings!: (value: unknown) => void
+diff --git a/web/src/components/NewSession/index.tsx b/web/src/components/NewSession/index.tsx
+index 1473594f9..502bb3e70 100644
+--- a/web/src/components/NewSession/index.tsx
++++ b/web/src/components/NewSession/index.tsx
+@@ -158,6 +158,7 @@ export function NewSession(props: {
+     const editedPermissionRef = useRef(false)
+     const editedAgentRef = useRef(false)
+     const editedModelRef = useRef(false)
++    const editedEffortRef = useRef(false)
+     const [cursorSelectedBase, setCursorSelectedBase] = useState('auto')
+     const pendingCursorBaseRef = useRef<string | null>(null)
+     const [effort, setEffort] = useState<LaunchEffort>('auto')
+@@ -379,12 +380,13 @@ export function NewSession(props: {
+         seededFromHubRef.current = true
+         const seeded = seedNewSessionFromPeerSpawnDefaults(hubPeerSpawnDefaults)
+         const { hasStickyAgent, hasStickyYolo } = initialStickyPreferences
+-        // If the operator already edited permission/Yolo/model, do not swap the
+-        // agent — agent-change effects would wipe the restrictive choice.
++        // If the operator already edited permission/Yolo/model/effort, do not
++        // swap the agent — agent-change effects would wipe the explicit choice.
+         const applyHubAgent = !hasStickyAgent
+             && !editedAgentRef.current
+             && !editedPermissionRef.current
+             && !editedModelRef.current
++            && !editedEffortRef.current
+         if (applyHubAgent) {
+             setAgent(seeded.agent)
+         }
+@@ -2616,9 +2618,15 @@ export function NewSession(props: {
+                 <EffortField
+                     agent={agent}
+                     effort={effort}
+-                    onEffortChange={setEffort}
++                    onEffortChange={(value) => {
++                        editedEffortRef.current = true
++                        setEffort(value as LaunchEffort)
++                    }}
+                     reasoningEffort={modelReasoningEffort}
+-                    onReasoningEffortChange={setModelReasoningEffort}
++                    onReasoningEffortChange={(value) => {
++                        editedEffortRef.current = true
++                        setModelReasoningEffort(value as CodexReasoningEffort)
++                    }}
+                     isDisabled={isFormDisabled || (agent === 'codex' && codexModelsState.isLoading)}
+                     grokOptions={agent === 'grok' ? grokEffortOptions : undefined}
+                     agyOptions={agyEffortOptions}
+-- 
+2.54.0 (Apple Git-157)
+

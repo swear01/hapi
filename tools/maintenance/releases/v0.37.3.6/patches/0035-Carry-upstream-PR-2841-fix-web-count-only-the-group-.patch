@@ -1,0 +1,93 @@
+From 2b54b23cbeeca231cedc24d67b7839fbb37e31fc Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Tue, 8 Dec 2026 17:21:59 +0800
+Subject: [PATCH 35/62] Carry upstream PR #2841: fix(web): count only the group
+ members the list shows
+
+Source-PR: tiann/hapi#2841 @ ee31fbac60230e7235f34c7a4b7fd449658615f9
+---
+ docs/guide/session-list.md                    |  2 +-
+ .../components/SessionList.groups.test.tsx    | 19 +++++++++++++++++++
+ web/src/components/SessionList.tsx            | 16 +++++++++++-----
+ 3 files changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/docs/guide/session-list.md b/docs/guide/session-list.md
+index 0a3b648c7..e786a69a3 100644
+--- a/docs/guide/session-list.md
++++ b/docs/guide/session-list.md
+@@ -72,7 +72,7 @@ A session that spawns other sessions with [`spawn_peer`](./peer-sessions.md#sess
+ - A member in another directory or on another machine still appears under its leader, with its own project and machine on the row.
+ - The group is placed by its leader: the leader's project folder, pin, and position in the order. Member activity does not move it.
+ - With **Pin in-progress sessions**, a group moves to **In progress** when its leader or any member qualifies. Members do not move there on their own.
+-- Search and filters apply to members too. A matching member is shown under its leader even when the leader itself does not match, and member lists are open while a search or **Unread only** is active.
++- Search and filters apply to members too. A matching member is shown under its leader even when the leader itself does not match, and member lists are open while a search or **Unread only** is active. The member count is the number of members listed under the leader, so members the current view hides are not counted. When none are listed there, the line is plain text and counts the globally pinned members that pass the current filters. A leader whose members are all hidden, such as archived members under **Show → Active only**, has no member line.
+ - Opening a member opens its list. A member you pinned globally stays in the pinned section.
+ - If the leader is deleted, or hidden by the **Show** setting, its members appear as ordinary rows.
+ 
+diff --git a/web/src/components/SessionList.groups.test.tsx b/web/src/components/SessionList.groups.test.tsx
+index 640434c20..3281e5457 100644
+--- a/web/src/components/SessionList.groups.test.tsx
++++ b/web/src/components/SessionList.groups.test.tsx
+@@ -313,6 +313,25 @@ describe('SessionList session groups', () => {
+         expect(pinned.getByRole('button', { name: /1 member\b/ })).toBeInTheDocument()
+         expect(within(screen.getByTestId('blocked-section')).getByRole('button', { name: /Update docs/ })).toBeInTheDocument()
+     })
++
++    it('counts only the members the current filter shows', () => {
++        localStorage.setItem('hapi-session-list-status', 'active')
++        const archived = (session: SessionSummary): SessionSummary => ({
++            ...session,
++            active: false,
++            metadata: { ...session.metadata!, lifecycleState: 'archived' },
++        })
++        const [leader, memberA, memberB] = groupSessions() as [SessionSummary, SessionSummary, SessionSummary]
++
++        // Every member archived: no count for rows the Active view cannot show.
++        const view = renderList([leader, archived(memberA), archived(memberB)])
++        expect(screen.getByRole('button', { name: /Release leader/ })).toBeInTheDocument()
++        expect(screen.queryByTestId('session-group-summary')).not.toBeInTheDocument()
++        view.unmount()
++
++        renderList([leader, memberA, archived(memberB)])
++        expect(screen.getByRole('button', { name: /1 member\b/ })).toBeInTheDocument()
++    })
+ })
+ 
+ function openLeaderMenu() {
+diff --git a/web/src/components/SessionList.tsx b/web/src/components/SessionList.tsx
+index 5bde1e152..ea36d898a 100644
+--- a/web/src/components/SessionList.tsx
++++ b/web/src/components/SessionList.tsx
+@@ -3448,6 +3448,8 @@ export function SessionList(props: {
+     const topLevelSessions = sessionGroupLayout.topLevel
+     // Whole groups, for actions that reach members the list is not showing.
+     const allGroupMembersByLeader = useMemo(() => collectGroupMembers(props.sessions), [props.sessions])
++    // Members the current filters show, nested here or pinned elsewhere.
++    const shownGroupMembersByLeader = useMemo(() => collectGroupMembers(machineFilteredSessions), [machineFilteredSessions])
+     const groupMembersByLeader = sessionGroupLayout.membersByLeader
+     // Folders track the selected row; for a selected member that is its leader.
+     const folderSelectedId = (selectedSessionId ? sessionGroupLayout.leaderIdByMember.get(selectedSessionId) : undefined)
+@@ -3990,11 +3992,15 @@ export function SessionList(props: {
+             .filter((member) => !blockedSectionIds.has(member.id))
+         const allMembers = allGroupMembersByLeader.get(leader.id) ?? []
+         if (members.length === 0) {
+-            // Every member is pinned elsewhere, filtered out, or blocked and
+-            // floated to its own section. The leader still leads a group, so
+-            // the count and the group action stay.
+-            return allMembers.length === 0 ? {} : {
+-                groupSummary: { memberCount: allMembers.length, waiting: 0, working: 0, unread: 0, open: null },
++            if (allMembers.length === 0) return {}
++            // Nothing is nested here. Members pinned elsewhere still count;
++            // members the filters hide, or that float to Blocked (#2730), do not,
++            // so the count never names rows this group cannot show. The group
++            // action stays either way.
++            const shownCount = (shownGroupMembersByLeader.get(leader.id) ?? [])
++                .filter((member) => !blockedSectionIds.has(member.id)).length
++            return shownCount === 0 ? { groupMembers: allMembers } : {
++                groupSummary: { memberCount: shownCount, waiting: 0, working: 0, unread: 0, open: null },
+                 groupMembers: allMembers,
+             }
+         }
+-- 
+2.54.0 (Apple Git-157)
+

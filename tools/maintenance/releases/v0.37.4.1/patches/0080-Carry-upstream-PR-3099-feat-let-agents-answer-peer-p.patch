@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 17:58:52 +0000
+Subject: [PATCH 80/87] Carry upstream PR #3099: feat: let agents answer peer
+ permissions and delete sessions over MCP
+
+Upstream-PR: tiann/hapi#3099
+Source-head: fdc47a5edcc7077dbf1f22868e2e9730f161b442
+---
+ cli/src/agy/agyAcpRemoteLauncher.test.ts      |  4 +-
+ cli/src/agy/utils/systemPrompt.test.ts        |  2 +
+ cli/src/agy/utils/systemPrompt.ts             |  4 +-
+ cli/src/claude/utils/startHappyServer.test.ts | 10 +++++
+ cli/src/claude/utils/startHappyServer.ts      | 18 ++++++--
+ cli/src/codex/happyMcpStdioBridge.test.ts     |  4 ++
+ cli/src/codex/happyMcpStdioBridge.ts          | 18 ++++++++
+ .../codex/utils/buildHapiMcpBridge.test.ts    |  6 ++-
+ cli/src/codex/utils/buildHapiMcpBridge.ts     |  6 +--
+ cli/src/modules/common/peerTools.ts           |  6 ++-
+ .../permission/BasePermissionHandler.test.ts  | 12 +++--
+ .../permission/BasePermissionHandler.ts       |  2 +
+ .../sessionControl/sessionControlMcp.ts       | 45 +++++++++++++++++++
+ cli/src/pi/hapiExtension.test.ts              |  2 +
+ cli/src/pi/hapiExtension.ts                   |  8 +++-
+ cli/src/pi/runPi.test.ts                      |  2 +
+ cli/src/pi/runPi.ts                           |  7 +--
+ docs/guide/agents.md                          |  2 +-
+ docs/guide/configuration.md                   |  2 +-
+ docs/guide/how-it-works.md                    |  2 +-
+ docs/guide/peer-sessions.md                   |  6 ++-
+ 21 files changed, 139 insertions(+), 29 deletions(-)
+ create mode 100644 cli/src/modules/sessionControl/sessionControlMcp.ts
+
+diff --git a/cli/src/agy/agyAcpRemoteLauncher.test.ts b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+index 30a94fbd626efbcc3797b45dd874014716390a85..34c98f0ac73fb7abb546d4f094dff716b99f3427 100644
+--- a/cli/src/agy/agyAcpRemoteLauncher.test.ts
++++ b/cli/src/agy/agyAcpRemoteLauncher.test.ts
+@@ -3594,7 +3594,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+         expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
+             workingDirectory: '/tmp/agy-project',
+             skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' },
+-            enabledTools: ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer']
++            enabledTools: ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer', 'answer_peer_permission', 'delete_peer']
+         });
+ 
+         const expectedMcpServers = [{
+@@ -3662,7 +3662,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
+         await vi.waitFor(() => expect(backend2.resumeSessionConfigs).toHaveLength(1));
+ 
+         expect(mcpBridgeHarness.calls.map((call) => (call.options as { enabledTools: string[] }).enabledTools)).toEqual([
+-            ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
++            ['change_title', 'session_job', 'skill_lookup', 'list_peers', 'ping_peer', 'inspect_peer', 'spawn_peer', 'answer_peer_permission', 'delete_peer'],
+             ['change_title', 'session_job', 'skill_lookup']
+         ]);
+         // The peer-enabled bridge is gone before the older runtime starts.
+diff --git a/cli/src/agy/utils/systemPrompt.test.ts b/cli/src/agy/utils/systemPrompt.test.ts
+index 640689ecb338732c5f5f9f70a418df2d7229b170..906daacbe6d3a574d10481333518666bae56aad8 100644
+--- a/cli/src/agy/utils/systemPrompt.test.ts
++++ b/cli/src/agy/utils/systemPrompt.test.ts
+@@ -75,7 +75,9 @@ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary',
+         const toolsArgIdx = bridge.mcpServers.hapi.args.indexOf('--tools');
+         expect(toolsArgIdx).toBeGreaterThanOrEqual(0);
+         expect(bridge.mcpServers.hapi.args[toolsArgIdx + 1]?.split(',').sort()).toEqual([
++            'answer_peer_permission',
+             'change_title',
++            'delete_peer',
+             'inspect_peer',
+             'list_peers',
+             'ping_peer',
+diff --git a/cli/src/agy/utils/systemPrompt.ts b/cli/src/agy/utils/systemPrompt.ts
+index 62fcf926c2e8893f732bd3ff93f5b3ff2c258392..d615666cf839f2d5303b2405d16308be46371b00 100644
+--- a/cli/src/agy/utils/systemPrompt.ts
++++ b/cli/src/agy/utils/systemPrompt.ts
+@@ -26,7 +26,9 @@ export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+     'list_peers',
+     'ping_peer',
+     'inspect_peer',
+-    'spawn_peer'
++    'spawn_peer',
++    'answer_peer_permission',
++    'delete_peer'
+ ] as const;
+ 
+ /**
+diff --git a/cli/src/claude/utils/startHappyServer.test.ts b/cli/src/claude/utils/startHappyServer.test.ts
+index 4add7d653273cc83e14f5f8d70720f37acd3cba1..85f3ec5072201ad6f257d688399440e91c0cf55c 100644
+--- a/cli/src/claude/utils/startHappyServer.test.ts
++++ b/cli/src/claude/utils/startHappyServer.test.ts
+@@ -133,7 +133,9 @@ describe('startHappyServer skill_lookup', () => {
+         const tools = await mcp.listTools()
+ 
+         expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
++            'answer_peer_permission',
+             'change_title',
++            'delete_peer',
+             'display_image',
+             'display_media',
+             'display_video',
+@@ -501,10 +503,14 @@ describe('startHappyServer skill_lookup', () => {
+             'ping_peer',
+             'inspect_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'session_job',
+             'session_waiting',
+         ])
+         expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
++            'answer_peer_permission',
++            'delete_peer',
+             'display_image',
+             'display_media',
+             'display_video',
+@@ -1186,6 +1192,8 @@ describe('toClaudeAllowedHapiMcpTools', () => {
+             'ping_peer',
+             'inspect_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'session_job',
+             'session_waiting',
+             'skill_lookup'
+@@ -1735,7 +1743,9 @@ describe('startHappyServer default tool budget', () => {
+         const tools = await client.listTools()
+         const names = tools.tools.map((tool) => tool.name).sort()
+         expect(names).toEqual([
++            'answer_peer_permission',
+             'change_title',
++            'delete_peer',
+             'display_image',
+             'display_media',
+             'display_video',
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index 3d80e979bc4e72d3be209ad437a545c104e60db6..1a0e9d708807fa6fc289295f4798b853e4cc0544 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -34,7 +34,7 @@ import {
+     parseDisplayLinksToolInput,
+     toSessionSummaryMetadata,
+ } from '@hapi/protocol'
+-import { isPeerToolsDisabled } from "@/modules/common/peerTools";
++import { isPeerToolsDisabled, PEER_TOOL_NAMES } from "@/modules/common/peerTools";
+ import {
+     DISPLAY_LINKS_MCP_AUTH_ARG,
+     DisplayLinksUnauthorizedError,
+@@ -103,6 +103,7 @@ import {
+     sessionWaitingInputSchema,
+     type SessionWaitingToolArgs,
+ } from "@/modules/sessionWaiting/sessionWaitingMcp";
++import { SESSION_CONTROL_TOOLS } from "@/modules/sessionControl/sessionControlMcp";
+ import { SpawnPeerError, spawnPeer } from "@/modules/spawnPeer/spawnPeer";
+ 
+ export type HapiMcpToolName =
+@@ -117,6 +118,8 @@ export type HapiMcpToolName =
+     | 'ping_peer'
+     | 'inspect_peer'
+     | 'spawn_peer'
++    | 'answer_peer_permission'
++    | 'delete_peer'
+     | 'session_job'
+     | 'session_waiting'
+     | 'skill_lookup';
+@@ -364,13 +367,16 @@ const CLAUDE_MANUAL_APPROVAL_HAPI_TOOLS = new Set([
+     'display_video',
+     'ping_peer',
+     'inspect_peer',
+-    'spawn_peer'
++    'spawn_peer',
++    'answer_peer_permission',
++    'delete_peer'
+ ]);
+ 
+ /**
+  * Map HAPI MCP tool names to Claude `--allowedTools` entries.
+  * Keeps `display_media` / `display_video` (arbitrary local-path readers), `ping_peer`,
+- * `inspect_peer`, and `spawn_peer` off the auto-allow list so they still prompt.
++ * `inspect_peer`, `spawn_peer`, `answer_peer_permission` and `delete_peer` off the
++ * auto-allow list so they still prompt.
+  * `list_peers` / `search_peers` stay allowed (discovery shortlist / keyword inventory).
+  */
+ export function toClaudeAllowedHapiMcpTools(toolNames: string[]): string[] {
+@@ -1048,6 +1054,10 @@ function createHapiMcpServer(
+             }
+         });
+ 
++        for (const tool of SESSION_CONTROL_TOOLS) {
++            registerTool(tool.name, tool.config, tool.run);
++        }
++
+         registerTool('inspect_peer', {
+             description: INSPECT_PEER_TOOL_DESCRIPTION,
+             title: 'Inspect Peer Session',
+@@ -1269,7 +1279,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+         toolNames.push(buildDisplayLinksToolName(client.sessionId));
+     }
+     if (!peerToolsDisabled) {
+-        for (const name of ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'] as const) {
++        for (const name of PEER_TOOL_NAMES) {
+             if (includeTool(name)) toolNames.push(name);
+         }
+     }
+diff --git a/cli/src/codex/happyMcpStdioBridge.test.ts b/cli/src/codex/happyMcpStdioBridge.test.ts
+index 4a0b0a5ac3810938486a5d8ee5c0d4d49f2ca791..8797d6a04d51b608cd56acf39aaba7119bc92896 100644
+--- a/cli/src/codex/happyMcpStdioBridge.test.ts
++++ b/cli/src/codex/happyMcpStdioBridge.test.ts
+@@ -728,7 +728,9 @@ setInterval(() => {}, 1000)
+ 
+         // Defaults include peer + session_job tools from upstream; link_pr stays opt-in.
+         expect([...harness.tools.keys()].sort()).toEqual([
++            'answer_peer_permission',
+             'change_title',
++            'delete_peer',
+             'display_image',
+             'display_media',
+             'display_video',
+@@ -892,6 +894,8 @@ setInterval(() => {}, 1000)
+             'session_waiting',
+             'ping_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'inspect_peer',
+             'list_peers',
+             'search_peers',
+diff --git a/cli/src/codex/happyMcpStdioBridge.ts b/cli/src/codex/happyMcpStdioBridge.ts
+index 8f8dd9fc3356dad62071250af85ce55da485ff97..acad17276aca704943a6d34b9911a5e3754c3faf 100644
+--- a/cli/src/codex/happyMcpStdioBridge.ts
++++ b/cli/src/codex/happyMcpStdioBridge.ts
+@@ -41,6 +41,7 @@ import {
+ import { CREATABLE_AGENT_FLAVORS } from '@hapi/protocol/modes';
+ import { PermissionModeSchema } from '@hapi/protocol/schemas';
+ import { isPeerToolsDisabled, PEER_TOOL_NAMES } from '@/modules/common/peerTools';
++import { SESSION_CONTROL_TOOLS } from '@/modules/sessionControl/sessionControlMcp';
+ import {
+   overlayOwnerAllowsDisplayLinks,
+   overlayOwnerGenerationStillLive,
+@@ -73,6 +74,8 @@ const DEFAULT_TOOL_NAMES = [
+   'ping_peer',
+   'inspect_peer',
+   'spawn_peer',
++  'answer_peer_permission',
++  'delete_peer',
+   SESSION_JOB_TOOL_NAME,
+   SESSION_WAITING_TOOL_NAME,
+ ];
+@@ -687,6 +690,21 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
+       );
+     }
+ 
++    for (const { name, config } of SESSION_CONTROL_TOOLS) {
++      if (!toolNames.has(name)) continue;
++      server.registerTool<any, any>(name, config, async (args: Record<string, unknown>) => {
++        try {
++          const client = await ensureHttpClient();
++          return await client.callTool({ name, arguments: args }) as any;
++        } catch (error) {
++          return {
++            content: [{ type: 'text' as const, text: `${name} failed: ${error instanceof Error ? error.message : String(error)}` }],
++            isError: true,
++          };
++        }
++      });
++    }
++
+     const inspectPeerInputSchema: z.ZodTypeAny = z.object({
+       sessionIdPrefix: z.string().trim().min(1).describe(SESSION_ID_PREFIX_PARAM_DESCRIPTION),
+       messageLimit: z.number().int().min(1).max(100).optional().describe(
+diff --git a/cli/src/codex/utils/buildHapiMcpBridge.test.ts b/cli/src/codex/utils/buildHapiMcpBridge.test.ts
+index 9b18c7c62d4f0f46441758a06b41b4b608f1c596..0d90e555a977def8234ef46f8cd43a73635947ed 100644
+--- a/cli/src/codex/utils/buildHapiMcpBridge.test.ts
++++ b/cli/src/codex/utils/buildHapiMcpBridge.test.ts
+@@ -33,6 +33,8 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
+             'ping_peer',
+             'inspect_peer',
+             'spawn_peer',
++            'answer_peer_permission',
++            'delete_peer',
+             'session_job',
+             'session_waiting',
+             ...(options.skillLookup ? ['skill_lookup'] as const : []),
+@@ -103,7 +105,7 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             '--url',
+             'http://127.0.0.1:43006/',
+             '--tools',
+-            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,session_job,session_waiting,skill_lookup',
++            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting,skill_lookup',
+             '--hapi-session-id',
+             'hub-session-1',
+         ])
+@@ -140,7 +142,7 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             '--url',
+             'http://127.0.0.1:43006/',
+             '--tools',
+-            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,session_job,session_waiting',
++            'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting',
+             '--hapi-session-id',
+             'hub-session-1',
+         ])
+diff --git a/cli/src/codex/utils/buildHapiMcpBridge.ts b/cli/src/codex/utils/buildHapiMcpBridge.ts
+index 5648c97dc897ffd76c764b211797ba8bc754685f..68b0eb581d95637cdb498f2bbd22d251a58696c0 100644
+--- a/cli/src/codex/utils/buildHapiMcpBridge.ts
++++ b/cli/src/codex/utils/buildHapiMcpBridge.ts
+@@ -166,9 +166,9 @@ export async function buildHapiMcpBridge(
+             approval_mode: 'approve'
+         };
+     }
+-    // ping_peer / inspect_peer / spawn_peer are registered on the HTTP MCP
+-    // server / stdio bridge, but are not auto-approved: they target another
+-    // session (resume + inject, read peer histories, or create + inject).
++    // The other peer tools are registered on the HTTP MCP server / stdio bridge,
++    // but are not auto-approved: they target another session (resume + inject,
++    // read histories, create + inject, answer its permission requests or delete it).
+     if (options.skillLookup && enabledTools.has('skill_lookup')) {
+         tools.skill_lookup = {
+             approval_mode: 'approve'
+diff --git a/cli/src/modules/common/peerTools.ts b/cli/src/modules/common/peerTools.ts
+index 62487976f4a259c7105efb4d9bf7e7ab2f9d04ac..eb4c54ae6272f5ff9c628d13c64ad19f4b04239b 100644
+--- a/cli/src/modules/common/peerTools.ts
++++ b/cli/src/modules/common/peerTools.ts
+@@ -1,6 +1,6 @@
+ /**
+  * Kill switch for the peer-session MCP tools (`list_peers` / `search_peers` /
+- * `inspect_peer` / `ping_peer` / `spawn_peer`).
++ * `inspect_peer` / `ping_peer` / `spawn_peer` / `answer_peer_permission` / `delete_peer`).
+  *
+  * Set `HAPI_DISABLE_PEER_TOOLS=1` in the runner environment to stop wrapped
+  * agents from browsing, messaging, or spawning other HAPI sessions:
+@@ -12,7 +12,9 @@
+  * variable unset in their interactive shell keep full CLI access.
+  */
+ 
+-export const PEER_TOOL_NAMES = ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'] as const;
++export const PEER_TOOL_NAMES = [
++    'list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer', 'answer_peer_permission', 'delete_peer'
++] as const;
+ 
+ export function isPeerToolsDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+     return ['true', '1', 'yes'].includes((env.HAPI_DISABLE_PEER_TOOLS ?? '').toLowerCase());
+diff --git a/cli/src/modules/common/permission/BasePermissionHandler.test.ts b/cli/src/modules/common/permission/BasePermissionHandler.test.ts
+index 1c63c0a0a85b14694d9aaa395da06761665700a9..772bf9b233eb7e55bbe3ef53ff3ab8063319830d 100644
+--- a/cli/src/modules/common/permission/BasePermissionHandler.test.ts
++++ b/cli/src/modules/common/permission/BasePermissionHandler.test.ts
+@@ -70,12 +70,14 @@ describe('resolveToolAutoApprovalDecision ping_peer', () => {
+     })
+ })
+ 
+-describe('resolveToolAutoApprovalDecision spawn_peer', () => {
++describe('resolveToolAutoApprovalDecision peer tools', () => {
+     it.each([
+         'spawn_peer',
+         'mcp__hapi__spawn_peer',
+         'hapi_spawn_peer',
+-        'Spawn Peer Session'
++        'Spawn Peer Session',
++        'answer_peer_permission',
++        'Delete Peer Session'
+     ])('does not auto-approve %s in default mode', (toolName) => {
+         expect(resolveToolAutoApprovalDecision('default', toolName, 'call-1')).toBeNull()
+     })
+@@ -84,7 +86,11 @@ describe('resolveToolAutoApprovalDecision spawn_peer', () => {
+         'spawn_peer',
+         'mcp__hapi__spawn_peer',
+         'hapi_spawn_peer',
+-        'Spawn Peer Session'
++        'Spawn Peer Session',
++        'answer_peer_permission',
++        'Answer Peer Permission',
++        'delete_peer',
++        'Delete Peer Session'
+     ])('does not auto-approve %s in read-only mode', (toolName) => {
+         expect(resolveToolAutoApprovalDecision('read-only', toolName, 'call-1')).toBeNull()
+     })
+diff --git a/cli/src/modules/common/permission/BasePermissionHandler.ts b/cli/src/modules/common/permission/BasePermissionHandler.ts
+index e9cc545984f69ad6834bdadaea4ccbf38d910c26..ab99608961c1f962841647599a5176b62fb83a91 100644
+--- a/cli/src/modules/common/permission/BasePermissionHandler.ts
++++ b/cli/src/modules/common/permission/BasePermissionHandler.ts
+@@ -114,6 +114,8 @@ const SENSITIVE_TOOL_NAME_HINTS = [
+     'inspect peer',
+     'spawn_peer',
+     'spawn peer',
++    'answer_peer_permission',
++    'answer peer permission',
+ ];
+ const AUTO_APPROVE_WRITE_TOOL_HINTS = [
+     'write',
+diff --git a/cli/src/modules/sessionControl/sessionControlMcp.ts b/cli/src/modules/sessionControl/sessionControlMcp.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..21046bb54e442889825ff936772edb13a6260fe7
+--- /dev/null
++++ b/cli/src/modules/sessionControl/sessionControlMcp.ts
+@@ -0,0 +1,45 @@
++import { z } from 'zod'
++import { SESSION_ID_PREFIX_PARAM_DESCRIPTION } from '@hapi/protocol/sessionCitation'
++import { controlSession, type SessionAction } from './sessionControl'
++
++const sessionIdPrefix = z.string().trim().min(1).describe(SESSION_ID_PREFIX_PARAM_DESCRIPTION)
++const answerInput = z.object({
++    sessionIdPrefix,
++    requestId: z.string().min(1).describe('Id of the pending request, as shown by inspect_peer'),
++    approve: z.boolean().describe('true approves this one request, false denies it')
++})
++const deleteInput = z.object({ sessionIdPrefix })
++
++async function run(sessionIdPrefix: string, action: SessionAction) {
++    try {
++        const { sessionId, name } = await controlSession(sessionIdPrefix, action)
++        return { content: [{ type: 'text' as const, text: `${action.type}: OK - ${sessionId} (${name})` }], isError: false }
++    } catch (error) {
++        return { content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }], isError: true }
++    }
++}
++
++/** Like spawn_peer, these are never pre-approved: the permission mode of the calling session decides. */
++export const SESSION_CONTROL_TOOLS = [
++    {
++        name: 'answer_peer_permission',
++        config: {
++            title: 'Answer Peer Permission',
++            description: 'Answer a pending permission request of another session. Read it with inspect_peer first.',
++            inputSchema: answerInput as z.ZodTypeAny
++        },
++        run: async (args: unknown) => {
++            const { sessionIdPrefix, requestId, approve } = answerInput.parse(args)
++            return run(sessionIdPrefix, { type: approve ? 'approve' : 'deny', requestId })
++        }
++    },
++    {
++        name: 'delete_peer',
++        config: {
++            title: 'Delete Peer Session',
++            description: 'Permanently delete an inactive HAPI session. Only one you started or the user named.',
++            inputSchema: deleteInput as z.ZodTypeAny
++        },
++        run: async (args: unknown) => run(deleteInput.parse(args).sessionIdPrefix, { type: 'delete' })
++    }
++] as const
+diff --git a/cli/src/pi/hapiExtension.test.ts b/cli/src/pi/hapiExtension.test.ts
+index 73f9d70286f703f72fd1466c26b1301220a8e930..c54c18c0ce55c1bcf2140254cbea953617aa94c1 100644
+--- a/cli/src/pi/hapiExtension.test.ts
++++ b/cli/src/pi/hapiExtension.test.ts
+@@ -176,6 +176,8 @@ describe('pi peer MCP integration', () => {
+         'mcp__hapi__inspect_peer',
+         'mcp__hapi__ping_peer',
+         'mcp__hapi__spawn_peer',
++        'mcp__hapi__answer_peer_permission',
++        'mcp__hapi__delete_peer',
+     ])('requires confirmation for %s', async (toolName) => {
+         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+         const harness = loadExtension();
+diff --git a/cli/src/pi/hapiExtension.ts b/cli/src/pi/hapiExtension.ts
+index cffcd787db58ac22a4400fb58aefc4f5dee65ba4..e9d4f47c74258efb6eb3903d5516baf6983a94ef 100644
+--- a/cli/src/pi/hapiExtension.ts
++++ b/cli/src/pi/hapiExtension.ts
+@@ -46,12 +46,16 @@ const PEER_TOOL_NAMES = Object.freeze({
+     ping: 'mcp__hapi__ping_peer',
+     spawn: 'mcp__hapi__spawn_peer',
+     list: 'mcp__hapi__list_peers',
+-    search: 'mcp__hapi__search_peers'
++    search: 'mcp__hapi__search_peers',
++    answer: 'mcp__hapi__answer_peer_permission',
++    remove: 'mcp__hapi__delete_peer'
+ });
+ const PEER_TOOL_APPROVALS = Object.freeze({
+     [PEER_TOOL_NAMES.inspect]: 'Read metadata and recent messages from another HAPI session?',
+     [PEER_TOOL_NAMES.ping]: 'Send a message to another HAPI session?',
+-    [PEER_TOOL_NAMES.spawn]: 'Create a new HAPI session with an injected work request?'
++    [PEER_TOOL_NAMES.spawn]: 'Create a new HAPI session with an injected work request?',
++    [PEER_TOOL_NAMES.answer]: 'Answer a permission request of another HAPI session?',
++    [PEER_TOOL_NAMES.remove]: 'Permanently delete another HAPI session?'
+ });
+ const SEARCH_PEERS_TOOL_DESCRIPTION = ${JSON.stringify('Search peer HAPI sessions on the same hub/namespace by keyword (name, summary/displayed title, path, agentSessionId, id). Not bounded by list_peers recency — finds quiet/aged sessions. Returns a dense table: legend `# id a=active|i=inactive flavor title` then one row per hit (full UUID; a=active i=inactive — same as list_peers, not "idle"; title truncated). Prefer this over /proc→SQLite archaeology. Then call inspect_peer / ping_peer with a returned id.')};
+ 
+diff --git a/cli/src/pi/runPi.test.ts b/cli/src/pi/runPi.test.ts
+index 932312025f5808bf999d914cc7f0e39a658024c4..bffaeb140c1679460249d49b060baeed99322c42 100644
+--- a/cli/src/pi/runPi.test.ts
++++ b/cli/src/pi/runPi.test.ts
+@@ -275,6 +275,8 @@ describe('runPi startup', () => {
+                 'ping_peer',
+                 'inspect_peer',
+                 'spawn_peer',
++                'answer_peer_permission',
++                'delete_peer',
+             ],
+         });
+         expect(harness.transportOptions?.env).toMatchObject({
+diff --git a/cli/src/pi/runPi.ts b/cli/src/pi/runPi.ts
+index 09b9106605dd309f5c434f7cb842f8dbf7ddc275..7e60ce5cb37175f1b8e0f5e36eba952bb0571fc4 100644
+--- a/cli/src/pi/runPi.ts
++++ b/cli/src/pi/runPi.ts
+@@ -22,6 +22,7 @@ import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promp
+ import { PiSteerDispatcher } from './steerDispatcher';
+ import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
+ import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
++import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
+ import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
+ import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+@@ -267,11 +268,7 @@ export async function runPi(opts: {
+             'session_job',
+             'session_waiting',
+             'link_pr',
+-            'list_peers',
+-            'search_peers',
+-            'ping_peer',
+-            'inspect_peer',
+-            'spawn_peer',
++            ...PEER_TOOL_NAMES,
+         ],
+     });
+     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index ca925f7e36d370f792d9a609248b1a908d942faf..9422e1552c61379ca60af3ff4027623048e492fc 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -513,7 +513,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
+ 
+   Pi sessions include a `hapi_display_image` tool for showing local PNG, JPEG, GIF, or WebP images up to 25 MiB in the chat. Images returned by Pi tools render inline even when the selected model has no vision support. The display tool also returns image bytes to Pi's model context.
+ 
+-  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its MCP tools through Pi: `display_media`, `display_video`, `session_job`, `session_waiting`, `link_pr` (when GitHub PR awareness is enabled on the hub), and the peer-session tools `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides only the peer tools and keeps the disabled citation guidance in the system prompt. Pi covers `change_title`, `display_image`, and `skill_lookup` with `hapi_change_title`, `hapi_display_image`, and `$skill-name`.
++  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its MCP tools through Pi: `display_media`, `display_video`, `session_job`, `session_waiting`, `link_pr` (when GitHub PR awareness is enabled on the hub), and the peer-session tools `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, `spawn_peer`, `answer_peer_permission`, and `delete_peer`. Calls that act on another session, or read it, require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides only the peer tools and keeps the disabled citation guidance in the system prompt. Pi covers `change_title`, `display_image`, and `skill_lookup` with `hapi_change_title`, `hapi_display_image`, and `$skill-name`.
+ 
+ ## Related
+ 
+diff --git a/docs/guide/configuration.md b/docs/guide/configuration.md
+index 589920df84965b4983eee4a3ef76f842dccae569..aeec7ffe0fc33bef7bf51efb61d351ca343127c1 100644
+--- a/docs/guide/configuration.md
++++ b/docs/guide/configuration.md
+@@ -254,7 +254,7 @@ machine that connects to a hub.
+ | `HAPI_HTTP_MCP_URL` | – | – | Target for `hapi mcp` when `--url` is not given. |
+ | `HAPI_WAIT_ACTIVE_SECS` | – | `60` | Default `--wait` for `hapi spawn-peer`. |
+ | `HAPI_SESSION_SUMMARY_CONTRACT` | – | Hub setting | Overrides `sessionSummaryContract` for sessions started by this process. `0`, `false`, `off` or `no` disables; any other non-empty value enables. |
+-| `HAPI_DISABLE_PEER_TOOLS` | – | – | `1`, `true` or `yes` removes the peer tools (`list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, `spawn_peer`) from wrapped agents and makes the peer CLI commands fail. Usually set on the runner. See [Installation](./installation.md#disabling-peer-tools-on-a-runner). |
++| `HAPI_DISABLE_PEER_TOOLS` | – | – | `1`, `true` or `yes` removes the peer tools (`list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, `spawn_peer`, `answer_peer_permission`, `delete_peer`) from wrapped agents and makes the peer CLI commands fail. Usually set on the runner. See [Installation](./installation.md#disabling-peer-tools-on-a-runner). |
+ | `HAPI_TERMINAL_SHELL` | PowerShell 7, Windows PowerShell, then `cmd.exe` | Windows only: shell for web terminals. On macOS and Linux, web terminals use `$SHELL`, falling back to `/bin/zsh` (macOS) or `/bin/bash`. |
+ | `HAPI_EXPERIMENTAL` | – | – | Reserved flag (`true`, `1`, `yes`); no current feature depends on it. |
+ | `DEBUG` | – | – | Any value enables verbose logs and stack traces. |
+diff --git a/docs/guide/how-it-works.md b/docs/guide/how-it-works.md
+index e76f565c298de5d1134d847c66ba4f10a85689d6..caed2f5d35ef4a8159ca7b784568a7a32d148833 100644
+--- a/docs/guide/how-it-works.md
++++ b/docs/guide/how-it-works.md
+@@ -41,7 +41,7 @@ hapi ping-peer --list  # Active peers with machine and cwd (prefer MCP list_peer
+ hapi search-peers <q>  # Keyword find beyond recency (prefer MCP search_peers)
+ ```
+ 
+-MCP peer tools let an agent find, read, message, and spawn other sessions on the same hub and namespace: `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Runners can hide them with `HAPI_DISABLE_PEER_TOOLS=1`. See [Peer sessions](./peer-sessions.md).
++MCP peer tools let an agent find, read, message, and spawn other sessions on the same hub and namespace: `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, `spawn_peer`, `answer_peer_permission`, and `delete_peer`. Runners can hide them with `HAPI_DISABLE_PEER_TOOLS=1`. See [Peer sessions](./peer-sessions.md).
+ 
+ ### HAPI Hub
+ 
+diff --git a/docs/guide/peer-sessions.md b/docs/guide/peer-sessions.md
+index bff7051974697caa89f47a31cc69ba1f02db397a..f0acd0cba5d61f0e572388d05b2082e97b30a4b7 100644
+--- a/docs/guide/peer-sessions.md
++++ b/docs/guide/peer-sessions.md
+@@ -14,15 +14,17 @@ The agent does this through five MCP tools that HAPI adds to the session. The sa
+ |----------|----------------|--------------|
+ | `list_peers` | `hapi ping-peer --list [--all]` | List peer sessions: id, active, busy/idle, agent, machine, working directory, name. Active sessions only unless `includeInactive` (`--all`). Default 30 rows, max 100. |
+ | `search_peers` | `hapi search-peers <query>` | Keyword search across name, summary/displayed title, path, agentSessionId, and id. Not bounded by `list_peers` recency — finds quiet/aged sessions. Dense rows (`a`=active, `i`=inactive). |
+-| `inspect_peer` | `hapi inspect-peer <id> [--limit N]` | Read a session's metadata and recent message text (default 30 messages, max 100). Read-only; it never resumes the session. |
++| `inspect_peer` | `hapi inspect-peer <id> [--limit N]` | Read a session's metadata, pending permission requests and recent message text (default 30 messages, max 100). Read-only; it never resumes the session. |
+ | `ping_peer` | `hapi ping-peer <id> <message>` | Send a message to another session. |
+ | `spawn_peer` | `hapi spawn-peer --dir PATH --name TITLE <message>` | Create a new session and deliver its first message (the remit). |
++| `answer_peer_permission` | `hapi approve <id> <request-id>` / `hapi deny <id> <request-id>` | Answer one pending permission request of another session. `inspect_peer` lists them. |
++| `delete_peer` | `hapi delete <id>` | Permanently delete an inactive session and its history. |
+ 
+ Sessions are addressed by id or a unique id prefix (8 characters is usually enough; the full UUID is best). Titles are only labels — the tools and the agent's instructions treat the UUID as the identity, so renaming a session never breaks a reference.
+ 
+ Inside a session, prefer the MCP tools. The shell commands use the CLI's own hub URL and token (`HAPI_API_URL` / `CLI_API_TOKEN`, or `~/.hapi/settings.json` from `hapi auth login`); on a runner that talks to a hub on another host, `list_peers` already works with the session's credentials while `hapi ping-peer --list` needs that configuration. See [Installation → Split hub + remote runner](./installation.md#split-hub-remote-runner-peer-discovery).
+ 
+-For Claude, `list_peers` and `search_peers` are pre-approved; `inspect_peer`, `ping_peer`, and `spawn_peer` go through the normal permission prompt unless the session's permission mode auto-approves them.
++For Claude, `list_peers` and `search_peers` are pre-approved; `inspect_peer`, `ping_peer`, `spawn_peer`, `answer_peer_permission` and `delete_peer` go through the normal permission prompt unless the session's permission mode auto-approves them.
+ 
+ ## Pointing an agent at another session
+ 

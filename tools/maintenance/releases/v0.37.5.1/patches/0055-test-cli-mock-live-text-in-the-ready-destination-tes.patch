@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 19:32:06 +0800
+Subject: [PATCH 55/72] test(cli): mock live text in the ready-destination test
+ and resolve macOS temp symlinks
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/src/agy/agyReactiveWakeup.test.ts         | 3 ++-
+ cli/src/claude/utils/displayLinksAuth.test.ts | 4 ++--
+ cli/src/codex/shared/projection.test.ts       | 3 +++
+ cli/src/cursor/utils/cursorMcpOverlay.test.ts | 2 +-
+ 4 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/cli/src/agy/agyReactiveWakeup.test.ts b/cli/src/agy/agyReactiveWakeup.test.ts
+index 3f1049a06c8b6dc2b6f4cc3fe393ae272cc03fd7..0819642d2b68f698d3183e54d97150014500e8c8 100644
+--- a/cli/src/agy/agyReactiveWakeup.test.ts
++++ b/cli/src/agy/agyReactiveWakeup.test.ts
+@@ -4393,10 +4393,11 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
+ 
+             const wakeupMessages = client.sendAgentMessage.mock.calls.map(([msg]) => msg as {
+                 type?: string;
++                live?: boolean;
+                 message?: string;
+                 output?: { stdout?: string };
+                 summary?: { model?: string; num_turns?: number };
+-            });
++            }).filter((m) => !m.live);
+             expect(wakeupMessages.filter((m) => m.type === 'message').map((m) => m.message?.trim())).toEqual(['FINISHED:DONE_BG']);
+             expect(wakeupMessages.filter((m) => m.type === 'tool-call-result' && m.output?.stdout === 'DONE_BG')).toHaveLength(1);
+             expect(wakeupMessages.find((m) => m.type === 'round-summary')?.summary).toMatchObject({
+diff --git a/cli/src/claude/utils/displayLinksAuth.test.ts b/cli/src/claude/utils/displayLinksAuth.test.ts
+index eaf35bce2449cf13f293331b5809ad24c10e113b..d43306fc7f55f27581bc6ee441a9e23b636daebf 100644
+--- a/cli/src/claude/utils/displayLinksAuth.test.ts
++++ b/cli/src/claude/utils/displayLinksAuth.test.ts
+@@ -1,5 +1,5 @@
+ import { afterEach, describe, expect, it } from 'vitest'
+-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
++import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+ import { homedir, tmpdir } from 'node:os'
+ import { join, resolve } from 'node:path'
+ import { spawn } from 'node:child_process'
+@@ -26,7 +26,7 @@ describe('display-links credential home', () => {
+     })
+ 
+     it('resolves a relative HAPI_HOME to an absolute path independent of cwd', () => {
+-        root = mkdtempSync(join(tmpdir(), 'hapi-home-rel-'))
++        root = mkdtempSync(join(realpathSync(tmpdir()), 'hapi-home-rel-'))
+         const homeName = 'rel-hapi-home'
+         mkdirSync(join(root, homeName), { recursive: true })
+         const previousCwd = process.cwd()
+diff --git a/cli/src/codex/shared/projection.test.ts b/cli/src/codex/shared/projection.test.ts
+index 76e6eef11dd5933fd76edd406de20aea22c15c6d..5fb8aeeb61437dc153b93e410cce22bcb6b4c053 100644
+--- a/cli/src/codex/shared/projection.test.ts
++++ b/cli/src/codex/shared/projection.test.ts
+@@ -17,6 +17,7 @@ describe('shared history projection', () => {
+         const sendUserMessage = vi.fn();
+         const projection = new SharedCodexProjection({
+             getMetadata: () => metadata,
++            liveText: { interrupt: () => [] },
+             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
+             sendUserMessage
+         } as unknown as ApiSessionClient, 'thread', async () => {});
+@@ -56,6 +57,7 @@ describe('shared history projection', () => {
+ 
+         const projection = new SharedCodexProjection({
+             getMetadata: () => metadata,
++            liveText: { interrupt: () => [] },
+             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
+             sendUserMessage: (_text: string, _meta?: unknown, localId?: string) => {
+                 if (localId) sentUsers.add(localId);
+@@ -101,6 +103,7 @@ describe('shared history projection', () => {
+         const sendAgentMessage = vi.fn();
+         const projection = new SharedCodexProjection({
+             getMetadata: () => metadata,
++            liveText: { interrupt: () => [] },
+             updateMetadata,
+             sendUserMessage: vi.fn(),
+             sendAgentMessage
+diff --git a/cli/src/cursor/utils/cursorMcpOverlay.test.ts b/cli/src/cursor/utils/cursorMcpOverlay.test.ts
+index cedb218146e120c51fcfa9f4481a0f015f642be9..0bf5b078d9eac221f9bcd00563d38614b4ed29b7 100644
+--- a/cli/src/cursor/utils/cursorMcpOverlay.test.ts
++++ b/cli/src/cursor/utils/cursorMcpOverlay.test.ts
+@@ -76,7 +76,7 @@ describe('installCursorMcpOverlay', () => {
+     });
+ 
+     it('resolves a relative CURSOR_CONFIG_DIR against the install cwd', () => {
+-        const root = join(tmpdir(), `hapi-cursor-rel-${randomUUID()}`);
++        const root = join(realpathSync(tmpdir()), `hapi-cursor-rel-${randomUUID()}`);
+         const configDir = join(root, 'cursor-home');
+         mkdirSync(configDir, { recursive: true });
+         roots.push(root);

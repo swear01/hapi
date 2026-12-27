@@ -1,0 +1,71 @@
+From c43dfcf6012846d8e03bcc3f96aad38932772042 Mon Sep 17 00:00:00 2001
+From: Ishaan Harish <105156932+Ishaan3H@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 15/72] Carry upstream PR #3034: fix(hub): leave attachment
+ references out of prompt titles
+
+Upstream-PR: tiann/hapi#3034
+Source-head: 61f314317f37b6dc9f8d462ccfc0e3dc6fc50b4e
+---
+ hub/src/sync/promptTitle.test.ts | 15 +++++++++++++++
+ hub/src/sync/promptTitle.ts      | 14 ++++++++++++--
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/hub/src/sync/promptTitle.test.ts b/hub/src/sync/promptTitle.test.ts
+index af3e57c79..4d7e3e653 100644
+--- a/hub/src/sync/promptTitle.test.ts
++++ b/hub/src/sync/promptTitle.test.ts
+@@ -22,6 +22,21 @@ describe('createPromptTitle', () => {
+         expect(createPromptTitle(userText('   '))).toBeNull()
+         expect(createPromptTitle({ role: 'agent', content: { type: 'text', text: 'working' } })).toBeNull()
+     })
++
++    it('skips inline attachment references', () => {
++        const blob = '/tmp/hapi-blobs/5225a255-2bcf-4750-a9b4-3387303b7ef2-Cz3xgz/1797710039985-0594fd3e-1c0b-4c55-9a53-1f0f2f0c7a11-image.png'
++        const windowsBlob = 'C:\\Users\\me\\AppData\\Local\\Temp\\hapi-blobs\\5225a255\\1797710039985-image.png'
++
++        expect(createPromptTitle(userText(`@${blob} @${blob}\n\nFix the login redirect`))).toBe('Fix the login redirect')
++        expect(createPromptTitle(userText(`@${windowsBlob} Fix the login redirect`))).toBe('Fix the login redirect')
++        expect(createPromptTitle(userText(`@${blob}`))).toBeNull()
++        expect(createPromptTitle(userText(`@${blob} /compact`))).toBeNull()
++        expect(createPromptTitle(userText('@src/login.ts fix the redirect'))).toBe('@src/login.ts fix the redirect')
++        expect(createPromptTitle(userText('@src/hapi-blobs/index.ts'))).toBe('@src/hapi-blobs/index.ts')
++
++        const spacedBlob = 'C:\\Users\\Jane Doe\\AppData\\Local\\Temp\\hapi-blobs\\5225a255\\1797710039985-image.png'
++        expect(createPromptTitle(userText(`@${spacedBlob} @${spacedBlob}\n\nFix the login redirect`))).toBe('Fix the login redirect')
++    })
+ })
+ 
+ describe('prompt title', () => {
+diff --git a/hub/src/sync/promptTitle.ts b/hub/src/sync/promptTitle.ts
+index 9f1c3fd54..d1049d9b1 100644
+--- a/hub/src/sync/promptTitle.ts
++++ b/hub/src/sync/promptTitle.ts
+@@ -1,15 +1,25 @@
+ import { unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
+ import { extractUserText, TITLE_SUGGESTION_MAX_TITLE_CHARS } from './titleSuggestion'
+ 
++/**
++ * An inline `@path` reference to an upload: an absolute path ending in
++ * `hapi-blobs/<directory>/<file>`. The temp directory before it may contain
++ * spaces; the generated directory and file names never do.
++ */
++const ATTACHMENT_REFERENCE = /(?<!\S)@(?:[A-Za-z]:)?[\\/][^@\r\n]*?[\\/]hapi-blobs[\\/][^\s\\/]+[\\/][^\s\\/]+(?!\S)/g
++
+ /**
+  * Provisional session title from a user prompt, like a chat app's untitled
+  * conversation. Slash commands are skipped because they name an action, not
+- * the conversation.
++ * the conversation, and attachment references because they are only a path.
+  */
+ export function createPromptTitle(content: unknown): string | null {
+     const record = unwrapRoleWrappedRecordEnvelope(content)
+     if (record?.role !== 'user') return null
+-    const text = extractUserText(record.content)?.replace(/\s+/g, ' ').trim()
++    const text = extractUserText(record.content)
++        ?.replace(ATTACHMENT_REFERENCE, '')
++        .replace(/\s+/g, ' ')
++        .trim()
+     if (!text || text.startsWith('/')) return null
+     if (text.length <= TITLE_SUGGESTION_MAX_TITLE_CHARS) return text
+     return text.slice(0, TITLE_SUGGESTION_MAX_TITLE_CHARS - 1).trimEnd() + '…'

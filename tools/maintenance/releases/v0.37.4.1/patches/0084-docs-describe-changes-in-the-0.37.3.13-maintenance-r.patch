@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 25 Dec 2026 02:36:12 +0800
+Subject: [PATCH 84/87] docs: describe changes in the 0.37.3.13 maintenance
+ release
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ .github/release-notes/v0.37.3.13.md | 33 +++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.13.md
+
+diff --git a/.github/release-notes/v0.37.3.13.md b/.github/release-notes/v0.37.3.13.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2e826a5f207c35c4a207e23a429298d0bf72a9c
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.13.md
+@@ -0,0 +1,33 @@
++# HAPI v0.37.3.13
++
++## Compared with the previous maintained release
++
++- **Denying a request no longer allows it** (`#3098`). In v0.37.3.12 and earlier, denying a request of Grok, OpenCode or Antigravity that offers no reject option could pick its first option and allow the tool, from the web too. The request is now cancelled instead.
++- **Codex sessions open on slow machines** (fork-only). HAPI waited 20 seconds for Codex to start, resume or fork a conversation and then gave up. It now waits 90 seconds. On a very slow machine the web can still report that the startup is unconfirmed; the session appears once Codex is ready, so do not start a second one.
++- **Simpler session commands and peer tools** (`#3098`, `#3099`). They replace the fork-only version of v0.37.3.12.
++  - `answer_peer_permission` and `delete_peer` now follow the permission mode of the calling agent, like `spawn_peer`: outside YOLO modes the agent's own approval prompt asks you. The separate HAPI approval card is gone.
++  - `hapi approve`, `hapi deny` and `hapi delete` run at once. They no longer check the mode of the calling session or show a card.
++  - `hapi archive` stops a busy session directly. `--force` is gone.
++  - `hapi inspect-peer` and `inspect_peer` list the pending permission requests of a session, with their arguments.
++  - `hapi group` is still there, in this fork only: `hapi group <session>`, `join`, `leave` and `promote`.
++  - `HAPI_DISABLE_PEER_TOOLS=1` still turns off all of these commands and tools. It guides agents, it does not contain them.
++- **Pi permission mode** (`#2902`). Pi starts in the default mode unless YOLO is chosen for that session; the saved peer spawn default no longer applies to Pi. Switching to YOLO no longer answers a confirmation that is already open.
++- **Live text** (`#3047`). Links whose target is defined in a later block show as plain text until the answer is complete.
++- **Antigravity** (`#2929`). A turn with a background command that Antigravity records as a generic step is no longer ended early.
++- Updated heads without a change in this fork: `#2816`, `#2937`, `#3067`.
++- The upstream base is unchanged. No carried PR was dropped.
++
++## Compared with the official release
++
++- Builds on upstream `main` at `1dbb7710da76686d917e7b3f7bc586cb4eb98b2a`, past official `v0.37.3`, with 43 audited open upstream PRs (`#1711`, `#1892`, `#2316`, `#2459`, `#2628`, `#2629`, `#2644`, `#2645`, `#2647`, `#2649`, `#2661`, `#2714`, `#2771`, `#2816`, `#2869`, `#2870`, `#2882`, `#2902`, `#2906`, `#2909`, `#2915`, `#2929`, `#2937`, `#2962`, `#3005`, `#3031`, `#3041`, `#3047`, `#3048`, `#3051`, `#3052`, `#3055`, `#3067`, `#3068`, `#3078`, `#3079`, `#3080`, `#3084`, `#3086`, `#3093`, `#3094`, `#3098`, `#3099`) and reviewed maintenance overlays including manual session groups.
++- Includes every open upstream PR by the fork owner except `#2933` (open review findings) and `#3095` (requires a credential on the loopback MCP endpoint; changes how every agent connects to its HAPI tools and still has an open finding for Windows). Without `#3095`, another account on the same machine that finds the port can call the HAPI tools of a session, now including `answer_peer_permission` and `delete_peer`; `spawn_peer` already had this gap.
++- Gate exceptions are listed in `tools/maintenance/releases/v0.37.3.13/pr-audit.tsv`. The review bot still asks for changes on `#3079`, `#3080`, `#3098` and `#3099`; the remaining points are answered in those PRs and accepted for this release.
++- Automatic session restarts of `#3079` are off unless `HAPI_AUTO_RESTART_SESSIONS=1` is set on the hub.
++- Uses four-part version `0.37.3.13` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases stay at schema `42`, unchanged from v0.37.3.12. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- New: 90 seconds for Codex to start, resume or fork a conversation.
++- Changed: `hapi group` is a small addition to `#3098`. The rest of `swear01/hapi#129` and `#130` is replaced by `#3098` and `#3099`.
++- Unchanged: skill discovery roots, manual session groups, the offline cache limit for the web entry file, the stored text of an interrupted Codex turn, the iOS chat window cache fix, and the Cursor-replaced-by-Grok `--version` memo.

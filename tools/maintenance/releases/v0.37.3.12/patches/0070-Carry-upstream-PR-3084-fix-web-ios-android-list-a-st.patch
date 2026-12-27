@@ -1,0 +1,746 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 12:29:34 +0800
+Subject: [PATCH 70/85] Carry upstream PR #3084: fix(web,ios,android): list a
+ staged rename under its new name
+
+Upstream-PR: tiann/hapi#3084
+Source-head: 3cf0f8d95d4c8a5e32cbdc2da784c0b777a9a703
+---
+ .../app/hapi/protocol/git/GitStatusParser.kt  | 25 +++--
+ .../app/hapi/protocol/git/NumstatParser.kt    | 34 ++++++-
+ .../hapi/protocol/git/GitStatusParserTest.kt  | 69 +++++++++++--
+ .../HapiProtocol/Git/GitStatusParser.swift    | 25 +++--
+ .../HapiProtocol/Git/NumstatParser.swift      | 39 +++++++-
+ .../Git/GitStatusParserTests.swift            | 67 +++++++++++--
+ web/src/lib/gitParsers.test.ts                | 99 +++++++++++++++++++
+ web/src/lib/gitParsers.ts                     | 51 ++++++++--
+ 8 files changed, 362 insertions(+), 47 deletions(-)
+ create mode 100644 web/src/lib/gitParsers.test.ts
+
+diff --git a/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/GitStatusParser.kt b/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/GitStatusParser.kt
+index 1b7ea3aaa52df7ad97d924feccd743ac7c0ec85a..96c502aeb2dd4a4cf8b9bba2ece9fa98cb6daadb 100644
+--- a/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/GitStatusParser.kt
++++ b/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/GitStatusParser.kt
+@@ -8,9 +8,6 @@ package app.hapi.protocol.git
+  * — including its quirks, which the Kotlin port reproduces on purpose so both
+  * clients render identical lists:
+  *
+- * - Rename/copy (`2`) records assign the first tab-separated path to [GitFileEntryV2.from]
+- *   and the second to [GitFileEntryV2.path] (the web parser's reading of the
+- *   `<path><sep><origPath>` payload).
+  * - Unmerged (`u`) records surface in both staged and unstaged lists when both
+  *   XY letters are set (e.g. `UU`).
+  * - Untracked entries ending in `/` are kept in [GitStatusSummary.notAdded] but
+@@ -97,7 +94,7 @@ object GitStatusParser {
+         val ignored = mutableListOf<String>()
+         var branch = GitBranchInfo()
+ 
+-        for (line in statusOutput.trim().split("\n").filter { it.isNotEmpty() }) {
++        for (line in statusOutput.split("\n").filter { it.isNotEmpty() }) {
+             when {
+                 line.startsWith("# branch.oid ") ->
+                     BRANCH_OID.find(line)?.let { branch = branch.copy(oid = it.groupValues[1]) }
+@@ -125,8 +122,8 @@ object GitStatusParser {
+                         files += GitFileEntryV2(
+                             index = match.groupValues[1],
+                             workingDir = match.groupValues[2],
+-                            from = match.groupValues[11],
+-                            path = match.groupValues[12],
++                            path = match.groupValues[11],
++                            from = match.groupValues[12],
+                         )
+                     }
+                 line.startsWith("u ") ->
+@@ -168,7 +165,6 @@ object GitStatusParser {
+ 
+         val unstagedStats = NumstatParser.statsMap(NumstatParser.parse(unstagedDiffOutput))
+         val stagedStats = NumstatParser.statsMap(NumstatParser.parse(stagedDiffOutput))
+-        val noStats = DiffLineStats(added = 0, removed = 0, binary = false)
+ 
+         val stagedFiles = mutableListOf<GitFileStatus>()
+         val unstagedFiles = mutableListOf<GitFileStatus>()
+@@ -179,7 +175,7 @@ object GitStatusParser {
+             val filePath = parts.dropLast(1).joinToString("/")
+ 
+             if (file.index != " " && file.index != "." && file.index != "?") {
+-                val stats = stagedStats[file.path] ?: noStats
++                val stats = findStats(stagedStats, file, file.index)
+                 stagedFiles += GitFileStatus(
+                     fileName = fileName,
+                     filePath = filePath,
+@@ -193,7 +189,7 @@ object GitStatusParser {
+             }
+ 
+             if (file.workingDir != " " && file.workingDir != ".") {
+-                val stats = unstagedStats[file.path] ?: noStats
++                val stats = findStats(unstagedStats, file, file.workingDir)
+                 unstagedFiles += GitFileStatus(
+                     fileName = fileName,
+                     filePath = filePath,
+@@ -230,6 +226,17 @@ object GitStatusParser {
+         )
+     }
+ 
++    private fun findStats(
++        stats: Map<String, DiffLineStats>,
++        file: GitFileEntryV2,
++        statusChar: String,
++    ): DiffLineStats {
++        val renamed = file.from
++            ?.takeIf { fileStatus(statusChar) == GitFileChange.RENAMED }
++            ?.let { stats[NumstatParser.renamePath(it, file.path)] }
++        return renamed ?: stats[file.path] ?: DiffLineStats(added = 0, removed = 0, binary = false)
++    }
++
+     private fun fileStatus(statusChar: String): GitFileChange = when (statusChar) {
+         "M" -> GitFileChange.MODIFIED
+         "A" -> GitFileChange.ADDED
+diff --git a/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/NumstatParser.kt b/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/NumstatParser.kt
+index 77c370de6cf81d6bdcff74367fd234f23a312c39..c2c815a2d27a63cca1a68d1bccc1bc64c65c5b36 100644
+--- a/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/NumstatParser.kt
++++ b/android/core/protocol/src/main/kotlin/app/hapi/protocol/git/NumstatParser.kt
+@@ -45,7 +45,7 @@ object NumstatParser {
+         var deletionsTotal = 0
+         var changesTotal = 0
+ 
+-        for (line in numStatOutput.trim().split("\n").filter { it.isNotEmpty() }) {
++        for (line in numStatOutput.split("\n").filter { it.isNotEmpty() }) {
+             val match = NUMSTAT_LINE.find(line) ?: continue
+             val insertionsStr = match.groupValues[1]
+             val deletionsStr = match.groupValues[2]
+@@ -80,15 +80,16 @@ object NumstatParser {
+     /**
+      * Counts keyed by every spelling of each path — the raw column plus the
+      * normalized new/old paths of a rename (`createDiffStatsMap`), so lookups
+-     * by porcelain-status path always hit.
++     * by porcelain-status path always hit. The raw column wins over a normalized path.
+      */
+     fun statsMap(summary: DiffSummary): Map<String, DiffLineStats> {
+         val stats = mutableMapOf<String, DiffLineStats>()
++        val exact = mutableMapOf<String, DiffLineStats>()
+ 
+         for (file in summary.files) {
+             val stat = DiffLineStats(added = file.insertions, removed = file.deletions, binary = file.binary)
+             val paths = normalizePath(file.file)
+-            stats[file.file] = stat
++            exact[file.file] = stat
+             if (paths.newPath.isNotEmpty() && paths.newPath != file.file) {
+                 stats[paths.newPath] = stat
+             }
+@@ -98,7 +99,32 @@ object NumstatParser {
+             }
+         }
+ 
+-        return stats
++        return stats + exact
++    }
++
++    /** The path column `git diff --numstat` prints for a rename or copy (web `numstatRenamePath`). */
++    internal fun renamePath(from: String, path: String): String {
++        if (from.startsWith("\"") || path.startsWith("\"")) return "$from => $path"
++
++        var prefix = 0
++        var i = 0
++        while (i < from.length && i < path.length && from[i] == path[i]) {
++            if (from[i] == '/') prefix = i + 1
++            i += 1
++        }
++        // The slash that ends the prefix may also start the suffix: `src/{sub => }/x.ts`.
++        val limit = minOf(from.length, path.length) - prefix + (if (prefix > 0) 1 else 0)
++        var suffix = 0
++        i = 1
++        while (i <= limit && from[from.length - i] == path[path.length - i]) {
++            if (from[from.length - i] == '/') suffix = i
++            i += 1
++        }
++        if (prefix == 0 && suffix == 0) return "$from => $path"
++
++        val fromMiddle = from.substring(prefix, maxOf(prefix, from.length - suffix))
++        val pathMiddle = path.substring(prefix, maxOf(prefix, path.length - suffix))
++        return from.take(prefix) + "{$fromMiddle => $pathMiddle}" + from.takeLast(suffix)
+     }
+ 
+     internal data class NormalizedPaths(val newPath: String, val oldPath: String? = null)
+diff --git a/android/core/protocol/src/test/kotlin/app/hapi/protocol/git/GitStatusParserTest.kt b/android/core/protocol/src/test/kotlin/app/hapi/protocol/git/GitStatusParserTest.kt
+index bd924291dc313fd19c5fa026e5060e9802d4e5f6..103c4ebde2a9803ce1b8b60e52bf76b65fc0dbc8 100644
+--- a/android/core/protocol/src/test/kotlin/app/hapi/protocol/git/GitStatusParserTest.kt
++++ b/android/core/protocol/src/test/kotlin/app/hapi/protocol/git/GitStatusParserTest.kt
+@@ -23,7 +23,7 @@ class GitStatusParserTest {
+         "1 MM N... 100644 100644 100644 eeeeeeee ffffffff both.txt",
+         "1 A. N... 000000 100644 100644 00000000 11111111 new file.txt",
+         "1 .D N... 100644 100644 000000 22222222 33333333 gone.txt",
+-        "2 R. N... 100644 100644 100644 44444444 55555555 R100 old/name.ts\tnew/name.ts",
++        "2 R. N... 100644 100644 100644 44444444 55555555 R100 new/name.ts\told/name.ts",
+         "u UU N... 100644 100644 100644 100644 66666666 77777777 88888888 conflict.txt",
+         "? untracked.txt",
+         "? build/",
+@@ -52,8 +52,7 @@ class GitStatusParserTest {
+         // Paths with spaces survive (the path group is greedy).
+         assertEquals(GitFileEntryV2(path = "new file.txt", index = "A", workingDir = "."), summary.files[3])
+         assertEquals(GitFileEntryV2(path = "gone.txt", index = ".", workingDir = "D"), summary.files[4])
+-        // Rename record: first tab-separated path -> from, second -> path
+-        // (exactly how the web parser reads the payload).
++        // Rename record: `<path><tab><origPath>`.
+         assertEquals(
+             GitFileEntryV2(path = "new/name.ts", index = "R", workingDir = ".", from = "old/name.ts"),
+             summary.files[5],
+@@ -99,7 +98,7 @@ class GitStatusParserTest {
+ 
+     private val unstagedNumstat = "3\t1\tsrc/app.ts\n5\t2\tboth.txt\n-\t-\timage.png"
+     private val stagedNumstat =
+-        "4\t0\tdocs/readme.md\n1\t1\tboth.txt\n10\t0\tnew file.txt\n0\t0\t{old => new}/name.ts"
++        "4\t0\tdocs/readme.md\n1\t1\tboth.txt\n10\t0\tnew file.txt\n6\t2\t{old => new}/name.ts"
+ 
+     @Test
+     fun `merges status with numstat into staged and unstaged sections`() {
+@@ -114,8 +113,8 @@ class GitStatusParserTest {
+                 GitFileStatus("readme.md", "docs", "docs/readme.md", GitFileChange.MODIFIED, true, 4, 0),
+                 GitFileStatus("both.txt", "", "both.txt", GitFileChange.MODIFIED, true, 1, 1),
+                 GitFileStatus("new file.txt", "", "new file.txt", GitFileChange.ADDED, true, 10, 0),
+-                // Rename counts resolve through the normalized brace path.
+-                GitFileStatus("name.ts", "new", "new/name.ts", GitFileChange.RENAMED, true, 0, 0, "old/name.ts"),
++                // Rename counts come from the matching brace record.
++                GitFileStatus("name.ts", "new", "new/name.ts", GitFileChange.RENAMED, true, 6, 2, "old/name.ts"),
+                 GitFileStatus("conflict.txt", "", "conflict.txt", GitFileChange.CONFLICTED, true, 0, 0),
+             ),
+             built.stagedFiles,
+@@ -135,6 +134,64 @@ class GitStatusParserTest {
+         )
+     }
+ 
++    // Output of git 2.56 with diff.renames=copies, object names shortened.
++    @Test
++    fun `matches staged renames and copies to their numstat record`() {
++        val status = listOf(
++            "2 R. N... 100644 100644 100644 03d03bcf ccd95644 R99 a => b\told arrow",
++            "2 R. N... 100644 100644 100644 43bd30b7 f8e1ee39 R98 a/arrow => xx/e\ta/old/e",
++            "2 R. N... 100644 100644 100644 59803db8 b33ceddc R96 qx\t\"q\\\"x\"",
++            "1 M. N... 100644 100644 100644 a0c8f757 b60e4497 src/orig.ts",
++            "2 R. N... 100644 100644 100644 4535c713 551fae07 R97 src/up.ts\tsrc/sub/up.ts",
++            "2 C. N... 100644 100644 100644 a0c8f757 f0232141 C95 src/z-copy.ts\tsrc/orig.ts",
++        ).joinToString("\n")
++        val numstat = listOf(
++            "1\t0\told arrow => a => b",
++            "2\t0\ta/{old => arrow => xx}/e",
++            "4\t0\t\"q\\\"x\" => qx",
++            "5\t0\tsrc/orig.ts",
++            "3\t0\tsrc/{sub => }/up.ts",
++            "6\t0\tsrc/{orig.ts => z-copy.ts}",
++        ).joinToString("\n")
++
++        val built = GitStatusParser.buildGitStatusFiles(status, "", numstat)
++
++        assertEquals(
++            listOf(
++                Triple("a => b", "old arrow", 1),
++                Triple("a/arrow => xx/e", "a/old/e", 2),
++                Triple("qx", "\"q\\\"x\"", 4),
++                Triple("src/orig.ts", null, 5),
++                Triple("src/up.ts", "src/sub/up.ts", 3),
++                Triple("src/z-copy.ts", "src/orig.ts", 6),
++            ),
++            built.stagedFiles.map { Triple(it.fullPath, it.oldPath, it.linesAdded) },
++        )
++    }
++
++    @Test
++    fun `keeps counts of ordinary files whose names look like renames or end in a space`() {
++        val status = listOf(
++            "1 .M N... 100644 100644 100644 573541ac 573541ac a => x.txt",
++            "1 .M N... 100644 100644 100644 573541ac 573541ac x.txt",
++            "1 .M N... 100644 100644 100644 573541ac 573541ac y => x.txt",
++            "1 .M N... 100644 100644 100644 573541ac 573541ac z ",
++        ).joinToString("\n", postfix = "\n")
++        val numstat = listOf(
++            "1\t0\ta => x.txt",
++            "2\t0\tx.txt",
++            "3\t0\ty => x.txt",
++            "4\t0\tz ",
++        ).joinToString("\n", postfix = "\n")
++
++        val built = GitStatusParser.buildGitStatusFiles(status, numstat, "")
++
++        assertEquals(
++            listOf("a => x.txt" to 1, "x.txt" to 2, "y => x.txt" to 3, "z " to 4),
++            built.unstagedFiles.map { it.fullPath to it.linesAdded },
++        )
++    }
++
+     @Test
+     fun `empty outputs build an empty model`() {
+         val built = GitStatusParser.buildGitStatusFiles("", "", "")
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Git/GitStatusParser.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Git/GitStatusParser.swift
+index 985bd3ac049a4f4ebe46b44a26d762db69f8a9ed..e578fe8ea8a51b67c301de68f7e1df4f65123bd0 100644
+--- a/ios/Packages/HapiKit/Sources/HapiProtocol/Git/GitStatusParser.swift
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Git/GitStatusParser.swift
+@@ -9,9 +9,6 @@ import Foundation
+ // quirks, which the port reproduces on purpose so all clients render
+ // identical lists:
+ //
+-// - Rename/copy (`2`) records assign the first tab-separated path to
+-//   `GitFileEntryV2.from` and the second to `GitFileEntryV2.path` (the web
+-//   parser's reading of the `<path><sep><origPath>` payload).
+ // - Unmerged (`u`) records surface in both staged and unstaged lists when
+ //   both XY letters are set (e.g. `UU`).
+ // - Untracked entries ending in `/` are kept in `GitStatusSummary.notAdded`
+@@ -181,7 +178,6 @@ public enum GitStatusParser {
+         var branch = GitBranchInfo()
+ 
+         let lines = statusOutput
+-            .trimmingCharacters(in: .whitespacesAndNewlines)
+             .components(separatedBy: "\n")
+             .filter { !$0.isEmpty }
+         for line in lines {
+@@ -215,10 +211,10 @@ public enum GitStatusParser {
+             } else if line.hasPrefix("2 ") {
+                 if let groups = GitRegex.groups(renameCopy, in: line) {
+                     files.append(GitFileEntryV2(
+-                        path: groups[12],
++                        path: groups[11],
+                         index: groups[1],
+                         workingDir: groups[2],
+-                        from: groups[11]
++                        from: groups[12]
+                     ))
+                 }
+             } else if line.hasPrefix("u ") {
+@@ -264,7 +260,6 @@ public enum GitStatusParser {
+ 
+         let unstagedStats = NumstatParser.statsMap(NumstatParser.parse(unstagedDiffOutput))
+         let stagedStats = NumstatParser.statsMap(NumstatParser.parse(stagedDiffOutput))
+-        let noStats = DiffLineStats(added: 0, removed: 0, binary: false)
+ 
+         var stagedFiles: [GitFileStatus] = []
+         var unstagedFiles: [GitFileStatus] = []
+@@ -276,7 +271,7 @@ public enum GitStatusParser {
+             let filePath = parts.dropLast().joined(separator: "/")
+ 
+             if file.index != " " && file.index != "." && file.index != "?" {
+-                let stats = stagedStats[file.path] ?? noStats
++                let stats = findStats(stagedStats, file, status: file.index)
+                 stagedFiles.append(GitFileStatus(
+                     fileName: fileName,
+                     filePath: filePath,
+@@ -290,7 +285,7 @@ public enum GitStatusParser {
+             }
+ 
+             if file.workingDir != " " && file.workingDir != "." {
+-                let stats = unstagedStats[file.path] ?? noStats
++                let stats = findStats(unstagedStats, file, status: file.workingDir)
+                 unstagedFiles.append(GitFileStatus(
+                     fileName: fileName,
+                     filePath: filePath,
+@@ -328,6 +323,18 @@ public enum GitStatusParser {
+         )
+     }
+ 
++    private static func findStats(
++        _ stats: [String: DiffLineStats],
++        _ file: GitFileEntryV2,
++        status: String
++    ) -> DiffLineStats {
++        if let from = file.from, fileStatus(status) == .renamed,
++           let renamed = stats[NumstatParser.renamePath(from: from, path: file.path)] {
++            return renamed
++        }
++        return stats[file.path] ?? DiffLineStats(added: 0, removed: 0, binary: false)
++    }
++
+     private static func fileStatus(_ statusLetter: String) -> GitFileChange {
+         switch statusLetter {
+         case "M": .modified
+diff --git a/ios/Packages/HapiKit/Sources/HapiProtocol/Git/NumstatParser.swift b/ios/Packages/HapiKit/Sources/HapiProtocol/Git/NumstatParser.swift
+index e77c15cc80183c5e1f0909c3e30b0c12a695938d..4e27c378c3d6b98fe9d496c0b87b8634b63f9ad9 100644
+--- a/ios/Packages/HapiKit/Sources/HapiProtocol/Git/NumstatParser.swift
++++ b/ios/Packages/HapiKit/Sources/HapiProtocol/Git/NumstatParser.swift
+@@ -77,7 +77,6 @@ public enum NumstatParser {
+         var changesTotal = 0
+ 
+         let lines = numStatOutput
+-            .trimmingCharacters(in: .whitespacesAndNewlines)
+             .components(separatedBy: "\n")
+             .filter { !$0.isEmpty }
+         for line in lines {
+@@ -114,14 +113,16 @@ public enum NumstatParser {
+ 
+     /// Counts keyed by every spelling of each path — the raw column plus the
+     /// normalized new/old paths of a rename (`createDiffStatsMap`), so lookups
+-    /// by porcelain-status path always hit.
++    /// by porcelain-status path always hit. The raw column wins over a
++    /// normalized path.
+     public static func statsMap(_ summary: DiffSummary) -> [String: DiffLineStats] {
+         var stats: [String: DiffLineStats] = [:]
++        var exact: [String: DiffLineStats] = [:]
+ 
+         for file in summary.files {
+             let stat = DiffLineStats(added: file.insertions, removed: file.deletions, binary: file.binary)
+             let paths = normalizePath(file.file)
+-            stats[file.file] = stat
++            exact[file.file] = stat
+             if !paths.newPath.isEmpty && paths.newPath != file.file {
+                 stats[paths.newPath] = stat
+             }
+@@ -131,7 +132,37 @@ public enum NumstatParser {
+             }
+         }
+ 
+-        return stats
++        return stats.merging(exact) { _, exact in exact }
++    }
++
++    /// The path column `git diff --numstat` prints for a rename or copy (web
++    /// `numstatRenamePath`).
++    static func renamePath(from: String, path: String) -> String {
++        if from.hasPrefix("\"") || path.hasPrefix("\"") { return "\(from) => \(path)" }
++
++        let slash = UInt8(ascii: "/")
++        let old = Array(from.utf8)
++        let new = Array(path.utf8)
++        var prefix = 0
++        var i = 0
++        while i < old.count, i < new.count, old[i] == new[i] {
++            if old[i] == slash { prefix = i + 1 }
++            i += 1
++        }
++        // The slash that ends the prefix may also start the suffix: `src/{sub => }/x.ts`.
++        let limit = min(old.count, new.count) - prefix + (prefix > 0 ? 1 : 0)
++        var suffix = 0
++        i = 1
++        while i <= limit, old[old.count - i] == new[new.count - i] {
++            if old[old.count - i] == slash { suffix = i }
++            i += 1
++        }
++        if prefix == 0 && suffix == 0 { return "\(from) => \(path)" }
++
++        func text(_ bytes: ArraySlice<UInt8>) -> String { String(decoding: bytes, as: UTF8.self) }
++        let oldMiddle = text(old[prefix..<max(prefix, old.count - suffix)])
++        let newMiddle = text(new[prefix..<max(prefix, new.count - suffix)])
++        return "\(text(old[..<prefix])){\(oldMiddle) => \(newMiddle)}\(text(old.suffix(suffix)))"
+     }
+ 
+     public struct NormalizedPaths: Equatable, Sendable {
+diff --git a/ios/Packages/HapiKit/Tests/HapiProtocolTests/Git/GitStatusParserTests.swift b/ios/Packages/HapiKit/Tests/HapiProtocolTests/Git/GitStatusParserTests.swift
+index 4c4e12cc2c5e38d956981b98e4e15965389f4c2d..d8ed11787778ae5bfbbb09dc696cc2edd325ff24 100644
+--- a/ios/Packages/HapiKit/Tests/HapiProtocolTests/Git/GitStatusParserTests.swift
++++ b/ios/Packages/HapiKit/Tests/HapiProtocolTests/Git/GitStatusParserTests.swift
+@@ -20,7 +20,7 @@ struct GitStatusParserTests {
+         "1 MM N... 100644 100644 100644 eeeeeeee ffffffff both.txt",
+         "1 A. N... 000000 100644 100644 00000000 11111111 new file.txt",
+         "1 .D N... 100644 100644 000000 22222222 33333333 gone.txt",
+-        "2 R. N... 100644 100644 100644 44444444 55555555 R100 old/name.ts\tnew/name.ts",
++        "2 R. N... 100644 100644 100644 44444444 55555555 R100 new/name.ts\told/name.ts",
+         "u UU N... 100644 100644 100644 100644 66666666 77777777 88888888 conflict.txt",
+         "? untracked.txt",
+         "? build/",
+@@ -47,8 +47,7 @@ struct GitStatusParserTests {
+         // Paths with spaces survive (the path group is greedy).
+         #expect(summary.files[3] == GitFileEntryV2(path: "new file.txt", index: "A", workingDir: "."))
+         #expect(summary.files[4] == GitFileEntryV2(path: "gone.txt", index: ".", workingDir: "D"))
+-        // Rename record: first tab-separated path -> from, second -> path
+-        // (exactly how the web parser reads the payload).
++        // Rename record: `<path><tab><origPath>`.
+         #expect(
+             summary.files[5]
+                 == GitFileEntryV2(path: "new/name.ts", index: "R", workingDir: ".", from: "old/name.ts")
+@@ -92,7 +91,7 @@ struct GitStatusParserTests {
+ 
+     private let unstagedNumstat = "3\t1\tsrc/app.ts\n5\t2\tboth.txt\n-\t-\timage.png"
+     private let stagedNumstat =
+-        "4\t0\tdocs/readme.md\n1\t1\tboth.txt\n10\t0\tnew file.txt\n0\t0\t{old => new}/name.ts"
++        "4\t0\tdocs/readme.md\n1\t1\tboth.txt\n10\t0\tnew file.txt\n6\t2\t{old => new}/name.ts"
+ 
+     @Test func mergesStatusWithNumstatIntoStagedAndUnstagedSections() {
+         let built = GitStatusParser.buildGitStatusFiles(
+@@ -118,10 +117,10 @@ struct GitStatusParserTests {
+                 fileName: "new file.txt", filePath: "", fullPath: "new file.txt",
+                 status: .added, isStaged: true, linesAdded: 10, linesRemoved: 0
+             ),
+-            // Rename counts resolve through the normalized brace path.
++            // Rename counts come from the matching brace record.
+             GitFileStatus(
+                 fileName: "name.ts", filePath: "new", fullPath: "new/name.ts",
+-                status: .renamed, isStaged: true, linesAdded: 0, linesRemoved: 0,
++                status: .renamed, isStaged: true, linesAdded: 6, linesRemoved: 2,
+                 oldPath: "old/name.ts"
+             ),
+             GitFileStatus(
+@@ -156,6 +155,62 @@ struct GitStatusParserTests {
+         ])
+     }
+ 
++    // Output of git 2.56 with diff.renames=copies, object names shortened.
++    @Test func matchesStagedRenamesAndCopiesToTheirNumstatRecord() {
++        let status = [
++            "2 R. N... 100644 100644 100644 03d03bcf ccd95644 R99 a => b\told arrow",
++            "2 R. N... 100644 100644 100644 43bd30b7 f8e1ee39 R98 a/arrow => xx/e\ta/old/e",
++            "2 R. N... 100644 100644 100644 59803db8 b33ceddc R96 qx\t\"q\\\"x\"",
++            "1 M. N... 100644 100644 100644 a0c8f757 b60e4497 src/orig.ts",
++            "2 R. N... 100644 100644 100644 4535c713 551fae07 R97 src/up.ts\tsrc/sub/up.ts",
++            "2 C. N... 100644 100644 100644 a0c8f757 f0232141 C95 src/z-copy.ts\tsrc/orig.ts",
++        ].joined(separator: "\n")
++        let numstat = [
++            "1\t0\told arrow => a => b",
++            "2\t0\ta/{old => arrow => xx}/e",
++            "4\t0\t\"q\\\"x\" => qx",
++            "5\t0\tsrc/orig.ts",
++            "3\t0\tsrc/{sub => }/up.ts",
++            "6\t0\tsrc/{orig.ts => z-copy.ts}",
++        ].joined(separator: "\n")
++
++        let built = GitStatusParser.buildGitStatusFiles(
++            statusOutput: status, unstagedDiffOutput: "", stagedDiffOutput: numstat
++        )
++
++        #expect(built.stagedFiles.map(\.fullPath) == [
++            "a => b",
++            "a/arrow => xx/e",
++            "qx",
++            "src/orig.ts",
++            "src/up.ts",
++            "src/z-copy.ts",
++        ])
++        #expect(built.stagedFiles.map(\.linesAdded) == [1, 2, 4, 5, 3, 6])
++    }
++
++    @Test func keepsCountsOfOrdinaryFilesWhoseNamesLookLikeRenamesOrEndInASpace() {
++        let status = [
++            "1 .M N... 100644 100644 100644 573541ac 573541ac a => x.txt",
++            "1 .M N... 100644 100644 100644 573541ac 573541ac x.txt",
++            "1 .M N... 100644 100644 100644 573541ac 573541ac y => x.txt",
++            "1 .M N... 100644 100644 100644 573541ac 573541ac z ",
++        ].joined(separator: "\n") + "\n"
++        let numstat = [
++            "1\t0\ta => x.txt",
++            "2\t0\tx.txt",
++            "3\t0\ty => x.txt",
++            "4\t0\tz ",
++        ].joined(separator: "\n") + "\n"
++
++        let built = GitStatusParser.buildGitStatusFiles(
++            statusOutput: status, unstagedDiffOutput: numstat, stagedDiffOutput: ""
++        )
++
++        #expect(built.unstagedFiles.map(\.fullPath) == ["a => x.txt", "x.txt", "y => x.txt", "z "])
++        #expect(built.unstagedFiles.map(\.linesAdded) == [1, 2, 3, 4])
++    }
++
+     @Test func emptyOutputsBuildAnEmptyModel() {
+         let built = GitStatusParser.buildGitStatusFiles(
+             statusOutput: "",
+diff --git a/web/src/lib/gitParsers.test.ts b/web/src/lib/gitParsers.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..84c6b3836097775854c5c586313eb8aa781164b2
+--- /dev/null
++++ b/web/src/lib/gitParsers.test.ts
+@@ -0,0 +1,99 @@
++import { describe, expect, it } from 'vitest'
++import { buildGitStatusFiles } from './gitParsers'
++
++describe('buildGitStatusFiles', () => {
++    it('lists a staged rename under its new path', () => {
++        const status = [
++            '# branch.oid 3b18e512dba79e4c8300dd08aeb37f8e728b8dad',
++            '# branch.head main',
++            '2 RM N... 100644 100644 100644 44444444 55555555 R090 new/name.ts\told/name.ts'
++        ].join('\n')
++
++        const files = buildGitStatusFiles(status, '2\t0\tnew/name.ts\n', '1\t1\t{old => new}/name.ts\n')
++
++        expect(files.stagedFiles).toEqual([{
++            fileName: 'name.ts',
++            filePath: 'new',
++            fullPath: 'new/name.ts',
++            status: 'renamed',
++            isStaged: true,
++            linesAdded: 1,
++            linesRemoved: 1,
++            oldPath: 'old/name.ts'
++        }])
++        expect(files.unstagedFiles).toMatchObject([
++            { fullPath: 'new/name.ts', status: 'modified', linesAdded: 2, linesRemoved: 0 }
++        ])
++    })
++
++    // Output of git 2.56 with diff.renames=copies, object names shortened.
++    it('matches staged renames and copies to their numstat record', () => {
++        const status = [
++            '2 R. N... 100644 100644 100644 03d03bcf ccd95644 R99 a => b\told arrow',
++            '2 R. N... 100644 100644 100644 43bd30b7 f8e1ee39 R98 a/arrow => xx/e\ta/old/e',
++            '2 R. N... 100644 100644 100644 59803db8 b33ceddc R96 qx\t"q\\"x"',
++            '1 M. N... 100644 100644 100644 a0c8f757 b60e4497 src/orig.ts',
++            '2 R. N... 100644 100644 100644 4535c713 551fae07 R97 src/up.ts\tsrc/sub/up.ts',
++            '2 C. N... 100644 100644 100644 a0c8f757 f0232141 C95 src/z-copy.ts\tsrc/orig.ts'
++        ].join('\n')
++        const numstat = [
++            '1\t0\told arrow => a => b',
++            '2\t0\ta/{old => arrow => xx}/e',
++            '4\t0\t"q\\"x" => qx',
++            '5\t0\tsrc/orig.ts',
++            '3\t0\tsrc/{sub => }/up.ts',
++            '6\t0\tsrc/{orig.ts => z-copy.ts}'
++        ].join('\n')
++
++        const { stagedFiles } = buildGitStatusFiles(status, '', numstat)
++
++        expect(stagedFiles.map((file) => [file.fullPath, file.oldPath, file.linesAdded])).toEqual([
++            ['a => b', 'old arrow', 1],
++            ['a/arrow => xx/e', 'a/old/e', 2],
++            ['qx', '"q\\"x"', 4],
++            ['src/orig.ts', undefined, 5],
++            ['src/up.ts', 'src/sub/up.ts', 3],
++            ['src/z-copy.ts', 'src/orig.ts', 6]
++        ])
++    })
++
++    it('keeps counts of ordinary files whose names look like renames or end in a space', () => {
++        const status = [
++            '1 .M N... 100644 100644 100644 573541ac 573541ac a => x.txt',
++            '1 .M N... 100644 100644 100644 573541ac 573541ac x.txt',
++            '1 .M N... 100644 100644 100644 573541ac 573541ac y => x.txt',
++            '1 .M N... 100644 100644 100644 573541ac 573541ac z '
++        ].join('\n') + '\n'
++        const numstat = [
++            '1\t0\ta => x.txt',
++            '2\t0\tx.txt',
++            '3\t0\ty => x.txt',
++            '4\t0\tz '
++        ].join('\n') + '\n'
++
++        const { unstagedFiles } = buildGitStatusFiles(status, numstat, '')
++
++        expect(unstagedFiles.map((file) => [file.fullPath, file.linesAdded])).toEqual([
++            ['a => x.txt', 1],
++            ['x.txt', 2],
++            ['y => x.txt', 3],
++            ['z ', 4]
++        ])
++    })
++
++    it('reads CRLF line endings', () => {
++        const status = '1 .M N... 100644 100644 100644 573541ac 573541ac file.txt\r\n'
++
++        const { unstagedFiles } = buildGitStatusFiles(status, '2\t0\tfile.txt\r\n', '')
++
++        expect(unstagedFiles.map((file) => [file.fullPath, file.linesAdded])).toEqual([['file.txt', 2]])
++    })
++
++    it('keeps the counts of a file named __proto__', () => {
++        const status = '1 .M N... 100644 100644 100644 573541ac 573541ac __proto__\n'
++
++        const { unstagedFiles } = buildGitStatusFiles(status, '2\t1\t__proto__\n', '')
++
++        expect(unstagedFiles.map((file) => [file.fullPath, file.linesAdded, file.linesRemoved])).toEqual([['__proto__', 2, 1]])
++    })
++})
+diff --git a/web/src/lib/gitParsers.ts b/web/src/lib/gitParsers.ts
+index cefde18441b7f77cd9014d60d1f0c9be47c18702..d7393e126bfa8d6053b7b20c93e944612b665113 100644
+--- a/web/src/lib/gitParsers.ts
++++ b/web/src/lib/gitParsers.ts
+@@ -52,7 +52,7 @@ const IGNORED_REGEX = /^! (.+)$/
+ const NUMSTAT_REGEX = /^(\d+|-)\t(\d+|-)\t(.*)$/
+ 
+ export function parseStatusSummaryV2(statusOutput: string): GitStatusSummaryV2 {
+-    const lines = statusOutput.trim().split('\n').filter((line) => line.length > 0)
++    const lines = statusOutput.split(/\r?\n/).filter((line) => line.length > 0)
+ 
+     const result: GitStatusSummaryV2 = {
+         files: [],
+@@ -129,7 +129,7 @@ export function parseStatusSummaryV2(statusOutput: string): GitStatusSummaryV2 {
+ }
+ 
+ export function parseNumStat(numStatOutput: string): DiffSummary {
+-    const lines = numStatOutput.trim().split('\n').filter((line) => line.length > 0)
++    const lines = numStatOutput.split(/\r?\n/).filter((line) => line.length > 0)
+ 
+     const result: DiffSummary = {
+         files: [],
+@@ -168,7 +168,8 @@ export function parseNumStat(numStatOutput: string): DiffSummary {
+ }
+ 
+ export function createDiffStatsMap(summary: DiffSummary): Record<string, { added: number; removed: number; binary: boolean }> {
+-    const stats: Record<string, { added: number; removed: number; binary: boolean }> = {}
++    const stats: Record<string, { added: number; removed: number; binary: boolean }> = Object.create(null)
++    const exact: typeof stats = Object.create(null)
+ 
+     for (const file of summary.files) {
+         const paths = normalizeNumstatPath(file.file)
+@@ -177,7 +178,7 @@ export function createDiffStatsMap(summary: DiffSummary): Record<string, { added
+             removed: file.deletions,
+             binary: file.binary
+         }
+-        stats[file.file] = stat
++        exact[file.file] = stat
+         if (paths.newPath && paths.newPath !== file.file) {
+             stats[paths.newPath] = stat
+         }
+@@ -186,7 +187,39 @@ export function createDiffStatsMap(summary: DiffSummary): Record<string, { added
+         }
+     }
+ 
+-    return stats
++    return { ...stats, ...exact }
++}
++
++/** The path column `git diff --numstat` prints for a rename or copy. */
++function numstatRenamePath(from: string, path: string): string {
++    if (from.startsWith('"') || path.startsWith('"')) return `${from} => ${path}`
++
++    let prefix = 0
++    for (let i = 0; i < from.length && from[i] === path[i]; i += 1) {
++        if (from[i] === '/') prefix = i + 1
++    }
++    // The slash that ends the prefix may also start the suffix: `src/{sub => }/x.ts`.
++    const limit = Math.min(from.length, path.length) - prefix + (prefix > 0 ? 1 : 0)
++    let suffix = 0
++    for (let i = 1; i <= limit && from[from.length - i] === path[path.length - i]; i += 1) {
++        if (from[from.length - i] === '/') suffix = i
++    }
++    if (prefix === 0 && suffix === 0) return `${from} => ${path}`
++
++    const fromMiddle = from.slice(prefix, Math.max(prefix, from.length - suffix))
++    const pathMiddle = path.slice(prefix, Math.max(prefix, path.length - suffix))
++    return `${from.slice(0, prefix)}{${fromMiddle} => ${pathMiddle}}${from.slice(from.length - suffix)}`
++}
++
++function findStats(
++    stats: ReturnType<typeof createDiffStatsMap>,
++    file: GitFileEntryV2,
++    status: GitFileStatus['status']
++) {
++    const renamed = status === 'renamed' && file.from
++        ? stats[numstatRenamePath(file.from, file.path)]
++        : undefined
++    return renamed ?? stats[file.path] ?? { added: 0, removed: 0, binary: false }
+ }
+ 
+ export function getCurrentBranchV2(summary: GitStatusSummaryV2): string | null {
+@@ -218,7 +251,7 @@ export function buildGitStatusFiles(
+ 
+         if (file.index !== ' ' && file.index !== '.' && file.index !== '?') {
+             const status = getFileStatus(file.index)
+-            const stats = stagedStats[file.path] ?? { added: 0, removed: 0, binary: false }
++            const stats = findStats(stagedStats, file, status)
+             stagedFiles.push({
+                 fileName,
+                 filePath,
+@@ -233,7 +266,7 @@ export function buildGitStatusFiles(
+ 
+         if (file.workingDir !== ' ' && file.workingDir !== '.') {
+             const status = getFileStatus(file.workingDir)
+-            const stats = unstagedStats[file.path] ?? { added: 0, removed: 0, binary: false }
++            const stats = findStats(unstagedStats, file, status)
+             unstagedFiles.push({
+                 fileName,
+                 filePath,
+@@ -291,8 +324,8 @@ function parseRenameCopy(matches: string[]): GitFileEntryV2 | null {
+     return {
+         index: matches[1],
+         workingDir: matches[2],
+-        from: matches[11],
+-        path: matches[12]
++        path: matches[11],
++        from: matches[12]
+     }
+ }
+ 

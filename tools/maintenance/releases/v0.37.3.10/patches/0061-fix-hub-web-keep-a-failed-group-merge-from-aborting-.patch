@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 17:13:29 +0000
+Subject: [PATCH 61/84] fix(hub,web): keep a failed group merge from aborting
+ resume
+
+The manual group route still throws when a membership write fails. Resume merges are not transactional, so those writes stay best-effort. The dialog treats a missing leader the way the sidebar does.
+---
+ hub/src/sync/sessionCache.ts            | 38 ++++++++++++++++---------
+ web/src/components/GroupDialog.test.tsx | 11 +++++++
+ web/src/components/GroupDialog.tsx      | 22 +++++++-------
+ web/src/components/SessionHeader.tsx    |  2 +-
+ web/src/lib/sessionGroups.ts            | 19 ++++++++++---
+ 5 files changed, 61 insertions(+), 31 deletions(-)
+
+diff --git a/hub/src/sync/sessionCache.ts b/hub/src/sync/sessionCache.ts
+index c501ce132..9562849e4 100644
+--- a/hub/src/sync/sessionCache.ts
++++ b/hub/src/sync/sessionCache.ts
+@@ -4153,21 +4153,24 @@ export class SessionCache {
+         const newLeader = ownGroupLeaderId(newSessionId, stored(newSessionId)?.metadata)
+         if (newLeader === oldSessionId) {
+             // A member takes over from its leader and leads the group itself.
+-            return this.membersFollowNewLeader(newSessionId, oldSessionId, namespace)
++            return this.membersFollowNewLeader(newSessionId, oldSessionId, namespace, false)
+         }
+         const refreshedSessionIds: string[] = []
+         let leader = newLeader
+         if (!leader && oldLeader && oldLeader !== newSessionId) {
+-            this.requireGroupLeader(newSessionId, oldLeader, namespace)
+-            refreshedSessionIds.push(newSessionId)
+-            leader = oldLeader
++            if (this.assignGroupLeader(newSessionId, oldLeader, namespace, false)) {
++                refreshedSessionIds.push(newSessionId)
++            }
++            // The surviving row joined the old group, so it does not take members along.
++            return refreshedSessionIds
+         }
+         // Groups are two levels, so a member cannot take members along.
+         if (leader) return refreshedSessionIds
+         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
+             if (session.id !== newSessionId && ownGroupLeaderId(session.id, session.metadata) === oldSessionId) {
+-                this.requireGroupLeader(session.id, newSessionId, namespace)
+-                refreshedSessionIds.push(session.id)
++                if (this.assignGroupLeader(session.id, newSessionId, namespace, false)) {
++                    refreshedSessionIds.push(session.id)
++                }
+             }
+         }
+         return refreshedSessionIds
+@@ -4176,14 +4179,14 @@ export class SessionCache {
+     /**
+      * Clear `memberId` and point every session that named `oldLeaderId` at it.
+      * The old leader row is left alone: merge deletes it, promote rewrites it.
++     * Merge is not transactional, so a failed write is skipped. The group route throws.
+      */
+-    private membersFollowNewLeader(memberId: string, oldLeaderId: string, namespace: string): string[] {
+-        const refreshed = [memberId]
+-        this.requireGroupLeader(memberId, null, namespace)
++    private membersFollowNewLeader(memberId: string, oldLeaderId: string, namespace: string, strict: boolean): string[] {
++        const refreshed: string[] = []
++        if (this.assignGroupLeader(memberId, null, namespace, strict)) refreshed.push(memberId)
+         for (const session of this.store.sessions.getSessionsByNamespace(namespace)) {
+             if (session.id !== memberId && ownGroupLeaderId(session.id, session.metadata) === oldLeaderId) {
+-                this.requireGroupLeader(session.id, memberId, namespace)
+-                refreshed.push(session.id)
++                if (this.assignGroupLeader(session.id, memberId, namespace, strict)) refreshed.push(session.id)
+             }
+         }
+         return refreshed
+@@ -4208,7 +4211,7 @@ export class SessionCache {
+             if (!oldLeaderId) {
+                 throw new SessionGroupError(409, 'group_not_member', 'Session is not a group member')
+             }
+-            const changed = this.membersFollowNewLeader(sessionId, oldLeaderId, namespace)
++            const changed = this.membersFollowNewLeader(sessionId, oldLeaderId, namespace, true)
+             if (this.store.sessions.getSessionByNamespace(oldLeaderId, namespace)) {
+                 this.requireGroupLeader(oldLeaderId, sessionId, namespace)
+                 changed.push(oldLeaderId)
+@@ -4255,9 +4258,16 @@ export class SessionCache {
+     }
+ 
+     private requireGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string): void {
+-        if (!this.setGroupLeader(sessionId, groupLeaderId, namespace)) {
+-            throw new SessionGroupError(409, 'group_update_failed', 'Failed to update group membership')
++        this.assignGroupLeader(sessionId, groupLeaderId, namespace, true)
++    }
++
++    private assignGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string, strict: boolean): boolean {
++        if (this.setGroupLeader(sessionId, groupLeaderId, namespace)) return true
++        if (!strict) {
++            console.warn('[SessionCache] Failed to update group membership during merge', { sessionId })
++            return false
+         }
++        throw new SessionGroupError(409, 'group_update_failed', 'Failed to update group membership')
+     }
+ 
+     private setGroupLeader(sessionId: string, groupLeaderId: string | null, namespace: string): boolean {
+diff --git a/web/src/components/GroupDialog.test.tsx b/web/src/components/GroupDialog.test.tsx
+index 6b13105bd..9d32db285 100644
+--- a/web/src/components/GroupDialog.test.tsx
++++ b/web/src/components/GroupDialog.test.tsx
+@@ -68,6 +68,17 @@ describe('GroupDialog', () => {
+         expect(screen.queryByRole('checkbox', { name: 'Alpha' })).toBeNull()
+     })
+ 
++    it('treats a member whose leader row is gone as ungrouped', () => {
++        const self = session('self', 'Me', 'deleted-leader')
++        const other = session('other', 'Other')
++        renderDialog(self, [self, other])
++
++        expect(screen.queryByText(/deleted-leader/)).toBeNull()
++        expect(screen.getByRole('heading', { name: 'Join group' })).toBeInTheDocument()
++        expect(screen.getByRole('heading', { name: 'Add sessions to my group' })).toBeInTheDocument()
++        expect(screen.queryByRole('button', { name: 'Leave group' })).toBeNull()
++    })
++
+     it('shows a load error instead of an empty ungrouped group', () => {
+         const self = session('self', 'Me')
+         renderDialog(self, [], {}, 'Failed to load sessions')
+diff --git a/web/src/components/GroupDialog.tsx b/web/src/components/GroupDialog.tsx
+index b6c4a3735..cb32d8ea2 100644
+--- a/web/src/components/GroupDialog.tsx
++++ b/web/src/components/GroupDialog.tsx
+@@ -4,7 +4,7 @@ import type { ApiClient } from '@/api/client'
+ import { ApiError, apiErrorMessage } from '@/api/client'
+ import type { SessionSummary } from '@/types/api'
+ import { getSessionTitle } from '@/lib/sessionTitle'
+-import { collectGroupMembers } from '@/lib/sessionGroups'
++import { collectGroupMembers, groupLeaderIdOf } from '@/lib/sessionGroups'
+ import { useTranslation } from '@/lib/use-translation'
+ import { queryKeys } from '@/lib/query-keys'
+ import { Button } from '@/components/ui/button'
+@@ -20,12 +20,6 @@ type GroupSubject = {
+     metadata?: { groupLeaderId?: string } | null
+ }
+ 
+-function storedLeaderId(session: GroupSubject): string | undefined {
+-    const leaderId = session.metadata?.groupLeaderId
+-    if (!leaderId || leaderId === session.id) return undefined
+-    return leaderId
+-}
+-
+ function sessionMatches(session: SessionSummary, query: string): boolean {
+     const needle = query.trim().toLowerCase()
+     if (!needle) return true
+@@ -113,15 +107,19 @@ export function GroupDialog(props: {
+ 
+     const showRole = !sessionsError && (!sessionsLoading || sessions.length > 0)
+     const self = sessions.find(row => row.id === session.id) ?? session
+-    const leaderId = storedLeaderId(self)
+-    const leader = leaderId ? sessions.find(row => row.id === leaderId) ?? null : null
++    const pointedAt = groupLeaderIdOf(self)
++    const leader = pointedAt ? sessions.find(row => row.id === pointedAt) ?? null : null
++    // A missing leader row is an ordinary session, matching the sidebar.
++    const leaderId = leader ? pointedAt : undefined
+     const membersByLeader = collectGroupMembers(sessions)
+     const members = membersByLeader.get(self.id) ?? []
+-    const role = leaderId ? 'member' as const : members.length > 0 ? 'leader' as const : 'ungrouped' as const
++    let role: 'member' | 'leader' | 'ungrouped' = 'ungrouped'
++    if (leaderId) role = 'member'
++    else if (members.length > 0) role = 'leader'
+ 
+     const others = sessions.filter(row => row.id !== self.id)
+     const joinTargets = others.filter(row => {
+-        const targetLeader = storedLeaderId(row) ?? row.id
++        const targetLeader = groupLeaderIdOf(row) ?? row.id
+         return !leaderId || targetLeader !== leaderId
+     })
+     // Adding a leader joins that whole group. Offer its members instead.
+@@ -268,7 +266,7 @@ export function GroupDialog(props: {
+                     ) : null}
+ 
+                     {showRole && role === 'leader' ? (
+-                        <Button type="button" variant="destructive" disabled={pending} onClick={onDissolve}>
++                        <Button type="button" variant="destructive" disabled={pending || !api} onClick={onDissolve}>
+                             {t('sessions.members.dissolve')}
+                         </Button>
+                     ) : null}
+diff --git a/web/src/components/SessionHeader.tsx b/web/src/components/SessionHeader.tsx
+index 21da206f4..49e6323e4 100644
+--- a/web/src/components/SessionHeader.tsx
++++ b/web/src/components/SessionHeader.tsx
+@@ -770,7 +770,7 @@ export function SessionHeader(props: {
+                         const targets = getGroupDissolveTargets(leader, members, api?.getReadStateScope?.() ?? null)
+                         if (targets.live.length === 0) {
+                             addToast({
+-                                title: t('dialog.group.nothingToDissolve'),
++                                title: t('sessions.members.dissolve'),
+                                 body: t('dialog.group.nothingToDissolve'),
+                                 sessionId: session.id,
+                                 url: `/sessions/${session.id}`
+diff --git a/web/src/lib/sessionGroups.ts b/web/src/lib/sessionGroups.ts
+index a953aff8d..74619b212 100644
+--- a/web/src/lib/sessionGroups.ts
++++ b/web/src/lib/sessionGroups.ts
+@@ -6,6 +6,17 @@ import { hasAgentForegroundWork, hasInProgressJobSession } from '@/lib/sessionIn
+  * (`metadata.groupLeaderId`, written by the hub). The list nests members under
+  * their leader instead of showing them as rows of their own.
+  */
++
++/** A self-pointer is not membership; the row is its own leader. */
++export function groupLeaderIdOf(session: {
++    id: string
++    metadata?: { groupLeaderId?: string | null } | null
++}): string | undefined {
++    const leaderId = session.metadata?.groupLeaderId
++    if (!leaderId || leaderId === session.id) return undefined
++    return leaderId
++}
++
+ export type SessionGroupLayout = {
+     /** Rows the list sections work with: ungrouped sessions and leaders. */
+     topLevel: SessionSummary[]
+@@ -55,8 +66,8 @@ function resolveLeader(
+ ): SessionSummary | null {
+     // A globally pinned member stays in the pinned section where it was put.
+     if (session.globalPinned) return null
+-    const leaderId = session.metadata?.groupLeaderId
+-    if (!leaderId || leaderId === session.id) return null
++    const leaderId = groupLeaderIdOf(session)
++    if (!leaderId) return null
+     const leader = knownById.get(leaderId)
+     // A deleted or hidden leader leaves the member as an ordinary row. A leader
+     // that is itself a member would hide its own members, so it does not count.
+@@ -68,8 +79,8 @@ function resolveLeader(
+ export function collectGroupMembers(sessions: readonly SessionSummary[]): Map<string, SessionSummary[]> {
+     const membersByLeader = new Map<string, SessionSummary[]>()
+     for (const session of sessions) {
+-        const leaderId = session.metadata?.groupLeaderId
+-        if (!leaderId || leaderId === session.id) continue
++        const leaderId = groupLeaderIdOf(session)
++        if (!leaderId) continue
+         const members = membersByLeader.get(leaderId)
+         if (members) members.push(session)
+         else membersByLeader.set(leaderId, [session])

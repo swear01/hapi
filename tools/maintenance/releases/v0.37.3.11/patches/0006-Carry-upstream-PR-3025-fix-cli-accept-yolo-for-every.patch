@@ -1,0 +1,167 @@
+From bccaafecc356f5ad12cdb58d289b48040ee24b00 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Wed, 23 Dec 2026 05:33:56 +0800
+Subject: [PATCH 06/72] Carry upstream PR #3025: fix(cli): accept yolo for
+ every agent in spawn-peer
+
+Upstream-PR: tiann/hapi#3025
+Source-head: bfed43ecddfc13d169982d351e881036225e993b
+---
+ cli/src/claude/utils/startHappyServer.ts    |  4 ++-
+ cli/src/codex/happyMcpStdioBridge.ts        |  4 ++-
+ cli/src/commands/spawnPeer.ts               |  4 ++-
+ cli/src/modules/spawnPeer/spawnPeer.test.ts | 38 +++++++++++++++++++--
+ cli/src/modules/spawnPeer/spawnPeer.ts      | 16 ++++++---
+ 5 files changed, 56 insertions(+), 10 deletions(-)
+
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index eb99d4795..e3c36ada4 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -561,7 +561,9 @@ function createHapiMcpServer(
+         permissionMode: PermissionModeSchema.optional()
+             .describe(
+                 'Permission mode for the new session. Omit to use hub/stock default (yolo). '
+-                + 'Pass only to tighten or when the operator names a mode — do not clone the parent session.'
++                + 'Pass only to tighten or when the operator names a mode — do not clone the parent session. '
++                + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for pi and dsh. '
++                + 'Other modes differ per agent.'
+             ),
+         waitForReply: z.boolean().optional().describe(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION),
+         replyVia: z.enum(['caller', 'hub']).optional().describe(PEER_REPLY_VIA_PARAM_DESCRIPTION),
+diff --git a/cli/src/codex/happyMcpStdioBridge.ts b/cli/src/codex/happyMcpStdioBridge.ts
+index e241199cf..853a4632c 100644
+--- a/cli/src/codex/happyMcpStdioBridge.ts
++++ b/cli/src/codex/happyMcpStdioBridge.ts
+@@ -652,7 +652,9 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
+       permissionMode: PermissionModeSchema.optional()
+         .describe(
+           'Permission mode for the new session. Omit to use hub/stock default (yolo). '
+-          + 'Pass only to tighten or when the operator names a mode — do not clone the parent session.'
++          + 'Pass only to tighten or when the operator names a mode — do not clone the parent session. '
++          + 'yolo selects the agent\'s own auto-approve mode; always omit the mode for pi and dsh. '
++          + 'Other modes differ per agent.'
+         ),
+       waitForReply: z.boolean().optional().describe(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION),
+       replyVia: z.enum(['caller', 'hub']).optional().describe(PEER_REPLY_VIA_PARAM_DESCRIPTION),
+diff --git a/cli/src/commands/spawnPeer.ts b/cli/src/commands/spawnPeer.ts
+index d62bf0743..7e5b03255 100644
+--- a/cli/src/commands/spawnPeer.ts
++++ b/cli/src/commands/spawnPeer.ts
+@@ -58,7 +58,9 @@ ${chalk.bold('Options:')}
+   --effort LEVEL          Effort override (flavor-dependent; e.g. claude high)
+   --session-type TYPE     simple | worktree (default: simple; worktree creates a new tree from PATH,
+                           which must be a git repository)
+-  --permission-mode MODE  Optional; omit = hub/stock default (yolo). Pass to tighten or when named; not cloned from parent
++  --permission-mode MODE  Optional; omit = hub/stock default (yolo). Pass to tighten or when named; not cloned from parent.
++                          yolo selects the agent's own auto-approve mode; always omit the mode for pi and dsh.
++                          Other modes differ per agent
+   --wait SECONDS          Active/verify timeout (default 60, or HAPI_WAIT_ACTIVE_SECS)
+   ${PEER_RECEIPT_FLAG_HELP}
+ 
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.test.ts b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+index 6b42ef574..88a930cee 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.test.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+@@ -471,7 +471,7 @@ it('resolves relative directory against cwd (MCP session working directory)', as
+         await expect(spawnPeer({
+             directory: '/tmp/project',
+             message: 'do the work',
+-            permissionMode: 'yolo',
++            permissionMode: 'read-only',
+             machineId: MACHINE_ID,
+             accessToken: 'tok',
+             apiUrl: 'http://hub.test',
+@@ -481,11 +481,45 @@ it('resolves relative directory against cwd (MCP session working directory)', as
+                 permissionMode: 'bypassPermissions',
+                 models: { claude: 'sonnet' }
+             }
+-        })).rejects.toMatchObject({ code: 'bad_args' })
++        })).rejects.toMatchObject({
++            code: 'bad_args',
++            message: expect.stringContaining('supported: default, acceptEdits, auto, bypassPermissions, plan')
++        })
+ 
+         expect(http.post).toHaveBeenCalledTimes(1)
+     })
+ 
++    it.each([
++        ['grok', 'bypassPermissions'],
++        ['agy', 'always-proceed'],
++        ['codex', 'yolo']
++    ] as const)('sends explicit yolo to %s as %s', async (agent, nativeMode) => {
++        let spawnedBody: Record<string, unknown> | undefined
++        const http = createHttpMock({
++            post: (url, body) => {
++                if (url.endsWith('/api/auth')) {
++                    return { status: 200, data: { token: 'jwt' } }
++                }
++                spawnedBody = body as Record<string, unknown>
++                return { status: 500, data: { error: 'stop after spawn request' } }
++            }
++        })
++
++        await expect(spawnPeer({
++            directory: '/tmp/project',
++            message: 'do the work',
++            agent,
++            permissionMode: 'yolo',
++            machineId: MACHINE_ID,
++            accessToken: 'tok',
++            apiUrl: 'http://hub.test',
++            http: http as never,
++            hubPeerSpawnDefaults: null
++        })).rejects.toThrow()
++
++        expect(spawnedBody).toMatchObject({ agent, permissionMode: nativeMode })
++    })
++
+     it('rejects a name longer than the hub rename max before spawn', async () => {
+         const http = createHttpMock({
+             post: (url) => {
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.ts b/cli/src/modules/spawnPeer/spawnPeer.ts
+index d087e24c2..6ee2a40b7 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.ts
+@@ -16,7 +16,7 @@ import { existsSync, statSync } from 'node:fs'
+ import { posix, resolve as resolvePath, win32 } from 'node:path'
+ import axios, { type AxiosInstance } from 'axios'
+ import { RunnerStateSchema } from '@hapi/protocol/schemas'
+-import { isObject, SESSION_NAME_MAX_LENGTH } from '@hapi/protocol'
++import { isObject, resolveHapiYoloPermissionMode, SESSION_NAME_MAX_LENGTH } from '@hapi/protocol'
+ import {
+     CREATABLE_AGENT_FLAVORS,
+     getPermissionModesForFlavor,
+@@ -617,14 +617,20 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
+     }, hubDefaults)
+ 
+     // Validate explicit permission against the resolved agent (hub default when
+-    // agent is omitted) — not a Claude preview before settings load.
++    // agent is omitted) — not a Claude preview before settings load. `yolo` names
++    // the auto-approve intent; `resolved` already holds the agent's own mode for it.
++    const supportedModes = getPermissionModesForFlavor(resolved.agent)
++    const isYoloAlias = options.permissionMode === 'yolo'
++        && resolveHapiYoloPermissionMode(resolved.agent) !== null
+     if (
+         options.permissionMode
+-        && !getPermissionModesForFlavor(resolved.agent).includes(options.permissionMode)
++        && !isYoloAlias
++        && !supportedModes.includes(options.permissionMode)
+     ) {
+         throw new SpawnPeerError(
+             'bad_args',
+-            `permission mode ${options.permissionMode} is not supported by ${resolved.agent}`
++            `permission mode ${options.permissionMode} is not supported by ${resolved.agent} `
++            + (supportedModes.length > 0 ? `(supported: ${supportedModes.join(', ')})` : '(omit the permission mode)')
+         )
+     }
+ 
+@@ -635,7 +641,7 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
+     }
+     // Pi/DSH have empty launch-permission catalogs — omit permissionMode so the
+     // machine route does not 400 invalid_permission_mode on inherited default.
+-    if (getPermissionModesForFlavor(resolved.agent).length > 0) {
++    if (supportedModes.length > 0) {
+         spawnBody.permissionMode = resolved.permissionMode
+     }
+     if (options.worktreeName) {

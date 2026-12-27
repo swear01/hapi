@@ -1,0 +1,710 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 13 Dec 2026 04:35:58 +0800
+Subject: [PATCH 58/87] Carry upstream PR #2771: fix(grok): prefer unified Grok
+ Build for new HAPI sessions
+
+Upstream head: 2bb2fbe74603fac2169bae1d9d1a008d884f0396
+---
+ cli/src/agent/acpRunnerShutdown.test.ts       |  1 +
+ cli/src/agent/agentAvailability.ts            |  6 +-
+ cli/src/agent/backends/acp/AcpSdkBackend.ts   |  4 +-
+ .../agent/backends/acp/AcpStdioTransport.ts   |  7 +-
+ cli/src/agent/grokCommand.test.ts             | 68 ++++++++++++++++++
+ cli/src/agent/grokCommand.ts                  | 69 +++++++++++++++++++
+ cli/src/agent/sessionFactory.test.ts          |  2 +
+ cli/src/agent/sessionFactory.ts               |  1 +
+ cli/src/grok/grokLocal.ts                     |  7 +-
+ cli/src/grok/grokLocalLauncher.ts             |  3 +-
+ cli/src/grok/grokRemoteLauncher.ts            |  1 +
+ cli/src/grok/loop.ts                          |  3 +
+ cli/src/grok/runGrok.test.ts                  | 59 ++++++++++++++++
+ cli/src/grok/runGrok.ts                       |  5 ++
+ cli/src/grok/utils/grokBackend.test.ts        |  2 +-
+ cli/src/grok/utils/grokBackend.ts             |  9 ++-
+ cli/src/modules/common/grokModels.ts          | 17 ++---
+ cli/src/utils/spawnWithAbort.ts               |  4 +-
+ docs/guide/agents.md                          |  2 +
+ hub/src/store/sessions.ts                     |  1 +
+ hub/src/sync/conversationHistoryPi.test.ts    | 26 +++++++
+ hub/src/sync/syncEngine.ts                    |  1 +
+ shared/src/schemas.ts                         |  2 +
+ 23 files changed, 279 insertions(+), 21 deletions(-)
+ create mode 100644 cli/src/agent/grokCommand.test.ts
+ create mode 100644 cli/src/agent/grokCommand.ts
+ create mode 100644 cli/src/grok/runGrok.test.ts
+
+diff --git a/cli/src/agent/acpRunnerShutdown.test.ts b/cli/src/agent/acpRunnerShutdown.test.ts
+index 84babe2c8..f29bb3820 100644
+--- a/cli/src/agent/acpRunnerShutdown.test.ts
++++ b/cli/src/agent/acpRunnerShutdown.test.ts
+@@ -48,6 +48,7 @@ vi.mock('@/kimi/loop', () => ({ kimiLoop: harness.loop }))
+ vi.mock('@/cursor/loop', () => ({ loop: harness.loop }))
+ vi.mock('@/copilot/loop', () => ({ copilotLoop: harness.loop }))
+ vi.mock('@/grok/loop', () => ({ grokLoop: harness.loop }))
++vi.mock('@/agent/grokCommand', () => ({ resolveNewGrokCommand: () => ({ executable: '/grok' }) }))
+ 
+ import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler'
+ import { runKimi } from '@/kimi/runKimi'
+diff --git a/cli/src/agent/agentAvailability.ts b/cli/src/agent/agentAvailability.ts
+index 70f122809..243c58329 100644
+--- a/cli/src/agent/agentAvailability.ts
++++ b/cli/src/agent/agentAvailability.ts
+@@ -10,6 +10,7 @@ import { getDefaultClaudeCodePath } from '@/claude/sdk/utils'
+ import { resolveCodexCommand } from '@/codex/utils/codexExecutable'
+ import { resolveDshAcpCommand } from '@/dsh/utils/dshBackend'
+ import { getAgentLaunchCommand, resolveExecutable } from './agentLaunchCommand'
++import { resolveGrokExecutable, resolveNewGrokCommand } from './grokCommand'
+ 
+ type LaunchEnvironment = Record<string, string | undefined>
+ type LaunchContext = 'runner' | 'terminal'
+@@ -93,7 +94,10 @@ export function getAgentAvailability(
+         }
+     }
+ 
+-    if (hasResolvableCommand(spec, env)) {
++    const available = agent === 'grok'
++        ? resolveGrokExecutable(spec.command, env) ?? resolveNewGrokCommand(env)
++        : hasResolvableCommand(spec, env)
++    if (available) {
+         return { agent, available: true }
+     }
+     return {
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.ts b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+index 7c69c4f65..fbd2e0ef2 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+@@ -244,6 +244,7 @@ export class AcpSdkBackend implements AgentBackend {
+         command: string;
+         args?: string[];
+         env?: Record<string, string>;
++        spawnProcess?: Parameters<typeof AcpStdioTransport.create>[0]['spawnProcess'];
+         /** Working directory passed to the spawned process (v2 `opencode acp` ignores `--cwd`). */
+         spawnCwd?: string;
+         /** v2 model switching: use `session/set_config_option('model')` instead of `session/set_model` (removed in v2). */
+@@ -311,7 +312,8 @@ export class AcpSdkBackend implements AgentBackend {
+             command: this.options.command,
+             args: this.options.args,
+             env: this.options.env,
+-            cwd: this.options.spawnCwd
++            cwd: this.options.spawnCwd,
++            spawnProcess: this.options.spawnProcess
+         });
+         const transport = await this.transportOpening;
+ 
+diff --git a/cli/src/agent/backends/acp/AcpStdioTransport.ts b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+index ed086be5a..e96bbce4b 100644
+--- a/cli/src/agent/backends/acp/AcpStdioTransport.ts
++++ b/cli/src/agent/backends/acp/AcpStdioTransport.ts
+@@ -114,6 +114,7 @@ export class AcpStdioTransport {
+         args?: string[];
+         env?: Record<string, string>;
+         cwd?: string;
++        spawnProcess?: typeof spawn;
+     }): Promise<AcpStdioTransport> {
+         const shouldGuardAgentCli = options.command === 'agent';
+         if (shouldGuardAgentCli) {
+@@ -136,10 +137,12 @@ export class AcpStdioTransport {
+             }
+         }
+ 
+-        const process = spawn(
++        const spawnOptions = buildAcpStdioSpawnOptions(options.env, options.cwd);
++        if (options.spawnProcess) spawnOptions.shell = false;
++        const process = (options.spawnProcess ?? spawn)(
+             options.command,
+             options.args ?? [],
+-            buildAcpStdioSpawnOptions(options.env, options.cwd)
++            spawnOptions
+         ) as ChildProcessWithoutNullStreams;
+         return new AcpStdioTransport(process, false, options.command);
+     }
+diff --git a/cli/src/agent/grokCommand.test.ts b/cli/src/agent/grokCommand.test.ts
+new file mode 100644
+index 000000000..a1f1df849
+--- /dev/null
++++ b/cli/src/agent/grokCommand.test.ts
+@@ -0,0 +1,68 @@
++import * as childProcess from 'node:child_process'
++import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import spawn from 'cross-spawn'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import { getAgentAvailability } from './agentAvailability'
++import * as launchCommand from './agentLaunchCommand'
++import { resolveNewGrokCommand } from './grokCommand'
++
++vi.mock('node:child_process', { spy: true })
++
++const UNIFIED = 'grok 2.0.15 (f5c6f2a85b5a, public 1.0.106) [unified]'
++const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
++let directory: string | undefined
++
++async function envWith(versions: Record<string, string>): Promise<NodeJS.ProcessEnv> {
++    directory = await mkdtemp(join(tmpdir(), 'hapi-grok-command-'))
++    for (const [name, version] of Object.entries(versions)) {
++        const path = join(directory, name)
++        await writeFile(path, `#!/bin/sh\necho '${version}'\n`)
++        await chmod(path, 0o755)
++    }
++    return { PATH: directory }
++}
++
++afterEach(async () => {
++    vi.restoreAllMocks()
++    vi.unstubAllEnvs()
++    Object.defineProperty(process, 'platform', originalPlatform)
++    if (directory) await rm(directory, { recursive: true, force: true })
++    directory = undefined
++})
++
++describe.skipIf(process.platform === 'win32')('new Grok chat command', () => {
++    it.each([
++        ['unified grok', { grok: UNIFIED, agent: UNIFIED }, undefined],
++        ['legacy grok beside a unified agent', { grok: 'grok 0.2.93', agent: UNIFIED }, 'agent'],
++        ['only a unified cursor-agent', { 'cursor-agent': UNIFIED }, 'cursor-agent'],
++        ['legacy grok and legacy Cursor', { grok: 'grok 0.2.93', agent: '2026.03.20-abc' }, undefined]
++    ])('%s', async (_name, versions, expected) => {
++        expect(resolveNewGrokCommand(await envWith(versions))?.alias).toBe(expected)
++    })
++
++    it('finds the installed alias independently of relative PATH entries', async () => {
++        const { PATH } = await envWith({ agent: UNIFIED })
++        const resolve = vi.spyOn(launchCommand, 'resolveExecutable')
++        expect(getAgentAvailability('grok', { PATH: `./bin:${PATH}` })).toEqual({ agent: 'grok', available: true })
++        expect(resolve).toHaveBeenLastCalledWith('agent', { pathValue: PATH, pathExt: undefined })
++    })
++})
++
++it.each(['exe', 'cmd'])('probes and returns the resolved Windows agent.%s', (extension) => {
++    const executable = `C:\\Program Files\\Grok Build\\agent.${extension}`
++    const resolve = vi.spyOn(launchCommand, 'resolveExecutable').mockImplementation((name) => name === 'agent' ? executable : null)
++    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
++    vi.spyOn(process, 'cwd').mockReturnValue('D:\\workspace')
++    vi.stubEnv('comspec', 'C:\\Windows\\System32\\cmd.exe')
++    const probe = extension === 'exe' ? vi.spyOn(childProcess, 'spawnSync') : vi.spyOn(spawn, 'sync')
++    probe.mockClear().mockReturnValue({
++        pid: 1, output: [], stdout: UNIFIED, stderr: '', status: 0, signal: null
++    })
++
++    const pathValue = 'C:\\Program Files\\Grok Build;\\\\host\\share\\bin'
++    expect(resolveNewGrokCommand({ PATH: `\\Tools\\bin;${pathValue}` })).toEqual({ alias: 'agent', executable })
++    expect(resolve).toHaveBeenLastCalledWith('agent', { pathValue, pathExt: expect.any(String) })
++    expect(probe).toHaveBeenCalledExactlyOnceWith(executable, ['--version'], expect.not.objectContaining({ shell: true }))
++})
+diff --git a/cli/src/agent/grokCommand.ts b/cli/src/agent/grokCommand.ts
+new file mode 100644
+index 000000000..2f320064b
+--- /dev/null
++++ b/cli/src/agent/grokCommand.ts
+@@ -0,0 +1,69 @@
++import * as childProcess from 'node:child_process'
++import { posix, win32 } from 'node:path'
++import crossSpawn from 'cross-spawn'
++import type { Metadata } from '@/api/types'
++import { resolveExecutable } from './agentLaunchCommand'
++
++export type GrokCommandAlias = NonNullable<Metadata['grokCommand']>
++
++function isFullyQualifiedWindowsPath(path: string): boolean {
++    // A one-character root still inherits the current drive.
++    return win32.isAbsolute(path) && win32.parse(path).root.length > 1
++}
++
++export function resolveGrokExecutable(command: string, env: NodeJS.ProcessEnv): string | null {
++    const windows = process.platform === 'win32'
++    const pathExt = windows ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';')
++        .map(extension => extension.trim())
++        .filter(extension => /^\.(com|exe|bat|cmd)$/i.test(extension))
++        .join(';') : undefined
++    const path = windows ? win32 : posix
++    const pathValue = (env.PATH ?? '').split(path.delimiter)
++        .filter(windows ? isFullyQualifiedWindowsPath : posix.isAbsolute)
++        .join(path.delimiter)
++    return resolveExecutable(command, { pathValue, pathExt })
++}
++
++export function requireGrokExecutable(command: GrokCommandAlias | 'grok' = 'grok'): string {
++    const executable = resolveGrokExecutable(command, process.env)
++    if (!executable) throw new Error(`Grok command "${command}" is not installed or is not on PATH`)
++    return executable
++}
++
++export function grokSubprocess(executable: string) {
++    if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(executable)) {
++        return { spawn: childProcess.spawn, sync: childProcess.spawnSync }
++    }
++    // cross-spawn quotes the shim and its argv, but falls back to a bare cmd.exe.
++    if (!isFullyQualifiedWindowsPath(process.env.comspec ?? '')) {
++        throw new Error('A Grok batch shim requires an absolute ComSpec path')
++    }
++    return crossSpawn
++}
++
++function isUnifiedGrokCli(executable: string, env: NodeJS.ProcessEnv): boolean {
++    try {
++        const result = grokSubprocess(executable).sync(executable, ['--version'], {
++            env,
++            encoding: 'utf8',
++            stdio: ['ignore', 'pipe', 'ignore'],
++            windowsHide: true,
++            timeout: 2_000,
++            killSignal: 'SIGKILL'
++        })
++        return !result.error && result.status === 0 && /^grok\s+2\./i.test(result.stdout.trimStart())
++    } catch {
++        return false
++    }
++}
++
++export function resolveNewGrokCommand(env: NodeJS.ProcessEnv = process.env):
++    { executable: string; alias?: GrokCommandAlias } | undefined {
++    const grok = resolveGrokExecutable('grok', env)
++    if (grok && isUnifiedGrokCli(grok, env)) return { executable: grok }
++    for (const alias of ['agent', 'cursor-agent'] as const) {
++        const executable = resolveGrokExecutable(alias, env)
++        if (executable && isUnifiedGrokCli(executable, env)) return { executable, alias }
++    }
++    return grok ? { executable: grok } : undefined
++}
+diff --git a/cli/src/agent/sessionFactory.test.ts b/cli/src/agent/sessionFactory.test.ts
+index 8a42bea12..af3a21b23 100644
+--- a/cli/src/agent/sessionFactory.test.ts
++++ b/cli/src/agent/sessionFactory.test.ts
+@@ -275,6 +275,7 @@ describe('bootstrapExistingSession', () => {
+             geminiSessionId: 'gemini-thread-1',
+             opencodeSessionId: 'opencode-thread-1',
+             grokSessionId: 'grok-thread-1',
++            grokCommand: 'agent',
+             cursorSessionId: 'cursor-thread-1',
+             cursorSessionProtocol: 'acp',
+             piSessionId: 'pi-thread-1',
+@@ -327,6 +328,7 @@ describe('bootstrapExistingSession', () => {
+             geminiSessionId: 'gemini-thread-1',
+             opencodeSessionId: 'opencode-thread-1',
+             grokSessionId: 'grok-thread-1',
++            grokCommand: 'agent',
+             cursorSessionId: 'cursor-thread-1',
+             cursorSessionProtocol: 'acp',
+             piSessionId: 'pi-thread-1',
+diff --git a/cli/src/agent/sessionFactory.ts b/cli/src/agent/sessionFactory.ts
+index dc32cd8ef..faf06843c 100644
+--- a/cli/src/agent/sessionFactory.ts
++++ b/cli/src/agent/sessionFactory.ts
+@@ -176,6 +176,7 @@ function pickExistingSessionMetadata(metadata: Metadata | null | undefined): Par
+     if (metadata.geminiSessionId !== undefined) preserved.geminiSessionId = metadata.geminiSessionId
+     if (metadata.opencodeSessionId !== undefined) preserved.opencodeSessionId = metadata.opencodeSessionId
+     if (metadata.grokSessionId !== undefined) preserved.grokSessionId = metadata.grokSessionId
++    if (metadata.grokCommand !== undefined) preserved.grokCommand = metadata.grokCommand
+     if (metadata.agySessionId !== undefined) preserved.agySessionId = metadata.agySessionId
+     if (metadata.cursorSessionId !== undefined) preserved.cursorSessionId = metadata.cursorSessionId
+     if (metadata.cursorSessionProtocol !== undefined) preserved.cursorSessionProtocol = metadata.cursorSessionProtocol
+diff --git a/cli/src/grok/grokLocal.ts b/cli/src/grok/grokLocal.ts
+index 4310a42e7..39fd9027d 100644
+--- a/cli/src/grok/grokLocal.ts
++++ b/cli/src/grok/grokLocal.ts
+@@ -1,6 +1,6 @@
+ import { logger } from '@/ui/logger'
+ import { spawnWithTerminalGuard } from '@/utils/spawnWithTerminalGuard'
+-import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand'
++import { grokSubprocess } from '@/agent/grokCommand'
+ import type { PermissionMode } from './types'
+ import { assertSafeWindowsShellArg } from './utils/windowsShellArgs'
+ 
+@@ -37,6 +37,7 @@ export function buildGrokLocalArgs(opts: GrokLocalOptions): string[] {
+ }
+ 
+ export async function grokLocal(opts: GrokLocalOptions & {
++    command: string
+     path: string
+     abort: AbortSignal
+ }): Promise<void> {
+@@ -45,12 +46,12 @@ export async function grokLocal(opts: GrokLocalOptions & {
+     logger.debug(`[GrokLocal] Spawning grok with args: ${JSON.stringify(args)}`)
+ 
+     await spawnWithTerminalGuard({
+-        command: getAgentLaunchCommand('grok'),
++        command: opts.command,
+         args,
+         cwd: opts.path,
+         env: process.env,
+         signal: opts.abort,
+-        shell: process.platform === 'win32',
++        spawnProcess: grokSubprocess(opts.command).spawn,
+         logLabel: 'GrokLocal',
+         spawnName: 'grok',
+         installHint: 'Grok Build CLI (https://docs.x.ai/build/overview)',
+diff --git a/cli/src/grok/grokLocalLauncher.ts b/cli/src/grok/grokLocalLauncher.ts
+index c2b27fab2..569a82346 100644
+--- a/cli/src/grok/grokLocalLauncher.ts
++++ b/cli/src/grok/grokLocalLauncher.ts
+@@ -5,7 +5,7 @@ import type { PermissionMode } from './types'
+ 
+ export async function grokLocalLauncher(
+     session: GrokSession,
+-    opts: { model?: string; effort?: string }
++    opts: { command: string; model?: string; effort?: string }
+ ): Promise<'switch' | 'exit'> {
+     const launcher = new BaseLocalLauncher({
+         label: 'grok-local',
+@@ -21,6 +21,7 @@ export async function grokLocalLauncher(
+             const resume = session.shouldResumeNativeSession()
+             session.markNativeSessionStarted()
+             await grokLocal({
++                command: opts.command,
+                 path: session.path,
+                 sessionId: session.sessionId,
+                 resume,
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+index 66714e4dc..8eba15dcc 100644
+--- a/cli/src/grok/grokRemoteLauncher.ts
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -30,6 +30,7 @@ const PLAN_MODE_INSTRUCTION =
+     'Work in plan-only mode. Analyze and propose a plan, but do not execute commands or modify files.'
+ 
+ type GrokRemoteLauncherOptions = {
++    command?: string
+     model?: string
+     effort?: string
+     onModelRollback?: (model: string | null) => void
+diff --git a/cli/src/grok/loop.ts b/cli/src/grok/loop.ts
+index f528b6d98..a4a3759c7 100644
+--- a/cli/src/grok/loop.ts
++++ b/cli/src/grok/loop.ts
+@@ -9,6 +9,7 @@ import type { GrokMode, PermissionMode } from './types'
+ 
+ interface GrokLoopOptions {
+     path: string
++    command: string
+     hapiSessionId: string
+     startingMode: 'local' | 'remote'
+     startedBy: 'runner' | 'terminal'
+@@ -58,10 +59,12 @@ export async function grokLoop(opts: GrokLoopOptions): Promise<void> {
+         startingMode: opts.startingMode,
+         logTag: 'grok-loop',
+         runLocal: (instance) => grokLocalLauncher(instance, {
++            command: opts.command,
+             model: instance.getModel() ?? undefined,
+             effort: instance.getEffort() ?? undefined
+         }),
+         runRemote: (instance) => grokRemoteLauncher(instance, {
++            command: opts.command,
+             model: instance.getModel() ?? undefined,
+             effort: instance.getEffort() ?? undefined,
+             onModelRollback: opts.onModelRollback,
+diff --git a/cli/src/grok/runGrok.test.ts b/cli/src/grok/runGrok.test.ts
+new file mode 100644
+index 000000000..25e3c77e9
+--- /dev/null
++++ b/cli/src/grok/runGrok.test.ts
+@@ -0,0 +1,59 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { requireGrokExecutable, resolveNewGrokCommand } from '@/agent/grokCommand'
++import { bootstrapExistingSession, bootstrapSession } from '@/agent/sessionFactory'
++import { grokLoop } from './loop'
++import { runGrok } from './runGrok'
++
++vi.mock('@/agent/grokCommand', () => ({ resolveNewGrokCommand: vi.fn(), requireGrokExecutable: vi.fn() }))
++vi.mock('@/agent/sessionFactory', () => ({ bootstrapExistingSession: vi.fn(), bootstrapSession: vi.fn() }))
++vi.mock('./loop', () => ({ grokLoop: vi.fn() }))
++vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }))
++vi.mock('@/agent/localHandoff', () => ({ registerLocalHandoffHandler: vi.fn() }))
++vi.mock('@/agent/sessionConfigRpc', () => ({ registerSessionConfigRpc: vi.fn() }))
++vi.mock('@/agent/runnerLifecycle', () => ({
++    setControlledByUser: vi.fn(),
++    createModeChangeHandler: vi.fn(),
++    createRunnerLifecycle: () => ({
++        registerProcessHandlers: vi.fn(),
++        setSessionEndReason: vi.fn(),
++        cleanupAndExit: vi.fn()
++    })
++}))
++
++function bootstrapResult(metadata: { grokCommand?: 'agent' } = {}) {
++    return {
++        sessionInfo: { id: 'hapi-session' },
++        session: { onUserMessage: vi.fn(), onCancelQueuedMessage: vi.fn() },
++        metadata
++    } as unknown as Awaited<ReturnType<typeof bootstrapSession>>
++}
++
++describe('Grok command selection', () => {
++    beforeEach(() => {
++        vi.resetAllMocks()
++        vi.mocked(resolveNewGrokCommand).mockReturnValue({ alias: 'agent', executable: '/opt/unified/agent' })
++        vi.mocked(requireGrokExecutable).mockImplementation((alias) => `/opt/grok/bin/${alias ?? 'grok'}`)
++        vi.mocked(bootstrapSession).mockImplementation(async (options) =>
++            bootstrapResult(options.metadataOverrides as { grokCommand?: 'agent' }))
++    })
++
++    it('records the unified alias for a new chat', async () => {
++        await runGrok({ startedBy: 'runner' })
++
++        expect(bootstrapSession).toHaveBeenCalledWith(expect.objectContaining({ metadataOverrides: { grokCommand: 'agent' } }))
++        expect(grokLoop).toHaveBeenCalledWith(expect.objectContaining({ command: '/opt/unified/agent' }))
++    })
++
++    it.each([
++        [undefined, undefined],
++        ['hapi-session', undefined],
++        ['hapi-session', 'agent']
++    ] as const)('resumes on the original command (HAPI session %s, alias %s)', async (existingSessionId, grokCommand) => {
++        vi.mocked(bootstrapExistingSession).mockResolvedValue(bootstrapResult({ grokCommand }))
++
++        await runGrok({ existingSessionId, resumeSessionId: 'old-native-id' })
++
++        expect(resolveNewGrokCommand).not.toHaveBeenCalled()
++        expect(grokLoop).toHaveBeenCalledWith(expect.objectContaining({ command: `/opt/grok/bin/${grokCommand ?? 'grok'}` }))
++    })
++})
+diff --git a/cli/src/grok/runGrok.ts b/cli/src/grok/runGrok.ts
+index dffa8814c..8c963f111 100644
+--- a/cli/src/grok/runGrok.ts
++++ b/cli/src/grok/runGrok.ts
+@@ -16,6 +16,7 @@ import {
+ import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc'
+ import { formatMessageWithAttachments } from '@/utils/attachmentFormatter'
+ import { getInvokedCwd } from '@/utils/invokedCwd'
++import { requireGrokExecutable, resolveNewGrokCommand } from '@/agent/grokCommand'
+ 
+ export async function runGrok(opts: {
+     startedBy?: 'runner' | 'terminal'
+@@ -36,6 +37,7 @@ export async function runGrok(opts: {
+ 
+     logger.debug(`[grok] Starting with options: startedBy=${startedBy}, startingMode=${startingMode}`)
+ 
++    const newCommand = opts.existingSessionId || opts.resumeSessionId ? undefined : resolveNewGrokCommand()
+     const initialState: AgentState = { controlledByUser: false }
+     const bootstrap = opts.existingSessionId
+         ? await bootstrapExistingSession({
+@@ -51,6 +53,8 @@ export async function runGrok(opts: {
+             agentState: initialState,
+             model: opts.model,
+             effort: opts.effort,
++            // A native chat resumed by id predates this HAPI row, so it stays on `grok`.
++            metadataOverrides: { grokCommand: newCommand?.alias },
+             reservedSessionId: opts.reservedSessionId
+         })
+     const { api, session, sessionInfo } = bootstrap
+@@ -119,6 +123,7 @@ export async function runGrok(opts: {
+     try {
+         await grokLoop({
+             path: workingDirectory,
++            command: newCommand?.executable ?? requireGrokExecutable(bootstrap.metadata.grokCommand),
+             hapiSessionId: sessionInfo.id,
+             startingMode,
+             startedBy,
+diff --git a/cli/src/grok/utils/grokBackend.test.ts b/cli/src/grok/utils/grokBackend.test.ts
+index a5b1090a2..2b769b404 100644
+--- a/cli/src/grok/utils/grokBackend.test.ts
++++ b/cli/src/grok/utils/grokBackend.test.ts
+@@ -73,7 +73,7 @@ describe('createGrokBackend', () => {
+     })
+ 
+     it('concatenates ACP text chunks as deltas instead of overlap-deduping them', () => {
+-        createGrokBackend({ cwd: '/tmp/project', model: 'grok-4.6' })
++        createGrokBackend({ command: '/opt/grok/bin/grok', cwd: '/tmp/project', model: 'grok-4.6' })
+         expect(constructorCalls).toHaveLength(1)
+         expect(constructorCalls[0]?.textChunkMode).toBe('delta')
+         expect(constructorCalls[0]?.flavor).toBe('grok')
+diff --git a/cli/src/grok/utils/grokBackend.ts b/cli/src/grok/utils/grokBackend.ts
+index 2bbf02f20..eed32c4f2 100644
+--- a/cli/src/grok/utils/grokBackend.ts
++++ b/cli/src/grok/utils/grokBackend.ts
+@@ -1,5 +1,5 @@
+ import { AcpSdkBackend } from '@/agent/backends/acp'
+-import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand'
++import { grokSubprocess, requireGrokExecutable } from '@/agent/grokCommand'
+ import { assertSafeWindowsShellArg } from './windowsShellArgs'
+ 
+ const ANSI_SGR_PATTERN = /\u001b\[[0-9;]*m/g
+@@ -38,14 +38,17 @@ export function buildGrokAgentArgs(opts: { cwd: string; model?: string; effort?:
+ }
+ 
+ export function createGrokBackend(opts: {
++    command?: string
+     cwd: string
+     model?: string
+     effort?: string
+ }): AcpSdkBackend {
++    const command = opts.command ?? requireGrokExecutable()
+     return new AcpSdkBackend({
+-        command: getAgentLaunchCommand('grok'),
++        command,
+         args: buildGrokAgentArgs(opts),
+         env: filterEnv(process.env),
++        spawnProcess: grokSubprocess(command).spawn,
+         // Grok ACP emits true agent_message_chunk deltas. Default overlap
+         // dedupe treats a later "0" after "300" as an already-buffered suffix
+         // and drops it, so the hub stores 300 instead of 3000.
+@@ -57,7 +60,7 @@ export function createGrokBackend(opts: {
+ export function formatGrokError(error: unknown): string {
+     const message = stripAnsi(error instanceof Error ? error.message : String(error))
+     if (/authentication required|no auth method id provided/i.test(message)) {
+-        return 'Grok authentication required. Run `grok login --device-auth` on this machine, or configure XAI_API_KEY.'
++        return 'Grok authentication required. Run `grok login --device-auth` (or `agent login` if Grok Build is installed as `agent`) on this machine, or configure XAI_API_KEY.'
+     }
+     return message
+ }
+diff --git a/cli/src/modules/common/grokModels.ts b/cli/src/modules/common/grokModels.ts
+index 5b704e09a..4a57a9512 100644
+--- a/cli/src/modules/common/grokModels.ts
++++ b/cli/src/modules/common/grokModels.ts
+@@ -1,5 +1,4 @@
+-import { spawn } from 'node:child_process'
+-import { getAgentLaunchCommand } from '@/agent/agentLaunchCommand'
++import { grokSubprocess, requireGrokExecutable, resolveNewGrokCommand } from '@/agent/grokCommand'
+ import { asString, isObject } from '@hapi/protocol'
+ import type { GrokModelSummary, GrokModelsResponse, GrokReasoningEffortOption } from '@hapi/protocol/apiTypes'
+ import { AcpStdioTransport } from '@/agent/backends/acp/AcpStdioTransport'
+@@ -106,12 +105,12 @@ export function parseGrokInitializeModels(response: unknown): {
+     return { availableModels, currentModelId, autoPermissionModeSupported }
+ }
+ 
+-async function runGrokModelsCliProbe(cwd: string): Promise<ListGrokModelsForCwdResponse> {
++async function runGrokModelsCliProbe(cwd: string, command: string): Promise<ListGrokModelsForCwdResponse> {
+     return await new Promise((resolve, reject) => {
+-        const child = spawn(getAgentLaunchCommand('grok'), buildGrokModelsArgs(cwd), {
++        const { spawn } = grokSubprocess(command)
++        const child = spawn(command, buildGrokModelsArgs(cwd), {
+             env: process.env,
+             stdio: ['ignore', 'pipe', 'pipe'],
+-            shell: process.platform === 'win32',
+             windowsHide: process.platform === 'win32'
+         })
+         let stdout = ''
+@@ -151,11 +150,13 @@ async function runGrokModelsCliProbe(cwd: string): Promise<ListGrokModelsForCwdR
+ }
+ 
+ async function runGrokModelsProbe(cwd: string): Promise<ListGrokModelsForCwdResponse> {
+-    // The primary ACP probe also uses shell mode on Windows through AcpStdioTransport.
+     assertSafeWindowsShellArg(cwd, 'cwd')
++    // The New Session picker lists models for the CLI a new chat would use.
++    const command = resolveNewGrokCommand()?.executable ?? requireGrokExecutable()
+     const transport = await AcpStdioTransport.create({
+-        command: getAgentLaunchCommand('grok'),
++        command,
+         args: ['--cwd', cwd, 'agent', '--reasoning-effort', 'low', 'stdio'],
++        spawnProcess: grokSubprocess(command).spawn,
+         env: Object.fromEntries(
+             Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)
+         )
+@@ -202,7 +203,7 @@ async function runGrokModelsProbe(cwd: string): Promise<ListGrokModelsForCwdResp
+     } finally {
+         await transport.close().catch(() => undefined)
+     }
+-    return await runGrokModelsCliProbe(cwd)
++    return await runGrokModelsCliProbe(cwd, command)
+ }
+ 
+ export async function listGrokModelsForCwd(cwd: string): Promise<ListGrokModelsForCwdResponse> {
+diff --git a/cli/src/utils/spawnWithAbort.ts b/cli/src/utils/spawnWithAbort.ts
+index 03d1d6852..344036846 100644
+--- a/cli/src/utils/spawnWithAbort.ts
++++ b/cli/src/utils/spawnWithAbort.ts
+@@ -29,6 +29,7 @@ export type SpawnWithAbortOptions = {
+     includeCause?: boolean;
+     logExit?: boolean;
+     shell?: SpawnOptions['shell'];
++    spawnProcess?: typeof import('node:child_process').spawn;
+     stdio?: StdioOptions;
+     windowsHide?: SpawnOptions['windowsHide'];
+ };
+@@ -49,7 +50,8 @@ export async function spawnWithAbort(options: SpawnWithAbortOptions): Promise<vo
+         // built-in abort handling only kills the direct child, not grandchildren.
+         // Instead, we handle abort ourselves using killProcessByChildProcess which
+         // kills the entire process tree to prevent orphan processes.
+-        const child = spawn(options.command, options.args, {
++        const spawnProcess = options.spawnProcess ?? spawn;
++        const child = spawnProcess(options.command, options.args, {
+             stdio,
+             cwd: options.cwd,
+             env: options.env,
+diff --git a/docs/guide/agents.md b/docs/guide/agents.md
+index fdc09e36b..b55922dce 100644
+--- a/docs/guide/agents.md
++++ b/docs/guide/agents.md
+@@ -269,6 +269,8 @@ Tracking issue: [tiann/hapi#784](https://github.com/tiann/hapi/issues/784).
+ 
+ HAPI can run the official Grok Build CLI locally and control the same coding session remotely from the Web/PWA.
+ 
++New sessions prefer unified Grok Build 2.x. If it replaced Cursor in place and is only reachable as `agent` or `cursor-agent`, HAPI uses that command and reopens the session with it. Existing sessions, including `hapi grok --resume <id>`, keep using `grok`.
++
+ ### Install
+ 
+ Install Grok Build using the official installer:
+diff --git a/hub/src/store/sessions.ts b/hub/src/store/sessions.ts
+index 019812a29..2c1c6eb11 100644
+--- a/hub/src/store/sessions.ts
++++ b/hub/src/store/sessions.ts
+@@ -78,6 +78,7 @@ const SIMPLE_RESUME_TOKENS = [
+     'geminiSessionId',
+     'opencodeSessionId',
+     'grokSessionId',
++    'grokCommand',
+     'cursorSessionId',
+     'kimiSessionId',
+     'copilotSessionId',
+diff --git a/hub/src/sync/conversationHistoryPi.test.ts b/hub/src/sync/conversationHistoryPi.test.ts
+index f4123a6b0..afaaa000c 100644
+--- a/hub/src/sync/conversationHistoryPi.test.ts
++++ b/hub/src/sync/conversationHistoryPi.test.ts
+@@ -9,6 +9,32 @@ function createEngine() {
+     return { store, engine }
+ }
+ 
++describe('Grok conversation-history hub integration', () => {
++    it('keeps the source Grok command on a native fork', async () => {
++        const { engine } = createEngine()
++        try {
++            const source = engine.getOrCreateSession('grok-source', {
++                path: '/tmp/project',
++                host: 'localhost',
++                machineId: 'machine-1',
++                flavor: 'grok',
++                grokSessionId: 'grok-source-native',
++                grokCommand: 'agent',
++                capabilities: { conversationHistory: { forkCurrent: true } },
++            }, null, 'default')
++            engine.handleSessionAlive({ sid: source.id, time: Date.now(), mode: 'remote' })
++            ;(engine as any).rpcGateway.forkConversation = async () => ({ nativeSessionId: 'grok-fork-native' })
++            ;(engine as any).rpcGateway.spawnSession = async (...args: unknown[]) => ({ type: 'success', sessionId: args[12] })
++
++            const result = await engine.forkConversation(source.id, 'default')
++            if (result.type !== 'success') throw new Error(result.message)
++            expect(engine.getSession(result.sessionId)?.metadata?.grokCommand).toBe('agent')
++        } finally {
++            engine.stop()
++        }
++    })
++})
++
+ describe('Pi conversation-history hub integration', () => {
+     it('returns 409-style deterministic rewind rejection without marking history diverged', async () => {
+         const { store, engine } = createEngine()
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index 58ab81a72..e97e629ab 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -4409,6 +4409,7 @@ export class SyncEngine {
+             childMetadata.opencodeForkPending = true
+         } else if (flavor === 'grok') {
+             childMetadata.grokSessionId = rpcResult.nativeSessionId
++            childMetadata.grokCommand = source.metadata?.grokCommand
+         } else if (flavor === 'cursor') {
+             childMetadata.cursorSessionId = rpcResult.nativeSessionId
+             childMetadata.cursorSessionProtocol = 'acp'
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index 36c81e593..e6f9dea51 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -250,6 +250,8 @@ export const MetadataSchema = z.object({
+     geminiSessionId: z.string().optional(),
+     opencodeSessionId: z.string().optional(),
+     grokSessionId: z.string().optional(),
++    /** Set when a new Grok chat was created on a unified Grok Build alias; absent means `grok`. */
++    grokCommand: z.enum(['agent', 'cursor-agent']).optional(),
+     agySessionId: z.string().optional(),
+     /** Set while an agy session runs on `agy acp`; absent otherwise. */
+     agyProtocol: z.literal('acp').optional(),

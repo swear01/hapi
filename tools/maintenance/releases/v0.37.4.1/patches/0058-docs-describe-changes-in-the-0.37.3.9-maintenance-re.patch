@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 14 Dec 2026 21:10:12 +0800
+Subject: [PATCH 58/87] docs: describe changes in the 0.37.3.9 maintenance
+ release
+
+---
+ .github/release-notes/v0.37.3.9.md | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+ create mode 100644 .github/release-notes/v0.37.3.9.md
+
+diff --git a/.github/release-notes/v0.37.3.9.md b/.github/release-notes/v0.37.3.9.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c82227ccaae29003d9cf4e1356859f3633b7b4e
+--- /dev/null
++++ b/.github/release-notes/v0.37.3.9.md
+@@ -0,0 +1,22 @@
++# HAPI v0.37.3.9
++
++## Compared with the previous maintained release
++
++- Same upstream base: `main` at `4e171e54c` (45 commits past official `v0.37.3`).
++- Dropped `#2461` (`fix(web): end the residual fling when a user-intent older page lands`): toggling viewport `overflow: hidden` during `scrollToBottomInstant()` caused a ResizeObserver feedback loop and horizontal chat-pane jitter on classic scrollbars (Windows and non-overlay Linux Chromium).
++- Session groups: added manual session group management from the session menu, including leader/member validation, reload resilience, and hiding Dissolve group on leaders whose members are all archived (`#2923`).
++- Grok Build: added queued-message steering into the running turn (`#2931`).
++- Android: published tool JSON straight from the main thread (`#2927`) and sped up Android CI (`#2926`).
++- Updated heads: `#2499` (OpenCode ACP question tracking), `#2855` (manual pinned section collapse), `#2879` (DSH spawn-only permission modes), and `#2921` (iOS CI turnaround).
++
++## Compared with the official release
++
++- Builds on upstream `main` at `4e171e54c6828e4aac9b8e6bcfea080f2c285fc8`, 45 commits past official `v0.37.3` (`12f090e00f937ff0e7860ad85b97273e20645bae`), with 40 audited open upstream PRs (`#1158`, `#1695`, `#1702`, `#1711`, `#1729`, `#1892`, `#2316`, `#2459`, `#2499`, `#2628`, `#2629`, `#2631`, `#2644`, `#2645`, `#2647`, `#2649`, `#2661`, `#2721`, `#2735`, `#2771`, `#2780`, `#2816`, `#2855`, `#2856`, `#2858`, `#2869`, `#2870`, `#2876`, `#2879`, `#2882`, `#2902`, `#2906`, `#2909`, `#2912`, `#2915`, `#2921`, `#2923`, `#2926`, `#2927`, `#2931`) and reviewed maintenance overlays including manual session groups.
++- Every open upstream PR by the fork owner except deferred `#2929`, `#2932`, and `#2933` is included; gate exceptions are listed in `tools/maintenance/releases/v0.37.3.9/pr-audit.tsv` (`PERSONAL_PR_POLICY_EXCEPTION`), and `#2855` is carried with `OPERATOR_CARRY_EXCEPTION` for an unrelated Hub timeout flake on its latest head.
++- Uses four-part version `0.37.3.9` across CLI, shared `APP_VERSION`, Android, and iOS, and ships five standalone platform archives plus `checksums.txt` with macOS signature identity `xyz.hapi.cli`.
++- Hub databases reach schema `42` on first start. A maintained v38 database is still reconciled before it moves on. Take a verified database backup before upgrading a hub.
++
++## Fork-only fixes
++
++- Added: manual session group management from the session menu (fork PR `#118`).
++- Unchanged: pinned rows' quick-action pending state, the iOS chat window cache fix, and the Cursor-replaced-by-Grok `--version` memo.

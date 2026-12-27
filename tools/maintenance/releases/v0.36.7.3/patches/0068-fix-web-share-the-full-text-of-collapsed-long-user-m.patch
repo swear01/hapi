@@ -1,0 +1,70 @@
+From e7f0330292ed19f328cd2076bf6e13a93e1d9dc9 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 12:04:24 +0800
+Subject: [PATCH 68/72] fix(web): share the full text of collapsed long user
+ messages
+
+---
+ .../components/AssistantChat/ShareTurnDialog.test.ts | 12 +++++++++++-
+ web/src/components/AssistantChat/ShareTurnDialog.tsx |  6 +++++-
+ .../AssistantChat/messages/UserMessage.tsx           |  5 ++++-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/web/src/components/AssistantChat/ShareTurnDialog.test.ts b/web/src/components/AssistantChat/ShareTurnDialog.test.ts
+index 3f73734ec..2ac33d61a 100644
+--- a/web/src/components/AssistantChat/ShareTurnDialog.test.ts
++++ b/web/src/components/AssistantChat/ShareTurnDialog.test.ts
+@@ -1,5 +1,5 @@
+ import { afterEach, describe, expect, it } from 'vitest'
+-import { getKaTeXFontRequests } from './ShareTurnDialog'
++import { getKaTeXFontRequests, stripCaptureOnlyControls } from './ShareTurnDialog'
+ 
+ describe('getKaTeXFontRequests', () => {
+     afterEach(() => {
+@@ -38,3 +38,13 @@ describe('getKaTeXFontRequests', () => {
+         expect(getKaTeXFontRequests(root)).toEqual(['16px "KaTeX_Main"'])
+     })
+ })
++
++describe('stripCaptureOnlyControls', () => {
++    it('shares the full text of a collapsed long user message', () => {
++        const root = document.createElement('div')
++        root.innerHTML = '<div class="max-h-60 overflow-hidden" data-hapi-collapsed-text="true">long</div><button type="button" aria-expanded="false">Show more</button>'
++        stripCaptureOnlyControls(root)
++        expect(root.querySelector('[data-hapi-collapsed-text]')?.className).toBe('')
++        expect(root.querySelector('button')).toBeNull()
++    })
++})
+diff --git a/web/src/components/AssistantChat/ShareTurnDialog.tsx b/web/src/components/AssistantChat/ShareTurnDialog.tsx
+index 44aa8886b..6bec8a4c8 100644
+--- a/web/src/components/AssistantChat/ShareTurnDialog.tsx
++++ b/web/src/components/AssistantChat/ShareTurnDialog.tsx
+@@ -54,7 +54,11 @@ function nextFrame(): Promise<void> {
+     })
+ }
+ 
+-function stripCaptureOnlyControls(root: HTMLElement): void {
++export function stripCaptureOnlyControls(root: HTMLElement): void {
++    // The Show more button is removed below, so share the full text of a collapsed message.
++    for (const element of Array.from(root.querySelectorAll('[data-hapi-collapsed-text="true"]'))) {
++        element.classList.remove('max-h-60', 'overflow-hidden')
++    }
+     for (const element of Array.from(root.querySelectorAll(SHARE_HIDDEN_CONTENT_SELECTOR))) {
+         if (!(element instanceof HTMLElement) || !root.contains(element)) continue
+ 
+diff --git a/web/src/components/AssistantChat/messages/UserMessage.tsx b/web/src/components/AssistantChat/messages/UserMessage.tsx
+index 3fa344b56..b0a08e71d 100644
+--- a/web/src/components/AssistantChat/messages/UserMessage.tsx
++++ b/web/src/components/AssistantChat/messages/UserMessage.tsx
+@@ -174,7 +174,10 @@ export function HappyUserMessage() {
+                     <div className="min-w-0 flex-1">
+                         {collapsible ? (
+                             <>
+-                                <div className={expanded ? undefined : 'max-h-60 overflow-hidden'}>
++                                <div
++                                    className={expanded ? undefined : 'max-h-60 overflow-hidden'}
++                                    data-hapi-collapsed-text={expanded ? undefined : 'true'}
++                                >
+                                     <UserBubbleContent text={visibleText} />
+                                 </div>
+                                 <button

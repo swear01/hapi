@@ -1,0 +1,559 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Fri, 18 Dec 2026 23:13:09 +0800
+Subject: [PATCH 78/84] Carry upstream PR #2962: fix(codex): reconcile late
+ archive confirmations on shared roots
+
+---
+ cli/src/codex/codexAppServerClient.ts |   4 +-
+ cli/src/codex/shared/archive.test.ts  | 105 ++++++++++++++++++++++++++
+ cli/src/codex/shared/archive.ts       |  86 +++++++++++++++++++++
+ cli/src/codex/shared/frontend.test.ts |  32 +++++++-
+ cli/src/codex/shared/frontend.ts      |   8 +-
+ cli/src/codex/shared/root.test.ts     |  65 +++++++++++++++-
+ cli/src/codex/shared/root.ts          |  21 +++++-
+ cli/src/codex/shared/runtime.ts       |  17 ++---
+ 8 files changed, 317 insertions(+), 21 deletions(-)
+ create mode 100644 cli/src/codex/shared/archive.test.ts
+ create mode 100644 cli/src/codex/shared/archive.ts
+
+diff --git a/cli/src/codex/codexAppServerClient.ts b/cli/src/codex/codexAppServerClient.ts
+index a23860dd0..6232bc654 100644
+--- a/cli/src/codex/codexAppServerClient.ts
++++ b/cli/src/codex/codexAppServerClient.ts
+@@ -345,8 +345,8 @@ export class CodexAppServerClient extends JsonLineParser {
+         this.writePayload({ id, result });
+     }
+ 
+-    async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+-        return await this.sendRequest(method, params, { timeoutMs: 20_000 }) as T;
++    async request<T = unknown>(method: string, params?: unknown, timeoutMs = 20_000): Promise<T> {
++        return await this.sendRequest(method, params, { timeoutMs }) as T;
+     }
+ 
+     async initialize(params: InitializeParams): Promise<InitializeResponse> {
+diff --git a/cli/src/codex/shared/archive.test.ts b/cli/src/codex/shared/archive.test.ts
+new file mode 100644
+index 000000000..757295aba
+--- /dev/null
++++ b/cli/src/codex/shared/archive.test.ts
+@@ -0,0 +1,105 @@
++import { expect, it, vi } from 'vitest';
++import { createRootArchive } from './archive';
++import type { SharedCodexRoot } from './root';
++
++function fixture() {
++    const request = vi.fn();
++    const root = { threadId: 'root', client: { request } } as unknown as SharedCodexRoot;
++    const roots = new Map([[root.threadId, root]]);
++    const finalize = vi.fn(async (_root: SharedCodexRoot) => {});
++    return { root, roots, request, finalize, ...createRootArchive(roots, new WeakSet(), finalize) };
++}
++
++it('keeps a native archive confirmation that arrives during a failed retry', async () => {
++    const { root, roots, request, finalize, end } = fixture();
++    request.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce({ data: [] });
++    await expect(end(root)).rejects.toThrow('timeout');
++    expect(roots.get('root')).toBe(root);
++
++    const retry = Promise.withResolvers<void>();
++    request.mockReturnValueOnce(retry.promise);
++    const result = end(root);
++    await end(root, false);
++    // No need to wait for the stalled request once the root is confirmed.
++    await result;
++    retry.reject(new Error('no rollout found'));
++    expect(roots.size).toBe(0);
++    expect(finalize).toHaveBeenCalledExactlyOnceWith(root);
++    expect(request).toHaveBeenCalledTimes(3);
++});
++
++it('recovers a missed notification only with an exact archived thread match', async () => {
++    const { root, roots, request, finalize, end } = fixture();
++    request.mockRejectedValueOnce(new Error('no rollout found')).mockResolvedValueOnce({ data: [{ id: 'root' }] });
++    await end(root);
++    expect(request).toHaveBeenLastCalledWith('thread/list', {
++        archived: true, includedThreadIds: ['root'], modelProviders: [], limit: 100, cursor: undefined,
++        sourceKinds: expect.arrayContaining(['appServer'])
++    }, expect.any(Number));
++    expect(roots.size).toBe(0);
++    expect(finalize).toHaveBeenCalledExactlyOnceWith(root);
++});
++
++it('retains the root on unrelated or unavailable evidence and allows a later retry', async () => {
++    const { root, roots, request, finalize, end } = fixture();
++    const failure = new Error('no rollout found');
++    request.mockRejectedValueOnce(failure).mockResolvedValueOnce({ data: [{ id: 'other' }] })
++        .mockRejectedValueOnce(failure).mockRejectedValueOnce(new Error('offline'));
++    await expect(end(root)).rejects.toBe(failure);
++    await expect(end(root)).rejects.toBe(failure);
++    expect(roots.get('root')).toBe(root);
++    expect(finalize).not.toHaveBeenCalled();
++    request.mockResolvedValueOnce({});
++    await end(root);
++    await end(root, false);
++    expect(finalize).toHaveBeenCalledTimes(1);
++    expect(request).toHaveBeenCalledTimes(5);
++});
++
++it('shares the outcome of concurrent requests and accepts confirmation during the probe', async () => {
++    const { root, request, finalize, end } = fixture();
++    const probe = Promise.withResolvers<void>();
++    const started = Promise.withResolvers<void>();
++    request.mockRejectedValueOnce(new Error('timeout')).mockImplementationOnce(() => {
++        started.resolve();
++        return probe.promise;
++    });
++    const first = end(root);
++    const second = end(root);
++    await started.promise;
++    await end(root, false);
++    await Promise.all([first, second]);
++    probe.reject(new Error('offline'));
++    expect(finalize).toHaveBeenCalledTimes(1);
++    expect(request).toHaveBeenCalledTimes(2);
++});
++
++it('retries failed persistence without issuing another native archive', async () => {
++    const { root, roots, request, finalize, end } = fixture();
++    request.mockResolvedValueOnce({});
++    finalize.mockRejectedValueOnce(new Error('write failed'));
++    await expect(end(root)).rejects.toThrow('write failed');
++    expect(roots.get('root')).toBe(root);
++    await end(root);
++    expect(request).toHaveBeenCalledTimes(1);
++    expect(finalize).toHaveBeenCalledTimes(2);
++    expect(roots.size).toBe(0);
++});
++
++it('searches older servers by cursor within one lookup deadline', async () => {
++    const { root, request, finalize, end } = fixture();
++    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
++    request.mockRejectedValueOnce(new Error('no rollout found')).mockImplementationOnce(async () => {
++        clock.mockReturnValue(3_000);
++        return { data: [{ id: 'other' }], nextCursor: 'next' };
++    }).mockResolvedValueOnce({ data: [{ id: 'root' }] });
++    try {
++        await end(root);
++        expect(request).toHaveBeenLastCalledWith('thread/list', expect.objectContaining({
++            archived: true, includedThreadIds: ['root'], cursor: 'next'
++        }), 2_000);
++        expect(finalize).toHaveBeenCalledExactlyOnceWith(root);
++    } finally {
++        clock.mockRestore();
++    }
++});
+diff --git a/cli/src/codex/shared/archive.ts b/cli/src/codex/shared/archive.ts
+new file mode 100644
+index 000000000..bcb6347c3
+--- /dev/null
++++ b/cli/src/codex/shared/archive.ts
+@@ -0,0 +1,86 @@
++import { record, string } from './gateway';
++import type { SharedCodexRoot } from './root';
++
++// Leave room in the Hub RPC deadline after the 20s native archive timeout.
++async function isArchived({ client, threadId }: SharedCodexRoot, confirmation: Promise<void>): Promise<boolean> {
++    // Older servers ignore includedThreadIds. Follow their cursors, sharing
++    // one deadline across pages and stopping on a live confirmation.
++    const deadline = performance.now() + 5_000;
++    const seen = new Set<string>();
++    let cursor: string | undefined;
++    do {
++        const remaining = Math.ceil(deadline - performance.now());
++        if (remaining <= 0) break;
++        const page = record(await Promise.race([
++            client.request('thread/list', {
++                archived: true, includedThreadIds: [threadId], limit: 100, cursor, modelProviders: [],
++                sourceKinds: ['appServer', 'cli', 'vscode', 'exec', 'unknown']
++            }, remaining),
++            confirmation
++        ]));
++        if (!Array.isArray(page.data)) break;
++        if (page.data.some(thread => record(thread).id === threadId)) return true;
++        cursor = string(page.nextCursor);
++        if (!cursor || seen.has(cursor)) break;
++        seen.add(cursor);
++    } while (true);
++    return false;
++}
++
++export function createRootArchive(
++    roots: Map<string, SharedCodexRoot>,
++    archived: WeakSet<SharedCodexRoot>,
++    finalize: (root: SharedCodexRoot) => Promise<void>
++) {
++    const pending = new Map<SharedCodexRoot, { done: Promise<void>; confirm: () => void }>();
++
++    async function finish(root: SharedCodexRoot, confirmation: Promise<void>): Promise<void> {
++        try {
++            if (!archived.has(root)) {
++                try {
++                    await Promise.race([
++                        root.client.request('thread/archive', { threadId: root.threadId }),
++                        confirmation
++                    ]);
++                } catch (error) {
++                    // A matching confirmation can arrive during either RPC.
++                    // A missing rollout alone never proves archival.
++                    const found = archived.has(root) || await isArchived(root, confirmation).catch(() => false);
++                    if (!found && !archived.has(root)) throw error;
++                }
++                archived.add(root);
++            }
++            // If persistence fails, retry cleanup without archiving twice.
++            await finalize(root);
++            roots.delete(root.threadId);
++        } finally {
++            pending.delete(root);
++        }
++    }
++
++    const end = async (root: SharedCodexRoot, nativeArchive = true): Promise<void> => {
++        if (roots.get(root.threadId) !== root) return;
++        if (!nativeArchive) archived.add(root);
++        const current = pending.get(root);
++        // Record native notifications immediately without blocking the event
++        // queue. Concurrent stop requests must await the actual outcome.
++        if (current) {
++            if (nativeArchive) return current.done;
++            current.confirm();
++            return;
++        }
++        let confirm!: () => void;
++        const confirmation = new Promise<void>(resolve => { confirm = resolve; });
++        const done = finish(root, confirmation);
++        pending.set(root, { done, confirm });
++        return done;
++    };
++    function confirmPendingArchive(root: SharedCodexRoot): boolean {
++        const current = pending.get(root);
++        if (!current) return false;
++        archived.add(root);
++        current.confirm();
++        return true;
++    }
++    return { end, confirmPendingArchive };
++}
+diff --git a/cli/src/codex/shared/frontend.test.ts b/cli/src/codex/shared/frontend.test.ts
+index ce7ee37fe..1a604df69 100644
+--- a/cli/src/codex/shared/frontend.test.ts
++++ b/cli/src/codex/shared/frontend.test.ts
+@@ -18,7 +18,10 @@ vi.mock('../codexAppServerClient', () => ({ CodexAppServerClient: class {
+     setServerRequestHandler() {} async connect() {} async initialize() {} async disconnect() {}
+     async request() { return { threadId: 'thread' }; }
+ } }));
+-import { runSharedCodex } from './frontend';
++import { runSharedCodex, runtimeControl } from './frontend';
++import { CodexAppServerClient } from '../codexAppServerClient';
++import { createRootArchive } from './archive';
++import type { SharedCodexRoot } from './root';
+ 
+ const tty = [Object.getOwnPropertyDescriptor(process.stdin, 'isTTY'), Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')];
+ beforeEach(() => {
+@@ -39,6 +42,33 @@ afterEach(() => {
+     }
+ });
+ describe('shared frontend execution ownership', () => {
++    it('lets a runner stop finish the archive lookup after the native deadline', async () => {
++        vi.useFakeTimers();
++        const request = vi.fn(async (method: string) => {
++            if (method === 'thread/archive') {
++                await new Promise(resolve => setTimeout(resolve, 20_000));
++                throw new Error('archive timed out');
++            }
++            await new Promise(resolve => setTimeout(resolve, 4_900));
++            return { data: [{ id: 'thread' }] };
++        });
++        const root = { threadId: 'thread', client: { request } } as unknown as SharedCodexRoot;
++        const { end } = createRootArchive(new Map([['thread', root]]), new WeakSet(), async () => {});
++        const control = vi.spyOn(CodexAppServerClient.prototype, 'request').mockImplementation(async (_, __, timeoutMs = 20_000) =>
++            Promise.race([
++                end(root).then(() => ({ stopped: true })),
++                new Promise<never>((_, reject) => setTimeout(() => reject(new Error('runner timed out')), timeoutMs))
++            ]));
++        try {
++            const stopped = expect(runtimeControl(runtime, 'hapi/stopSession', 'sid')).resolves.toEqual({ stopped: true });
++            await Promise.all([stopped, vi.advanceTimersByTimeAsync(24_900)]);
++            expect(request.mock.calls.map(([method]) => method)).toEqual(['thread/archive', 'thread/list']);
++        } finally {
++            control.mockRestore();
++            vi.useRealTimers();
++        }
++    });
++
+     it.each([0, 1])('stops the owned execution when its primary TUI exits (%s)', async code => {
+         const running = runSharedCodex({ workingDirectory: '/work' });
+         const result = code ? expect(running).rejects.toThrow('terminal exited') : expect(running).resolves.toBeUndefined();
+diff --git a/cli/src/codex/shared/frontend.ts b/cli/src/codex/shared/frontend.ts
+index b21f59baa..84c7908f9 100644
+--- a/cli/src/codex/shared/frontend.ts
++++ b/cli/src/codex/shared/frontend.ts
+@@ -18,8 +18,12 @@ export async function runtimeControl(runtime: CodexRuntimeRecord, method: string
+     }
+     const client = new CodexAppServerClient({ endpoint: runtime.endpoint, token: runtime.token });
+     client.setServerRequestHandler(() => {});
+-    try { await initializeSharedClient(client); return await client.request(method, { sessionId }); }
+-    finally { await client.disconnect(); }
++    try {
++        await initializeSharedClient(client);
++        // Stop may spend 20s archiving and 5s checking native state before persisting the binding.
++        const timeoutMs = method === 'hapi/stopSession' ? 30_000 : undefined;
++        return await client.request(method, { sessionId }, timeoutMs);
++    } finally { await client.disconnect(); }
+ }
+ 
+ export async function attachSharedSession(runtime: CodexRuntimeRecord, sessionId: string, args: string[] = [], signal?: AbortSignal): Promise<void> {
+diff --git a/cli/src/codex/shared/root.test.ts b/cli/src/codex/shared/root.test.ts
+index dbe9a0d4e..5419e7d36 100644
+--- a/cli/src/codex/shared/root.test.ts
++++ b/cli/src/codex/shared/root.test.ts
+@@ -6,6 +6,7 @@ import type { ApiSessionClient } from '@/api/apiSession';
+ import type { AgentState, Metadata } from '@/api/types';
+ import type { SessionBootstrapResult } from '@/agent/sessionFactory';
+ import { SharedCodexRoot, latestCompletedForkCutoff, type RootHost } from './root';
++import { createRootArchive } from './archive';
+ import { codexPlanProposalId } from './plan';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ import { asyncQuestionsForItem } from './asyncQuestions';
+@@ -77,7 +78,7 @@ afterEach(async () => {
+     finally { vi.useRealTimers(); }
+ });
+ 
+-async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; create?: RootHost['create'];
++async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; confirmPendingArchive?: RootHost['confirmPendingArchive']; create?: RootHost['create'];
+     attached?: boolean; beforeSubscribe?: RootHost['beforeSubscribe']; validateHistory?: RootHost['validateHistory']; initialState?: AgentState;
+     resumeSettings?: Record<string, unknown>; metadata?: Partial<Metadata>; turns?: NativeTurn[]; metadataFlushed?: boolean }) {
+     const directory = await mkdtemp(join(tmpdir(), 'hapi-shared-root-'));
+@@ -118,7 +119,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
+         directory, generation: 'test', endpoint: 'mock', settingsFor: () => undefined,
+         create: opts?.create ?? (async () => { throw new Error('Unexpected root creation'); }),
+         attached: opts?.attached, beforeSubscribe: opts?.beforeSubscribe, validateHistory: opts?.validateHistory,
+-        end
++        end, confirmPendingArchive: opts?.confirmPendingArchive
+     } satisfies RootHost);
+     cleanups.push(async () => { await root.close(false); await rm(directory, { recursive: true, force: true }); });
+     await root.prepare();
+@@ -1934,6 +1935,66 @@ describe('shared steering availability', () => {
+         await vi.waitFor(() => expect(f.state().steeringActive).toBe(false));
+     });
+ 
++    it('confirms a pending stop before a stalled queue projection drains', async () => {
++        const roots = new Map<string, SharedCodexRoot>();
++        const finalize = vi.fn(async () => {});
++        const archive = createRootArchive(roots, new WeakSet(), finalize);
++        const f = await fixture(archive);
++        roots.set(f.root.threadId, f.root);
++        const queue = Promise.withResolvers<{ data: never[] }>();
++        const started = Promise.withResolvers<void>();
++        const reply = Promise.withResolvers<void>();
++        vi.spyOn(f.root.client, 'request').mockImplementation(async method => {
++            if (method === 'thread/queue/list') { started.resolve(); return queue.promise; }
++            if (method === 'thread/archive') return reply.promise;
++            throw new Error('Unexpected ' + method);
++        });
++        try {
++            f.native.notify('thread/queue/changed', { threadId: 'thread' });
++            await started.promise;
++            const answer = { threadId: 'thread', turnId: 'turn', item: { type: 'agentMessage', id: 'answer', text: 'final reply' } };
++            f.native.notify('item/completed', answer);
++            f.native.notify('thread/started', { thread: { id: 'child', parentThreadId: 'thread' } });
++            f.native.notify('item/completed', { ...answer, threadId: 'child', item: { ...answer.item, text: 'child reply' } });
++            f.native.notify('item/completed', { ...answer, threadId: 'unrelated' });
++            const stopping = archive.end(f.root);
++            f.native.notify('thread/archived', { threadId: 'thread' });
++            await new Promise(resolve => setImmediate(resolve));
++            expect(finalize).toHaveBeenCalledExactlyOnceWith(f.root);
++            await stopping;
++
++            // Disconnect cancels outstanding native reads. Already received
++            // transcript events must drain before the session closes.
++            const death = vi.spyOn(f.session, 'sendSessionDeath');
++            const closing = f.root.close(true);
++            f.native.notify('item/completed', { ...answer, item: { ...answer.item, id: 'late' } });
++            queue.reject(new Error('Shared Codex client detached'));
++            await closing;
++            expect(f.send.mock.calls.map(([body]) => body)).toMatchObject([
++                { type: 'message', message: 'final reply' },
++                { type: 'agent-run-trace', agentId: 'child', message: { message: 'child reply' } }
++            ]);
++            expect(f.root.client.request).not.toHaveBeenCalledWith('thread/read', expect.anything());
++            expect(f.send.mock.invocationCallOrder.at(-1)).toBeLessThan(death.mock.invocationCallOrder[0]);
++        } finally {
++            queue.resolve({ data: [] });
++            reply.resolve();
++            await f.drain();
++        }
++    });
++
++    it('only confirms an archive notification for the bound root', async () => {
++        const end = vi.fn<RootHost['end']>(async () => {});
++        const f = await fixture({ end });
++        f.native.notify('thread/archived', {});
++        f.native.notify('thread/archived', { threadId: 'other' });
++        await f.drain();
++        expect(end).not.toHaveBeenCalled();
++        f.native.notify('thread/archived', { threadId: 'thread' });
++        await f.drain();
++        expect(end).toHaveBeenCalledExactlyOnceWith(f.root, false, 'archived');
++    });
++
+     it('ends the shared root on hub-archived metadata (#1911 C2 / AC6)', async () => {
+         const end = vi.fn<RootHost['end']>(async () => {});
+         const f = await fixture({ end });
+diff --git a/cli/src/codex/shared/root.ts b/cli/src/codex/shared/root.ts
+index af524bff5..7944b5ef2 100644
+--- a/cli/src/codex/shared/root.ts
++++ b/cli/src/codex/shared/root.ts
+@@ -37,6 +37,7 @@ export type RootHost = {
+     validateHistory?(threadId: string, thread: unknown): Promise<void>;
+     settingsFor(threadId: string): Record<string, unknown> | undefined;
+     create(method: 'thread/start' | 'thread/fork', params: Record<string, unknown>, parent?: SharedCodexRoot): Promise<SharedCodexRoot>;
++    confirmPendingArchive?(root: SharedCodexRoot): boolean;
+     end(root: SharedCodexRoot, nativeArchive?: boolean, reason?: 'unavailable' | 'history-changed' | 'archived'): Promise<void>;
+ };
+ type ReadyCheck = {
+@@ -111,6 +112,7 @@ export class SharedCodexRoot {
+         this.session = bootstrap.session;
+         this.client = new CodexAppServerClient({ endpoint: host.endpoint, token: host.token, cwd: bootstrap.workingDirectory });
+         this.client.setNotificationHandler((method, params) => {
++            if (this.closed) return;
+             if (this.host.attached && ['thread/reverted', 'thread/rolledBack'].includes(method)
+                 && (record(params).threadId === this.threadId || this.children.has(String(record(params).threadId)))) {
+                 this.invalidateHistory(); return;
+@@ -120,6 +122,9 @@ export class SharedCodexRoot {
+             }
+             if (method === 'thread/settings/updated' && record(params).threadId === this.threadId) this.acceptSettings(record(record(params).threadSettings));
+             if (record(params).threadId === this.threadId) {
++                // An in-flight stop must not wait behind an unrelated projection RPC.
++                // Standalone archives still follow the normal notification order.
++                if (method === 'thread/archived' && this.threadId && this.host.confirmPendingArchive?.(this)) return;
+                 const p = record(params);
+                 const turn = record(p.turn);
+                 const id = string(turn.id);
+@@ -295,6 +300,8 @@ export class SharedCodexRoot {
+             if (candidate === this.threadId) return true;
+             visited.add(candidate);
+             if (!this.ancestry.has(candidate)) {
++                // During teardown only the cached parent chain can prove ownership.
++                if (this.closed) return false;
+                 try {
+                     const thread = record(record(await this.client.request('thread/read', { threadId: candidate, includeTurns: false })).thread);
+                     this.ancestry.set(candidate, string(thread.parentThreadId) ?? null);
+@@ -336,7 +343,7 @@ export class SharedCodexRoot {
+             });
+         await this.queue.load();
+         this.projection = new SharedCodexProjection(this.session, threadId, (id, content, turnId) => this.queue.committed(id, content, turnId),
+-            undefined, async () => record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread,
++            undefined, async () => this.closed ? undefined : record(await this.client.request('thread/read', { threadId, includeTurns: false })).thread,
+             (threadId, item) => this.asyncQuestions.observeItem(threadId, item));
+         this.session.updateMetadata(metadata => ({ ...withNativeSessionId(metadata, 'codex', threadId), capabilities: {
+             ...metadata.capabilities, concurrentClients: true, terminal: !this.host.attached,
+@@ -547,7 +554,7 @@ export class SharedCodexRoot {
+     private async notification(method: string, params: unknown, modelAtReceipt?: string, receivedAt = Date.now()): Promise<void> {
+         // Native broadcasts can arrive while bind() is loading the local
+         // ledger, before a projection exists. bind's full read reconciles them.
+-        if (!this.threadId || !this.projection || this.closed || this.host.attached && this.stopping) return;
++        if (!this.threadId || !this.projection || this.host.attached && this.stopping) return;
+         const p = record(params);
+         if (method === 'thread/started') {
+             const thread = record(p.thread); const id = string(thread.id);
+@@ -561,7 +568,7 @@ export class SharedCodexRoot {
+             let projection = this.children.get(eventThread);
+             if (!projection) {
+                 projection = new SharedCodexProjection(this.session, eventThread, async () => {}, this.threadId,
+-                    async () => record(await this.client.request('thread/read', { threadId: eventThread, includeTurns: false })).thread,
++                    async () => this.closed ? undefined : record(await this.client.request('thread/read', { threadId: eventThread, includeTurns: false })).thread,
+                     (threadId, item) => this.asyncQuestions.observeItem(threadId, item));
+                 this.children.set(eventThread, projection);
+             }
+@@ -572,6 +579,9 @@ export class SharedCodexRoot {
+             }
+             await projection.notification(method, params); return;
+         }
++        // Disconnect cancels pending reads. Drain accepted transcript events
++        // without starting lifecycle or queue work on a closing root.
++        if (this.closed) return this.projection.notification(method, params, modelAtReceipt, receivedAt);
+         // Decide once per completed turn: hold ready only when this turn completed
+         // successfully while input may still run next: the native queue holds an
+         // entry, or a reconciliation saw the drainer take a confirmed queued
+@@ -613,7 +623,10 @@ export class SharedCodexRoot {
+         if (method === 'thread/name/updated' && (typeof p.threadName === 'string' || p.threadName === null)) {
+             const name = p.threadName ?? undefined; this.session.updateMetadata(metadata => ({ ...metadata, name }));
+         }
+-        if (method === 'thread/archived') { await this.host.end(this, false, 'archived'); return; }
++        if (method === 'thread/archived') {
++            if (p.threadId === this.threadId) await this.host.end(this, false, 'archived');
++            return;
++        }
+         if (this.host.attached && ['thread/closed', 'thread/deleted'].includes(method)) {
+             this.stopAccepting(); await this.host.end(this, false, 'unavailable'); return;
+         }
+diff --git a/cli/src/codex/shared/runtime.ts b/cli/src/codex/shared/runtime.ts
+index 4f415da02..e3d54cbcf 100644
+--- a/cli/src/codex/shared/runtime.ts
++++ b/cli/src/codex/shared/runtime.ts
+@@ -14,6 +14,7 @@ import { codexHome, saveRuntime, runtimeDirectory, runtimeAuthHash, findColdBind
+ import { startCodexGateway, record, string, type Envelope } from './gateway';
+ import { resolveSharedCodex, sharedLaunchConfig, initializeSharedClient, checkSharedCapabilities, takeReservedSessionId, type SharedLaunchOptions } from './launch';
+ import { SharedCodexRoot } from './root';
++import { createRootArchive } from './archive';
+ import { buildForkSessionSummary } from '@hapi/protocol';
+ 
+ export type RuntimeReady = { sessionId: string; runtime: CodexRuntimeRecord };
+@@ -71,7 +72,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+     };
+     let finish!: () => void;
+     const done = new Promise<void>(resolve => { finish = resolve; });
+-    const ending = new Set<SharedCodexRoot>();
++    const archived = new WeakSet<SharedCodexRoot>();
+     const roots = new Map<string, SharedCodexRoot>();
+     const prepared = new Set<SharedCodexRoot>();
+     const reservations = new Map<string, Reservation>();
+@@ -130,7 +131,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+             let timer: ReturnType<typeof setTimeout> | undefined;
+             try {
+                 await Promise.race([
+-                    Promise.allSettled([...prepared].filter(root => !ending.has(root)).map(root => root.suspend())),
++                    Promise.allSettled([...prepared].filter(root => !archived.has(root)).map(root => root.suspend())),
+                     new Promise<void>(resolve => { timer = setTimeout(resolve, 5_000); })
+                 ]);
+             } finally { clearTimeout(timer); }
+@@ -147,17 +148,13 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+             failure ??= error;
+             logger.debug('[Codex shared] shutdown', error);
+         }).finally(async () => {
+-            await Promise.allSettled([...prepared].map(root => root.close(ending.has(root))));
++            await Promise.allSettled([...prepared].map(root => root.close(archived.has(root))));
+             await rm(sockets, { recursive: true, force: true }).catch(error => logger.debug('[Codex shared] socket cleanup', error));
+             finish();
+         });
+         return shutdownPromise;
+     };
+-    const end = async (root: SharedCodexRoot, nativeArchive = true): Promise<void> => {
+-        if (!roots.has(root.threadId) || ending.has(root)) return;
+-        ending.add(root);
+-        try { if (nativeArchive) await root.client.request('thread/archive', { threadId: root.threadId }); } catch (error) { ending.delete(root); throw error; }
+-        roots.delete(root.threadId);
++    const { end, confirmPendingArchive } = createRootArchive(roots, archived, async root => {
+         runtime.sessions[root.session.sessionId].active = false; await persist();
+         // Let the RPC acknowledgement leave both gateway and hub sockets before detach.
+         setTimeout(() => {
+@@ -167,7 +164,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+                 if (roots.size === 0 && reservations.size === 0) await shutdown();
+             }).catch(error => logger.debug('[Codex shared] root cleanup', error));
+         }, 100);
+-    };
++    });
+     const prepare = async (cwd: string, existingSessionId?: string, parent?: SharedCodexRoot): Promise<SharedCodexRoot> => {
+         assertRunning();
+         // Seed the generated title before Shared Codex replays inherited history.
+@@ -200,7 +197,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
+                 agentState: { controlledByUser: false },
+             });
+         const root = new SharedCodexRoot(bootstrap, { directory: join(runtimeDirectory(), 'queues'), generation: id, endpoint: upstream, token: upstreamToken,
+-            settingsFor: threadId => nativeSettings.get(threadId), create, end });
++            settingsFor: threadId => nativeSettings.get(threadId), create, end, confirmPendingArchive });
+         prepared.add(root);
+         try { assertRunning(); await root.prepare(); assertRunning(); return root; }
+         catch (error) { await root.close(!stopping && !existingSessionId); prepared.delete(root); throw error; }

@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Thu, 24 Dec 2026 20:27:53 +0000
+Subject: [PATCH 82/87] Carry upstream PR #3100: fix(codex): allow a slow Codex
+ thread to start
+
+Upstream-PR: tiann/hapi#3100
+Source-head: bffde2090f9115979c9abeaddcb8da514626aff5
+The timeoutMs argument of #2962 still wins when a caller sets it.
+---
+ cli/src/codex/codexAppServerClient.test.ts | 19 +++++++++++++++++++
+ cli/src/codex/codexAppServerClient.ts      |  7 +++++--
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/cli/src/codex/codexAppServerClient.test.ts b/cli/src/codex/codexAppServerClient.test.ts
+index 2fb08fbc7d3cb4871be22e3da0a447d8040d0dd5..32f4fd40af7e13438ec57d5669fc18b1c8b47429 100644
+--- a/cli/src/codex/codexAppServerClient.test.ts
++++ b/cli/src/codex/codexAppServerClient.test.ts
+@@ -178,6 +178,25 @@ describe('CodexAppServerClient process cwd', () => {
+         }
+     });
+ 
++    it.each(['thread/start', 'thread/resume', 'thread/fork'])('waits for a %s that takes a minute', async (method) => {
++        vi.useFakeTimers();
++        try {
++            const child = fakeChild();
++            spawnMock.mockReturnValue(child);
++            const client = new CodexAppServerClient({ cwd: '/neutral-home' });
++            await client.connect();
++
++            const opened = client.request(method);
++            await vi.advanceTimersByTimeAsync(60_000);
++            const { id } = JSON.parse(child.stdin.write.mock.calls[0]?.[0] as string);
++            child.stdout.emit('data', Buffer.from(JSON.stringify({ id, result: { thread: { id: 'thread-1' } } }) + '\n'));
++            await expect(opened).resolves.toEqual({ thread: { id: 'thread-1' } });
++            await client.disconnect();
++        } finally {
++            vi.useRealTimers();
++        }
++    });
++
+     it('steerTurn rejects dispatch when stdin write fails', async () => {
+         const child = fakeChild();
+         child.stdin.write = vi.fn((_data: unknown, cb?: (error?: Error | null) => void) => {
+diff --git a/cli/src/codex/codexAppServerClient.ts b/cli/src/codex/codexAppServerClient.ts
+index 77da85b61a58422a76a910fe45732e4b3b491fff..f2b9e9c22e3ecc1636999c9312496af28ad69647 100644
+--- a/cli/src/codex/codexAppServerClient.ts
++++ b/cli/src/codex/codexAppServerClient.ts
+@@ -347,8 +347,11 @@ export class CodexAppServerClient extends JsonLineParser {
+         this.writePayload({ id, result });
+     }
+ 
+-    async request<T = unknown>(method: string, params?: unknown, timeoutMs = 20_000): Promise<T> {
+-        return await this.sendRequest(method, params, { timeoutMs }) as T;
++    async request<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
++        // Opening a thread loads plugins, the shell snapshot and MCP servers, which
++        // can take longer than 20 s when the home directory is on a slow disk.
++        const opensThread = ['thread/start', 'thread/resume', 'thread/fork'].includes(method);
++        return await this.sendRequest(method, params, { timeoutMs: timeoutMs ?? (opensThread ? 120_000 : 20_000) }) as T;
+     }
+ 
+     async initialize(params: InitializeParams): Promise<InitializeResponse> {

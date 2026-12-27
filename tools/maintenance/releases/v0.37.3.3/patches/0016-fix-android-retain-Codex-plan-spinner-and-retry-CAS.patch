@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 6 Dec 2026 18:58:19 +0800
+Subject: [PATCH 16/42] fix(android): retain Codex plan spinner and retry CAS
+
+Regenerated from origin/main commit 7e86b012512593450f62c3317f6e79855abed078
+---
+ .../hapi/companion/feature/chat/ChatViewModel.kt   | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt
+index 25dbf4e65..1781e18c6 100644
+--- a/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt
++++ b/android/app/src/main/kotlin/app/hapi/companion/feature/chat/ChatViewModel.kt
+@@ -3119,11 +3119,15 @@ class ChatViewModel(
+     )
+ 
+     fun implementCodexPlan(planId: String) {
+-        val previous = codexPlanOperations.value
+-        if (!currentCodexPlanActions().forPlan(planId).canAct) return
+-        if (!codexPlanOperations.compareAndSet(previous, previous.copy(
+-                pendingPlanId = planId, errors = previous.errors - planId,
+-            ))) return
++        while (true) {
++            val previous = codexPlanOperations.value
++            if (!buildCodexPlanActions(
++                    sessionStore.currentDetail(sessionId), previous,
++                    sendInFlight.value || configOpPending.value,
++                ).forPlan(planId).canAct) return
++            val next = previous.copy(pendingPlanId = planId, errors = previous.errors - planId)
++            if (codexPlanOperations.compareAndSet(previous, next)) break
++        }
+         scope.launch {
+             try {
+                 try {

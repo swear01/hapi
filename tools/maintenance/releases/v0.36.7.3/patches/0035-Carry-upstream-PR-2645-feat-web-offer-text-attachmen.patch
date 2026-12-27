@@ -1,0 +1,326 @@
+From 210561bcd18bdb6b952bf6a1c24cc898bf27b3a7 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 30 Nov 2026 10:02:33 +0800
+Subject: [PATCH 35/72] Carry upstream PR #2645: feat(web): offer text
+ attachments for long pastes
+
+Upstream head: 552fac27b1147b74bde7c2602ca67641381f21c7
+---
+ e2e/composer-long-paste.spec.ts               | 25 ++++++++++++
+ .../AssistantChat/HappyComposer.tsx           | 38 ++++++++++++++++++-
+ .../AssistantChat/RichComposerInput.test.tsx  |  4 +-
+ .../AssistantChat/RichComposerInput.tsx       |  9 ++---
+ .../messages/UserMessage.test.tsx             | 13 +++++++
+ .../AssistantChat/messages/UserMessage.tsx    | 19 +++++++++-
+ web/src/lib/locales/en.ts                     |  4 ++
+ web/src/lib/locales/ja.ts                     |  4 ++
+ web/src/lib/locales/ru.ts                     |  4 ++
+ web/src/lib/locales/zh-CN.ts                  |  4 ++
+ web/src/lib/longMessage.test.ts               | 11 ++++++
+ web/src/lib/longMessage.ts                    |  4 ++
+ 12 files changed, 129 insertions(+), 10 deletions(-)
+ create mode 100644 e2e/composer-long-paste.spec.ts
+ create mode 100644 web/src/lib/longMessage.test.ts
+ create mode 100644 web/src/lib/longMessage.ts
+
+diff --git a/e2e/composer-long-paste.spec.ts b/e2e/composer-long-paste.spec.ts
+new file mode 100644
+index 000000000..d9856296f
+--- /dev/null
++++ b/e2e/composer-long-paste.spec.ts
+@@ -0,0 +1,25 @@
++import { expect, test } from '@playwright/test'
++
++for (const richMentions of ['0', '1']) {
++    test(`offers moving a long paste into a .txt attachment (richMentions=${richMentions})`, async ({ context, page }) => {
++        await context.grantPermissions(['clipboard-read', 'clipboard-write'])
++        await page.goto(`/e2e-fixtures/mention-groups-fixture.html?richMentions=${richMentions}`)
++        const input = page.getByRole('textbox')
++        const read = () => input.evaluate((el) => el instanceof HTMLTextAreaElement ? el.value : el.textContent)
++        const attach = page.getByRole('button', { name: 'Attach as .txt instead' })
++        await input.click()
++        await input.pressSequentially('hi ')
++
++        await page.evaluate(() => navigator.clipboard.writeText('short'))
++        await page.keyboard.press('ControlOrMeta+v')
++        await expect.poll(read).toBe('hi short')
++        await expect(attach).toBeHidden()
++
++        await page.evaluate(() => navigator.clipboard.writeText('a\r\n'.repeat(41)))
++        await page.keyboard.press('ControlOrMeta+v')
++        await expect.poll(read).toMatch(/^hi shorta\n?a/)
++        await attach.click()
++        await expect(attach).toBeHidden()
++        await expect.poll(read).toBe('hi short')
++    })
++}
+diff --git a/web/src/components/AssistantChat/HappyComposer.tsx b/web/src/components/AssistantChat/HappyComposer.tsx
+index 10089e823..fe9a4e72d 100644
+--- a/web/src/components/AssistantChat/HappyComposer.tsx
++++ b/web/src/components/AssistantChat/HappyComposer.tsx
+@@ -64,6 +64,7 @@ import { ComposerParkingContext } from '@/components/AssistantChat/composerParki
+ import type { ScratchlistParkResult } from '@/lib/scratchlistAttachmentFlow'
+ import { getCursorReasoningOptions } from '@/lib/cursorModelOptions'
+ import { useTranslation } from '@/lib/use-translation'
++import { isLongMessage } from '@/lib/longMessage'
+ import { getModelOptionsForFlavor, getNextModelForFlavor } from './modelOptions'
+ import { getClaudeComposerEffortOptions } from './claudeEffortOptions'
+ import { getCodexComposerReasoningEffortOptions } from './codexReasoningEffortOptions'
+@@ -1572,10 +1573,26 @@ export function HappyComposer(props: {
+         }))
+     }, [])
+ 
++    const [longPaste, setLongPaste] = useState<string | null>(null)
++    const canAttachLongPaste = longPaste !== null && composerText.includes(longPaste)
++        && !controlsDisabled && pendingSchedule == null && props.attachmentsEnabled !== false
++
++    const attachLongPaste = useCallback(() => {
++        if (longPaste === null) return
++        api.composer().setText(composerText.replace(longPaste, ''))
++        void api.composer().addAttachment(new File([longPaste], 'pasted-text.txt', { type: 'text/plain' }))
++            .catch((error) => console.error('Error attaching pasted text:', error))
++        setLongPaste(null)
++    }, [api, composerText, longPaste])
++
+     const handlePaste = useCallback(async (e: ReactClipboardEvent<HTMLTextAreaElement | HTMLDivElement>) => {
+         const files = Array.from(e.clipboardData?.files || [])
+ 
+-        if (files.length === 0) return
++        if (files.length === 0) {
++            const text = e.clipboardData?.getData('text/plain').replace(/\r\n?/g, '\n') ?? ''
++            setLongPaste(isLongMessage(text) ? text : null)
++            return
++        }
+ 
+         // The backend rejects scheduledAt + attachments (per-CLI upload dir is
+         // torn down before a mature emit could read the files). The button-based
+@@ -2535,6 +2552,25 @@ export function HappyComposer(props: {
+                         <div className={`flex min-w-0 flex-1 flex-col ${
+                             isExpanded ? 'min-h-0' : ''
+                         }`}>
++                            {canAttachLongPaste ? (
++                                <div className="flex items-center justify-end gap-1 px-4 pt-2 text-xs">
++                                    <button
++                                        type="button"
++                                        onClick={attachLongPaste}
++                                        className="rounded-md px-2 py-1 font-medium text-[var(--app-link)] hover:bg-[var(--app-subtle-bg)]"
++                                    >
++                                        {t('composer.longPaste.attach')}
++                                    </button>
++                                    <button
++                                        type="button"
++                                        onClick={() => setLongPaste(null)}
++                                        aria-label={t('composer.longPaste.dismiss')}
++                                        className="rounded-md px-2 py-1 text-[var(--app-hint)] hover:bg-[var(--app-subtle-bg)]"
++                                    >
++                                        ×
++                                    </button>
++                                </div>
++                            ) : null}
+                             {attachments.length > 0 ? (
+                                 <div className={`flex flex-wrap gap-2 px-4 pt-3 ${
+                                     isExpanded ? 'max-h-[35%] shrink-0 overflow-y-auto' : ''
+diff --git a/web/src/components/AssistantChat/RichComposerInput.test.tsx b/web/src/components/AssistantChat/RichComposerInput.test.tsx
+index f72f1b7ca..c132720e2 100644
+--- a/web/src/components/AssistantChat/RichComposerInput.test.tsx
++++ b/web/src/components/AssistantChat/RichComposerInput.test.tsx
+@@ -366,7 +366,7 @@ describe('RichComposerInput paste', () => {
+         expect(onPaste).toHaveBeenCalledTimes(1)
+     })
+ 
+-    it('inserts plain text without calling onPaste when no files are pasted', () => {
++    it('inserts plain text after notifying onPaste when no files are pasted', () => {
+         const onPaste = vi.fn()
+         const onValueChange = vi.fn()
+         render(
+@@ -382,7 +382,7 @@ describe('RichComposerInput paste', () => {
+             clipboardData: { files: [], getData: () => 'pasted text' },
+         })
+ 
+-        expect(onPaste).not.toHaveBeenCalled()
++        expect(onPaste).toHaveBeenCalledTimes(1)
+         expect(onValueChange).toHaveBeenLastCalledWith('pasted text')
+     })
+ })
+diff --git a/web/src/components/AssistantChat/RichComposerInput.tsx b/web/src/components/AssistantChat/RichComposerInput.tsx
+index 6db2f397f..a349935e3 100644
+--- a/web/src/components/AssistantChat/RichComposerInput.tsx
++++ b/web/src/components/AssistantChat/RichComposerInput.tsx
+@@ -1073,15 +1073,12 @@ export const RichComposerInput = forwardRef<RichComposerInputHandle, Props>(func
+     }, [clearMentionTooltip, commitSegments, onEdit, recordUndo])
+ 
+     const handlePaste = useCallback((e: ReactClipboardEvent<HTMLDivElement>) => {
+-        const files = Array.from(e.clipboardData?.files ?? [])
+-        if (files.length > 0) {
+-            onPaste?.(e)
+-            return
+-        }
++        onPaste?.(e)
++        if (e.clipboardData?.files.length) return
+         // Contenteditable default paste inserts HTML; nested blocks collapse in
+         // segmentsFromEditor without depth-aware breaks. Force plain text.
+         e.preventDefault()
+-        insertPlainClipboardText(e.clipboardData?.getData('text/plain') ?? '')
++        insertPlainClipboardText((e.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n'))
+     }, [insertPlainClipboardText, onPaste])
+ 
+     const handleDragOver = useCallback((e: ReactDragEvent<HTMLDivElement>) => {
+diff --git a/web/src/components/AssistantChat/messages/UserMessage.test.tsx b/web/src/components/AssistantChat/messages/UserMessage.test.tsx
+index 7f30e9159..ac9596afe 100644
+--- a/web/src/components/AssistantChat/messages/UserMessage.test.tsx
++++ b/web/src/components/AssistantChat/messages/UserMessage.test.tsx
+@@ -278,3 +278,16 @@ describe('translated user prompt', () => {
+         }
+     })
+ })
++
++describe('long user message', () => {
++    it('starts collapsed and toggles with Show more / Show less', () => {
++        state.message = { ...state.message, content: [{ type: 'text', text: 'x'.repeat(4001) }],
++            metadata: { custom: { ...state.message.metadata.custom, kind: 'user', isTranscriptEcho: false } } }
++        mount()
++        const toggle = screen.getByRole('button', { name: 'Show more' })
++        expect(toggle.getAttribute('aria-expanded')).toBe('false')
++        expect(toggle.previousElementSibling?.className).toContain('max-h-60')
++        fireEvent.click(toggle)
++        expect(screen.getByRole('button', { name: 'Show less' }).previousElementSibling?.className ?? '').not.toContain('max-h-60')
++    })
++})
+diff --git a/web/src/components/AssistantChat/messages/UserMessage.tsx b/web/src/components/AssistantChat/messages/UserMessage.tsx
+index c4b4219f4..3fa344b56 100644
+--- a/web/src/components/AssistantChat/messages/UserMessage.tsx
++++ b/web/src/components/AssistantChat/messages/UserMessage.tsx
+@@ -9,6 +9,7 @@ import { CliOutputBlock } from '@/components/CliOutputBlock'
+ import { getConversationMessageAnchorId } from '@/chat/outline'
+ import { MessageActions, isConversationHistoryBlocked } from '@/components/AssistantChat/messages/MessageActions'
+ import { useTranslation } from '@/lib/use-translation'
++import { isLongMessage } from '@/lib/longMessage'
+ import { MessageTimestamp } from '@/components/AssistantChat/messages/MessageTimestamp'
+ 
+ export function HappyUserMessage() {
+@@ -65,6 +66,7 @@ export function HappyUserMessage() {
+         s.message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
+     )?.translationFailed === true)
+     const [showSentText, setShowSentText] = useState(false)
++    const [expanded, setExpanded] = useState(false)
+     const steered = useAuiState(({ message }) => (
+         message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
+     )?.steered === true)
+@@ -157,6 +159,7 @@ export function HappyUserMessage() {
+     const isTranslated = typeof translatedFrom === 'string' && importIndex < 0
+     const visibleText = isTranslated && !showSentText ? translatedFrom : sentText
+     const hasText = visibleText.length > 0
++    const collapsible = isLongMessage(visibleText)
+     const hasAttachments = attachments && attachments.length > 0
+ 
+     return (
+@@ -169,7 +172,21 @@ export function HappyUserMessage() {
+             <div className={getUserBubbleClassName(status)}>
+                 <div className="flex items-start gap-2">
+                     <div className="min-w-0 flex-1">
+-                        {hasText ? <UserBubbleContent text={visibleText} /> : null}
++                        {collapsible ? (
++                            <>
++                                <div className={expanded ? undefined : 'max-h-60 overflow-hidden'}>
++                                    <UserBubbleContent text={visibleText} />
++                                </div>
++                                <button
++                                    type="button"
++                                    aria-expanded={expanded}
++                                    onClick={() => setExpanded((value) => !value)}
++                                    className="mt-1 text-xs underline underline-offset-2"
++                                >
++                                    {t(expanded ? 'chat.longMessage.showLess' : 'chat.longMessage.showMore')}
++                                </button>
++                            </>
++                        ) : hasText ? <UserBubbleContent text={visibleText} /> : null}
+                         {importedReference ? <details className="mt-2 text-xs">
+                             <summary className="cursor-pointer">{t('branch.importedReference')}</summary>
+                             <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words">{importedReference}</pre>
+diff --git a/web/src/lib/locales/en.ts b/web/src/lib/locales/en.ts
+index 1c2e7f5c1..a44a62848 100644
+--- a/web/src/lib/locales/en.ts
++++ b/web/src/lib/locales/en.ts
+@@ -932,6 +932,10 @@ export default {
+   'composer.terminal': 'Terminal',
+   'composer.abort': 'Abort',
+   'composer.switchRemote': 'Switch to remote mode',
++  'composer.longPaste.attach': 'Attach as .txt instead',
++  'composer.longPaste.dismiss': 'Keep as text',
++  'chat.longMessage.showMore': 'Show more',
++  'chat.longMessage.showLess': 'Show less',
+   'composer.attach': 'Attach file',
+   'composer.attachmentPicker.title': 'Add attachment',
+   'composer.attachmentPicker.description': 'Choose an attachment source.',
+diff --git a/web/src/lib/locales/ja.ts b/web/src/lib/locales/ja.ts
+index 0f40a62ef..f54b02eb9 100644
+--- a/web/src/lib/locales/ja.ts
++++ b/web/src/lib/locales/ja.ts
+@@ -882,6 +882,10 @@ export default {
+   'composer.terminal': 'ターミナル',
+   'composer.abort': '中止',
+   'composer.switchRemote': 'リモートモードに切り替え',
++  'composer.longPaste.attach': '.txt として添付する',
++  'composer.longPaste.dismiss': 'テキストのままにする',
++  'chat.longMessage.showMore': 'もっと見る',
++  'chat.longMessage.showLess': '折りたたむ',
+   'composer.attach': 'ファイルを添付',
+   'composer.attachmentPicker.title': '添付ファイルを追加',
+   'composer.attachmentPicker.description': '添付ファイルの取得元を選択してください。',
+diff --git a/web/src/lib/locales/ru.ts b/web/src/lib/locales/ru.ts
+index 5863b0dbb..dc0fb9c99 100644
+--- a/web/src/lib/locales/ru.ts
++++ b/web/src/lib/locales/ru.ts
+@@ -802,6 +802,10 @@ export default {
+   'composer.terminal': 'Терминал',
+   'composer.abort': 'Прервать',
+   'composer.switchRemote': 'Переключиться в удалённый режим',
++  'composer.longPaste.attach': 'Прикрепить как .txt',
++  'composer.longPaste.dismiss': 'Оставить текстом',
++  'chat.longMessage.showMore': 'Показать больше',
++  'chat.longMessage.showLess': 'Свернуть',
+   'composer.attach': 'Прикрепить файл',
+   'composer.expand': 'Развернуть редактор сообщений',
+   'composer.collapse': 'Свернуть редактор сообщений',
+diff --git a/web/src/lib/locales/zh-CN.ts b/web/src/lib/locales/zh-CN.ts
+index 5185078dc..11a3f2b13 100644
+--- a/web/src/lib/locales/zh-CN.ts
++++ b/web/src/lib/locales/zh-CN.ts
+@@ -930,6 +930,10 @@ export default {
+   'composer.terminal': '终端',
+   'composer.abort': '中止',
+   'composer.switchRemote': '切换到远程模式',
++  'composer.longPaste.attach': '改为附加 .txt 文件',
++  'composer.longPaste.dismiss': '保留为文本',
++  'chat.longMessage.showMore': '展开',
++  'chat.longMessage.showLess': '收起',
+   'composer.attach': '添加文件',
+   'composer.attachmentPicker.title': '添加附件',
+   'composer.attachmentPicker.description': '选择附件来源。',
+diff --git a/web/src/lib/longMessage.test.ts b/web/src/lib/longMessage.test.ts
+new file mode 100644
+index 000000000..e0e86ac6e
+--- /dev/null
++++ b/web/src/lib/longMessage.test.ts
+@@ -0,0 +1,11 @@
++import { describe, expect, it } from 'vitest'
++import { isLongMessage } from './longMessage'
++
++describe('isLongMessage', () => {
++    it('triggers above 4,000 characters or 40 lines', () => {
++        expect(isLongMessage('a'.repeat(4000))).toBe(false)
++        expect(isLongMessage('a'.repeat(4001))).toBe(true)
++        expect(isLongMessage(Array(40).fill('x').join('\n'))).toBe(false)
++        expect(isLongMessage(Array(41).fill('x').join('\n'))).toBe(true)
++    })
++})
+diff --git a/web/src/lib/longMessage.ts b/web/src/lib/longMessage.ts
+new file mode 100644
+index 000000000..1dd6ac15f
+--- /dev/null
++++ b/web/src/lib/longMessage.ts
+@@ -0,0 +1,4 @@
++// Issue #1700: over 4,000 characters or 40 lines.
++export function isLongMessage(text: string): boolean {
++    return text.length > 4000 || text.split('\n').length > 40
++}
