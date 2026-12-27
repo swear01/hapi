@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 19:32:11 +0800
+Subject: [PATCH 71/72] fix(web): add Ukrainian text for the maintained group
+ menu
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ web/src/lib/locales/uk.ts | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/web/src/lib/locales/uk.ts b/web/src/lib/locales/uk.ts
+index 7a7793f8af137b2264d30c419094e835946d4a6b..50b2abcca52cea3aeb301d866eb97d75c77320ef 100644
+--- a/web/src/lib/locales/uk.ts
++++ b/web/src/lib/locales/uk.ts
+@@ -577,6 +577,21 @@ export default {
+   'dialog.linkPr.current': 'Наразі пов’язано: {label}',
+   'dialog.linkPr.error': 'Не вдалося оновити PR-посилання. Спробуйте ще раз.',
+   'dialog.linkPr.invalid': 'Введіть власник/сховище №123 або URL-адресу запиту на отримання github.com.',
++  'dialog.group.title': 'Група',
++  'dialog.group.join': 'Приєднатися до групи',
++  'dialog.group.add': 'Додати сеанси до моєї групи',
++  'dialog.group.addSelected': 'Додати',
++  'dialog.group.search': 'Пошук сеансів',
++  'dialog.group.empty': 'Немає відповідних сеансів',
++  'dialog.group.leader': 'Лідер: {name}',
++  'dialog.group.move': 'Перемістити до іншої групи',
++  'dialog.group.leave': 'Вийти з групи',
++  'dialog.group.promote': 'Зробити лідером',
++  'dialog.group.members': 'Учасники',
++  'dialog.group.remove': 'Вилучити',
++  'dialog.group.error': 'Не вдалося оновити групу.',
++  'dialog.group.nothingToDissolve': 'У цій групі вже немає активних сеансів.',
++  'session.menu.group': 'Група…',
+   'session.menu.linkPr': 'Запит на отримання посилання…',
+   'session.menu.linkedPr': 'Зв’язаний запит на отримання',
+   'settings.general.githubPrAwareness': 'GitHub PR обізнаність',
+@@ -1403,6 +1418,7 @@ export default {
+   'settings.display.links': 'Посилання',
+   'settings.display.openExternalLinksInNewTab': 'Відкривати зовнішні посилання в новій вкладці',
+   'settings.display.openExternalLinksInNewTab.desc': 'Вимкнено (за замовчуванням) зберігає поточну поведінку. Натомість увімкнено відкриває зовнішні посилання в окремій вкладці браузера.',
++  'session.header.metadata': 'Метадані сеансу',
+   'session.header.createdAt': 'Створено',
+   'session.header.updatedAt': 'Оновлено',
+   'settings.chat.title': 'Чат',

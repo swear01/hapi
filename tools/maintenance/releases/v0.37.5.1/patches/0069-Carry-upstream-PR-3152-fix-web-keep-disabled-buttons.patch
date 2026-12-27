@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 19:32:10 +0800
+Subject: [PATCH 69/72] Carry upstream PR #3152: fix(web): keep disabled
+ buttons from reacting to hover
+
+Upstream-PR: tiann/hapi#3152
+Source-head: 5547fbc48388dda5db4fec9bf92bd883cfdbc5e3
+---
+ web/src/components/QuickKeys/QuickKeys.tsx |  2 +-
+ web/src/index.css                          | 10 ++++++++++
+ web/src/routes/sessions/terminal.tsx       |  2 +-
+ 3 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/web/src/components/QuickKeys/QuickKeys.tsx b/web/src/components/QuickKeys/QuickKeys.tsx
+index 67441730a4a943702de4fdeaaf34951f9f6ebf5c..622bcb2930868c72204ce27b4e53d220c07cb2ff 100644
+--- a/web/src/components/QuickKeys/QuickKeys.tsx
++++ b/web/src/components/QuickKeys/QuickKeys.tsx
+@@ -123,7 +123,7 @@ function QuickKeyButton(props: {
+             onPointerDown={handlePointerDown}
+             disabled={disabled}
+             aria-pressed={modifier ? isActive : undefined}
+-            className={`flex-1 border-l border-[var(--app-border)] px-2 py-1.5 text-xs font-medium text-[var(--app-fg)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-button)] focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent first:border-l-0 active:bg-[var(--app-subtle-bg)] sm:px-3 sm:text-sm ${
++            className={`flex-1 border-l border-[var(--app-border)] px-2 py-1.5 text-xs font-medium text-[var(--app-fg)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-button)] focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50 first:border-l-0 active:bg-[var(--app-subtle-bg)] sm:px-3 sm:text-sm ${
+                 isActive ? 'bg-[var(--app-link)] text-[var(--app-bg)]' : 'hover:bg-[var(--app-subtle-bg)]'
+             }`}
+             aria-label={input.description}
+diff --git a/web/src/index.css b/web/src/index.css
+index 4315d58b15fef64b86348af767760931aa63d4ba..42df5898ae4e30f42cf5404648e0324d991caf5c 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -2,6 +2,16 @@
+ @import "katex/dist/katex.min.css";
+ @config "../tailwind.config.ts";
+ 
++/* Same as Tailwind's built-in `hover`, except that disabled elements do not react.
++   `:where()` keeps the specificity unchanged. */
++@custom-variant hover {
++    &:hover:where(:not(:disabled, [aria-disabled="true"])) {
++        @media (hover: hover) {
++            @slot;
++        }
++    }
++}
++
+ :root {
+     --app-bg: var(--tg-theme-bg-color, #ffffff);
+     --app-fg: var(--tg-theme-text-color, #111827);
+diff --git a/web/src/routes/sessions/terminal.tsx b/web/src/routes/sessions/terminal.tsx
+index d5b2da0350ef1f696473a57dd4c609dcd301af89..623005825dd41e6cfeb8a906c55930bcc04d0995 100644
+--- a/web/src/routes/sessions/terminal.tsx
++++ b/web/src/routes/sessions/terminal.tsx
+@@ -247,7 +247,7 @@ function QuickKeyButton(props: {
+             {...longPressHandlers}
+             disabled={disabled}
+             aria-pressed={modifier ? isActive : undefined}
+-            className={`${compact ? 'h-9 min-w-0 w-full rounded-md border border-[var(--app-border)]' : 'flex-1 border-l border-[var(--app-border)] first:border-l-0'} px-2 py-1.5 text-xs font-medium text-[var(--app-fg)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-button)] focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent active:bg-[var(--app-subtle-bg)] sm:px-3 sm:text-sm ${
++            className={`${compact ? 'h-9 min-w-0 w-full rounded-md border border-[var(--app-border)]' : 'flex-1 border-l border-[var(--app-border)] first:border-l-0'} px-2 py-1.5 text-xs font-medium text-[var(--app-fg)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-button)] focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50 active:bg-[var(--app-subtle-bg)] sm:px-3 sm:text-sm ${
+                 isActive ? 'bg-[var(--app-link)] text-[var(--app-bg)]' : 'hover:bg-[var(--app-subtle-bg)]'
+             }`}
+             aria-label={input.description}
