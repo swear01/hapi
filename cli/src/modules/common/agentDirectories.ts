@@ -50,6 +50,15 @@ function defaultTraits(flavor: string): AgentDirectoryTraits {
     };
 }
 
+/** The `~/.<flavor>` convention for flavors that also keep skills in their config home and project directory. */
+function skillTraits(flavor: string): AgentDirectoryTraits {
+    return {
+        ...defaultTraits(flavor),
+        userSkillRoots: [{ base: 'configDir', segments: ['skills'] }],
+        projectSkillRoots: [[`.${flavor}`, 'skills']],
+    };
+}
+
 const AGENT_DIRECTORIES = {
     agy: {
         // agy keeps its config home in the gemini config directory.
@@ -106,7 +115,7 @@ const AGENT_DIRECTORIES = {
         projectCommandsDirSegments: null,
         supportsCommandPlugins: false,
     },
-    cursor: defaultTraits('cursor'),
+    cursor: skillTraits('cursor'),
     gemini: defaultTraits('gemini'),
     grok: {
         configDirEnvVar: 'GROK_HOME',
@@ -119,10 +128,15 @@ const AGENT_DIRECTORIES = {
         projectCommandsDirSegments: ['.grok', 'commands'],
         supportsCommandPlugins: false,
     },
-    kimi: defaultTraits('kimi'),
+    kimi: skillTraits('kimi'),
     // opencode resolves its user commands from the XDG config home in slashCommands.ts.
-    opencode: { ...defaultTraits('opencode'), projectCommandsDirSegments: ['.opencode', 'command'] },
-    pi: defaultTraits('pi'),
+    opencode: {
+        ...skillTraits('opencode'),
+        configDirEnvVar: 'OPENCODE_CONFIG_DIR',
+        configDirSegments: ['.config', 'opencode'],
+        projectCommandsDirSegments: ['.opencode', 'command'],
+    },
+    pi: { ...skillTraits('pi'), configDirSegments: ['.pi', 'agent'] },
 } satisfies Record<AgentFlavor, AgentDirectoryTraits>;
 
 /** Directory traits for a flavor id; unknown ids fall back to the `~/.<flavor>` convention with no extra roots. */
