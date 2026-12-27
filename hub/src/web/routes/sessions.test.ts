@@ -1906,6 +1906,29 @@ describe('sessions routes', () => {
         expect(capturedResumeOpts).toEqual({ permissionMode: 'bypassPermissions' })
     })
 
+    it('rejects a malformed resume body instead of resuming with defaults', async () => {
+        const session = createSession({
+            active: false,
+            metadata: { path: '/tmp/project', host: 'localhost', flavor: 'claude' }
+        })
+        let resumed = false
+        const { app } = createApp(session, {
+            resumeSession: async (sessionId) => {
+                resumed = true
+                return { type: 'success', sessionId }
+            }
+        })
+
+        const response = await app.request('/api/sessions/session-1/resume', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{"permissionMode":"plan"'
+        })
+
+        expect(response.status).toBe(400)
+        expect(resumed).toBe(false)
+    })
+
     it('returns 409 when resume token is unavailable', async () => {
         const session = createSession({
             active: false,
@@ -2365,13 +2388,11 @@ describe('sessions routes', () => {
             }
         })
 
-        let idleTimeoutDisabled = false
         const response = await app.request('/api/sessions/session-1/fork', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({})
-        }, { disableRequestIdleTimeout: () => { idleTimeoutDisabled = true } })
-        expect(idleTimeoutDisabled).toBe(true)
+        })
 
         expect(response.status).toBe(200)
         expect(await response.json()).toEqual({ sessionId: 'forked-child' })

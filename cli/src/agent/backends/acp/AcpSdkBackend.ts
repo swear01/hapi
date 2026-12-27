@@ -143,6 +143,12 @@ export class AcpSdkBackend implements AgentBackend {
     private transport: AcpStdioTransport | null = null;
     private readonly extensionHandlers = new Map<string, (params: unknown, requestId: string | number | null) => Promise<unknown>>();
     private permissionHandler: ((request: PermissionRequest) => void) | null = null;
+    private exitListener?: () => void;
+
+    setExitListener(listener: () => void): void {
+        this.exitListener = listener;
+    }
+
     private stderrErrorHandler: ((error: AcpStderrError) => void) | null = null;
     private readonly pendingPermissions = new Map<string, PendingPermission>();
     /**
@@ -333,6 +339,8 @@ export class AcpSdkBackend implements AgentBackend {
         this.transport.onStderrError((error) => {
             this.stderrErrorHandler?.(error);
         });
+
+        if (this.exitListener) this.transport.onExit(this.exitListener);
 
         this.transport.registerRequestHandler('session/request_permission', async (params, requestId) => {
             return await this.handlePermissionRequest(params, requestId);
@@ -1098,8 +1106,12 @@ export class AcpSdkBackend implements AgentBackend {
         onUsage?: (usage: Extract<AgentMessage, { type: 'usage' }>) => void;
     }): {
         dispatched: Promise<void>;
-        /** Settles when the agent answers, before late output is drained. */
-        answered: Promise<void>;
+        /**
+         * Settles when the agent answers, before late output is drained:
+         * `cancelled` when ACP returned `stopReason: 'cancelled'`, `refused`
+         * for an explicit error, `lost` when the answer is unknown.
+         */
+        answered: Promise<'answered' | 'cancelled' | 'refused' | 'lost'>;
         /** Resolves with the ACP stopReason (`cancelled` after session/cancel). */
         completed: Promise<string | null>;
     } {
@@ -1153,7 +1165,12 @@ export class AcpSdkBackend implements AgentBackend {
             });
         });
 
-        const answered = request.completed.then(() => {}, () => {});
+        const answered = request.completed.then(
+            (response) => (isObject(response) && asString(response.stopReason) === 'cancelled'
+                ? 'cancelled' as const
+                : 'answered' as const),
+            (error: unknown) => isAcpIndeterminateError(error) ? 'lost' as const : 'refused' as const
+        );
         return { dispatched: request.dispatched, answered, completed };
     }
 

@@ -243,10 +243,10 @@ export class ApiSessionClient extends EventEmitter {
     private hasConnectedOnce = false
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
-    private lastSentKeepAlive: string | null = null
     /** Latest background-task snapshot, replayed on (re)connect. */
     private backgroundTasksSnapshot: Parameters<ClientToServerEvents['message']>[0] | null = null
     private peerReplyWaits = 0
+    private lastSentKeepAlive: string | null = null
     /**
      * Set once session-end is sent. The hub marks a session active on every
      * session-alive, so nothing may send one afterwards: not a late heartbeat,
@@ -254,6 +254,7 @@ export class ApiSessionClient extends EventEmitter {
      * a session-end buffered while offline.
      */
     private sessionEnded = false
+    private holdUndelivered = false
     readonly rpcHandlerManager: RpcHandlerManager
     private readonly terminalManager: TerminalManager
     readonly liveText: LiveTextPublisher
@@ -379,11 +380,11 @@ if (isReconnect) {
             })
             this.hasConnectedOnce = true
             if (this.sessionEnded) return
-            this.lastSentKeepAlive = JSON.stringify(this.latestKeepAlive)
             // The hub keeps the task list in memory and Claude reports it only
             // on change, so a restarted hub would read this session as idle.
             // Sent before the heartbeat that marks the session active.
             if (this.backgroundTasksSnapshot) this.socket.emit('message', this.backgroundTasksSnapshot)
+            this.lastSentKeepAlive = JSON.stringify(this.latestKeepAlive)
             this.socket.emit('session-alive', {
                 sid: this.sessionId,
                 time: Date.now(),
@@ -1261,7 +1262,8 @@ if (isReconnect) {
         }
     }
 
-    sendUserMessage(text: string, meta?: MessageMeta, localId?: string): void {
+    /** `steered`: the message went into a turn already running. The row can be new to the hub, so this is its first acknowledgement. */
+    sendUserMessage(text: string, meta?: MessageMeta, localId?: string, options?: { steered?: boolean }): void {
         if (!text) {
             return
         }
@@ -1284,7 +1286,9 @@ if (isReconnect) {
                 message: content,
                 localId
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
+            if (localId) this.socket.emit('messages-consumed', {
+                sid: this.sessionId, localIds: [localId], ...(options?.steered ? { steered: true } : {})
+            })
         })
         this.notifyUserActivity()
     }
@@ -1592,15 +1596,20 @@ if (isReconnect) {
         }))
     }
 
+    /** The hub can accept more rows until session-end, after local upload cleanup. */
+    holdUndeliveredOnEnd(): void {
+        this.holdUndelivered = true
+    }
+
     sendSessionDeath(reason?: SessionEndReason, options?: { preserveUploads?: boolean }): void {
         if (this.state === 'active') {
-            if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
+            if (this.holdUndelivered || options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
             else void cleanupUploadDir(this.sessionId)
         }
         this.storeOpenSnapshots()
         this.sessionEnded = true
         this.emitOrQueue(() => {
-            this.socket.emit('session-end', { sid: this.sessionId, time: Date.now(), reason })
+            this.socket.emit('session-end', { sid: this.sessionId, time: Date.now(), reason, holdUndelivered: this.holdUndelivered || undefined })
         })
     }
 

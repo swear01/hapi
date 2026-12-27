@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { getPermissionDecisionAcknowledgement, type PermissionDecisionResponse } from '@hapi/protocol/apiTypes'
 import type { AgentFlavor, CodexCollaborationMode, CopilotAgentMode, PermissionMode } from '@hapi/protocol/types'
-import { DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
+import { isObject } from '@hapi/protocol'
+import { CODEX_ASYNC_QUESTION_REQUEST_PREFIX, CODEX_QUESTION_REISSUED, DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import {
     UsageQueryResultSchema,
     UsageQuerySettingsResponseSchema,
@@ -15,6 +17,7 @@ import {
     AgentAvailabilityResponseSchema,
     AgentQuotasResponseSchema,
     CursorChatStoreStatusSchema,
+    ClaudeTranscriptStatusSchema,
     ListCodexSessionsRpcResponseSchema,
     ListOpencodeSessionsRpcResponseSchema,
     ListPiSessionsRpcResponseSchema,
@@ -35,6 +38,7 @@ import type {
     CursorModelSummary,
     CursorModelsResponse,
     CursorChatStoreStatus,
+    ClaudeTranscriptStatus,
     DeleteUploadResponse,
     DirectoryEntry,
     DshModelsResponse,
@@ -76,8 +80,6 @@ import type { Server } from 'socket.io'
 import { rpcKey, type RpcRegistry, type RpcScope } from '../socket/rpcRegistry'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
-// A session resume waits on this one: stay well inside client resume timeouts.
-const CURSOR_UPGRADE_RPC_TIMEOUT_MS = 15_000
 // Codex can spend 30s awaiting startup after preflight and process creation.
 const CODEX_SPAWN_RPC_TIMEOUT_MS = 60_000
 const UPLOAD_CHUNK_RPC_TIMEOUT_MS = 60_000
@@ -116,19 +118,53 @@ export class RpcTargetMissingError extends Error {
  * sent a control_cancel_request for it) before this answer arrived.
  */
 export class PermissionRequestNotFoundError extends Error {
-    constructor(requestId: string) {
+    constructor(readonly requestId: string) {
         super(`Permission request is no longer active: ${requestId}`)
         this.name = 'PermissionRequestNotFoundError'
     }
 }
 
+// The runner rejects with these reasons in cli/src/codex/shared/asyncQuestions.ts;
+// a duplicate submission and an empty answer are not generic rejections.
+const CODEX_QUESTION_ALREADY_SUBMITTED = 'Question already submitted or unavailable'
+const CODEX_QUESTION_ANSWER_REQUIRED = 'An answer is required'
+
+export class PermissionDecisionRejectedError extends Error {
+    constructor(action: 'answer' | 'dismissal', reason?: string) {
+        super(reason ?? `The agent rejected the ${action}`)
+        this.name = 'PermissionDecisionRejectedError'
+    }
+}
+
+export class PermissionQuestionReissuedError extends Error {
+    constructor() {
+        super('Question was reissued')
+        this.name = 'PermissionQuestionReissuedError'
+    }
+}
+
 export class PermissionResponseRejectedError extends Error {}
 
-function assertPermissionResponseAccepted(response: unknown, requestId: string): void {
-    if (!response || typeof response !== 'object') return
-    const error = (response as Record<string, unknown>).error
-    if (error === PERMISSION_REQUEST_NOT_FOUND_MESSAGE) throw new PermissionRequestNotFoundError(requestId)
-    if (typeof error === 'string') throw new PermissionResponseRejectedError(error)
+function assertPermissionDecisionAccepted(requestId: string, response: unknown, action: 'answer' | 'dismissal'): void {
+    if (!isObject(response) || typeof response.error !== 'string') return
+    if (response.error === PERMISSION_REQUEST_NOT_FOUND_MESSAGE) {
+        throw new PermissionRequestNotFoundError(requestId)
+    }
+    // HTTP success closes Codex async forms before the agent publishes completion.
+    if (requestId.startsWith(CODEX_ASYNC_QUESTION_REQUEST_PREFIX)) {
+        if (response.error === CODEX_QUESTION_REISSUED) {
+            throw new PermissionQuestionReissuedError()
+        }
+        // Older runners report an already consumed question with this message.
+        if (response.error === 'Request already resolved or submitted') {
+            throw new PermissionRequestNotFoundError(requestId)
+        }
+        if (response.error === CODEX_QUESTION_ALREADY_SUBMITTED || response.error === CODEX_QUESTION_ANSWER_REQUIRED) {
+            throw new PermissionDecisionRejectedError(action, response.error)
+        }
+        throw new PermissionDecisionRejectedError(action)
+    }
+    throw new PermissionResponseRejectedError(response.error)
 }
 
 export type RpcCommandResponse = CommandResponse
@@ -153,6 +189,7 @@ export type RpcArchiveCodexSessionResponse = ArchiveCodexSessionRpcResponse
 export type RpcCursorModel = CursorModelSummary
 export type RpcListCursorModelsResponse = CursorModelsResponse
 export type RpcCursorChatStoreStatus = CursorChatStoreStatus
+export type RpcClaudeTranscriptStatus = ClaudeTranscriptStatus
 export type RpcOpencodeModel = OpencodeModelSummary
 export type RpcListOpencodeModelsResponse = OpencodeModelsResponse
 export type RpcListOpencodeModelVariantsResponse = OpencodeModelVariantsResponse
@@ -181,30 +218,40 @@ export class RpcGateway {
         mode?: PermissionMode,
         allowTools?: string[],
         decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort',
-        answers?: Record<string, string[]> | Record<string, { answers: string[] }>
-    ): Promise<void> {
+        answers?: Record<string, string[]> | Record<string, { answers: string[] }>,
+        instanceId?: string
+    ): Promise<PermissionDecisionResponse['acknowledgement']> {
         const response = await this.sessionRpc(sessionId, RPC_METHODS.Permission, {
             id: requestId,
             approved: true,
             mode,
             allowTools,
             decision,
-            answers
+            answers,
+            instanceId
         })
-        assertPermissionResponseAccepted(response, requestId)
+        assertPermissionDecisionAccepted(requestId, response, 'answer')
+        return requestId.startsWith(CODEX_ASYNC_QUESTION_REQUEST_PREFIX)
+            ? getPermissionDecisionAcknowledgement(response, requestId, instanceId)
+            : undefined
     }
 
     async denyPermission(
         sessionId: string,
         requestId: string,
-        decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort'
-    ): Promise<void> {
+        decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort',
+        instanceId?: string
+    ): Promise<PermissionDecisionResponse['acknowledgement']> {
         const response = await this.sessionRpc(sessionId, RPC_METHODS.Permission, {
             id: requestId,
             approved: false,
-            decision
+            decision,
+            instanceId
         })
-        assertPermissionResponseAccepted(response, requestId)
+        assertPermissionDecisionAccepted(requestId, response, 'dismissal')
+        return requestId.startsWith(CODEX_ASYNC_QUESTION_REQUEST_PREFIX)
+            ? getPermissionDecisionAcknowledgement(response, requestId, instanceId)
+            : undefined
     }
 
     async abortSession(sessionId: string): Promise<void> {
@@ -534,6 +581,20 @@ export class RpcGateway {
         return CursorChatStoreStatusSchema.parse(result)
     }
 
+    async getClaudeTranscriptStatus(
+        machineId: string,
+        workspacePath: string,
+        claudeSessionId: string,
+        homeDir?: string
+    ): Promise<RpcClaudeTranscriptStatus> {
+        const result = await this.machineRpc(
+            machineId,
+            RPC_METHODS.ClaudeTranscriptStatus,
+            { workspacePath, claudeSessionId, homeDir }
+        )
+        return ClaudeTranscriptStatusSchema.parse(result)
+    }
+
     async stopRunner(machineId: string): Promise<void> {
         await this.machineRpc(machineId, RPC_METHODS.StopRunner, {})
     }
@@ -702,19 +763,14 @@ export class RpcGateway {
     async prepareCursorImportForMachine(
         machineId: string,
         uuid: string,
-        workspacePath?: string | null,
-        upgrade?: { minBlobCount: number }
+        workspacePath?: string | null
     ): Promise<PrepareCursorImportRpcResponse> {
         // ACP verify can take tens of seconds; reuse the long list timeout.
         const result = await this.machineRpc(
             machineId,
             RPC_METHODS.PrepareCursorImport,
-            { uuid, workspacePath: workspacePath ?? null, ...upgrade },
-            upgrade ? CURSOR_UPGRADE_RPC_TIMEOUT_MS : MODEL_LIST_RPC_TIMEOUT_MS,
-            undefined,
-            // The reply decides which store the session uses, so only the machine's
-            // own socket may answer. That room is joined after a namespace check.
-            `machine:${machineId}`
+            { uuid, workspacePath: workspacePath ?? null },
+            MODEL_LIST_RPC_TIMEOUT_MS
         )
         return PrepareCursorImportRpcResponseSchema.parse(result)
     }
@@ -918,21 +974,12 @@ export class RpcGateway {
         method: string,
         params: unknown,
         timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
-        signal?: AbortSignal,
-        requiredRoom?: string
+        signal?: AbortSignal
     ): Promise<unknown> {
-        return await this.rpcCall('machine', machineId, `${machineId}:${method}`, params, timeoutMs, signal, requiredRoom)
+        return await this.rpcCall('machine', machineId, `${machineId}:${method}`, params, timeoutMs, signal)
     }
 
-    private async rpcCall(
-        scope: RpcScope,
-        targetId: string,
-        method: string,
-        params: unknown,
-        timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
-        signal?: AbortSignal,
-        requiredRoom?: string
-    ): Promise<unknown> {
+    private async rpcCall(scope: RpcScope, targetId: string, method: string, params: unknown, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
         const socketId = this.rpcRegistry.getSocketIdForMethod(rpcKey(scope, targetId, method))
         if (!socketId) {
             throw new RpcTargetMissingError(method, 'handler-not-registered')
@@ -941,10 +988,6 @@ export class RpcGateway {
         const socket = this.io.of('/cli').sockets.get(socketId)
         if (!socket) {
             throw new RpcTargetMissingError(method, 'socket-disconnected')
-        }
-
-        if (requiredRoom && !socket.rooms.has(requiredRoom)) {
-            throw new RpcTargetMissingError(method, 'handler-not-registered')
         }
 
         if (signal?.aborted) {

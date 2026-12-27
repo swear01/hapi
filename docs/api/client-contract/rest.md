@@ -106,7 +106,7 @@ Source: `hub/src/web/routes/sessionReceipts.ts`; schemas `RegisterSessionReceipt
 |---|---|---|
 | `POST /api/sessions/:id/receipts` | `{parentSessionId, taskLocalId, kind: 'turn_end'}` — `:id` is the session that was messaged, `parentSessionId` the one its reply is posted into, `taskLocalId` the message the receipt answers | `201 {receipt}` (`{id, childSessionId, parentSessionId, taskLocalId, kind, state, createdAt, deliveredAt}`); 404 `task_not_found` when the message is not in the session's transcript; 404 `parent_not_found` when the parent is not a session of the caller's namespace; 429 `too_many_pending_receipts` |
 
-Idempotent per (session, parent, message): a second registration returns the first receipt. Both sessions have to belong to the caller's namespace. When the session's turn ends, the hub posts its latest reply into the parent as a message whose `localId` is `hapi-receipt:<receipt id>`.
+Idempotent per (session, parent, message): a second registration returns the first receipt. Both sessions have to belong to the caller's namespace. When the session's turn ends, the hub posts its reply into the parent as a message whose `localId` starts with `hapi-receipt:`. Receipts between the same two sessions that can be answered at the same time share one message.
 
 ### Portable conversation branches
 
@@ -149,12 +149,14 @@ candidate. `canceled` can instead mean withdrawal after a transport disconnect.
 
 | Method & path | Request | Response |
 |---|---|---|
-| `POST /api/sessions/:id/permissions/:requestId/approve` | `{mode?, allowTools?: string[], decision?, answers?}` | `{ok: true}` |
-| `POST /api/sessions/:id/permissions/:requestId/deny` | `{decision?}` | `{ok: true}` |
+| `POST /api/sessions/:id/permissions/:requestId/approve` | `{mode?, allowTools?: string[], decision?, answers?, instanceId?}` | `{ok: true, acknowledgement?}` |
+| `POST /api/sessions/:id/permissions/:requestId/deny` | `{decision?, instanceId?}` | `{ok: true, acknowledgement?}` |
 
 - `decision`: `'approved' | 'approved_for_session' | 'denied' | 'abort'`.
 - `mode`: optionally switch permission mode while approving; validated against the session flavor.
 - `answers` has **two formats**, matching the requesting tool: flat `Record<string, string[]>` (AskUserQuestion) or nested `Record<string, {answers: string[]}>` (request_user_input). Both routes 404 with `Request not found` if the id is not currently pending, and 409 `session_inactive` when the session is inactive.
+- `instanceId` is optional. For a Codex async question, send the issuance id from `session.agentState.requests[requestId].instanceId`. The response carries `acknowledgement: {requestId, instanceId}` only when the runner confirms that same issuance; without an acknowledgement, the answer was submitted but not confirmed as consumed.
+- A Codex async question also returns 404 when the runner reports the question no longer pending (runner reason `Permission request not found or already resolved`; older runners answer `Request already resolved or submitted`, which the hub maps to the same 404, surfaced as `Permission request is no longer active: <requestId>`), and 409 `{error, code: 'codex_question_reissued'}` when the issuance id is stale. A rejected reply returns 422: `Question already submitted or unavailable` for a duplicate submission still in flight or a closed question manager, `An answer is required` when the runner received no answer, and `The agent rejected the answer` for any other runner rejection. A successful HTTP response alone does not settle the question; wait for the transcript result.
 
 ### Session config — mode / model / effort (per flavor)
 

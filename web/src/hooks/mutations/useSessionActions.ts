@@ -7,6 +7,7 @@ import { ReopenSessionResponseSchema, type ReopenSessionResponse } from '@hapi/p
 import { useOptionalRemoveToast } from '@/lib/toast-context'
 import { queryKeys } from '@/lib/query-keys'
 import { clearMessageWindow } from '@/lib/message-window-store'
+import { clearCodexQuestionReceipts } from '@/components/ToolCard/CodexQuestionSubmission'
 import { isKnownFlavor } from '@hapi/protocol'
 
 export const sessionModelMutationKey = (sessionId: string) => ['session-model', sessionId] as const
@@ -42,7 +43,13 @@ export function useSessionActions(
     removePrimaryExternalRef: () => Promise<void>
     suggestSessionTitle: () => Promise<string>
     updateSessionSummary: (text: string, titleLocked?: boolean) => Promise<void>
-    setPinMode: (mode: 'none' | 'project' | 'global') => Promise<void>
+    /**
+     * Resolves once the hub accepts the change, without waiting for the list.
+     * `pinnedAfterRefresh` settles when the sessions refetch it starts is over
+     * and tells whether the list still shows the session pinned. It never
+     * rejects; after a failed refetch it reports the list as it was.
+     */
+    setPinMode: (mode: 'none' | 'project' | 'global') => Promise<{ pinnedAfterRefresh: Promise<boolean> }>
     /** #1717: dismiss blocked chrome with a required rationale. */
     acknowledgeBlocked: (input: { reason: string; observed?: { at: number; key: string } }) => Promise<void>
     deleteSession: () => Promise<void>
@@ -85,6 +92,21 @@ export function useSessionActions(
         if (!sessionId) return
         await queryClient.invalidateQueries({ queryKey: queryKeys.session(sessionId) })
         await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+    }
+
+    const refreshPinnedState = async (): Promise<boolean> => {
+        await invalidateSession()
+        // Another refetch (e.g. from SSE) can replace the one started above.
+        // React Query follows only the first replacement, so wait out the rest.
+        // A removed query keeps `fetching` with a settled promise: stop there.
+        const query = queryClient.getQueryCache().find<SessionsResponse>({ queryKey: queryKeys.sessions })
+        let awaited: Promise<unknown> | undefined
+        while (query?.state.fetchStatus === 'fetching' && query.promise && query.promise !== awaited) {
+            awaited = query.promise
+            await awaited.catch(() => {})
+        }
+        const summary = query?.state.data?.sessions.find((session) => session.id === sessionId)
+        return Boolean(summary?.pinned || summary?.globalPinned)
     }
 
     const invalidateCursorModels = async () => {
@@ -327,8 +349,8 @@ export function useSessionActions(
         mutationFn: async (mode: 'none' | 'project' | 'global') => {
             if (!api || !sessionId) throw new Error('Session unavailable')
             await api.setSessionPinMode(sessionId, mode)
+            return { pinnedAfterRefresh: refreshPinnedState() }
         },
-        onSuccess: () => void invalidateSession(),
     })
 
     const blockedAckMutation = useMutation({
@@ -350,6 +372,7 @@ export function useSessionActions(
         },
         onSuccess: async () => {
             if (!sessionId) return
+            clearCodexQuestionReceipts(sessionId)
             queryClient.removeQueries({ queryKey: queryKeys.session(sessionId) })
             clearMessageWindow(sessionId)
             await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })

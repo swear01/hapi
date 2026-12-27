@@ -38,7 +38,7 @@ Steer, effort and history controls apply to sessions under remote control. The w
 |-------|:-----:|:-------------:|:-------------:|:------:|:--------------------:|
 | Claude Code | ✓ | ✓ | Fork current point | ✓ | ✓ |
 | Codex | ✓ | ✓ (reasoning effort) | Fork (no rewind) | ✓ | ✓ |
-| Cursor Agent | ✓ (ACP sessions) | — | [ACP sessions](./conversation-history.md) | ✓ | — |
+| Cursor Agent | ✓ (ACP sessions) | — | — | ✓ | — |
 | Grok Build | ✓ | ✓ | Probed | — | — |
 | GitHub Copilot | — | ✓ | — | — | — |
 | Kimi | — | ✓ | — | — | — |
@@ -250,8 +250,8 @@ Cursor sometimes reports a transient model error inside a turn instead of failin
 ### Limitations
 
 - **Multitask UI** - `/multitask` is slash-driven; HAPI does not yet provide an Agents Window-style fleet pane. Subagent `cursor/task` notifications show as CursorTask cards when the agent emits them.
-- **Legacy sessions** - Resuming an inactive Cursor session created before the ACP migration upgrades it to ACP (permissions, plans, todos, questions). When the session lives on another machine than the hub, that machine's runner (`cursor-legacy-upgrade`) copies and verifies the store; the original is kept. If that fails, or an ACP copy already exists, the session keeps resuming via stream-json.
-- **Session resume** - ACP sessions resume through `session/load`. A stream-json `session_id` loads through ACP only after the upgrade above has copied its store. Without that copy, the session keeps using the legacy path.
+- **Legacy sessions** - Cursor sessions created before the ACP migration can still resume temporarily via stream-json. Start a new Cursor session to get ACP permissions, plans, todos, and question support.
+- **Session resume** - ACP sessions resume through `session/load`. Old stream-json `session_id` values are not loadable via ACP; those sessions keep using the legacy path until you start fresh.
 
 #### Legacy stream-json safety: AskQuestion behavior
 
@@ -269,7 +269,7 @@ Tracking issue: [tiann/hapi#784](https://github.com/tiann/hapi/issues/784).
 
 HAPI can run the official Grok Build CLI locally and control the same coding session remotely from the Web/PWA.
 
-New sessions prefer unified Grok Build 2.x. If it replaced Cursor in place and is only reachable as `agent` or `cursor-agent`, HAPI uses that command and reopens the session with it. Existing sessions, including `hapi grok --resume <id>`, keep using `grok`. When `agent` is unified Grok Build, New Session lists only Grok Build; existing Cursor sessions still reopen and `hapi cursor` still works.
+New sessions prefer unified Grok Build 2.x. If it replaced Cursor in place and is only reachable as `agent` or `cursor-agent`, HAPI uses that command and reopens the session with it. Existing sessions, including `hapi grok --resume <id>`, keep using `grok`.
 
 ### Install
 

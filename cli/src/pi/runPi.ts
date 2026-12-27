@@ -22,7 +22,6 @@ import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promp
 import { PiSteerDispatcher } from './steerDispatcher';
 import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
 import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
-import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
@@ -268,7 +267,13 @@ export async function runPi(opts: {
             'session_job',
             'session_waiting',
             'link_pr',
-            ...PEER_TOOL_NAMES,
+            'list_peers',
+            'search_peers',
+            'ping_peer',
+            'inspect_peer',
+            'spawn_peer',
+            'answer_peer_permission',
+            'delete_peer',
         ],
     });
     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];

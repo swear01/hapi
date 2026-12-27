@@ -154,6 +154,11 @@ class ClaudeSessionScanner extends BaseSessionScanner<RawJSONLines> {
         const firstRead = sessionId !== null && !this.titleBaselined.has(sessionId);
         if (sessionId) {
             this.titleBaselined.add(sessionId);
+            for (const { event } of events) {
+                if (!event.sessionId) {
+                    event.sessionId = sessionId;
+                }
+            }
         }
         // Pending (rotated-away) transcripts must not rename the active session.
         if (customTitle && sessionId === this.currentSessionId) {

@@ -27,8 +27,8 @@ import {
     type MarkdownPreviewMode,
 } from '@/lib/file-markdown-preview'
 import { downloadBase64File } from '@/lib/file-download'
-import { base64ToPdfBlob, isPdfFileName } from '@/lib/pdf'
 import { ScrollableTitle } from '@/components/ScrollableTitle'
+import { base64ToPdfBlob, isPdfFileName } from '@/lib/pdf'
 import { useCodeWrap } from '@/hooks/useCodeWrap'
 import { useSession } from '@/hooks/queries/useSession'
 
@@ -270,25 +270,29 @@ export default function FilePage() {
     const diffFailed = diffQuery.data?.success === false
 
     const fileContentResult = fileQuery.data
-    const decodedContentResult = fileContentResult?.success && fileContentResult.content
+    const pdfContent = pdfFile && fileContentResult?.success ? fileContentResult.content : undefined
+    const pdfBlob = useMemo(() => pdfContent ? base64ToPdfBlob(pdfContent) : null, [pdfContent])
+    // A PDF can be large and is never shown as text, so it is not decoded as text.
+    const decodedContentResult = !pdfBlob && fileContentResult?.success && fileContentResult.content
         ? decodeBase64(fileContentResult.content)
         : { text: '', ok: true }
     const decodedContent = decodedContentResult.text
     const binaryFile = fileContentResult?.success
-        ? !decodedContentResult.ok || isBinaryContent(decodedContent)
+        ? pdfBlob !== null || !decodedContentResult.ok || isBinaryContent(decodedContent)
         : false
     const imagePreviewUrl = fileContentResult?.success && fileContentResult.content && imageMimeType
         ? `data:${imageMimeType};base64,${fileContentResult.content}`
         : null
 
-    const pdfContent = pdfFile && fileContentResult?.success ? fileContentResult.content : undefined
-    const pdfBlob = useMemo(() => pdfContent ? base64ToPdfBlob(pdfContent) : null, [pdfContent])
     const [pdfPreview, setPdfPreview] = useState<{ blob: Blob; url: string } | null>(null)
     useEffect(() => {
         if (!pdfBlob) return
         const url = URL.createObjectURL(pdfBlob)
         setPdfPreview({ blob: pdfBlob, url })
-        return () => URL.revokeObjectURL(url)
+        return () => {
+            URL.revokeObjectURL(url)
+            setPdfPreview(null)
+        }
     }, [pdfBlob])
 
     const language = useMemo(() => imageMimeType ? undefined : resolveLanguage(filePath), [filePath, imageMimeType])
@@ -390,12 +394,18 @@ export default function FilePage() {
         persistMarkdownPreviewMode(mode)
     }
 
+    // Not the blob itself: a refetch must not take the reader away from the diff.
+    const isPdf = pdfBlob !== null
+    const opensAsFile = Boolean(imageMimeType) || isPdf
     useEffect(() => {
-        if (imageMimeType || pdfFile) {
-            setDisplayMode('file')
-            // The next file opened in this page starts from its diff again.
-            return () => setDisplayMode('diff')
-        }
+        if (!opensAsFile) return
+        setDisplayMode('file')
+        // The next file opened in this page starts from its diff again.
+        return () => setDisplayMode('diff')
+    }, [opensAsFile, filePath])
+
+    // Without a diff the tabs are hidden, so the page must not stay on it.
+    useEffect(() => {
         if (diffSuccess && !diffContent) {
             setDisplayMode('file')
             return
@@ -403,8 +413,7 @@ export default function FilePage() {
         if (diffFailed) {
             setDisplayMode('file')
         }
-        return
-    }, [diffSuccess, diffFailed, diffContent, imageMimeType, pdfFile])
+    }, [diffSuccess, diffFailed, diffContent, opensAsFile, filePath])
 
     const loading = diffQuery.isLoading || fileQuery.isLoading
     const fileError = fileContentResult && !fileContentResult.success

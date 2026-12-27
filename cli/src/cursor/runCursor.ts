@@ -70,15 +70,15 @@ export async function runCursor(opts: {
 
     setControlledByUser(session, startingMode);
 
-    // Session-scoped shell endpoint (survives local↔remote handoffs). MCP stays on HappyServer.
-    const displayLinksLoopback = await startDisplayLinksLoopback(session);
-
     // Record the Cursor-native worktree in both local and remote modes so a
     // branch from this session resolves its real workspace.
     const worktree = cursorNativeWorktreeMetadata(workingDirectory, opts.cursorWorktree);
     if (worktree) {
         session.updateMetadata((metadata) => ({ ...metadata, worktree }));
     }
+
+    // Session-scoped shell endpoint (survives local↔remote handoffs). MCP stays on HappyServer.
+    const displayLinksLoopback = await startDisplayLinksLoopback(session);
 
     const messageQueue = new MessageQueue2<EnhancedMode>((mode) =>
         hashObject({

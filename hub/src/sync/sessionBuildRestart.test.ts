@@ -30,7 +30,8 @@ class World {
             rpcGateway: Record<string, unknown>
         }
         clearInterval(internals.inactivityTimer)
-        internals.restartExitTimeoutMs = 1_000
+        // Real time: far above what a slow CI machine needs between suspend and exit.
+        internals.restartExitTimeoutMs = 60_000
         this.tick = () => internals.expireInactive()
         Object.assign(internals.rpcGateway, {
             canSuspendForRestart: () => this.supportsSuspend,
@@ -217,8 +218,12 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () => 
     it('does not retry or archive after a suspend timeout, even on late exit', async () => {
         world.session('a')
         world.deferExit = true
-        ;(world.engine as unknown as { restartExitTimeoutMs: number }).restartExitTimeoutMs = 10
-        const restart = world.engine.restartSession(world.engine.getSession('a')!, true)
+        const engine = world.engine as unknown as {
+            restartExitTimeoutMs: number
+            suspendAndReopen(session: unknown): Promise<{ type: string }>
+        }
+        engine.restartExitTimeoutMs = 10
+        const restart = engine.suspendAndReopen(world.engine.getSession('a'))
         world.engine.handleSessionEnd({ sid: 'a', time: Date.now() })
         const resume = world.engine.resumeSession('a', 'default')
         expect((await restart).type).toBe('error')

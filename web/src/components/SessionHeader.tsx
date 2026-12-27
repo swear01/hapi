@@ -1,8 +1,7 @@
-import { isLiveLifecycleState } from '@hapi/protocol/sessionLifecycle'
+import { canArchiveSession } from '@hapi/protocol/sessionLifecycle'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { NativeAppPromoButton } from '@/components/NativeAppPromo'
 import { useIsMutating, useQueryClient } from '@tanstack/react-query'
-import type { ReopenSessionResponse } from '@hapi/protocol/apiTypes'
 import type { Session } from '@/types/api'
 import type { ApiClient } from '@/api/client'
 import { isTelegramApp } from '@/hooks/useTelegram'
@@ -357,19 +356,15 @@ export function SessionHeader(props: {
         onSessionDeleted?.()
     }
 
-    const moveToReopened = (targetId: string) => {
+    const followReopened = (targetId: string) => {
         retargetSharePendingTransfer(session.id, targetId)
         return onSessionReopened?.(targetId)
-    }
-
-    const followRestarted = async (result: ReopenSessionResponse) => {
-        if (result.sessionId && result.sessionId !== session.id) await moveToReopened(result.sessionId)
     }
 
     const handleReopen = async () => {
         setReopenError(null)
         try {
-            await reopenSession(moveToReopened)
+            await reopenSession(followReopened)
         } catch (error) {
             setReopenError(reopenErrorFeedback(error, t))
         }
@@ -628,7 +623,7 @@ export function SessionHeader(props: {
                         api={api}
                         session={session}
                         machine={machines.find((machine) => machine.id === session.metadata?.machineId)}
-                        onRestarted={followRestarted}
+                        onRestarted={({ sessionId }) => { if (sessionId !== session.id) return followReopened(sessionId) }}
                     />
 
                     {props.onToggleFiles ? (
@@ -707,7 +702,7 @@ export function SessionHeader(props: {
                 sessionId={session.id}
                 sessionTitle={title}
                 sessionActive={session.active}
-                canArchive={session.active || isLiveLifecycleState(session.metadata?.lifecycleState)}
+                canArchive={canArchiveSession(session)}
                 sessionPinned={Boolean(session.pinned)}
                 sessionGlobalPinned={Boolean(session.globalPinned)}
                 onRename={() => setRenameOpen(true)}
