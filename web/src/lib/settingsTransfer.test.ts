@@ -63,6 +63,12 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi-share-preview-root',
     'hapi-share-preview-scroll',
     // Not storage keys: event names and the export file format tag
+    // Share-preview CSS class names (#1695)
+    'hapi-share-preview-fullscreen',
+    'hapi-share-hidden-content-spacer',
+    'hapi-share-export-root',
+    'hapi-share-preview-scroll',
+    'hapi-share-preview-root',
     'hapi-web-settings',
     'hapi-chat-shortcuts-change',
     'hapi-color-theme-change',
