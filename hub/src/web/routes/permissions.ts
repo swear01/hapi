@@ -42,7 +42,7 @@ function permissionFailure(c: Context<WebAppEnv>, error: unknown): Response {
         return c.json({ error: error.message }, 422)
     }
     if (error instanceof PermissionResponseRejectedError) {
-        return c.json({ error: error.message }, 502)
+        return c.json({ error: error.message }, 500)
     }
     throw error
 }
