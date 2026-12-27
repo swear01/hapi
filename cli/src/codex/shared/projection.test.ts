@@ -17,7 +17,7 @@ describe('shared history projection', () => {
         const sendUserMessage = vi.fn();
         const projection = new SharedCodexProjection({
             getMetadata: () => metadata,
-            liveText: { interrupt: () => [] },
+            liveText: idleLiveText(),
             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
             sendUserMessage
         } as unknown as ApiSessionClient, 'thread', async () => {});
@@ -57,7 +57,7 @@ describe('shared history projection', () => {
 
         const projection = new SharedCodexProjection({
             getMetadata: () => metadata,
-            liveText: { interrupt: () => [] },
+            liveText: idleLiveText(),
             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
             sendUserMessage: (_text: string, _meta?: unknown, localId?: string) => {
                 if (localId) sentUsers.add(localId);
@@ -103,7 +103,7 @@ describe('shared history projection', () => {
         const sendAgentMessage = vi.fn();
         const projection = new SharedCodexProjection({
             getMetadata: () => metadata,
-            liveText: { interrupt: () => [] },
+            liveText: idleLiveText(),
             updateMetadata,
             sendUserMessage: vi.fn(),
             sendAgentMessage
@@ -544,7 +544,7 @@ describe('shared history projection', () => {
 
     it('splits the turn at a steered message but not at its own prompt', async () => {
         const send = vi.fn();
-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
         const projection = new SharedCodexProjection(session, 'thread', async () => {});
         const notify = (method: string, params: object, at: number) =>
             projection.notification(method, { threadId: 'thread', turnId: 'turn', ...params }, undefined, at);
@@ -567,7 +567,7 @@ describe('shared history projection', () => {
 
     it('does not split a turn at the queued messages its prompt was joined from', async () => {
         const send = vi.fn();
-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
         const input = (text: string) => [{ type: 'text', text }];
         const projection = new SharedCodexProjection(session, 'thread', async () => [
             { id: 'first', input: input('first') }, { id: 'second', input: input('second') }
@@ -589,7 +589,7 @@ describe('shared history projection', () => {
 
     it('does not split a running turn at a steer it only finds in replayed history', async () => {
         const send = vi.fn();
-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
         const projection = new SharedCodexProjection(session, 'thread', async () => {});
         const notify = (method: string, params: object, at: number) =>
             projection.notification(method, { threadId: 'thread', turnId: 'turn', ...params }, undefined, at);
@@ -608,7 +608,7 @@ describe('shared history projection', () => {
 
     it('emits a steered turn as segments without the pair when no usage baseline exists', async () => {
         const send = vi.fn();
-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
         const projection = new SharedCodexProjection(session, 'thread', async () => {});
         const notify = (method: string, params: object, at: number) =>
             projection.notification(method, { threadId: 'thread', turnId: 'turn', ...params }, undefined, at);
