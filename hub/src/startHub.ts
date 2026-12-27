@@ -237,6 +237,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     syncEngine.subscribe((event) => {
         if (event.type === 'session-ended' || event.type === 'session-removed') liveText.clear(event.sessionId)
     })
+    syncEngine.setOpenTerminalCounter((sessionId) => socketServer.terminalRegistry.countForSession(sessionId))
     // Accountable principal for A2A work-graph notify ingest (P3).
     syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
     // #1717: hubs upgraded mid-flight would otherwise show no blocked chrome
