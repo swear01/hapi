@@ -133,7 +133,9 @@ describe('startHappyServer skill_lookup', () => {
         const tools = await mcp.listTools()
 
         expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
+            'answer_peer_permission',
             'change_title',
+            'delete_peer',
             'display_image',
             'display_media',
             'display_video',
@@ -501,10 +503,14 @@ describe('startHappyServer skill_lookup', () => {
             'ping_peer',
             'inspect_peer',
             'spawn_peer',
+            'answer_peer_permission',
+            'delete_peer',
             'session_job',
             'session_waiting',
         ])
         expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
+            'answer_peer_permission',
+            'delete_peer',
             'display_image',
             'display_media',
             'display_video',
@@ -1186,6 +1192,8 @@ describe('toClaudeAllowedHapiMcpTools', () => {
             'ping_peer',
             'inspect_peer',
             'spawn_peer',
+            'answer_peer_permission',
+            'delete_peer',
             'session_job',
             'session_waiting',
             'skill_lookup'
@@ -1735,7 +1743,9 @@ describe('startHappyServer default tool budget', () => {
         const tools = await client.listTools()
         const names = tools.tools.map((tool) => tool.name).sort()
         expect(names).toEqual([
+            'answer_peer_permission',
             'change_title',
+            'delete_peer',
             'display_image',
             'display_media',
             'display_video',

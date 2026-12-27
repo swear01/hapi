@@ -272,6 +272,8 @@ export async function runPi(opts: {
             'ping_peer',
             'inspect_peer',
             'spawn_peer',
+            'answer_peer_permission',
+            'delete_peer',
         ],
     });
     const transportArgs = ['--mode', 'rpc', '--extension', extensionPath];
