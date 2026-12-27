@@ -500,7 +500,7 @@ function ToolCardInner(props: ToolCardProps & { closedByReceipt: boolean }) {
     const showInline = (isRequestUserInput && permission?.answerSubmitted === true)
         || shouldShowInlineToolCardBody(toolName, presentation.minimal, props.terminalToolDisplayMode, isTerminalTool)
     const CompactToolView = showInline ? getToolViewComponent(toolName, props.block.tool) : null
-    const compactViewOwnsInteractions = toolName === 'CodexDiff'
+    const compactViewOwnsInteractions = toolName === 'CodexDiff' || toolName === 'CodexPatch'
     const ResultToolView = getToolResultViewComponent(toolName, props.block)
     const isAskUserQuestion = isAskUserQuestionToolName(toolName)
     const isQuestionTool = isAskUserQuestion || isRequestUserInput

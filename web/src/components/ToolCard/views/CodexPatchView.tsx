@@ -10,9 +10,9 @@ function PatchLines({ diff }: { diff: string }) {
         <pre className="overflow-x-auto rounded-md bg-[var(--app-code-bg)] text-xs">
             {lines.map((line, index) => {
                 const body = firstHunk < 0 || index > firstHunk
-                const color = body && line.startsWith('+') ? 'bg-[var(--app-diff-added-bg)] text-[var(--app-diff-added-text)]'
-                    : body && line.startsWith('-') ? 'bg-[var(--app-diff-removed-bg)] text-[var(--app-diff-removed-text)]'
-                    : 'text-[var(--app-hint)]'
+                let color = 'text-[var(--app-hint)]'
+                if (body && line.startsWith('+')) color = 'bg-[var(--app-diff-added-bg)] text-[var(--app-diff-added-text)]'
+                else if (body && line.startsWith('-')) color = 'bg-[var(--app-diff-removed-bg)] text-[var(--app-diff-removed-text)]'
                 return <span key={index} className={`block min-w-max px-2 ${color}`}>{line || ' '}</span>
             })}
         </pre>
