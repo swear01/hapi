@@ -21,6 +21,7 @@ import { parsePiSpecialCommand, parseLeadingSlashName, type PiSpecialCommand } f
 import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promptQueue';
 import { PiSteerDispatcher } from './steerDispatcher';
 import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
+import { HAPI_MCP_TOKEN_ENV } from '@/claude/utils/mcpServerCredential';
 import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
@@ -282,6 +283,7 @@ export async function runPi(opts: {
     }
     const transportEnv: NodeJS.ProcessEnv = { ...process.env, HAPI_PI_PERMISSION_MODE_FILE: permissionModeFile };
     transportEnv.HAPI_PI_MCP_URL = hapiMcpServer.url;
+    transportEnv[HAPI_MCP_TOKEN_ENV] = hapiMcpServer.token;
     const transport = new PiTransport({
         command: getAgentLaunchCommand('pi'),
         args: transportArgs,
