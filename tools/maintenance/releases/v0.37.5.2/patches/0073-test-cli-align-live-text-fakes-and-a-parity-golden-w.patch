@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 19:32:26 +0800
+Subject: [PATCH 73/75] test(cli): align live text fakes and a parity golden
+ with the new upstream base
+
+via [HAPI](https://hapi.run)
+
+Co-Authored-By: HAPI <noreply@hapi.run>
+---
+ cli/src/codex/shared/projection.test.ts            | 14 +++++++-------
+ .../claude/git-repo-canonical-key/golden.ts.json   |  1 +
+ 2 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/cli/src/codex/shared/projection.test.ts b/cli/src/codex/shared/projection.test.ts
+index 5fb8aeeb61437dc153b93e410cce22bcb6b4c053..1883140fd0ea28ed2772ce20c917b3c78edeca70 100644
+--- a/cli/src/codex/shared/projection.test.ts
++++ b/cli/src/codex/shared/projection.test.ts
+@@ -17,7 +17,7 @@ describe('shared history projection', () => {
+         const sendUserMessage = vi.fn();
+         const projection = new SharedCodexProjection({
+             getMetadata: () => metadata,
+-            liveText: { interrupt: () => [] },
++            liveText: idleLiveText(),
+             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
+             sendUserMessage
+         } as unknown as ApiSessionClient, 'thread', async () => {});
+@@ -57,7 +57,7 @@ describe('shared history projection', () => {
+ 
+         const projection = new SharedCodexProjection({
+             getMetadata: () => metadata,
+-            liveText: { interrupt: () => [] },
++            liveText: idleLiveText(),
+             updateMetadata: (update: (current: Metadata) => Metadata) => updates.push(update),
+             sendUserMessage: (_text: string, _meta?: unknown, localId?: string) => {
+                 if (localId) sentUsers.add(localId);
+@@ -103,7 +103,7 @@ describe('shared history projection', () => {
+         const sendAgentMessage = vi.fn();
+         const projection = new SharedCodexProjection({
+             getMetadata: () => metadata,
+-            liveText: { interrupt: () => [] },
++            liveText: idleLiveText(),
+             updateMetadata,
+             sendUserMessage: vi.fn(),
+             sendAgentMessage
+@@ -544,7 +544,7 @@ describe('shared history projection', () => {
+ 
+     it('splits the turn at a steered message but not at its own prompt', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         const notify = (method: string, params: object, at: number) =>
+             projection.notification(method, { threadId: 'thread', turnId: 'turn', ...params }, undefined, at);
+@@ -567,7 +567,7 @@ describe('shared history projection', () => {
+ 
+     it('does not split a turn at the queued messages its prompt was joined from', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+         const input = (text: string) => [{ type: 'text', text }];
+         const projection = new SharedCodexProjection(session, 'thread', async () => [
+             { id: 'first', input: input('first') }, { id: 'second', input: input('second') }
+@@ -589,7 +589,7 @@ describe('shared history projection', () => {
+ 
+     it('does not split a running turn at a steer it only finds in replayed history', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         const notify = (method: string, params: object, at: number) =>
+             projection.notification(method, { threadId: 'thread', turnId: 'turn', ...params }, undefined, at);
+@@ -608,7 +608,7 @@ describe('shared history projection', () => {
+ 
+     it('emits a steered turn as segments without the pair when no usage baseline exists', async () => {
+         const send = vi.fn();
+-        const session = { getMetadata: () => ({}), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
++        const session = { getMetadata: () => ({}), liveText: idleLiveText(), sendAgentMessage: send, sendUserMessage: vi.fn(), updateMetadata: vi.fn() } as unknown as ApiSessionClient;
+         const projection = new SharedCodexProjection(session, 'thread', async () => {});
+         const notify = (method: string, params: object, at: number) =>
+             projection.notification(method, { threadId: 'thread', turnId: 'turn', ...params }, undefined, at);
+diff --git a/cli/src/parity/corpus/claude/git-repo-canonical-key/golden.ts.json b/cli/src/parity/corpus/claude/git-repo-canonical-key/golden.ts.json
+index 2728324ffebd1344fac25f1123348084e2661f43..f151c9316548260c0e4d4a524803897c1498127d 100644
+--- a/cli/src/parity/corpus/claude/git-repo-canonical-key/golden.ts.json
++++ b/cli/src/parity/corpus/claude/git-repo-canonical-key/golden.ts.json
+@@ -1408,6 +1408,7 @@
+         "--output-format",
+         "stream-json",
+         "--verbose",
++        "--include-partial-messages",
+         "--append-system-prompt",
+         "Set the chat title once with mcp__hapi__change_title when the task is clear; rename only if the goal changes substantially.\n/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file: read it with mcp__hapi__inspect_peer. Message only peers tied to your current task: a session the user cited, your Parent, or peers you spawned or were handed off to.\n\nWhen making commit messages, you SHOULD also give credit to HAPI like so:\n\n<main commit message>\n\nvia [HAPI](https://hapi.run)\n\nCo-Authored-By: HAPI <noreply@hapi.run>\n\nSession jobs (`hapi job run`): opt-in beyond this turn, never tests or builds. --wake-on-terminal only for completion/failure follow-up; no approval. hapi job --help",
+         "--permission-prompt-tool",

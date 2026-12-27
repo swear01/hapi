@@ -1,0 +1,1395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 28 Dec 2026 00:15:25 +0800
+Subject: [PATCH 68/75] Carry upstream PR #3095: fix(cli): require the session
+ credential on the loopback MCP endpoint
+
+Upstream-PR: tiann/hapi#3095
+Source-head: e372d5cc4fcbca1dd7a05d5f79ef985736fb369a
+---
+ cli/scripts/pi-peer-mcp-smoke.test.ts         |   1 +
+ cli/src/claude/runClaude.ts                   |   6 +-
+ cli/src/claude/utils/mcpServerCredential.ts   |  58 ++++++
+ .../utils/startHappyServer.replyVia.test.ts   |   4 +-
+ cli/src/claude/utils/startHappyServer.test.ts | 181 ++++++++++++++++--
+ cli/src/claude/utils/startHappyServer.ts      |  27 ++-
+ cli/src/codex/happyMcpStdioBridge.test.ts     |  26 ++-
+ cli/src/codex/happyMcpStdioBridge.ts          |  29 ++-
+ .../buildHapiMcpBridge.integration.test.ts    |   5 +-
+ .../codex/utils/buildHapiMcpBridge.test.ts    |   5 +
+ cli/src/codex/utils/buildHapiMcpBridge.ts     |   4 +
+ .../claude/agent-crash-respawn/golden.ts.json |   6 +-
+ .../claude/ask-user-question/golden.ts.json   |   3 +-
+ .../corpus/claude/attachment/golden.ts.json   |   3 +-
+ .../cas-version-mismatch/golden.ts.json       |   3 +-
+ .../corpus/claude/compact/golden.ts.json      |   3 +-
+ .../golden.ts.json                            |   3 +-
+ .../parity/corpus/claude/fork/golden.ts.json  |   3 +-
+ .../corpus/claude/interrupt/golden.ts.json    |   3 +-
+ .../claude/model-effort-switch/golden.ts.json |   3 +-
+ .../corpus/claude/plain-turn/golden.ts.json   |   3 +-
+ .../claude/plan-mode-approve/golden.ts.json   |   6 +-
+ .../corpus/claude/queue-cancel/golden.ts.json |   3 +-
+ .../parity/corpus/claude/steer/golden.ts.json |   3 +-
+ .../corpus/claude/tool-approve/golden.ts.json |   3 +-
+ .../corpus/claude/tool-deny/golden.ts.json    |   3 +-
+ cli/src/parity/normalize.ts                   |   1 +
+ cli/src/pi/hapiExtension.test.ts              |   6 +
+ cli/src/pi/hapiExtension.ts                   |   4 +
+ cli/src/pi/runPi.test.ts                      |   3 +
+ cli/src/pi/runPi.ts                           |   2 +
+ cli/src/terminal/TerminalManager.ts           |   1 +
+ cli/src/ui/doctorInlineMedia.test.ts          |  11 +-
+ cli/src/ui/doctorInlineMedia.ts               |   7 +-
+ docs/guide/cli-reference.md                   |   1 +
+ scripts/tooling/hapi-display-image.mjs        |  28 ++-
+ 36 files changed, 409 insertions(+), 52 deletions(-)
+ create mode 100644 cli/src/claude/utils/mcpServerCredential.ts
+
+diff --git a/cli/scripts/pi-peer-mcp-smoke.test.ts b/cli/scripts/pi-peer-mcp-smoke.test.ts
+index fba4bd7f5bf9b3ed35c6c56cff2ad7025e3a9cc8..1392ef184b86200131c097aaf6d02cff10b8656e 100644
+--- a/cli/scripts/pi-peer-mcp-smoke.test.ts
++++ b/cli/scripts/pi-peer-mcp-smoke.test.ts
+@@ -129,6 +129,7 @@ runSmoke('Pi RPC + HAPI MCP opt-in smoke', () => {
+                 ...process.env,
+                 PI_CODING_AGENT_DIR: join(artifactRoot, 'pi-agent'),
+                 HAPI_PI_MCP_URL: server.url,
++                HAPI_MCP_TOKEN: server.token,
+                 HAPI_SMOKE_RESULT_PATH: resultPath,
+             },
+             stdio: ['pipe', 'pipe', 'pipe'],
+diff --git a/cli/src/claude/runClaude.ts b/cli/src/claude/runClaude.ts
+index 7500097b646b7cd322b7686be50edd0853fc9b16..ac50827c2ecfb0d6315697c1af0fad05c19c7cf5 100644
+--- a/cli/src/claude/runClaude.ts
++++ b/cli/src/claude/runClaude.ts
+@@ -6,6 +6,7 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
+ import { classifyClaudeSlashCatalog, extractSDKMetadata } from '@/claude/sdk/metadataExtractor';
+ import { parseSpecialCommand } from '@/parsers/specialCommands';
+ import { getEnvironmentInfo } from '@/ui/doctor';
++import { HAPI_MCP_TOKEN_ENV } from '@/claude/utils/mcpServerCredential';
+ import { startHappyServer, toClaudeAllowedHapiMcpTools } from '@/claude/utils/startHappyServer';
+ import { startHookServer } from '@/claude/utils/startHookServer';
+ import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/modules/common/hooks/generateHookSettings';
+@@ -1282,10 +1283,13 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
+                 'hapi': {
+                     type: 'http' as const,
+                     url: happyServer.url,
++                    // Claude expands the variable itself, so argv and logs only
++                    // ever show the placeholder.
++                    headers: { Authorization: `Bearer \${${HAPI_MCP_TOKEN_ENV}}` },
+                 }
+             },
+             session,
+-            claudeEnvVars: options.claudeEnvVars,
++            claudeEnvVars: { ...options.claudeEnvVars, [HAPI_MCP_TOKEN_ENV]: happyServer.token },
+             claudeArgs: options.claudeArgs,
+             startupResumeSessionAt: options.startupResumeSessionAt,
+             startedBy,
+diff --git a/cli/src/claude/utils/mcpServerCredential.ts b/cli/src/claude/utils/mcpServerCredential.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b951c54a9a7d19c47a202a4593d71ee394547be
+--- /dev/null
++++ b/cli/src/claude/utils/mcpServerCredential.ts
+@@ -0,0 +1,58 @@
++import { randomBytes } from 'node:crypto'
++import { mkdirSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { dirname, join } from 'node:path'
++import { resolveHapiHomeDir } from '@/configuration'
++
++/** Hands the credential to agents whose MCP client connects over HTTP directly. */
++export const HAPI_MCP_TOKEN_ENV = 'HAPI_MCP_TOKEN'
++
++/**
++ * Where a session's live MCP server publishes its URL and credential for other
++ * processes of the same user. The credential is minted per server start, and the
++ * URL sits next to it so that clients never have to pair the secret with a URL
++ * from hub metadata, which can name a port that another user has taken over.
++ */
++export function mcpServerFilePath(sessionId: string): string {
++    if (!sessionId) throw new Error('MCP server file requires a session id')
++    return join(resolveHapiHomeDir(), 'sessions', sessionId, 'mcp-server.json')
++}
++
++/**
++ * Returns the path it wrote. An unwritable HAPI_HOME must not take the agent's
++ * tools away, so fall back to a private temp directory.
++ */
++export function publishMcpServer(sessionId: string, server: { url: string; token: string }): string {
++    try {
++        return writeServerFile(mcpServerFilePath(sessionId), server)
++    } catch {
++        return writeServerFile(join(mkdtempSync(join(tmpdir(), 'hapi-mcp-')), 'mcp-server.json'), server)
++    }
++}
++
++function writeServerFile(path: string, server: { url: string; token: string }): string {
++    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
++    const tmp = `${path}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`
++    writeFileSync(tmp, JSON.stringify(server), { mode: 0o600 })
++    renameSync(tmp, path)
++    return path
++}
++
++/** Removes the file on shutdown, unless a newer server of the session replaced it. */
++export function unpublishMcpServer(path: string, url: string): void {
++    try {
++        readMcpServerToken(path, url)
++        unlinkSync(path)
++    } catch {
++        // Already gone or replaced.
++    }
++}
++
++/** Reads the credential for `url`. Refuses when the file describes another server. */
++export function readMcpServerToken(path: string, url: string): string {
++    const server = JSON.parse(readFileSync(path, 'utf8')) as { url: string; token: string }
++    if (new URL(server.url).href !== new URL(url).href) {
++        throw new Error('the HAPI MCP server at this URL is no longer running (restart the session)')
++    }
++    return server.token
++}
+diff --git a/cli/src/claude/utils/startHappyServer.replyVia.test.ts b/cli/src/claude/utils/startHappyServer.replyVia.test.ts
+index 0469c702cb322c4f3dd351134a6f722c0e0e9f3b..dbe5c1945fe0552dd605f73fe33209b4d1eac158 100644
+--- a/cli/src/claude/utils/startHappyServer.replyVia.test.ts
++++ b/cli/src/claude/utils/startHappyServer.replyVia.test.ts
+@@ -35,7 +35,9 @@ function sessionClient(): ApiSessionClient {
+ async function connect() {
+     const server = await startHappyServer(sessionClient(), {})
+     const mcp = new Client({ name: 'hapi-reply-via-test', version: '1.0.0' }, { capabilities: {} })
+-    await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++    await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url), {
++        requestInit: { headers: { Authorization: `Bearer ${server.token}` } }
++    }))
+     return { mcp, server }
+ }
+ 
+diff --git a/cli/src/claude/utils/startHappyServer.test.ts b/cli/src/claude/utils/startHappyServer.test.ts
+index 85f3ec5072201ad6f257d688399440e91c0cf55c..c601890a46cc6e5a9c09fbbdbf5a94c57442f805 100644
+--- a/cli/src/claude/utils/startHappyServer.test.ts
++++ b/cli/src/claude/utils/startHappyServer.test.ts
+@@ -2,10 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+ import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js'
+-import { writeFileSync } from 'node:fs'
+-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { execFile } from 'node:child_process'
++import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
++import { createServer } from 'node:http'
++import type { AddressInfo } from 'node:net'
++import { promisify } from 'node:util'
++import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+-import { join } from 'node:path'
++import { dirname, join } from 'node:path'
+ import type { ApiSessionClient } from '@/api/apiSession'
+ import { upsertSessionExternalRef } from '@/api/upsertSessionExternalRef'
+ import { fetchGithubPrAwarenessEnabled } from '@/api/fetchGithubPrAwareness'
+@@ -28,6 +32,12 @@ vi.mock('@/api/fetchGithubPrAwareness', () => ({
+ const mockUpsertSessionExternalRef = vi.mocked(upsertSessionExternalRef)
+ const mockFetchGithubPrAwarenessEnabled = vi.mocked(fetchGithubPrAwarenessEnabled)
+ 
++function mcpTransport(server: { url: string; token: string }): StreamableHTTPClientTransport {
++    return new StreamableHTTPClientTransport(new URL(server.url), {
++        requestInit: { headers: { Authorization: `Bearer ${server.token}` } },
++    })
++}
++
+ type ToolResult = {
+     content?: Array<{ type: string; text?: string }>
+     isError?: boolean
+@@ -87,7 +97,7 @@ describe('startHappyServer skill_lookup', () => {
+             { name: 'hapi-skill-lookup-test', version: '1.0.0' },
+             { capabilities: {} }
+         )
+-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await client.connect(mcpTransport(server))
+         return client
+     }
+ 
+@@ -164,7 +174,7 @@ describe('startHappyServer skill_lookup', () => {
+         stopServer = server.stop
+         const mcp = new Client({ name: 'hapi-test', version: '1.0.0' })
+         client = mcp
+-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await mcp.connect(mcpTransport(server))
+ 
+         await mcp.callTool({
+             name: 'change_title',
+@@ -191,7 +201,7 @@ describe('startHappyServer skill_lookup', () => {
+         stopServer = server.stop
+         const mcp = new Client({ name: 'hapi-test', version: '1.0.0' })
+         client = mcp
+-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await mcp.connect(mcpTransport(server))
+ 
+         updateMetadata.mockImplementation(() => { throw new Error('update failed') })
+         const result = await mcp.callTool({
+@@ -220,7 +230,7 @@ describe('startHappyServer skill_lookup', () => {
+         const server = await startHappyServer(sessionClient, { ...options, onChangeTitle })
+         stopServer = server.stop
+         client = new Client({ name: 'hapi-title-test', version: '1.0.0' })
+-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await client.connect(mcpTransport(server))
+ 
+         updateMetadata.mockClear()
+         const result = await client.callTool({ name: 'change_title', arguments: { title } }) as ToolResult
+@@ -491,7 +501,7 @@ describe('startHappyServer skill_lookup', () => {
+         const mcp = new Client({ name: 'hapi-test', version: '1.0.0' })
+         client = mcp
+ 
+-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await mcp.connect(mcpTransport(server))
+         const tools = await mcp.listTools()
+ 
+         expect(server.toolNames).toEqual([
+@@ -542,7 +552,7 @@ describe('startHappyServer link_pr', () => {
+         const server = await startHappyServer(sessionClient, { enableChangeTitle: false, enableLinkPr: true })
+         stopServer = server.stop
+         mcp = new Client({ name: 'hapi-link-pr-test', version: '1.0.0' })
+-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await mcp.connect(mcpTransport(server))
+         return mcp
+     }
+ 
+@@ -799,7 +809,7 @@ describe('startHappyServer dynamic link_pr awareness', () => {
+         expect(server.toolNames).toContain('link_pr')
+ 
+         mcp = new Client({ name: 'hapi-awareness-dynamic', version: '1.0.0' })
+-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await mcp.connect(mcpTransport(server))
+ 
+         const offTools = await mcp.listTools()
+         expect(offTools.tools.map((tool) => tool.name)).not.toContain('link_pr')
+@@ -852,7 +862,7 @@ describe('startHappyServer dynamic link_pr awareness', () => {
+         stopServer = server.stop
+ 
+         mcp = new Client({ name: 'hapi-awareness-idempotent', version: '1.0.0' })
+-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await mcp.connect(mcpTransport(server))
+         await mcp.listTools()
+ 
+         let listChanged = 0
+@@ -884,7 +894,7 @@ describe('startHappyServer dynamic link_pr awareness', () => {
+         stopServer = server.stop
+ 
+         mcp = new Client({ name: 'hapi-awareness-poll', version: '1.0.0' })
+-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await mcp.connect(mcpTransport(server))
+         const baseline = await mcp.listTools()
+         expect(baseline.tools.map((tool) => tool.name)).not.toContain('link_pr')
+ 
+@@ -921,7 +931,7 @@ describe('startHappyServer change_title', () => {
+             { name: 'hapi-change-title-test', version: '1.0.0' },
+             { capabilities: {} }
+         )
+-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await client.connect(mcpTransport(server))
+         return client
+     }
+ 
+@@ -1275,7 +1285,7 @@ describe('startHappyServer peer tools kill switch', () => {
+             { name: 'hapi-peer-tools-test', version: '1.0.0' },
+             { capabilities: {} }
+         )
+-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await client.connect(mcpTransport(server))
+         return { url: server.url, toolNames: server.toolNames }
+     }
+ 
+@@ -1381,7 +1391,7 @@ describe('startHappyServer display_links', () => {
+             { name: 'hapi-display-links-test', version: '1.0.0' },
+             { capabilities: {} }
+         )
+-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await client.connect(mcpTransport(server))
+         return client
+     }
+ 
+@@ -1440,6 +1450,142 @@ describe('startHappyServer display_links', () => {
+         expect(sendAgentMessage).not.toHaveBeenCalled()
+     })
+ 
++    it('rejects MCP requests without the session credential before dispatch (#3091)', async () => {
++        const { readDisplayLinksToken } = await import('./displayLinksAuth')
++        const { mcpServerFilePath } = await import('./mcpServerCredential')
++        const sessionClient = {
++            sessionId: TEST_SESSION_ID,
++            getMetadata: () => ({ name: 'Auth', path: '/tmp', flavor: 'claude' }),
++            updateMetadata: vi.fn(),
++        } as unknown as ApiSessionClient
++        const server = await startHappyServer(sessionClient, { enableLinkPr: false })
++        stopServer = server.stop
++        const request = (headers: Record<string, string>, method = 'initialize') => fetch(server.url, {
++            method: 'POST',
++            headers: {
++                'Content-Type': 'application/json',
++                Accept: 'application/json, text/event-stream',
++                ...headers,
++            },
++            body: JSON.stringify({
++                jsonrpc: '2.0',
++                id: 1,
++                method,
++                params: method === 'initialize'
++                    ? { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'probe', version: '0' } }
++                    : {},
++            }),
++        })
++
++        expect((await request({})).status).toBe(401)
++        expect((await request({ Authorization: 'Bearer wrong' })).status).toBe(401)
++
++        // The long-lived display-links token must not open the MCP tools.
++        expect((await request({ Authorization: `Bearer ${readDisplayLinksToken(TEST_SESSION_ID)}` })).status).toBe(401)
++
++        const serverFile = mcpServerFilePath(TEST_SESSION_ID)
++        expect(JSON.parse(readFileSync(serverFile, 'utf8'))).toEqual({ url: server.url, token: server.token })
++        if (process.platform !== 'win32') expect(statSync(serverFile).mode & 0o777).toBe(0o600)
++
++        const Authorization = `Bearer ${server.token}`
++        const accepted = await request({ Authorization })
++        expect(accepted.status).toBe(200)
++
++        // Knowing a live MCP session id is not enough either.
++        const mcpSessionId = accepted.headers.get('mcp-session-id')!
++        expect((await request({ 'mcp-session-id': mcpSessionId }, 'tools/list')).status).toBe(401)
++        expect((await request({ 'mcp-session-id': mcpSessionId, Authorization }, 'tools/list')).status).toBe(200)
++    })
++
++    it('removes its credential file on stop, but not the one of a newer server', async () => {
++        const session = {
++            sessionId: TEST_SESSION_ID,
++            getMetadata: () => null,
++            updateMetadata: vi.fn(),
++        } as unknown as ApiSessionClient
++        const older = await startHappyServer(session, { enableLinkPr: false })
++        const newer = await startHappyServer(session, { enableLinkPr: false })
++        older.stop()
++        expect(JSON.parse(readFileSync(newer.credentialFile, 'utf8')).url).toBe(newer.url)
++        newer.stop()
++        expect(existsSync(newer.credentialFile)).toBe(false)
++    })
++
++    it('closes the listener when no credential file can be written', async () => {
++        const root = await mkdtemp(join(tmpdir(), 'hapi-no-credential-'))
++        const file = join(root, 'not-a-directory')
++        writeFileSync(file, '')
++        const listeners = () => process.getActiveResourcesInfo().filter((name) => name === 'TCPServerWrap').length
++        const before = listeners()
++        for (const name of ['HAPI_HOME', 'TMPDIR', 'TEMP', 'TMP']) vi.stubEnv(name, file)
++        try {
++            await expect(startHappyServer({
++                sessionId: TEST_SESSION_ID,
++                updateMetadata: vi.fn(),
++            } as unknown as ApiSessionClient, { enableLinkPr: false })).rejects.toThrow()
++            await vi.waitFor(() => expect(listeners()).toBe(before))
++        } finally {
++            vi.unstubAllEnvs()
++            await rm(root, { recursive: true, force: true })
++        }
++    })
++
++    it('accepts the hapi-display-image.mjs shell fallback (#3091)', async () => {
++        sendAgentMessage = vi.fn()
++        const server = await startHappyServer({
++            sessionId: TEST_SESSION_ID,
++            getMetadata: () => ({ name: 'Media', path: '/tmp', flavor: 'claude' }),
++            updateMetadata: vi.fn(),
++            sendAgentMessage,
++        } as unknown as ApiSessionClient, { enableLinkPr: false })
++        stopServer = server.stop
++        // Hub metadata can name a port that another process has since taken.
++        const staleHits: string[] = []
++        const stale = createServer((req, res) => {
++            staleHits.push(req.url ?? '')
++            res.statusCode = 500
++            res.end()
++        })
++        await new Promise<void>((resolve) => stale.listen(0, '127.0.0.1', resolve))
++        const staleUrl = `http://127.0.0.1:${(stale.address() as AddressInfo).port}/`
++        const hub = createServer((req, res) => {
++            res.setHeader('Content-Type', 'application/json')
++            res.end(JSON.stringify(req.url === '/api/auth'
++                ? { token: 'jwt' }
++                : { session: { id: TEST_SESSION_ID, metadata: { hapiMcpUrl: staleUrl } } }))
++        })
++        await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', resolve))
++        const root = await mkdtemp(join(tmpdir(), 'hapi-display-image-'))
++        const file = join(root, 'pixel.png')
++        writeFileSync(file, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'))
++        // Bun's isolated linker installs the MCP SDK under cli/ only, so run a copy
++        // of the script where that install resolves.
++        const cliDir = join(import.meta.dirname, '../../..')
++        const script = join(root, 'hapi-display-image.mjs')
++        await copyFile(join(cliDir, '../scripts/tooling/hapi-display-image.mjs'), script)
++        await symlink(join(cliDir, 'node_modules'), join(root, 'node_modules'), 'junction')
++        try {
++            const { stdout } = await promisify(execFile)('bun', [
++                script, '--hapi-home', join(dirname(server.credentialFile), '../..'), file,
++            ], {
++                env: {
++                    ...process.env,
++                    HAPI_HOST: `http://127.0.0.1:${(hub.address() as AddressInfo).port}`,
++                    HAPI_HOME: join(root, 'not-the-home'),
++                    HAPI_SESSION_ID: TEST_SESSION_ID,
++                    CLI_API_TOKEN: 'test',
++                },
++            })
++            expect(JSON.parse(stdout).isError).not.toBe(true)
++            expect(sendAgentMessage).toHaveBeenCalledTimes(1)
++            expect(staleHits).toEqual([])
++        } finally {
++            await new Promise((resolve) => hub.close(resolve))
++            await new Promise((resolve) => stale.close(resolve))
++            await rm(root, { recursive: true, force: true })
++        }
++    }, 20_000)
++
+     it('answers GET /display-links health before MCP dispatch (no paint, session id)', async () => {
+         const { DISPLAY_LINKS_LOCAL_PATH } = await import('@hapi/protocol')
+         sendAgentMessage = vi.fn()
+@@ -1567,6 +1713,9 @@ describe('startHappyServer display_links', () => {
+             expect(body.ok).toBe(false)
+             expect(body.error).toMatch(/credential unavailable/i)
+             expect(sendAgentMessage).not.toHaveBeenCalled()
++            // The bridge still gets a usable credential, outside HAPI_HOME.
++            expect(server.credentialFile.startsWith(root)).toBe(false)
++            expect(JSON.parse(readFileSync(server.credentialFile, 'utf8'))).toEqual({ url: server.url, token: server.token })
+         } finally {
+             if (previousHome === undefined) delete process.env.HAPI_HOME
+             else process.env.HAPI_HOME = previousHome
+@@ -1738,7 +1887,7 @@ describe('startHappyServer default tool budget', () => {
+         const server = await startHappyServer(sessionClient, { awarenessPollMs: 0 })
+         stopServer = server.stop
+         client = new Client({ name: 'hapi-tool-budget-test', version: '1.0.0' }, { capabilities: {} })
+-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
++        await client.connect(mcpTransport(server))
+ 
+         const tools = await client.listTools()
+         const names = tools.tools.map((tool) => tool.name).sort()
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index 1a0e9d708807fa6fc289295f4798b853e4cc0544..1429dbabe452bf5671aafd354dc1500d36c249f5 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -11,7 +11,7 @@ import { z } from "zod";
+ import { PeerDeliveryModeSchema, type PeerDeliveryMode } from '@/modules/pingPeer/deliveryMode';
+ import { logger } from "@/ui/logger";
+ import { ApiSessionClient } from "@/api/apiSession";
+-import { randomUUID } from "node:crypto";
++import { randomBytes, randomUUID } from "node:crypto";
+ import {
+     detectDisplayMediaMimeType,
+     detectImageMimeType,
+@@ -38,9 +38,11 @@ import { isPeerToolsDisabled, PEER_TOOL_NAMES } from "@/modules/common/peerTools
+ import {
+     DISPLAY_LINKS_MCP_AUTH_ARG,
+     DisplayLinksUnauthorizedError,
++    assertDisplayLinksAuthorized,
+     createDisplayLinksCredentialSource,
+     readDisplayLinksRequestToken,
+ } from '@/claude/utils/displayLinksAuth';
++import { publishMcpServer, unpublishMcpServer } from '@/claude/utils/mcpServerCredential';
+ import {
+     INSPECT_PEER_TOOL_DESCRIPTION,
+     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
+@@ -1293,6 +1295,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+     const transports = new Map<string, StreamableHTTPServerTransport>();
+     const mcps = new Map<string, McpServer>();
+     const linkPrVisibilitySyncers = new Set<(enabled: boolean) => void>();
++    const token = randomBytes(32).toString('hex');
+     const displayLinksCredentials = createDisplayLinksCredentialSource(client.sessionId)
+     const startupCredential = displayLinksCredentials.peekStartup()
+     if (!startupCredential.ok) {
+@@ -1380,6 +1383,16 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+                 return;
+             }
+ 
++            // Loopback is reachable by every local user, so the MCP endpoint needs
++            // its credential before any transport or tool work (#3091).
++            try {
++                assertDisplayLinksAuthorized(req, token);
++            } catch {
++                logger.debug('[hapiMCP] Rejected unauthenticated MCP request');
++                res.writeHead(401).end();
++                return;
++            }
++
+             const sessionId = readMcpSessionId(req);
+             const isNewSession = !sessionId;
+             const transport = sessionId
+@@ -1415,6 +1428,13 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+     });
+ 
+     const mcpUrl = baseUrl.toString();
++    let credentialFile: string;
++    try {
++        credentialFile = publishMcpServer(client.sessionId, { url: mcpUrl, token });
++    } catch (error) {
++        server.close();
++        throw error;
++    }
+     client.updateMetadata((metadata) => ({
+         ...metadata,
+         hapiMcpUrl: mcpUrl,
+@@ -1433,9 +1453,14 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
+     }
+     return {
+         url: mcpUrl,
++        /** Bearer credential for `url`. Never put it in argv or logs. */
++        token,
++        /** File with `url` and `token`, for clients in other processes. */
++        credentialFile,
+         toolNames,
+         stop: () => {
+             logger.debug('[hapiMCP] Stopping server');
++            unpublishMcpServer(credentialFile, mcpUrl);
+             if (awarenessPollTimer) {
+                 clearInterval(awarenessPollTimer);
+                 awarenessPollTimer = undefined;
+diff --git a/cli/src/codex/happyMcpStdioBridge.test.ts b/cli/src/codex/happyMcpStdioBridge.test.ts
+index 8797d6a04d51b608cd56acf39aaba7119bc92896..f5fba459f0d60c06a3ed281aa3bb0c50cb7c96dd 100644
+--- a/cli/src/codex/happyMcpStdioBridge.test.ts
++++ b/cli/src/codex/happyMcpStdioBridge.test.ts
+@@ -12,6 +12,7 @@ type ToolHandler = (args: Record<string, unknown>) => Promise<unknown>
+ const harness = vi.hoisted(() => ({
+     tools: new Map<string, ToolHandler>(),
+     configs: new Map<string, Record<string, unknown>>(),
++    transportOptions: undefined as { requestInit?: RequestInit } | undefined,
+     callTool: vi.fn(async (_request: unknown) => ({
+         content: [{ type: 'text', text: 'forwarded' }],
+         isError: false
+@@ -45,7 +46,9 @@ vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
+ 
+ vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
+     StreamableHTTPClientTransport: class {
+-        constructor(_url: URL, _opts?: { requestInit?: RequestInit }) {}
++        constructor(_url: URL, opts?: { requestInit?: RequestInit }) {
++            harness.transportOptions = opts
++        }
+     }
+ }))
+ 
+@@ -704,6 +707,27 @@ setInterval(() => {}, 1000)
+         }
+     })
+ 
++    it('sends the --credential-file credential, and only to the server it belongs to', async () => {
++        const home = mkdtempSync(join(tmpdir(), 'hapi-bridge-token-'))
++        const credentialFile = join(home, 'mcp-server.json')
++        writeFileSync(credentialFile, JSON.stringify({ url: 'http://127.0.0.1:43006/', token: 'session-token' }))
++        const call = async (url: string) => {
++            harness.transportOptions = undefined
++            await runHappyMcpStdioBridge(['--url', url, '--credential-file', credentialFile, '--tools', 'change_title'])
++            return harness.tools.get('change_title')?.({ title: 'x' })
++        }
++        try {
++            await expect(call('http://127.0.0.1:43006')).resolves.toMatchObject({ isError: false })
++            expect(harness.transportOptions).toEqual({
++                requestInit: { redirect: 'error', headers: { Authorization: 'Bearer session-token' } },
++            })
++            await expect(call('http://127.0.0.1:43007')).resolves.toMatchObject({ isError: true })
++            expect(harness.transportOptions).toBeUndefined()
++        } finally {
++            rmSync(home, { recursive: true, force: true })
++        }
++    })
++
+     it('forwards display_media arguments unchanged', async () => {
+         await runHappyMcpStdioBridge([
+             '--url',
+diff --git a/cli/src/codex/happyMcpStdioBridge.ts b/cli/src/codex/happyMcpStdioBridge.ts
+index acad17276aca704943a6d34b9911a5e3754c3faf..e964d0c6991ec9d140dcedc503894a536b2156f4 100644
+--- a/cli/src/codex/happyMcpStdioBridge.ts
++++ b/cli/src/codex/happyMcpStdioBridge.ts
+@@ -7,7 +7,8 @@
+  * using the StreamableHTTPClientTransport.
+  *
+  * Configure the target HTTP MCP URL via env var `HAPI_HTTP_MCP_URL` or
+- * via CLI flag `--url <http://127.0.0.1:PORT>`.
++ * via CLI flag `--url <http://127.0.0.1:PORT>`. `--credential-file <path>` names
++ * the session's mcp-server.json, which holds the credential for that URL.
+  *
+  * Note: This process must not print to stdout as it would break MCP STDIO.
+  */
+@@ -52,6 +53,7 @@ import {
+   ensureDisplayLinksToken,
+   readDisplayLinksToken,
+ } from '@/claude/utils/displayLinksAuth';
++import { readMcpServerToken } from '@/claude/utils/mcpServerCredential';
+ import {
+   SESSION_JOB_TOOL_DESCRIPTION,
+   SESSION_JOB_TOOL_NAME,
+@@ -106,8 +108,9 @@ export function assertDisplayLinksBridgeLoopback(baseUrl: string): URL {
+   return parsed;
+ }
+ 
+-function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string>; sessionId: string | null } {
++function parseArgs(argv: string[]): { url: string | null; credentialFile: string | null; toolNames: Set<string>; sessionId: string | null } {
+   let url: string | null = null;
++  let credentialFile: string | null = null;
+   let sessionId: string | null = null;
+   let toolNames = new Set(DEFAULT_TOOL_NAMES);
+   for (let i = 0; i < argv.length; i++) {
+@@ -115,6 +118,9 @@ function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string>
+     if (a === '--url' && i + 1 < argv.length) {
+       url = argv[i + 1];
+       i++;
++    } else if (a === '--credential-file' && i + 1 < argv.length) {
++      credentialFile = argv[i + 1];
++      i++;
+     } else if (a === '--tools' && i + 1 < argv.length) {
+       toolNames = new Set(argv[i + 1].split(',').map((name) => name.trim()).filter(Boolean));
+       i++;
+@@ -126,13 +132,13 @@ function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string>
+       sessionId = a.slice('--hapi-session-id='.length) || null;
+     }
+   }
+-  return { url, toolNames, sessionId };
++  return { url, credentialFile, toolNames, sessionId };
+ }
+ 
+ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
+   try {
+     // Resolve target HTTP MCP URL
+-    const { url: urlFromArgs, toolNames, sessionId: sessionIdFromArgs } = parseArgs(argv);
++    const { url: urlFromArgs, credentialFile, toolNames, sessionId: sessionIdFromArgs } = parseArgs(argv);
+     // Overlay target comes from launcher args (mcp.json). Do not fall back to
+     // HAPI_SESSION_ID here — that env is the *originating* Cursor chat and may
+     // differ when a sibling overlay is selected.
+@@ -183,14 +189,25 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
+         { capabilities: {} }
+       );
+ 
+-      // Only when this bridge can inject a display-links credential: never
++      // Read on connect, not at boot, so an unreadable file fails the tool call
++      // instead of the whole bridge.
++      const token = credentialFile ? readMcpServerToken(credentialFile, baseUrl) : null;
++
++      // Only when this bridge carries a credential: never
+       // follow redirects (a body-preserving 307/308 would ship the token
+       // off-box). Other bridges keep default transport redirect behavior so a
+       // documented --url 307 to its canonical path still works for change_title.
+       const mayPublishDisplayLinks = [...toolNames].some((name) => isDisplayLinksToolName(name));
+       const transport = new StreamableHTTPClientTransport(
+         new URL(baseUrl),
+-        mayPublishDisplayLinks ? { requestInit: { redirect: 'error' } } : undefined,
++        token || mayPublishDisplayLinks
++          ? {
++              requestInit: {
++                redirect: 'error',
++                ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
++              },
++            }
++          : undefined,
+       );
+       await client.connect(transport);
+       httpClient = client;
+diff --git a/cli/src/codex/utils/buildHapiMcpBridge.integration.test.ts b/cli/src/codex/utils/buildHapiMcpBridge.integration.test.ts
+index aeb406b09bf44e76aa8501448dfdbfe83c2196e6..0aa86f2b47e65c4f9f9dee1d5c8cfbcc00cf684e 100644
+--- a/cli/src/codex/utils/buildHapiMcpBridge.integration.test.ts
++++ b/cli/src/codex/utils/buildHapiMcpBridge.integration.test.ts
+@@ -9,6 +9,7 @@ import type { ApiSessionClient } from '@/api/apiSession'
+ import * as persistence from '@/persistence'
+ import * as peerMessages from '@/modules/pingPeer/pingPeer'
+ import { createAcpSessionTitleSync } from '@/agent/acpSessionTitle'
++import { mcpServerFilePath, readMcpServerToken } from '@/claude/utils/mcpServerCredential'
+ import { buildHapiMcpBridge } from './buildHapiMcpBridge'
+ 
+ describe('buildHapiMcpBridge title and spawn cwd integration', () => {
+@@ -69,7 +70,9 @@ describe('buildHapiMcpBridge title and spawn cwd integration', () => {
+         })
+         const mcp = new Client({ name: 'bridge-integration-test', version: '1.0.0' })
+         try {
+-            await mcp.connect(new StreamableHTTPClientTransport(new URL(bridge.server.url)))
++            await mcp.connect(new StreamableHTTPClientTransport(new URL(bridge.server.url), {
++                requestInit: { headers: { Authorization: `Bearer ${readMcpServerToken(mcpServerFilePath(session.sessionId), bridge.server.url)}` } }
++            }))
+             const renamed = await mcp.callTool({ name: 'change_title', arguments: { title: '  Manual\n Bridge Title  ' } })
+             expect(renamed.isError).toBe(false)
+             expect(onChangeTitle).toHaveBeenCalledExactlyOnceWith('Manual Bridge Title')
+diff --git a/cli/src/codex/utils/buildHapiMcpBridge.test.ts b/cli/src/codex/utils/buildHapiMcpBridge.test.ts
+index 0d90e555a977def8234ef46f8cd43a73635947ed..ba388956f82866ad4ef9e9b00bbb960af4635020 100644
+--- a/cli/src/codex/utils/buildHapiMcpBridge.test.ts
++++ b/cli/src/codex/utils/buildHapiMcpBridge.test.ts
+@@ -44,6 +44,7 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
+             : defaultTools
+         return {
+             url: 'http://127.0.0.1:43006/',
++            credentialFile: '/private/mcp-server.json',
+             toolNames,
+             stop: vi.fn()
+         }
+@@ -104,6 +105,8 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             'mcp',
+             '--url',
+             'http://127.0.0.1:43006/',
++            '--credential-file',
++            '/private/mcp-server.json',
+             '--tools',
+             'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting,skill_lookup',
+             '--hapi-session-id',
+@@ -141,6 +144,8 @@ describe('buildHapiMcpBridge skill lookup config', () => {
+             'mcp',
+             '--url',
+             'http://127.0.0.1:43006/',
++            '--credential-file',
++            '/private/mcp-server.json',
+             '--tools',
+             'change_title,link_pr,display_image,display_video,display_media,list_peers,search_peers,ping_peer,inspect_peer,spawn_peer,answer_peer_permission,delete_peer,session_job,session_waiting',
+             '--hapi-session-id',
+diff --git a/cli/src/codex/utils/buildHapiMcpBridge.ts b/cli/src/codex/utils/buildHapiMcpBridge.ts
+index 68b0eb581d95637cdb498f2bbd22d251a58696c0..3fd51685e10af827e1048fe32f49e3493bbc3ab2 100644
+--- a/cli/src/codex/utils/buildHapiMcpBridge.ts
++++ b/cli/src/codex/utils/buildHapiMcpBridge.ts
+@@ -105,6 +105,10 @@ export async function buildHapiMcpBridge(
+         'mcp',
+         '--url',
+         happyServer.url,
++        // Path only: the bridge reads the credential from this 0600 file. Agents
++        // may drop HAPI_HOME from the bridge's env, so it cannot derive the path.
++        '--credential-file',
++        happyServer.credentialFile,
+         '--tools',
+         happyServer.toolNames.join(','),
+         '--hapi-session-id',
+diff --git a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+index a19d32a64acaadd99fcf12f2c5bcce70823bd70a..36f7c86fea80f187acb593cabbf36ddf0d897b99 100644
+--- a/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/agent-crash-respawn/golden.ts.json
+@@ -1634,7 +1634,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1648,6 +1648,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+@@ -1693,7 +1694,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1707,6 +1708,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+index 6759d35d289f4b2e381c318c0e1bc6a7ec1994ae..ccd3f1c7a1b89561c7ff241a874e5817a06d9736 100644
+--- a/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
++++ b/cli/src/parity/corpus/claude/ask-user-question/golden.ts.json
+@@ -1803,7 +1803,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -1817,6 +1817,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/attachment/golden.ts.json b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+index 3db8248f8bfbe77a512082993866ad046033d18e..f08750c57d4e13149a5ed6210b938112d1970357 100644
+--- a/cli/src/parity/corpus/claude/attachment/golden.ts.json
++++ b/cli/src/parity/corpus/claude/attachment/golden.ts.json
+@@ -1414,7 +1414,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1428,6 +1428,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+index 374edad8f25a49d7584669e5660d57e45d1f3a1d..6d1654c167295086d53a3e3364e4eb60b198f695 100644
+--- a/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/cas-version-mismatch/golden.ts.json
+@@ -1624,7 +1624,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -1638,6 +1638,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/compact/golden.ts.json b/cli/src/parity/corpus/claude/compact/golden.ts.json
+index 8a85e12a3386886b13249a378f093e00e513ddc0..1d54d2e0b1455755ddfbad4ed4c293de46f96019 100644
+--- a/cli/src/parity/corpus/claude/compact/golden.ts.json
++++ b/cli/src/parity/corpus/claude/compact/golden.ts.json
+@@ -1114,7 +1114,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1128,6 +1128,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+index 95f454cb17fb2f18d1a971f6b573f0f9b2af4689..b3ed947b854e838200330280efd2621080908255 100644
+--- a/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
++++ b/cli/src/parity/corpus/claude/disconnect-reconnect-backfill/golden.ts.json
+@@ -1848,7 +1848,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -1862,6 +1862,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/fork/golden.ts.json b/cli/src/parity/corpus/claude/fork/golden.ts.json
+index 9443458f3ea2aab2a6bc7d77f3017d5d253cf66c..c87c9fcb09fde704a73971fc040ceb5a61784ed6 100644
+--- a/cli/src/parity/corpus/claude/fork/golden.ts.json
++++ b/cli/src/parity/corpus/claude/fork/golden.ts.json
+@@ -1435,7 +1435,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1449,6 +1449,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/interrupt/golden.ts.json b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+index 86e442fe0bbfe5324a66cd226f3b9bf1d1fdb5e6..19eb7bc09495e5083f7740b0c75439b60616b749 100644
+--- a/cli/src/parity/corpus/claude/interrupt/golden.ts.json
++++ b/cli/src/parity/corpus/claude/interrupt/golden.ts.json
+@@ -1345,7 +1345,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1359,6 +1359,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+index 1c9668cd0bed890bdd53e2a940d7e6bc1e0d7d50..12a961ea3331f6a10392d825bace2cbb204a864e 100644
+--- a/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
++++ b/cli/src/parity/corpus/claude/model-effort-switch/golden.ts.json
+@@ -1771,7 +1771,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 3,
+       "env": {
+@@ -1785,6 +1785,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+index d4b689d415d75733b1624f3716d097fbcc95d521..0dd3c0448ef866d9188109edd399cddaf3350453 100644
+--- a/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plain-turn/golden.ts.json
+@@ -1405,7 +1405,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1419,6 +1419,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+index 2b30c49166447bc9c5c69a7b2459db64090db0f3..d8a26e0c951bf3c5c60296a06d9910080a181360 100644
+--- a/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/plan-mode-approve/golden.ts.json
+@@ -1987,7 +1987,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -2001,6 +2001,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+@@ -2073,7 +2074,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -2087,6 +2088,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+index a9739663e0ff4e5aa851022e42fee81d983993dc..4980d423d4d4818c04d5789a02e0151f85ee9a45 100644
+--- a/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
++++ b/cli/src/parity/corpus/claude/queue-cancel/golden.ts.json
+@@ -1271,7 +1271,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 1,
+       "env": {
+@@ -1285,6 +1285,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/steer/golden.ts.json b/cli/src/parity/corpus/claude/steer/golden.ts.json
+index 46239f2bff1c8ec63d1eb0bfc11654e1e2b860ad..9bd27536f3053aa49d4db76d49ea34b6a8d9eb8e 100644
+--- a/cli/src/parity/corpus/claude/steer/golden.ts.json
++++ b/cli/src/parity/corpus/claude/steer/golden.ts.json
+@@ -1647,7 +1647,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -1661,6 +1661,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+index efd714739a4a4be0ad130926fc6c886097d4eb81..30c20e4136b5176828544a97be10a0f8d45b5e26 100644
+--- a/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-approve/golden.ts.json
+@@ -1666,7 +1666,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -1680,6 +1680,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+index 93433e4d7209c9c9456a8bcd83fb28e27eb1f90e..a671ec2914854e17ff6872681b25cbe595053ecf 100644
+--- a/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
++++ b/cli/src/parity/corpus/claude/tool-deny/golden.ts.json
+@@ -1546,7 +1546,7 @@
+         "stream-json",
+         "--replay-user-messages",
+         "--mcp-config",
+-        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\"}}}"
++        "{\"mcpServers\":{\"hapi\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:<port:1>/\",\"headers\":{\"Authorization\":\"Bearer ${HAPI_MCP_TOKEN}\"}}}}"
+       ],
+       "completed": 2,
+       "env": {
+@@ -1560,6 +1560,7 @@
+         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
+         "HAPI_HOME": "<tmp>/hapi",
+         "HAPI_HOSTNAME": "parity",
++        "HAPI_MCP_TOKEN": "<mcp-token>",
+         "HAPI_RUNNER_HTTP_TIMEOUT": "120000",
+         "HAPI_SESSION_ID": "<uuid:1>",
+         "HOME": "<tmp>",
+diff --git a/cli/src/parity/normalize.ts b/cli/src/parity/normalize.ts
+index 3d51bd28fc81d73eb6504b1fea032ba8fc74d912..fe577da5f04e00e7d58733a32367bb73f7016b05 100644
+--- a/cli/src/parity/normalize.ts
++++ b/cli/src/parity/normalize.ts
+@@ -101,6 +101,7 @@ export function normalize(rows: Row[], facts: ProcessFacts, launches: unknown[],
+         if (typeof value !== 'string') return value
+         if (key === 'request_id') return token(requests, value, 'req')
+         if (key === 'PATH') { assert.equal(value, process.env.PATH); return '<path>' }
++        if (key === 'HAPI_MCP_TOKEN') { assert.match(value, /^[a-f\d]{64}$/); return '<mcp-token>' }
+         if (key === 'HAPI_API_URL') { assert.equal(value, facts.apiUrl); return '<hub>' }
+         if (key === 'hapiMcpUrl') assert.equal(value, 'http://127.0.0.1:' + facts.mcpPort + '/')
+         return value.replaceAll(facts.out, '<tmp>').replaceAll(facts.cli, '<lib>')
+diff --git a/cli/src/pi/hapiExtension.test.ts b/cli/src/pi/hapiExtension.test.ts
+index c54c18c0ce55c1bcf2140254cbea953617aa94c1..7073b1200d8ea567b5a6e1838b71cae9c9bfe62a 100644
+--- a/cli/src/pi/hapiExtension.test.ts
++++ b/cli/src/pi/hapiExtension.test.ts
+@@ -96,10 +96,12 @@ describe('pi peer MCP integration', () => {
+ 
+     it('registers the HAPI MCP URL as a direct Pi MCP server', () => {
+         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
++        vi.stubEnv('HAPI_MCP_TOKEN', 'session-token');
+         const harness = loadExtension();
+ 
+         expect(harness.registerMcpServer).toHaveBeenCalledWith('hapi', {
+             url: 'http://127.0.0.1:12345/',
++            headers: { Authorization: 'Bearer session-token' },
+             exposure: 'direct',
+             description: 'HAPI tools for this HAPI session',
+         });
+@@ -270,6 +272,7 @@ describe('pi peer MCP integration', () => {
+ 
+     it('executes direct peer tools by proxying to the MCP HTTP server', async () => {
+         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
++        vi.stubEnv('HAPI_MCP_TOKEN', 'session-token');
+         const harness = loadExtension({ registerMcpServer: false });
+         const listTool = harness.registeredTools.get('mcp__hapi__list_peers');
+         expect(listTool).toBeDefined();
+@@ -294,6 +297,9 @@ describe('pi peer MCP integration', () => {
+             isError: false,
+         });
+         expect(fetchMock).toHaveBeenCalledTimes(2);
++        for (const [, init] of fetchMock.mock.calls) {
++            expect(init.headers).toMatchObject({ Authorization: 'Bearer session-token' });
++        }
+     });
+ 
+     it('propagates cancellation signal to fetch calls', async () => {
+diff --git a/cli/src/pi/hapiExtension.ts b/cli/src/pi/hapiExtension.ts
+index e9d4f47c74258efb6eb3903d5516baf6983a94ef..342613133c1652d481cee306a43af3ef6fb96484 100644
+--- a/cli/src/pi/hapiExtension.ts
++++ b/cli/src/pi/hapiExtension.ts
+@@ -89,6 +89,7 @@ export default function hapiPiExtension(pi) {
+         String(process.env.HAPI_DISABLE_PEER_TOOLS || '').toLowerCase()
+     );
+     const mcpUrl = String(process.env.HAPI_PI_MCP_URL || '').trim();
++    const mcpAuthHeaders = { Authorization: 'Bearer ' + String(process.env.HAPI_MCP_TOKEN || '') };
+     let peerToolsAvailable = false;
+ 
+     if (mcpUrl) {
+@@ -96,6 +97,7 @@ export default function hapiPiExtension(pi) {
+             try {
+                 pi.registerMcpServer(MCP_SERVER_NAME, {
+                     url: mcpUrl,
++                    headers: mcpAuthHeaders,
+                     exposure: 'direct',
+                     description: 'HAPI tools for this HAPI session'
+                 });
+@@ -144,6 +146,7 @@ export default function hapiPiExtension(pi) {
+         async function callMcpTool(toolName, args, signal) {
+             async function doCall(sessionId) {
+                 const headers = {
++                    ...mcpAuthHeaders,
+                     'Content-Type': 'application/json',
+                     'Accept': 'application/json, text/event-stream'
+                 };
+@@ -179,6 +182,7 @@ export default function hapiPiExtension(pi) {
+                 const initRes = await fetch(serverUrl, {
+                     method: 'POST',
+                     headers: {
++                        ...mcpAuthHeaders,
+                         'Content-Type': 'application/json',
+                         'Accept': 'application/json, text/event-stream'
+                     },
+diff --git a/cli/src/pi/runPi.test.ts b/cli/src/pi/runPi.test.ts
+index e5c284dad892a46fd7e415f9e5f519df2e6fe2c5..b2167a16c0b1a6e171e3ca301e4c31d037727c67 100644
+--- a/cli/src/pi/runPi.test.ts
++++ b/cli/src/pi/runPi.test.ts
+@@ -77,6 +77,7 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
+         harness.happyServerOptions = options;
+         return {
+             url: 'http://127.0.0.1:45678/',
++            token: 'session-token',
+             toolNames: ['list_peers', 'search_peers', 'ping_peer', 'inspect_peer', 'spawn_peer'],
+             stop: () => {
+                 harness.happyServerStopCount += 1;
+@@ -281,7 +282,9 @@ describe('runPi startup', () => {
+         });
+         expect(harness.transportOptions?.env).toMatchObject({
+             HAPI_PI_MCP_URL: 'http://127.0.0.1:45678/',
++            HAPI_MCP_TOKEN: 'session-token',
+         });
++        expect(JSON.stringify(harness.transportOptions?.args)).not.toContain('session-token');
+         expect(harness.happyServerStopCount).toBe(1);
+     });
+ 
+diff --git a/cli/src/pi/runPi.ts b/cli/src/pi/runPi.ts
+index ef1feeef178aef95c59580e1ae071d8360ab3cc3..c1b2558197c14c62273024cac7648bcf096ded80 100644
+--- a/cli/src/pi/runPi.ts
++++ b/cli/src/pi/runPi.ts
+@@ -21,6 +21,7 @@ import { parsePiSpecialCommand, parseLeadingSlashName, type PiSpecialCommand } f
+ import { PiPromptQueue, isPiSpecialQueued, type PiPreparedPrompt } from './promptQueue';
+ import { PiSteerDispatcher } from './steerDispatcher';
+ import { materializePiExtension, writePiPermissionModeFile } from './hapiExtension';
++import { HAPI_MCP_TOKEN_ENV } from '@/claude/utils/mcpServerCredential';
+ import { startDisplayLinksLoopback, startHappyServer } from '@/claude/utils/startHappyServer';
+ import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
+ import type { ListPiModelsResponse, PiCommandSummary, PiModelSummary, SlashCommand, SlashCommandsResponse } from '@hapi/protocol/apiTypes';
+@@ -282,6 +283,7 @@ export async function runPi(opts: {
+     }
+     const transportEnv: NodeJS.ProcessEnv = { ...process.env, HAPI_PI_PERMISSION_MODE_FILE: permissionModeFile };
+     transportEnv.HAPI_PI_MCP_URL = hapiMcpServer.url;
++    transportEnv[HAPI_MCP_TOKEN_ENV] = hapiMcpServer.token;
+     const transport = new PiTransport({
+         command: getAgentLaunchCommand('pi'),
+         args: transportArgs,
+diff --git a/cli/src/terminal/TerminalManager.ts b/cli/src/terminal/TerminalManager.ts
+index 7f86c0cc92543a1043553749ca8cdc59206eafde..50802e021d1ad6359f7bf2f8be0fbfeb26fc4719 100644
+--- a/cli/src/terminal/TerminalManager.ts
++++ b/cli/src/terminal/TerminalManager.ts
+@@ -31,6 +31,7 @@ const SENSITIVE_ENV_KEYS = new Set([
+     'CLI_API_TOKEN',
+     'HAPI_API_URL',
+     'HAPI_HTTP_MCP_URL',
++    'HAPI_MCP_TOKEN',
+     'TELEGRAM_BOT_TOKEN',
+     'OPENAI_API_KEY',
+     'ANTHROPIC_API_KEY',
+diff --git a/cli/src/ui/doctorInlineMedia.test.ts b/cli/src/ui/doctorInlineMedia.test.ts
+index f3f81a205ae9dfa492c2c98727acd884f6d491bf..447925b66a2f41af7e5cb722125be9a105e25104 100644
+--- a/cli/src/ui/doctorInlineMedia.test.ts
++++ b/cli/src/ui/doctorInlineMedia.test.ts
+@@ -1,6 +1,6 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+-import { join } from 'node:path'
++import { join, resolve } from 'node:path'
+ import { tmpdir } from 'node:os'
+ 
+ const {
+@@ -49,9 +49,11 @@ function stripAnsi(value: string): string {
+ describe('doctorInlineMedia', () => {
+     afterEach(() => {
+         isBunCompiledMock.mockReturnValue(false)
++        vi.unstubAllEnvs()
+     })
+ 
+     it('formatInlineMediaCommand uses repo scripts path', () => {
++        vi.stubEnv('HAPI_HOME', undefined)
+         const script = inlineMediaHelperScriptPath()
+         if (script === null) {
+             throw new Error('expected a repo checkout path when not running a compiled binary')
+@@ -62,6 +64,7 @@ describe('doctorInlineMedia', () => {
+     })
+ 
+     it('formatInlineMediaCommand shell-quotes paths with spaces and metacharacters', () => {
++        vi.stubEnv('HAPI_HOME', undefined)
+         const cmd = formatInlineMediaCommand(
+             '/tmp/my repo/cli/src/ui/doctorInlineMedia.ts',
+             'abc12345',
+@@ -74,6 +77,12 @@ describe('doctorInlineMedia', () => {
+         expect(cmd).toContain("'/tmp/my pics/shot.png'")
+     })
+ 
++    it('formatInlineMediaCommand resolves a relative HAPI_HOME before the cd', () => {
++        vi.stubEnv('HAPI_HOME', 'my home')
++        expect(formatInlineMediaCommand('/repo/scripts/tooling/x.mjs', 'abc'))
++            .toContain(`hapi-display-image.mjs --hapi-home ${shellSingleQuote(resolve('my home'))} 'abc'`)
++    })
++
+     it('shellSingleQuote escapes embedded single quotes for POSIX', () => {
+         expect(shellSingleQuote("it's")).toBe(`'it'"'"'s'`)
+         expect(shellSingleQuote('$(echo hi)')).toBe("'$(echo hi)'")
+diff --git a/cli/src/ui/doctorInlineMedia.ts b/cli/src/ui/doctorInlineMedia.ts
+index 50572f5424ae765d3750acb004350399c76bae33..57a8d9d3caf7b2a893d80a221903d1a19d773bcb 100644
+--- a/cli/src/ui/doctorInlineMedia.ts
++++ b/cli/src/ui/doctorInlineMedia.ts
+@@ -5,6 +5,7 @@
+ import chalk from 'chalk'
+ import { existsSync } from 'node:fs'
+ import { join, resolve } from 'node:path'
++import { resolveHapiHomeDir } from '@/configuration'
+ import { isBunCompiled, projectPath } from '@/projectPath'
+ import { cursorHapiMcpServerId } from '@/cursor/utils/cursorMcpOverlay'
+ import { buildDisplayLinksToolName } from '@hapi/protocol'
+@@ -205,7 +206,11 @@ export function formatInlineMediaCommand(
+ ): string {
+     const scriptDir = resolve(scriptPath, '..', '..', '..')
+     const q = shellSingleQuote
+-    return `cd ${q(scriptDir)} && bun scripts/tooling/hapi-display-image.mjs ${q(sessionPrefix)} ${q(samplePath)} "title"`
++    // The helper reads the session credential from HAPI_HOME. Pass it resolved: a
++    // relative value would change meaning after the cd, and an argument works in
++    // PowerShell too, unlike `VAR=value command`.
++    const home = process.env.HAPI_HOME ? `--hapi-home ${q(resolveHapiHomeDir())} ` : ''
++    return `cd ${q(scriptDir)} && bun scripts/tooling/hapi-display-image.mjs ${home}${q(sessionPrefix)} ${q(samplePath)} "title"`
+ }
+ 
+ function bridgeFromSession(
+diff --git a/docs/guide/cli-reference.md b/docs/guide/cli-reference.md
+index e13ac3b2d25b64c0a5e474d7a6befb493d7c18da..3254e5e6c031bfe9622b8d768d5430ceb09133bb 100644
+--- a/docs/guide/cli-reference.md
++++ b/docs/guide/cli-reference.md
+@@ -315,6 +315,7 @@ Starts a stdio MCP server that forwards HAPI tools (`change_title`,
+ | Flag | Description |
+ |------|-------------|
+ | `--url <url>` | Target HTTP MCP URL. Default: `HAPI_HTTP_MCP_URL`. |
++| `--credential-file <path>` | File with the credential that the endpoint requires: `~/.hapi/sessions/<session-id>/mcp-server.json`. It must belong to the server at `--url`. |
+ | `--tools <a,b,...>` | Expose only these tools. |
+ 
+ HAPI configures this automatically for the agents it wraps; run it yourself
+diff --git a/scripts/tooling/hapi-display-image.mjs b/scripts/tooling/hapi-display-image.mjs
+index 90f51d80d79097b6571325e91765feded510b4d1..33825ccb2f79d6cde0d197e2749800fbaddaf7d1 100644
+--- a/scripts/tooling/hapi-display-image.mjs
++++ b/scripts/tooling/hapi-display-image.mjs
+@@ -2,7 +2,7 @@
+ /**
+  * Post a local file to a HAPI session via display_image / display_video / display_media MCP.
+  *
+- * Uses session.metadata.hapiMcpUrl (published at MCP server start) so we hit the MCP
++ * Uses the session's mcp-server.json (published at MCP server start) so we hit the MCP
+  * endpoint, not the session hook server on another loopback port in the same process.
+  *
+  * Usage:
+@@ -19,6 +19,8 @@
+  */
+ 
+ import { closeSync, openSync, readSync, readFileSync, lstatSync } from 'node:fs'
++import { homedir } from 'node:os'
++import { join } from 'node:path'
+ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+ 
+@@ -98,6 +100,8 @@ function detectMediaTool(path) {
+ //   <self-token> <media> [title]        → self-target, explicit
+ //   <session-id-prefix> <media> [title] → explicit session
+ const args = process.argv.slice(2)
++// `--hapi-home <dir>` first: printed by `hapi doctor inline-media`.
++const hapiHomeArg = args[0] === '--hapi-home' ? args.splice(0, 2)[1] : undefined
+ let sessionArg
+ let imagePath
+ let title
+@@ -195,14 +199,21 @@ if (wantsSelf) {
+             process.exit(4)
+         }
+         const listed = matches[0]
+-        // List summaries may omit hapiMcpUrl; detail fetch always has it when present.
+         session = await fetchSessionDetail(listed.id) ?? listed
+     }
+ }
+ 
+-const mcpUrl = session.metadata?.hapiMcpUrl
+-if (!mcpUrl) {
+-    console.error('session has no hapiMcpUrl metadata (restart session CLI after MCP server start)')
++// The session's live MCP server publishes its URL and credential here (0600).
++// Never pair the credential with metadata.hapiMcpUrl: that can name a stale port
++// which another local user has taken over.
++const hapiHome = hapiHomeArg || process.env.HAPI_HOME?.replace(/^~(?=[\\/]|$)/, homedir()) || join(homedir(), '.hapi')
++const serverFile = join(hapiHome, 'sessions', session.id, 'mcp-server.json')
++let mcpUrl
++let mcpToken
++try {
++    ;({ url: mcpUrl, token: mcpToken } = JSON.parse(readFileSync(serverFile, 'utf8')))
++} catch {
++    console.error(`cannot read ${serverFile} (run on the session's machine with the same HAPI_HOME, or restart the session)`)
+     process.exit(5)
+ }
+ 
+@@ -210,7 +221,12 @@ console.error(`hapi-display-image: session=${session.id} mcp=${mcpUrl}`)
+ 
+ const mediaTool = detectMediaTool(imagePath)
+ const client = new Client({ name: 'hapi-display-image', version: '1.0.0' }, { capabilities: {} })
+-const transport = new StreamableHTTPClientTransport(new URL(mcpUrl))
++const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
++    requestInit: { headers: { Authorization: `Bearer ${mcpToken}` } },
++    // proxy: false - Bun otherwise honors HTTP_PROXY for loopback and would leak
++    // the credential to the proxy.
++    fetch: (url, init) => fetch(url, { ...init, redirect: 'error', proxy: false }),
++})
+ await client.connect(transport)
+ const result = await client.callTool({
+     name: mediaTool,

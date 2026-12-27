@@ -1,0 +1,737 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Mon, 28 Dec 2026 00:15:14 +0800
+Subject: [PATCH 67/75] Carry upstream PR #2933: fix(cli): report turns Grok
+ Build starts by itself
+
+Upstream-PR: tiann/hapi#2933
+Source-head: 384f037ec2036acd6a866ebf50cf207c6acec161
+---
+ .../agent/backends/acp/AcpSdkBackend.test.ts  |  35 +++++
+ cli/src/agent/backends/acp/AcpSdkBackend.ts   |  28 ++++
+ .../agent/backends/acp/grokSelfTurns.test.ts  | 132 ++++++++++++++++++
+ cli/src/agent/backends/acp/grokSelfTurns.ts   |  82 +++++++++++
+ .../cursor/cursorAcpRemoteLauncher.test.ts    | 112 +++++++++++++++
+ cli/src/cursor/cursorAcpRemoteLauncher.ts     |  78 ++++++++++-
+ cli/src/grok/grokRemoteLauncher.test.ts       |  25 ++++
+ cli/src/grok/grokRemoteLauncher.ts            |  20 ++-
+ 8 files changed, 509 insertions(+), 3 deletions(-)
+ create mode 100644 cli/src/agent/backends/acp/grokSelfTurns.test.ts
+ create mode 100644 cli/src/agent/backends/acp/grokSelfTurns.ts
+
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+index a3b573298f97c7a77af9ea43aecb94a52034c5be..9b9a41023cb3e8ff68d77a82a6e5c34d53b67474 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.test.ts
+@@ -3361,6 +3361,41 @@ describe('AcpSdkBackend agentInfo.version and flushPendingMessageBuffers', () =>
+         }
+     });
+ 
++    it('delivers idle wakeup output before any prompt and flushes each wakeup at its own place in the stream', async () => {
++        const backend = new AcpSdkBackend({ command: 'grok', args: ['acp'], flavor: 'grok', textChunkMode: 'delta', toolCallLifetimeStore: null });
++        let deliver: (method: string, params: unknown) => void = () => {};
++        const createSpy = vi.spyOn(AcpStdioTransport, 'create').mockImplementation(async () => ({
++            sendRequest: vi.fn(async () => ({ protocolVersion: 1, agentCapabilities: {} })),
++            sendNotification: vi.fn(),
++            onNotification: (cb: (method: string, params: unknown) => void) => { deliver = cb; },
++            onStderrError: () => {},
++            registerRequestHandler: () => {},
++            isAlive: () => true,
++            getProcessPid: () => 1234,
++            close: async () => true
++        } as unknown as AcpStdioTransport));
++        try {
++            await backend.initialize();
++            const chunk = (text: string) => deliver('session/update', {
++                sessionId: 's1',
++                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
++            });
++            // Nothing is listening before the first prompt: dropped.
++            chunk('lost');
++            const seen: string[] = [];
++            backend.openIdleMessageHandler((msg) => { if (msg.type === 'text' && !msg.live) seen.push(msg.text); });
++            chunk('FIRST');
++            // One read: the first wakeup ends, the next one starts and speaks.
++            const firstEnd = backend.flushPendingMessageBuffersInOrder(() => seen.slice());
++            chunk('SECOND');
++            expect(await firstEnd).toEqual(['FIRST']);
++            await backend.flushPendingMessageBuffers();
++            expect(seen).toEqual(['FIRST', 'SECOND']);
++        } finally {
++            createSpy.mockRestore();
++        }
++    });
++
+     describe('prompt beforeHandlerSwap', () => {
+         async function setup() {
+             const backend = new AcpSdkBackend({ command: 'agy', args: ['acp'], flavor: 'agy', textChunkMode: 'delta', toolCallLifetimeStore: null });
+diff --git a/cli/src/agent/backends/acp/AcpSdkBackend.ts b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+index 2f342c82d01a8f7c0e7802da1775914001361ea5..456a71230aa22d9d34c9c60e48c6ea67294b27e0 100644
+--- a/cli/src/agent/backends/acp/AcpSdkBackend.ts
++++ b/cli/src/agent/backends/acp/AcpSdkBackend.ts
+@@ -1374,6 +1374,34 @@ export class AcpSdkBackend implements AgentBackend {
+         return this.lastSessionUpdateAt;
+     }
+ 
++    /**
++     * Route updates to `onUpdate` when no prompt handler exists yet (a loaded
++     * session that wakes before its first HAPI prompt). History replay never
++     * reaches this: callers open it on a live turn start, not around session/load.
++     */
++    openIdleMessageHandler(onUpdate: (msg: AgentMessage) => void): void {
++        if (this.messageHandler) return;
++        this.messageHandler = new AcpMessageHandler(onUpdate, {
++            textChunkMode: this.options.textChunkMode,
++            flavor: this.options.flavor,
++        });
++    }
++
++    /**
++     * Flush the current handler at this point of the update stream: output
++     * already received is emitted, output received later is left for its own
++     * turn. `after` runs right then, before any later update is handled.
++     */
++    flushPendingMessageBuffersInOrder<T = void>(after?: () => T): Promise<T> {
++        const handler = this.messageHandler;
++        const done = this.sessionUpdateQueue.then(() => {
++            handler?.drainBuffers();
++            return after?.() as T;
++        });
++        this.sessionUpdateQueue = done.then(() => {}, () => {});
++        return done;
++    }
++
+     /** Emit and seal text still buffered on the current handler, e.g. an idle wakeup reply. */
+     async flushPendingMessageBuffers(): Promise<void> {
+         await this.sessionUpdateQueue;
+diff --git a/cli/src/agent/backends/acp/grokSelfTurns.test.ts b/cli/src/agent/backends/acp/grokSelfTurns.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..50a6f0e7b36718e91c683d10a7411818a89b04c2
+--- /dev/null
++++ b/cli/src/agent/backends/acp/grokSelfTurns.test.ts
+@@ -0,0 +1,132 @@
++import { describe, expect, it } from 'vitest'
++import type { AcpSdkBackend } from './AcpSdkBackend'
++import { watchGrokSelfTurns } from './grokSelfTurns'
++
++function harness() {
++    const handlers = new Map<string, (params: unknown) => Promise<unknown>>()
++    const events: string[] = []
++    const calls: string[] = []
++    // The backend's update queue: steps run one after another, a held step holds back all later ones.
++    let queue: Promise<void> = Promise.resolve()
++    let hold: Promise<void> | null = null
++    const backend = {
++        registerExtensionRequestHandler: (method: string, handler: (params: unknown) => Promise<unknown>) => {
++            handlers.set(method, handler)
++        },
++        openIdleMessageHandler: () => { calls.push('open') },
++        flushPendingMessageBuffersInOrder: (after?: () => void) => {
++            calls.push('flush')
++            const gate = hold
++            hold = null
++            queue = queue.then(() => gate).then(() => after?.())
++            return queue
++        }
++    } as unknown as AcpSdkBackend
++    let inFlight = false
++    const turns = watchGrokSelfTurns(backend, {
++        promptInFlight: () => inFlight,
++        onStart: () => { events.push('start') },
++        onMessage: () => {},
++        onEnd: () => { events.push('end') }
++    })
++    const send = (method: string, params: unknown) => handlers.get(method)!(params)
++    return {
++        events,
++        calls,
++        turns,
++        /** Holds the next queued step, as earlier output still being processed would. */
++        holdNext: () => {
++            let release: () => void = () => {}
++            hold = new Promise<void>((resolve) => { release = resolve })
++            return release
++        },
++        setInFlight: (value: boolean) => { inFlight = value },
++        queue: (runningPromptId?: string) => send('_x.ai/queue/changed', { sessionId: 's', entries: [], ...(runningPromptId ? { runningPromptId, runningKind: 'prompt' } : {}) }),
++        turnCompleted: () => send('_x.ai/session_notification', { sessionId: 's', update: { sessionUpdate: 'turn_completed', prompt_id: 'p' } }),
++        notify: (sessionUpdate: string) => send('_x.ai/session_notification', { sessionId: 's', update: { sessionUpdate } })
++    }
++}
++
++describe('watchGrokSelfTurns', () => {
++    it('opens the message handler on a turn start with no HAPI prompt, so a first wakeup is not dropped', async () => {
++        const h = harness()
++        await h.queue('remote-turn-1')
++        expect(h.calls).toEqual(['open', 'flush'])
++        expect(h.events).toEqual(['start'])
++    })
++
++    it('still counts a wakeup as running until its final output flush has been handled', async () => {
++        const h = harness()
++        await h.queue('remote-turn-1')
++        const release = h.holdNext()
++        const ending = h.turnCompleted()
++        await new Promise((resolve) => setTimeout(resolve, 0))
++        expect(h.turns.running()).toBe(true)
++        release()
++        await ending
++        expect(h.turns.running()).toBe(false)
++    })
++
++    it('keeps each wakeup start and end in stream order, even while earlier output is still queued', async () => {
++        const h = harness()
++        await h.queue('remote-turn-1')
++        // Earlier output is still being processed when one read delivers: end of 1, start of 2.
++        const release = h.holdNext()
++        const ending = h.turnCompleted()
++        const next = h.queue('remote-turn-2')
++        await new Promise((resolve) => setTimeout(resolve, 0))
++        expect(h.events).toEqual(['start'])
++        release()
++        await Promise.all([ending, next])
++        expect(h.events).toEqual(['start', 'end', 'start'])
++    })
++
++    it('reports a turn Grok started by itself, once, as captured from grok-4.7 auto-wake', async () => {
++        const h = harness()
++        // The HAPI prompt's own turn: it ends before session/prompt returns, so it is not reported.
++        h.setInFlight(true)
++        await h.queue('578f6469')
++        await h.turnCompleted()
++        await h.queue()
++        h.setInFlight(false)
++        expect(h.events).toEqual([])
++
++        // Background task completed → auto-wake.
++        await h.queue('remote-turn-f4e2e04d')
++        expect(h.turns.running()).toBe(true)
++        await h.notify('hook_run_started')
++        await h.turnCompleted()
++        await h.queue()
++        expect(h.events).toEqual(['start', 'end'])
++        expect(h.turns.running()).toBe(false)
++    })
++
++    it('leaves the end to a HAPI prompt that arrived during the self-started turn', async () => {
++        const h = harness()
++        await h.queue('remote-turn-1')
++        h.setInFlight(true)
++        await h.turnCompleted()
++        await h.queue('hapi-prompt')
++        await h.turnCompleted()
++        h.setInFlight(false)
++        expect(h.events).toEqual(['start'])
++
++        await h.queue('remote-turn-2')
++        await h.queue()
++        expect(h.events).toEqual(['start', 'start', 'end'])
++    })
++
++    it('reports the end of a turn that started while the previous prompt was still draining', async () => {
++        const h = harness()
++        h.setInFlight(true)
++        await h.queue('hapi-prompt')
++        await h.turnCompleted()
++        await h.queue('remote-turn-1')
++        h.setInFlight(false)
++        expect(h.events).toEqual([])
++        expect(h.turns.running()).toBe(true)
++
++        await h.turnCompleted()
++        expect(h.events).toEqual(['end'])
++    })
++})
+diff --git a/cli/src/agent/backends/acp/grokSelfTurns.ts b/cli/src/agent/backends/acp/grokSelfTurns.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eb00950adea003755df9c92a700fd4d06af19b2
+--- /dev/null
++++ b/cli/src/agent/backends/acp/grokSelfTurns.ts
+@@ -0,0 +1,82 @@
++import { isObject } from '@hapi/protocol'
++import type { AgentMessage } from '@/agent/types'
++import type { AcpSdkBackend } from './AcpSdkBackend'
++
++/**
++ * Grok Build starts turns by itself: when a background task finishes it
++ * wakes up and answers (`features.auto_wake`). Such a turn never goes through
++ * `session/prompt` and sends no `state_update`, so without this HAPI shows no
++ * work and, worse, never marks the turn's end — a peer waiting on the reply
++ * is never told (#2930). Grok announces every turn, these included, only on
++ * its own extension channel:
++ *
++ * - start: `_x.ai/queue/changed` with a `runningPromptId`
++ * - end: `_x.ai/session_notification` `turn_completed`, or
++ *   `_x.ai/queue/changed` with no `runningPromptId`
++ *
++ * A HAPI prompt's turn ends before its `session/prompt` call returns, so a
++ * turn that ends while no HAPI prompt is in flight is one Grok started. That
++ * includes one that started while the previous prompt was still draining
++ * output: it is not reported as started then, but `running()` says it is, and
++ * its end is reported. Start and end are applied in the order of the ACP
++ * output stream, so one wakeup's ready never carries the next one's reply.
++ * Other agents never send these.
++ */
++export function watchGrokSelfTurns(backend: AcpSdkBackend, hooks: {
++    promptInFlight: () => boolean
++    /** Runs at the start notification's place in the output stream. */
++    onStart: () => void
++    /** Sink for output of a turn that starts before any HAPI prompt has run. */
++    onMessage: (message: AgentMessage) => void
++    /**
++     * Runs at the end notification's place in the output stream, right after the
++     * turn's own output was flushed and before any later turn's output is
++     * handled. Synchronous, so its ready cannot slip behind the next turn.
++     */
++    onEnd: () => void
++}): { running: () => boolean } {
++    let running: string | null = null
++    // Ended, but its last output is still being flushed: it still counts as running until then.
++    let finishing = 0
++    // Output and these notifications share the backend's update queue, so a turn's
++    // start, output, end and ready keep the order Grok sent them in.
++    const inOrder = (step: () => void): Promise<void> => backend.flushPendingMessageBuffersInOrder(step)
++    const end = (): Promise<void> => {
++        if (running === null) return Promise.resolve()
++        running = null
++        // A HAPI prompt in flight owns the turn's end.
++        if (hooks.promptInFlight()) return Promise.resolve()
++        finishing++
++        return inOrder(() => {
++            try {
++                if (!hooks.promptInFlight()) hooks.onEnd()
++            } finally {
++                finishing--
++            }
++        })
++    }
++    backend.registerExtensionRequestHandler('_x.ai/queue/changed', async (params) => {
++        if (!isObject(params)) return null
++        const id = typeof params.runningPromptId === 'string' && params.runningPromptId.length > 0
++            ? params.runningPromptId
++            : null
++        if (id === null) {
++            await end()
++            return null
++        }
++        const started = running === null
++        running = id
++        if (started && !hooks.promptInFlight()) {
++            backend.openIdleMessageHandler(hooks.onMessage)
++            await inOrder(hooks.onStart)
++        }
++        return null
++    }, true)
++    backend.registerExtensionRequestHandler('_x.ai/session_notification', async (params) => {
++        if (isObject(params) && isObject(params.update) && params.update.sessionUpdate === 'turn_completed') {
++            await end()
++        }
++        return null
++    }, true)
++    return { running: () => running !== null || finishing > 0 }
++}
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index aea8314dd67004d3ec864aa9c2fe8d20d9b0a48d..25884dc5dd69343f0bd517c42d6ef39160659cd2 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -325,6 +325,9 @@ vi.mock('./utils/cursorAcpBackend', () => ({
+             setSessionInfoUpdateListener: vi.fn(),
+             refreshSessionInfo: vi.fn(async () => {}),
+             discardPendingMessageBuffers: vi.fn(async () => {}),
++            flushPendingMessageBuffers: vi.fn(async () => {}),
++            flushPendingMessageBuffersInOrder: vi.fn(async (after?: () => unknown) => after?.()),
++            openIdleMessageHandler: vi.fn(),
+             onPermissionRequest: vi.fn(),
+             registerExtensionRequestHandler: vi.fn(),
+             disconnect: vi.fn(async () => {
+@@ -3328,6 +3331,115 @@ describe('cursorAcpRemoteLauncher', () => {
+         await launched;
+     });
+ 
++    it('marks the end of a turn Grok Build starts by itself, unless its speech is silenced (#2930)', async () => {
++        const doneFooter =
++            'AGENT_NOTIFY_SUMMARY {"version":1,"agent":"a","project":"hapi","status":"done","summary":"Topic closed"}';
++        harness.promptMessages = [
++            { type: 'text', text: 'Started the review; it runs in the background.' },
++            { type: 'turn_complete', stopReason: 'end_turn' }
++        ];
++        const session = makeSession(null, { keepQueueOpen: true });
++        const client = session.client as unknown as { sendSessionEvent: ReturnType<typeof vi.fn> };
++        session.queue.push('review it', { permissionMode: 'default' } as EnhancedMode);
++        const launched = cursorAcpRemoteLauncher(session);
++        await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
++        await vi.waitFor(() => expect(session.thinking).toBe(false));
++
++        const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
++        const handler = (method: string) => backend.registerExtensionRequestHandler.mock.calls
++            .filter(([name]: [string]) => name === method).at(-1)![1] as (params: unknown) => Promise<unknown>;
++        const readies = () => client.sendSessionEvent.mock.calls.filter(([event]) => event?.type === 'ready').length;
++        const selfTurn = async (text: string) => {
++            await handler('_x.ai/queue/changed')({ sessionId: 's', entries: [], runningPromptId: 'remote-turn-1' });
++            harness.lastPromptOnUpdate?.({ type: 'text', text });
++            await handler('_x.ai/session_notification')({ sessionId: 's', update: { sessionUpdate: 'turn_completed' } });
++        };
++
++        // The wakeup closes the topic with its own done footer: its end is still marked.
++        const before = readies();
++        await selfTurn(`Review passed; merged.\n\n${doneFooter}`);
++        expect(backend.flushPendingMessageBuffersInOrder).toHaveBeenCalled();
++        expect(session.thinking).toBe(false);
++        expect(readies()).toBe(before + 1);
++
++        // After that done close, a further wakeup's speech is silenced, and so is its end.
++        await selfTurn('Shell finished; here is a redundant summary.');
++        expect(session.thinking).toBe(false);
++        expect(readies()).toBe(before + 1);
++
++        // A new prompt reopens speech. A wakeup that failed inline is not a completion; the next one is.
++        session.queue.push('anything else?', { permissionMode: 'default' } as EnhancedMode);
++        await vi.waitFor(() => expect(harness.promptCalls).toBe(2));
++        await vi.waitFor(() => expect(session.thinking).toBe(false));
++        const afterPrompt = readies();
++        await selfTurn('Error: T: [resource_exhausted] capacity exceeded');
++        expect(readies()).toBe(afterPrompt);
++        await selfTurn('Recovered: all green.');
++        expect(readies()).toBe(afterPrompt + 1);
++
++        session.queue.close();
++        await launched;
++    });
++
++    it('judges a Grok Build wakeup only by its own failures (#2930)', async () => {
++        harness.promptErrors = [new Error('status 429 ratelimitexceeded')];
++        const session = makeSession(null, { keepQueueOpen: true });
++        const client = session.client as unknown as { sendSessionEvent: ReturnType<typeof vi.fn> };
++        session.queue.push('hello', { permissionMode: 'default' } as EnhancedMode);
++        const launched = cursorAcpRemoteLauncher(session);
++        await vi.waitFor(() => expect(harness.promptCalls).toBe(1));
++        await vi.waitFor(() => expect(session.thinking).toBe(false));
++
++        const backend = vi.mocked(createCursorAcpBackend).mock.results.at(-1)!.value;
++        const handler = (method: string) => backend.registerExtensionRequestHandler.mock.calls
++            .filter(([name]: [string]) => name === method).at(-1)![1] as (params: unknown) => Promise<unknown>;
++        const readies = () => client.sendSessionEvent.mock.calls.filter(([event]) => event?.type === 'ready').length;
++        const selfTurn = async (...texts: string[]) => {
++            await handler('_x.ai/queue/changed')({ sessionId: 's', entries: [], runningPromptId: 'remote-turn-1' });
++            for (const text of texts) harness.lastPromptOnUpdate?.({ type: 'text', text });
++            await handler('_x.ai/session_notification')({ sessionId: 's', update: { sessionUpdate: 'turn_completed' } });
++        };
++
++        // The prompt above failed structurally; that must not silence a later, successful wakeup.
++        const before = readies();
++        await selfTurn('All green after the retry.');
++        expect(readies()).toBe(before + 1);
++
++        // A wakeup's own capacity error is not a completion, even though the prompt already failed.
++        await selfTurn('Error: T: [resource_exhausted] capacity exceeded');
++        expect(readies()).toBe(before + 1);
++
++        // Partial text followed by a retryable failure is not a completion.
++        await selfTurn('Half an answer', 'Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL');
++        expect(readies()).toBe(before + 1);
++
++        // And that failure does not carry over to the next wakeup.
++        await selfTurn('Complete answer.');
++        expect(readies()).toBe(before + 2);
++
++        // Partial text followed by a typed stderr failure is not one either, although the prompt already failed.
++        await handler('_x.ai/queue/changed')({ sessionId: 's', entries: [], runningPromptId: 'remote-turn-1' });
++        harness.lastPromptOnUpdate?.({ type: 'text', text: 'Half an answer' });
++        harness.stderrErrorHandler?.({ type: 'rate_limit', message: 'rate limited', raw: 'status 429 ratelimitexceeded' });
++        await handler('_x.ai/session_notification')({ sessionId: 's', update: { sessionUpdate: 'turn_completed' } });
++        expect(readies()).toBe(before + 2);
++
++        // A late done footer of the turn before is flushed at the wakeup's start: it is not the
++        // wakeup's speech, and it silences what the wakeup says itself.
++        backend.flushPendingMessageBuffersInOrder.mockImplementationOnce(async (after?: () => unknown) => {
++            harness.lastPromptOnUpdate?.({
++                type: 'text',
++                text: 'AGENT_NOTIFY_SUMMARY {"version":1,"agent":"a","project":"hapi","status":"done","summary":"Topic closed"}'
++            });
++            return after?.();
++        });
++        await selfTurn('Redundant summary.');
++        expect(readies()).toBe(before + 2);
++
++        session.queue.close();
++        await launched;
++    });
++
+     it('forwards a coalesced done footer without the buried harness prose (#2268)', async () => {
+         const doneFooter =
+             'AGENT_NOTIFY_SUMMARY {"version":1,"agent":"a","project":"hapi","status":"done","summary":"Topic closed"}';
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index b35915c4bbaef2e52a23a89bf8657e845769303d..26bead4b4fda0c0a1250f61cbc59e8e95b4ce9fa 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -44,6 +44,7 @@ import { readSharedCursorModelsCache } from '@/modules/common/cursorModelsShared
+ import type { AcpSdkBackend } from '@/agent/backends/acp';
+ import type { AcpStderrError } from '@/agent/backends/acp/AcpStdioTransport';
+ import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
++import { watchGrokSelfTurns } from '@/agent/backends/acp/grokSelfTurns';
+ import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
+ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+ import {
+@@ -157,6 +158,13 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+     private turnHasSteeredInput = false;
+     private lastAssistantText: string | null = null;
+     private turnHasModelError = false;
++    private grokSelfTurns: { running: () => boolean } | null = null;
++    /**
++     * What the running Grok self-started turn did, in output order: published
++     * speech (not silenced by the #2267 gate), or failed. Kept apart from the
++     * prompt's own flags, so neither turn is judged by the other.
++     */
++    private wakeup: { spoke: boolean; failed: boolean } | null = null;
+     /**
+      * Text-classifier hit retained until `backend.prompt` settles. Callbacks
+      * run before the promise rejects, so recording text immediately would
+@@ -406,6 +414,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             (message) => this.handleAgentMessage(message),
+             () => this.handleCreatePlanAccepted()
+         );
++        this.wireGrokSelfTurns(backend);
+         this.extensionAdapter = extensionAdapter;
+ 
+         this.permissionAdapter = this.createPermissionAdapter(backend, extensionAdapter);
+@@ -464,6 +473,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                             (message) => this.handleAgentMessage(message),
+                             () => this.handleCreatePlanAccepted()
+                         );
++                        this.wireGrokSelfTurns(backend);
+                         this.permissionAdapter = this.createPermissionAdapter(backend, this.extensionAdapter);
+                         continue;
+                     }
+@@ -522,6 +532,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                             (message) => this.handleAgentMessage(message),
+                             () => this.handleCreatePlanAccepted()
+                         );
++                        this.wireGrokSelfTurns(backend);
+                         this.permissionAdapter = this.createPermissionAdapter(backend, this.extensionAdapter);
+                         continue;
+                     }
+@@ -1015,6 +1026,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             // cannot disconnect this backend mid-dispatch.
+             session.onThinkingChange(true);
+             this.turnHasModelError = false;
++            this.wakeup = null;
+             this.lastAssistantText = null;
+             this.pendingTextFailure = null;
+             this.pendingStderrFailure = null;
+@@ -1400,7 +1412,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 this.attemptProducedToolActivity = false;
+                 this.pendingStderrFailure = null;
+                 this.pendingTextFailure = null;
+-                session.onThinkingChange(false);
++                session.onThinkingChange(this.grokSelfTurnRunning() && !this.postCloseHarnessGate.closedWithDone);
+                 await this.permissionAdapter?.cancelAll('Prompt finished');
+                 await this.extensionAdapter?.cancelAll('Prompt finished');
+                 // Always clear Bridge attribution. Permission-card abort sets
+@@ -1583,6 +1595,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 if (this.promptInFlight) {
+                     this.pendingStderrFailure ??= failure;
+                 } else {
++                    // recordModelError drops it when the prompt before already failed.
++                    const wakeup = this.activeWakeup();
++                    if (wakeup) wakeup.failed = true;
+                     this.recordModelError(failure, { bridgeable: false });
+                 }
+             }
+@@ -1675,6 +1690,52 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         });
+     }
+ 
++    /**
++     * Grok Build (the engine behind this flavor) starts turns by itself when a
++     * background task finishes (#2930). Show that work, and mark its end like
++     * any other turn so a peer waiting on the reply hears it — when it said
++     * anything: speech after a done close stays silenced (#2267), and so does
++     * the end of a turn that said nothing else.
++     */
++    private wireGrokSelfTurns(backend: AcpSdkBackend): void {
++        const session = this.session;
++        // A wakeup on the backend being replaced will never report its end here.
++        if (this.grokSelfTurns?.running() && !this.promptInFlight) session.onThinkingChange(false);
++        const watch = watchGrokSelfTurns(backend, {
++            // A soft-steered turn still owned by the prompt is not a wakeup.
++            promptInFlight: () => this.promptInFlight || this.softSteerOutstanding(),
++            onStart: () => {
++                // Older output was flushed just now; whatever it recorded is not this turn's.
++                this.wakeup = { spoke: false, failed: false };
++                if (!this.postCloseHarnessGate.closedWithDone) session.onThinkingChange(true);
++            },
++            onMessage: (message) => this.handleAgentMessage(message),
++            onEnd: () => {
++                // Not `this.backend`: a replacement is wired before it is published.
++                if (this.grokSelfTurns !== watch) return;
++                const wakeup = this.wakeup;
++                this.wakeup = null;
++                session.onThinkingChange(false);
++                if (wakeup?.spoke && !wakeup.failed && session.queue.size() === 0) {
++                    session.sendSessionEvent({ type: 'ready' });
++                }
++            }
++        });
++        this.wakeup = null;
++        this.grokSelfTurns = watch;
++    }
++
++    /** A Grok self-started turn still running past a HAPI prompt's end keeps the session busy. */
++    private grokSelfTurnRunning(): boolean {
++        return this.grokSelfTurns?.running() === true;
++    }
++
++    /** The state to record on when output arriving now belongs to a wakeup, not to a HAPI prompt. */
++    private activeWakeup(): { spoke: boolean; failed: boolean } | null {
++        if (this.promptInFlight || this.softSteerOutstanding() || !this.grokSelfTurnRunning()) return null;
++        return this.wakeup ??= { spoke: false, failed: false };
++    }
++
+     private wireAgentActivityThinking(backend: AcpSdkBackend, session: CursorSession): void {
+         backend.setAgentActivityListener((thinking, source) => {
+             if (source === 'state_update_running' && !this.promptInFlight) {
+@@ -1730,7 +1791,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 // that produced it. Letting it populate the active turn's state
+                 // marks a successful turn failed once it also produces tool
+                 // activity, suppressing ready and paging on a turn that worked.
+-                if (!previousTurnDrain) {
++                const wakeup = this.activeWakeup();
++                if (wakeup) {
++                    wakeup.failed = true;
++                } else if (!previousTurnDrain) {
+                     this.pendingRetryableError = message.text;
+                     this.pendingInlineRetryableError = true;
+                 }
+@@ -1777,6 +1841,10 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                 live: message.live === true
+             });
+         }
++        if (message.type === 'text') {
++            const wakeup = this.activeWakeup();
++            if (wakeup) wakeup.spoke = true;
++        }
+         const converted = convertAgentMessage(message, this.currentBackendModel);
+         if (converted) {
+             this.session.sendAgentMessage(converted);
+@@ -1862,6 +1930,11 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+     }
+ 
+     private handleTextMessageClassification(text: string): void {
++        const wakeup = this.activeWakeup();
++        if (wakeup) {
++            if (classifyCursorAgentMessage(text)) wakeup.failed = true;
++            return;
++        }
+         // FALLBACK PATH ONLY — deferred until prompt settles so structural
+         // RPC / stderr can win. If a structural signal already classified
+         // this turn, keep lastAssistantText for priorAssistantClaimsDone.
+@@ -2636,6 +2709,7 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+             (message) => this.handleAgentMessage(message),
+             () => this.handleCreatePlanAccepted()
+         );
++        this.wireGrokSelfTurns(backend);
+         this.permissionAdapter = this.createPermissionAdapter(backend, this.extensionAdapter);
+ 
+         if (!backend.supportsLoadSession()) {
+diff --git a/cli/src/grok/grokRemoteLauncher.test.ts b/cli/src/grok/grokRemoteLauncher.test.ts
+index bc45de6659c87936c136e4a018008333131a47ce..ed479e7797dce7ceee805fe6245900354f26033a 100644
+--- a/cli/src/grok/grokRemoteLauncher.test.ts
++++ b/cli/src/grok/grokRemoteLauncher.test.ts
+@@ -34,6 +34,10 @@ vi.mock('./utils/grokBackend', async (importOriginal) => ({
+     createGrokBackend: vi.fn(() => {
+         const backend = {
+             initialize: vi.fn(async () => {}),
++            registerExtensionRequestHandler: vi.fn(),
++            flushPendingMessageBuffers: vi.fn(async () => {}),
++            flushPendingMessageBuffersInOrder: vi.fn(async (after?: () => unknown) => after?.()),
++            openIdleMessageHandler: vi.fn(),
+             newSession: vi.fn(async () => {
+                 harness.newSessionCalls += 1
+                 return 'grok-new-session'
+@@ -382,6 +386,27 @@ describe('grokRemoteLauncher runtime config', () => {
+         }
+     })
+ 
++    it('shows a turn Grok starts by itself and marks its end (#2930)', async () => {
++        const { session } = createSession(true)
++        const waiting = vi.spyOn(session.queue, 'waitForMessagesAndGetAsString')
++        const running = grokRemoteLauncher(session as never, {})
++        try {
++            await vi.waitFor(() => expect(waiting).toHaveBeenCalled())
++            const backend = harness.backends.at(-1)!
++            const handler = (method: string) => backend.registerExtensionRequestHandler.mock.calls
++                .find(([name]) => name === method)![1] as (params: unknown) => Promise<unknown>
++            await handler('_x.ai/queue/changed')({ sessionId: 's', entries: [], runningPromptId: 'remote-turn-1', runningKind: 'prompt' })
++            expect(session.thinking).toBe(true)
++            await handler('_x.ai/session_notification')({ sessionId: 's', update: { sessionUpdate: 'turn_completed', prompt_id: 'task-completed-1' } })
++            expect(backend.flushPendingMessageBuffersInOrder).toHaveBeenCalled()
++            expect(session.thinking).toBe(false)
++            expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' })
++        } finally {
++            session.queue.close()
++            await running
++        }
++    })
++
+     it('does not fall back to newSession when a fork child cannot load its native id', async () => {
+         const { session } = createSession()
+         session.sessionId = 'grok-forked-native'
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+index 80edb2ba5363e56c11f409faf236081c0da7dfbe..593bfcfe683642e21f81ea3fb1805f7fa92c8efe 100644
+--- a/cli/src/grok/grokRemoteLauncher.ts
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -5,6 +5,7 @@ import { logger } from '@/ui/logger'
+ import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge'
+ import { convertAgentMessage } from '@/agent/messageConverter'
+ import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers'
++import { watchGrokSelfTurns } from '@/agent/backends/acp/grokSelfTurns'
+ import type { AgentMessage, PromptContent } from '@/agent/types'
+ import {
+     RemoteLauncherBase,
+@@ -61,6 +62,9 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+     private defaultBackendEffort: string | null = null
+     private currentBackendPermissionMode: 'default' | 'auto' | null = null
+     private instructionsSent = false
++    /** A HAPI prompt owns the turn: from setup to its end. */
++    private promptInFlight = false
++    private selfTurns: { running: () => boolean } | null = null
+     /**
+      * Set only after `session/prompt` is on the wire, cleared when that request
+      * is answered. The SDK still drains before the send and after the answer;
+@@ -161,6 +165,17 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+ 
+         await backend.initialize()
+         if (this.shouldExit) return
++        // Turns Grok starts by itself after a background task (#2930): show the work and mark the end.
++        this.selfTurns = watchGrokSelfTurns(backend, {
++            promptInFlight: () => this.promptInFlight,
++            onStart: () => session.onThinkingChange(true),
++            onMessage: (message) => this.handleAgentMessage(message),
++            onEnd: () => {
++                if (this.promptInFlight || this.shouldExit) return
++                session.onThinkingChange(false)
++                if (session.queue.size() === 0) session.sendSessionEvent({ type: 'ready' })
++            }
++        })
+ 
+         const acpMcpServers = toAcpMcpServers(mcpServers)
+         // Fork children must load the exact native id hub forked. Falling back to
+@@ -344,6 +359,7 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+                 // for the dispatch commit point so an aborted setup never
+                 // flickers the hub UI.
+                 this.conversationHistory.setBusy(true)
++                this.promptInFlight = true
+                 let steeringPublished = false
+                 try {
+                 const requestedModel = batch.mode.model === null
+@@ -539,7 +555,9 @@ export class GrokRemoteLauncher extends RemoteLauncherBase {
+                 this.steerTurn = null
+                 if (steeringPublished) this.publishSteering(false)
+                 this.conversationHistory.setBusy(false)
+-                session.onThinkingChange(false)
++                this.promptInFlight = false
++                // A self-started turn still running past this prompt keeps the session busy; it marks its own end too.
++                session.onThinkingChange(this.selfTurns?.running() === true)
+                 await this.permissionHandler?.cancelAll('Prompt finished')
+                 // A reserved follow-up is already out of size(). Wait until it is
+                 // restored or consumed before telling the user the queue is idle.

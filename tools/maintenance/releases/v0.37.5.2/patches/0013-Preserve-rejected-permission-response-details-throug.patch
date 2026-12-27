@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: swear01 <stanley.yellow1@gmail.com>
+Date: Sun, 27 Dec 2026 19:31:33 +0800
+Subject: [PATCH 13/75] Preserve rejected permission response details through
+ Cloudflare
+
+Regenerated from origin/main commit 9d862d0cd9dc49e9c8d7ee9e238907d07d7b4cc4
+---
+ hub/src/web/routes/permissions.test.ts | 2 +-
+ hub/src/web/routes/permissions.ts      | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/hub/src/web/routes/permissions.test.ts b/hub/src/web/routes/permissions.test.ts
+index aebe5e46f7e60a16ce77ce996dfa4a9e8e6a8ac4..6f7110d9c72cd3d15ff552c287259efd9367802b 100644
+--- a/hub/src/web/routes/permissions.test.ts
++++ b/hub/src/web/routes/permissions.test.ts
+@@ -74,7 +74,7 @@ describe('permissions routes (tiann/hapi#1735)', () => {
+             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({})
+         })
+         const failure = await send()
+-        expect(failure.status).toBe(502)
++        expect(failure.status).toBe(500)
+         expect(await failure.json()).toEqual({ error: reason })
+         rejected = false
+         expect((await send()).status).toBe(200)
+diff --git a/hub/src/web/routes/permissions.ts b/hub/src/web/routes/permissions.ts
+index 67fe164b322cada6fd49b72e10a05c8d522f2986..8ccb2b8b3642c0de59afe604dfa943ac197bd52f 100644
+--- a/hub/src/web/routes/permissions.ts
++++ b/hub/src/web/routes/permissions.ts
+@@ -42,7 +42,7 @@ function permissionFailure(c: Context<WebAppEnv>, error: unknown): Response {
+         return c.json({ error: error.message }, 422)
+     }
+     if (error instanceof PermissionResponseRejectedError) {
+-        return c.json({ error: error.message }, 502)
++        return c.json({ error: error.message }, 500)
+     }
+     throw error
+ }
