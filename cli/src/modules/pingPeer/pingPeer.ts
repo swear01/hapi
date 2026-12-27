@@ -77,6 +77,7 @@ export type PingPeerSessionSummary = {
     updatedAt?: number
     metadata?: {
         name?: string
+        groupLeaderId?: string | null
         flavor?: string | null
         path?: string | null
         machineId?: string | null

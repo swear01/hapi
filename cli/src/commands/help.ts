@@ -32,6 +32,7 @@ Commands:
   hapi set-model <id> <m>    Change a session's model
   hapi set-effort <id> <e>   Change a session's reasoning effort
   hapi rename <id> <title>   Change a session's title
+  hapi group                 Show or change a session's group
   hapi archive <id>          Stop a session and keep its history
   hapi delete <id>           Permanently delete an inactive session
   hapi approve <id> <req>    Approve a session's permission request
