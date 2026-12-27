@@ -7,6 +7,7 @@ import { runGrok } from './runGrok'
 vi.mock('@/agent/grokCommand', () => ({ resolveNewGrokCommand: vi.fn(), requireGrokExecutable: vi.fn() }))
 vi.mock('@/agent/sessionFactory', () => ({ bootstrapExistingSession: vi.fn(), bootstrapSession: vi.fn() }))
 vi.mock('./loop', () => ({ grokLoop: vi.fn() }))
+vi.mock('@/claude/utils/startHappyServer', () => ({ startDisplayLinksLoopback: vi.fn(async () => null) }))
 vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }))
 vi.mock('@/claude/utils/startHappyServer', () => ({ startDisplayLinksLoopback: vi.fn() }))
 vi.mock('@/agent/localHandoff', () => ({ registerLocalHandoffHandler: vi.fn() }))
