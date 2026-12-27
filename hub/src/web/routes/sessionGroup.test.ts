@@ -42,7 +42,7 @@ function setup() {
         await next()
     })
     app.route('/api', createSessionsRoutes(() => engine as unknown as SyncEngine))
-    return { app, events, make, leaderOf }
+    return { app, events, make, leaderOf, cache }
 }
 
 async function patch(app: Hono<WebAppEnv>, sessionId: string, body: unknown) {
@@ -98,6 +98,37 @@ describe('PATCH /api/sessions/:id/group', () => {
         expect((await patch(app, member.id, { action: 'join', leaderId: leader.id })).body.code).toBe('group_join_own')
         expect(leaderOf(leader.id)).toBeUndefined()
         expect(leaderOf(member.id)).toBe(leader.id)
+    })
+
+    it('treats a session whose leader was deleted as its own group', async () => {
+        const { app, make, leaderOf } = setup()
+        const target = make('orphan', 'default', 'deleted-leader')
+        const joiner = make('joiner')
+
+        const result = await patch(app, joiner.id, { action: 'join', leaderId: target.id })
+
+        expect(result).toEqual({ status: 200, body: { ok: true } })
+        expect(leaderOf(joiner.id)).toBe(target.id)
+        expect(leaderOf(target.id)).toBeUndefined()
+    })
+
+    it('does not clear a self-pointer on leave', async () => {
+        const { app, cache, leaderOf } = setup()
+        const session = cache.getOrCreateSession(
+            'self-pointer',
+            { path: '/tmp/project', host: 'localhost', flavor: 'claude', groupLeaderId: 'self-id' },
+            null,
+            'default',
+            undefined,
+            undefined,
+            undefined,
+            'self-id'
+        )
+
+        const result = await patch(app, session.id, { action: 'leave' })
+
+        expect(result.status).toBe(200)
+        expect(leaderOf(session.id)).toBe('self-id')
     })
 
     it('does not join a session from another namespace', async () => {
