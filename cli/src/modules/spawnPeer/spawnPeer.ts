@@ -561,6 +561,12 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
     if (options.agent && !(CREATABLE_AGENT_FLAVORS as readonly string[]).includes(options.agent)) {
         throw new SpawnPeerError('bad_args', `unsupported agent: ${options.agent}`)
     }
+    // Agents often pass MCP enum "default" from habit; treat as omit so hub/stock
+    // yolo wins. Do not put this in resolvePeerSpawnConfig — machine/New Session
+    // must keep an explicit native Default selection.
+    const peerPermissionMode = options.permissionMode === 'default'
+        ? undefined
+        : options.permissionMode
 
     const waitActiveSecs = options.waitActiveSecs ?? DEFAULT_WAIT_ACTIVE_SECS
     if (!Number.isFinite(waitActiveSecs) || waitActiveSecs <= 0) {
@@ -611,7 +617,7 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
         : await fetchHubPeerSpawnDefaults(apiUrl, jwt, http)
     const resolved = resolvePeerSpawnConfig({
         agent: options.agent,
-        permissionMode: options.permissionMode,
+        permissionMode: peerPermissionMode,
         model: options.model,
         effort: options.effort
     }, hubDefaults)
@@ -619,17 +625,18 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
     // Validate explicit permission against the resolved agent (hub default when
     // agent is omitted) — not a Claude preview before settings load. `yolo` names
     // the auto-approve intent; `resolved` already holds the agent's own mode for it.
+    // Use peerPermissionMode so MCP "default" (treated as omit) skips validation.
     const supportedModes = getPermissionModesForFlavor(resolved.agent)
-    const isYoloAlias = options.permissionMode === 'yolo'
+    const isYoloAlias = peerPermissionMode === 'yolo'
         && resolveHapiYoloPermissionMode(resolved.agent) !== null
     if (
-        options.permissionMode
+        peerPermissionMode
         && !isYoloAlias
-        && !supportedModes.includes(options.permissionMode)
+        && !supportedModes.includes(peerPermissionMode)
     ) {
         throw new SpawnPeerError(
             'bad_args',
-            `permission mode ${options.permissionMode} is not supported by ${resolved.agent} `
+            `permission mode ${peerPermissionMode} is not supported by ${resolved.agent} `
             + (supportedModes.length > 0 ? `(supported: ${supportedModes.join(', ')})` : '(omit the permission mode)')
         )
     }
