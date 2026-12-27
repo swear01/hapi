@@ -66,6 +66,78 @@ it('adds preferences_json to fcm_devices when upgrading a v37 database', () => {
     }
 })
 
+it('adds preferences_json to fcm_devices and backfills null session_jobs.run_id when upgrading a maintained v38 database', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hapi-maintained-v38-fcm-prefs-'))
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+        const path = join(dir, 'hub.db')
+        const seed = new Store(path)
+        const pushKey = Buffer.alloc(32, 9).toString('base64')
+        seed.fcm.upsertDevice('default', {
+            token: 'apns-maintained',
+            platform: 'ios',
+            deviceId: 'iphone-maintained',
+            pushKey
+        })
+        seed.close()
+
+        const maintainedV38 = new Database(path)
+        const now = Date.now()
+        maintainedV38.exec('ALTER TABLE fcm_devices DROP COLUMN preferences_json;')
+        maintainedV38.prepare(
+            `INSERT INTO sessions (id, namespace, tag, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)`
+        ).run('sess-1', 'default', 'tag-1', now, now)
+        maintainedV38.prepare(
+            `INSERT INTO session_jobs (session_id, job_key, label, status, heartbeat_at, started_at, updated_at, run_id)
+             VALUES (?, ?, ?, 'running', ?, ?, ?, NULL)`
+        ).run('sess-1', 'job-1', 'Job 1', now, now, now)
+        maintainedV38.exec('PRAGMA user_version = 38;')
+        maintainedV38.close()
+
+        const reopened = new Store(path)
+        try {
+            expect(log.mock.calls).toEqual([
+                ['[Store] Migrating database schema from v38 to v39...'],
+                ['[Store] Database schema migration complete (v38 to v39).']
+            ])
+            const internalDb = (reopened as unknown as { db: Database }).db
+            expect((internalDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(39)
+            const jobRow = internalDb.prepare(
+                'SELECT run_id FROM session_jobs WHERE session_id = ? AND job_key = ?'
+            ).get('sess-1', 'job-1') as { run_id: string | null }
+            expect(jobRow.run_id).toBeTruthy()
+            const devices = reopened.fcm.getDevicesByNamespace('default', ['ios'])
+            expect(devices).toHaveLength(1)
+            expect(devices[0]).toMatchObject({
+                token: 'apns-maintained',
+                deviceId: 'iphone-maintained',
+                pushKey,
+                preferences: null
+            })
+            reopened.fcm.upsertDevice('default', {
+                token: 'apns-maintained',
+                platform: 'ios',
+                deviceId: 'iphone-maintained',
+                pushKey,
+                preferences: { ready: false }
+            })
+            expect(reopened.fcm.getDevicesByNamespace('default', ['ios'])[0].preferences).toEqual({
+                ready: false,
+                permissionRequest: true,
+                inputRequest: true,
+                modelError: true
+            })
+        } finally {
+            reopened.close()
+        }
+    } finally {
+        log.mockRestore()
+        Bun.gc(true)
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+})
+
 function planUsesUninvokedLocalIndex(db: Database): boolean {
     const plan = db.prepare(`
         EXPLAIN QUERY PLAN
