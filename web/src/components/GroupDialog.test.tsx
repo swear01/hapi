@@ -49,6 +49,19 @@ describe('GroupDialog', () => {
         expect(screen.queryByRole('button', { name: 'Dissolve group' })).toBeNull()
     })
 
+    it('offers another group through its leader, not by adding that leader', () => {
+        const self = session('self', 'Me')
+        const leader = session('leader', 'Alpha')
+        const member = session('member', 'Member', 'leader')
+        const outside = session('outside', 'Outside')
+        renderDialog(self, [self, leader, member, outside])
+
+        expect(screen.getByRole('button', { name: /Alpha/ })).toBeInTheDocument()
+        expect(screen.getByRole('checkbox', { name: 'Member' })).toBeInTheDocument()
+        expect(screen.getByRole('checkbox', { name: 'Outside' })).toBeInTheDocument()
+        expect(screen.queryByRole('checkbox', { name: 'Alpha' })).toBeNull()
+    })
+
     it('joins the picked session', async () => {
         const self = session('self', 'Me')
         const other = session('other', 'Other')

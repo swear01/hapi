@@ -121,7 +121,14 @@ export function GroupDialog(props: {
         const targetLeader = storedLeaderId(row) ?? row.id
         return !leaderId || targetLeader !== leaderId
     })
-    const addTargets = others.filter(row => row.metadata?.groupLeaderId !== self.id)
+    // Adding a leader joins that whole group. Offer its members instead.
+    const leadersWithMembers = new Set(sessions.flatMap(row => {
+        const leader = storedLeaderId(row)
+        return leader ? [leader] : []
+    }))
+    const addTargets = others.filter(row =>
+        row.metadata?.groupLeaderId !== self.id && !leadersWithMembers.has(row.id)
+    )
 
     const refresh = async (ids: string[]) => {
         await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
@@ -134,11 +141,11 @@ export function GroupDialog(props: {
         setError(null)
         try {
             await action()
-            await refresh(ids)
         } catch (cause) {
             setError(apiErrorMessage(cause, t('dialog.group.error')))
-            await refresh(ids)
         } finally {
+            // A failed refresh must not mask the mutation or escape `void run(...)`.
+            await refresh(ids).catch(() => {})
             setPending(false)
         }
     }
@@ -162,7 +169,7 @@ export function GroupDialog(props: {
 
     return (
         <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
-            <DialogContent>
+            <DialogContent className="max-h-[90dvh] overflow-y-auto">
                 <DialogHeader>
                     <DialogTitle>{t('dialog.group.title')}</DialogTitle>
                 </DialogHeader>
