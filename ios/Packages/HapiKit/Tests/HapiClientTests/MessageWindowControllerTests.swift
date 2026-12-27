@@ -1,5 +1,5 @@
 import Foundation
-import HapiClient
+@testable import HapiClient
 import HapiProtocol
 import Testing
 
@@ -859,6 +859,153 @@ struct MessageWindowControllerTests {
         #expect(persisted.messages.map(\.id) == ["m-1", "m-2"])
     }
 
+    @Test func debouncedSnapshotWriteSerializesAgainstConcurrentUpdateAndFlush() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hapi-window-serialize-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let underlying = WindowSnapshotStore(directory: directory)
+        let gatedSnapshots = GatedWindowSnapshotStore(underlying: underlying)
+        let provider = GatedMessagesProvider()
+        let controller = MessageWindowController(
+            sessionId: "serialize-save",
+            provider: provider,
+            snapshotStore: gatedSnapshots,
+            persistDebounce: .milliseconds(10)
+        )
+
+        await controller.ingestSSEMessages([WindowMessage(wire: agentRow(id: "m-1", seq: 1, at: 1000))])
+        await gatedSnapshots.waitForStartedOperations(1)
+
+        // While the first debounced save is in flight, mutate and call flushPersistence().
+        await controller.ingestSSEMessages([WindowMessage(wire: agentRow(id: "m-2", seq: 2, at: 2000))])
+        let flushTask = Task { await controller.flushPersistence() }
+        // Give the actor a turn to queue the second save behind the active one.
+        _ = await controller.state
+
+        #expect(await gatedSnapshots.startedCount == 1)
+        #expect(await gatedSnapshots.maxConcurrent == 1)
+
+        await gatedSnapshots.releaseNext()
+        await flushTask.value
+
+        #expect(await gatedSnapshots.maxConcurrent == 1)
+        #expect(await gatedSnapshots.events == [
+            "save:m-1",
+            "save:m-1,m-2",
+        ])
+        let persisted = try #require(underlying.load(sessionId: "serialize-save"))
+        #expect(persisted.messages.map(\.id) == ["m-1", "m-2"])
+    }
+
+    @Test func inFlightSnapshotWriteDoesNotResurrectSnapshotDeletedByClear() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hapi-window-clear-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let underlying = WindowSnapshotStore(directory: directory)
+        let gatedSnapshots = GatedWindowSnapshotStore(underlying: underlying)
+        let provider = GatedMessagesProvider()
+        let controller = MessageWindowController(
+            sessionId: "serialize-clear",
+            provider: provider,
+            snapshotStore: gatedSnapshots,
+            persistDebounce: .milliseconds(10)
+        )
+
+        await controller.ingestSSEMessages([WindowMessage(wire: agentRow(id: "m-1", seq: 1, at: 1000))])
+        await gatedSnapshots.waitForStartedOperations(1)
+
+        await controller.clear()
+        let flushTask = Task { await controller.flushPersistence() }
+        _ = await controller.state
+        #expect(await gatedSnapshots.startedCount == 1)
+
+        await gatedSnapshots.releaseNext()
+        await flushTask.value
+
+        #expect(await gatedSnapshots.maxConcurrent == 1)
+        #expect(await gatedSnapshots.events == [
+            "save:m-1",
+            "delete",
+        ])
+        #expect(underlying.load(sessionId: "serialize-clear") == nil)
+    }
+
+    @Test func inFlightSnapshotWriteDoesNotResurrectSnapshotDeletedByEmptyPersist() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hapi-window-empty-delete-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let underlying = WindowSnapshotStore(directory: directory)
+        let gatedSnapshots = GatedWindowSnapshotStore(underlying: underlying)
+        let provider = GatedMessagesProvider()
+        let controller = MessageWindowController(
+            sessionId: "serialize-empty",
+            provider: provider,
+            snapshotStore: gatedSnapshots,
+            persistDebounce: .milliseconds(10)
+        )
+
+        await controller.appendOptimistic(localId: "local-1", text: "draft", createdAt: 1000)
+        await gatedSnapshots.waitForStartedOperations(1)
+
+        await controller.removeMessage(localIdOrId: "local-1")
+        let flushTask = Task { await controller.flushPersistence() }
+        _ = await controller.state
+        #expect(await gatedSnapshots.startedCount == 1)
+
+        await gatedSnapshots.releaseNext()
+        await flushTask.value
+
+        #expect(await gatedSnapshots.maxConcurrent == 1)
+        #expect(await gatedSnapshots.events == [
+            "save:local-1",
+            "delete",
+        ])
+        #expect(underlying.load(sessionId: "serialize-empty") == nil)
+    }
+
+    @Test func inFlightDeleteSerializesBeforeSubsequentSave() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hapi-window-delete-save-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let underlying = WindowSnapshotStore(directory: directory)
+        let gatedSnapshots = GatedWindowSnapshotStore(underlying: underlying)
+        let provider = GatedMessagesProvider()
+        let controller = MessageWindowController(
+            sessionId: "serialize-delete-save",
+            provider: provider,
+            snapshotStore: gatedSnapshots,
+            persistDebounce: .seconds(30)
+        )
+
+        await controller.appendOptimistic(localId: "local-1", text: "draft", createdAt: 1000)
+        let initialFlush = Task { await controller.flushPersistence() }
+        await gatedSnapshots.waitForStartedOperations(1)
+        await gatedSnapshots.releaseAll()
+        await initialFlush.value
+
+        // Removing the sole row starts an async delete; pause it mid-flight.
+        await gatedSnapshots.armGateForNextOperation()
+        await controller.removeMessage(localIdOrId: "local-1")
+        await gatedSnapshots.waitForStartedOperations(2)
+
+        await controller.ingestSSEMessages([WindowMessage(wire: agentRow(id: "m-2", seq: 2, at: 2000))])
+        let flushTask = Task { await controller.flushPersistence() }
+        _ = await controller.state
+        #expect(await gatedSnapshots.startedCount == 2)
+
+        await gatedSnapshots.releaseNext()
+        await flushTask.value
+
+        #expect(await gatedSnapshots.maxConcurrent == 1)
+        #expect(await gatedSnapshots.events == [
+            "save:local-1",
+            "delete",
+            "save:m-2",
+        ])
+        let persisted = try #require(underlying.load(sessionId: "serialize-delete-save"))
+        #expect(persisted.messages.map(\.id) == ["m-2"])
+    }
+
     // MARK: - Seed
 
     @Test func seedFromCarriesRowsAndOlderCursorButForcesALatestReset() async {
@@ -966,5 +1113,104 @@ actor GatedMessagesProvider: MessagesProviding {
         await withCheckedContinuation { continuation in
             requestWaiters.append((threshold, continuation))
         }
+    }
+}
+
+/// Snapshot store test seam that counts concurrent disk operations and lets
+/// tests pause an operation mid-flight to exercise actor reentrancy.
+private actor GatedWindowSnapshotStore: WindowSnapshotPersisting {
+    private let underlying: WindowSnapshotStore
+    private var gateFirstOperation: Bool
+    private var active = 0
+    private(set) var maxConcurrent = 0
+    private(set) var startedCount = 0
+    private(set) var events: [String] = []
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var startedWaiters: [(threshold: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    init(underlying: WindowSnapshotStore, gateInitially: Bool = true) {
+        self.underlying = underlying
+        self.gateFirstOperation = gateInitially
+    }
+
+    func armGateForNextOperation() {
+        gateFirstOperation = true
+    }
+
+    func releaseNext() {
+        if !waiters.isEmpty {
+            waiters.removeFirst().resume()
+        }
+    }
+
+    func releaseAll() {
+        gateFirstOperation = false
+        let all = waiters
+        waiters.removeAll()
+        for waiter in all {
+            waiter.resume()
+        }
+    }
+
+    func waitForStartedOperations(_ threshold: Int) async {
+        if startedCount >= threshold { return }
+        await withCheckedContinuation { continuation in
+            startedWaiters.append((threshold, continuation))
+        }
+    }
+
+    func persistSnapshot(sessionId: String, snapshot: PersistedMessageWindow, pruneNow: Bool) async {
+        let shouldWait = enterOperation("save:" + snapshot.messages.map(\.id).joined(separator: ","))
+        if shouldWait {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+        underlying.save(sessionId: sessionId, snapshot: snapshot, pruneNow: pruneNow)
+        exitOperation()
+    }
+
+    func removeSnapshot(sessionId: String) async {
+        let shouldWait = enterOperation("delete")
+        if shouldWait {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+        underlying.delete(sessionId: sessionId)
+        exitOperation()
+    }
+
+    nonisolated func removeSnapshotSync(sessionId: String) {
+        underlying.delete(sessionId: sessionId)
+    }
+
+    func pruneSnapshots() async {
+        underlying.prune()
+    }
+
+    private func enterOperation(_ label: String) -> Bool {
+        active += 1
+        maxConcurrent = max(maxConcurrent, active)
+        startedCount += 1
+        events.append(label)
+        var remaining: [(threshold: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in startedWaiters {
+            if waiter.threshold <= startedCount {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        startedWaiters = remaining
+        if gateFirstOperation {
+            gateFirstOperation = false
+            return true
+        }
+        return false
+    }
+
+    private func exitOperation() {
+        active -= 1
     }
 }

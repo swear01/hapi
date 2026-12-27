@@ -44,6 +44,37 @@ struct MessageWindowSyncError: Error, LocalizedError, Equatable {
     )
 }
 
+protocol WindowSnapshotPersisting: Sendable {
+    func persistSnapshot(sessionId: String, snapshot: PersistedMessageWindow, pruneNow: Bool) async
+    func removeSnapshot(sessionId: String) async
+    func removeSnapshotSync(sessionId: String)
+    func pruneSnapshots() async
+}
+
+extension WindowSnapshotStore: WindowSnapshotPersisting {
+    func persistSnapshot(sessionId: String, snapshot: PersistedMessageWindow, pruneNow: Bool) async {
+        await Task.detached(priority: .utility) {
+            self.save(sessionId: sessionId, snapshot: snapshot, pruneNow: pruneNow)
+        }.value
+    }
+
+    func removeSnapshot(sessionId: String) async {
+        await Task.detached(priority: .utility) {
+            self.delete(sessionId: sessionId)
+        }.value
+    }
+
+    func removeSnapshotSync(sessionId: String) {
+        self.delete(sessionId: sessionId)
+    }
+
+    func pruneSnapshots() async {
+        await Task.detached(priority: .utility) {
+            self.prune()
+        }.value
+    }
+}
+
 /// Per-session message window orchestration — the async half of the web
 /// reference `web/src/lib/message-window-store.ts`, driving the pure
 /// transitions in `MessageWindowLogic` over actor-isolated state. Mirrors
@@ -61,15 +92,20 @@ public actor MessageWindowController {
     /// `await` (SE-0306); cross-module callers go through the actor.
     public let sessionId: String
     private let provider: any MessagesProviding
-    private let snapshots: WindowSnapshotStore?
+    private let snapshots: (any WindowSnapshotPersisting)?
     private let historyRetentionLimit: Int
     private let persistDebounce: Duration
 
     private var stateValue: MessageWindowState
     private var observers: [UUID: AsyncStream<MessageWindowState>.Continuation] = [:]
     private var pendingPersist: PersistedMessageWindow?
+    private var pendingDelete = false
+    private var flushRequested = false
+    private var pendingPrune = false
+    private var isSavingWithoutPrune = false
     private var persistGeneration = 0
     private var persistTask: Task<Void, Never>?
+    private var diskTask: Task<Void, Never>?
     private var didWriteSnapshotOnce = false
 
     // MARK: - Lifecycle
@@ -85,6 +121,23 @@ public actor MessageWindowController {
         self.sessionId = sessionId
         self.provider = provider
         self.snapshots = snapshots
+        self.historyRetentionLimit = historyRetentionLimit
+        self.persistDebounce = persistDebounce
+        self.stateValue = initialState ?? MessageWindowLogic.createState(sessionId: sessionId)
+        self.stateValue.historyRetentionLimit = historyRetentionLimit
+    }
+
+    init(
+        sessionId: String,
+        provider: any MessagesProviding,
+        snapshotStore: (any WindowSnapshotPersisting)?,
+        initialState: MessageWindowState? = nil,
+        historyRetentionLimit: Int = MessageWindowConstants.historyWindowSize,
+        persistDebounce: Duration = .milliseconds(500)
+    ) {
+        self.sessionId = sessionId
+        self.provider = provider
+        self.snapshots = snapshotStore
         self.historyRetentionLimit = historyRetentionLimit
         self.persistDebounce = persistDebounce
         self.stateValue = initialState ?? MessageWindowLogic.createState(sessionId: sessionId)
@@ -871,7 +924,18 @@ public actor MessageWindowController {
         runningRunId = nil
         runningPrefersLatest = false
         trailingRequested = false
-        snapshots?.delete(sessionId: sessionId)
+        persistGeneration += 1
+        persistTask?.cancel()
+        persistTask = nil
+        pendingPersist = nil
+        flushRequested = false
+        pendingPrune = false
+        if diskTask != nil {
+            pendingDelete = true
+        } else {
+            pendingDelete = false
+            snapshots?.removeSnapshotSync(sessionId: sessionId)
+        }
         update { previous in
             var next = MessageWindowLogic.createState(sessionId: sessionId)
             next.syncGeneration = previous.syncGeneration + 1
@@ -930,51 +994,99 @@ public actor MessageWindowController {
         return status != "completed" && status != "failed"
     }
 
-    /// Flushes any debounced snapshot write to disk (app background / shutdown / tests).
+    /// Flushes any debounced snapshot write (or in-flight delete) to disk (app background / shutdown / tests).
     public func flushPersistence() async {
         persistTask?.cancel()
         persistTask = nil
-        await flushPendingPersistence(prune: true)
+        if pendingPersist != nil {
+            flushRequested = true
+            pendingPrune = true
+        } else if isSavingWithoutPrune {
+            pendingPrune = true
+        }
+        await enqueueDiskDrain()?.value
     }
 
     private func persist() {
-        guard let snapshots else { return }
+        guard snapshots != nil else { return }
         let state = stateValue
         persistGeneration += 1
         persistTask?.cancel()
         persistTask = nil
         if MessageWindowLogic.shouldPersist(state) {
+            pendingDelete = false
             pendingPersist = MessageWindowLogic.toPersisted(state)
+            flushRequested = false
             let delay = persistDebounce
+            let generation = persistGeneration
             persistTask = Task { [weak self] in
                 do {
                     try await Task.sleep(for: delay)
                 } catch {
-                    return // superseded by a newer persist() or flushPersistence()
+                    return // superseded by a newer persist(), clear(), or flushPersistence()
                 }
-                guard let self else { return }
-                let shouldPrune = await !self.didWriteSnapshotOnce
-                await self.flushPendingPersistence(prune: shouldPrune)
+                await self?.flushDebouncedPersistence(generation: generation)
             }
         } else {
             pendingPersist = nil
-            let id = sessionId
-            Task.detached(priority: .utility) {
-                snapshots.delete(sessionId: id)
-            }
+            flushRequested = false
+            pendingPrune = false
+            pendingDelete = true
+            _ = enqueueDiskDrain()
         }
     }
 
-    private func flushPendingPersistence(prune: Bool) async {
-        guard let snapshots, let snapshot = pendingPersist else { return }
-        let flushedGeneration = persistGeneration
-        let id = sessionId
-        await Task.detached(priority: .utility) {
-            snapshots.save(sessionId: id, snapshot: snapshot, pruneNow: prune)
-        }.value
-        didWriteSnapshotOnce = true
-        if persistGeneration == flushedGeneration {
+    private func flushDebouncedPersistence(generation: Int) async {
+        guard generation == persistGeneration else { return }
+        flushRequested = true
+        await enqueueDiskDrain()?.value
+    }
+
+    private func enqueueDiskDrain() -> Task<Void, Never>? {
+        if let diskTask {
+            return diskTask
+        }
+        guard snapshots != nil,
+              pendingDelete || (flushRequested && pendingPersist != nil) || pendingPrune else {
+            return nil
+        }
+        let task = Task {
+            await self.runDiskDrain()
+        }
+        diskTask = task
+        return task
+    }
+
+    private func runDiskDrain() async {
+        defer { diskTask = nil }
+        guard let snapshots else {
             pendingPersist = nil
+            pendingDelete = false
+            flushRequested = false
+            pendingPrune = false
+            return
+        }
+        let id = sessionId
+        while true {
+            if pendingDelete {
+                pendingDelete = false
+                pendingPrune = false
+                await snapshots.removeSnapshot(sessionId: id)
+            } else if flushRequested, let snapshot = pendingPersist {
+                pendingPersist = nil
+                flushRequested = false
+                let shouldPrune = pendingPrune || !didWriteSnapshotOnce
+                pendingPrune = false
+                isSavingWithoutPrune = !shouldPrune
+                await snapshots.persistSnapshot(sessionId: id, snapshot: snapshot, pruneNow: shouldPrune)
+                isSavingWithoutPrune = false
+                didWriteSnapshotOnce = true
+            } else if pendingPrune {
+                pendingPrune = false
+                await snapshots.pruneSnapshots()
+            } else {
+                break
+            }
         }
     }
 
