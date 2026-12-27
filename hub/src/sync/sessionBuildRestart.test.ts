@@ -138,6 +138,38 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () => 
         expect(world.calls).toEqual([])
     })
 
+    it('restarts on request at once, but asks before it interrupts something', async () => {
+        const restart = (id: string, force = false) => world.engine.restartSession(world.engine.getSession(id)!, force)
+        world.session('idle')
+        expect(await restart('idle')).toMatchObject({ type: 'success', sessionId: 'idle' })
+        expect(world.processes.get('idle')).toBe(NEW)
+
+        world.session('thinking')
+        world.heartbeat('thinking', true)
+        world.calls.length = 0
+        expect(await restart('thinking')).toEqual({ type: 'busy' })
+        expect(world.calls).toEqual([])
+        // A second tap joins the restart that is under way.
+        const results = await Promise.all([restart('thinking', true), restart('thinking', true)])
+        expect(results[0]).toMatchObject({ type: 'success' })
+        expect(world.calls).toEqual(['suspend:thinking', 'start:thinking'])
+
+        world.session('terminal', { startedBy: 'terminal' })
+        expect(await restart('terminal', true)).toMatchObject({ type: 'error', code: 'resume_unavailable' })
+    })
+
+    it('refuses even a forced restart while an attached job could be lost', async () => {
+        world.session('working')
+        world.engine.upsertSessionJob('working', 'batch', { label: 'worker', status: 'running' })
+        await world.pass(100)
+        for (const force of [false, true]) {
+            expect(await world.engine.restartSession(world.engine.getSession('working')!, force))
+                .toMatchObject({ type: 'error', message: expect.stringContaining('batch') })
+        }
+        expect(world.calls).toEqual([])
+        expect(world.store.sessionJobs.get('working', 'batch')?.status).toBe('running')
+    })
+
     it('waits while the session is in use, and starts counting again afterwards', async () => {
         const terminals = new Map([['terminal', 1]])
         world.engine.setOpenTerminalCounter((id) => terminals.get(id) ?? 0)
@@ -179,6 +211,7 @@ describe("restarting sessions on their runner's build (tiann/hapi#2057)", () => 
         world.session('legacy')
         world.supportsSuspend = false
         await world.pass(100)
+        expect((await world.engine.restartSession(world.engine.getSession('legacy')!, true)).type).toBe('error')
         expect(world.calls).toEqual([])
     })
 

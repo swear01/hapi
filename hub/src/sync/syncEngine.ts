@@ -3140,6 +3140,25 @@ export class SyncEngine {
         this.countOpenTerminals = count
     }
 
+    /**
+     * The operator's restart. Without `force` it answers `busy` when stopping the
+     * session would interrupt something.
+     */
+    async restartSession(session: Session, force: boolean): Promise<ReopenSessionResult | { type: 'busy' }> {
+        const running = this.restartTails.get(session.id)
+        if (running) return await running
+        const job = this.store.sessionJobs.getPrimaryRunning(session.id)
+        if (job) {
+            return { type: 'error', code: 'resume_unavailable',
+                message: `Restart blocked: job "${job.key}" could be interrupted. Wait for it to finish or verify and clear its stale meter.` }
+        }
+        if (!this.canBringBack(session)) {
+            return { type: 'error', message: 'Safe restart requires a connected runner and a session with suspend support. Nothing was stopped.', code: 'resume_unavailable' }
+        }
+        if (!force && !this.canRestartOnNewBuild(session)) return { type: 'busy' }
+        return await this.suspendAndReopen(session)
+    }
+
     /** Restart is a suspension, never an archive. Older clients do not have
      * this RPC: leave them alone rather than falling back to KillSession. */
     private suspendAndReopen(session: Session): Promise<ReopenSessionResult> {
