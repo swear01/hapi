@@ -470,3 +470,17 @@ describe('SessionActionMenu - icon sizing', () => {
         expect(unsized).toEqual([])
     })
 })
+
+describe('SessionActionMenu - group', () => {
+    it('shows Group only when the header passes a handler', () => {
+        const { unmount } = renderMenu()
+        expect(screen.queryByRole('menuitem', { name: 'Group…' })).toBeNull()
+        unmount()
+
+        const onGroup = vi.fn()
+        const { props } = renderMenu({ onGroup })
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Group…' }))
+        expect(onGroup).toHaveBeenCalledOnce()
+        expect(props.onClose).toHaveBeenCalledOnce()
+    })
+})

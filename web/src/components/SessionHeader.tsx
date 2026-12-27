@@ -10,6 +10,8 @@ import { SessionActionMenu } from '@/components/SessionActionMenu'
 import { SessionExportDialog } from '@/components/SessionExportDialog'
 import { RenameSessionDialog } from '@/components/RenameSessionDialog'
 import { LinkPrDialog } from '@/components/LinkPrDialog'
+import { GroupDialog } from '@/components/GroupDialog'
+import { DissolveGroupDialog } from '@/components/DissolveGroupDialog'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
 import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
@@ -22,6 +24,7 @@ import { useTranslation } from '@/lib/use-translation'
 import { AgentFlavorIcon } from '@/components/AgentFlavorIcon'
 import { isFastServiceTier } from '@/components/AssistantChat/codexFastMode'
 import { getSessionTitle } from '@/lib/sessionTitle'
+import { collectGroupMembers } from '@/lib/sessionGroups'
 import { getSessionProjectLabel, getSessionProjectPath } from '@/lib/sessionProjectLabel'
 import { useToast } from '@/lib/toast-context'
 import { queryKeys } from '@/lib/query-keys'
@@ -37,6 +40,7 @@ import {
 } from '@hapi/protocol'
 import { formatGithubPrChipDetailParts } from '@/components/SessionPrChip'
 import { useMachines } from '@/hooks/queries/useMachines'
+import { useSessions } from '@/hooks/queries/useSessions'
 import { useMachineLabels } from '@/hooks/useMachineLabels'
 import { formatAbsoluteDateTime, formatRelativeTime } from '@/lib/relativeTime'
 import { useSessionHeaderMetadata } from '@/hooks/useSessionHeaderMetadata'
@@ -267,6 +271,9 @@ export function SessionHeader(props: {
     const menuAnchorRef = useRef<HTMLButtonElement | null>(null)
     const [renameOpen, setRenameOpen] = useState(false)
     const [linkPrOpen, setLinkPrOpen] = useState(false)
+    const [groupOpen, setGroupOpen] = useState(false)
+    const [dissolveOpen, setDissolveOpen] = useState(false)
+    const { sessions: groupSessions, isLoading: groupSessionsLoading } = useSessions(api, { enabled: groupOpen || dissolveOpen })
     const [exportOpen, setExportOpen] = useState(false)
     const [archiveOpen, setArchiveOpen] = useState(false)
     const [deleteOpen, setDeleteOpen] = useState(false)
@@ -678,6 +685,7 @@ export function SessionHeader(props: {
                 sessionGlobalPinned={Boolean(session.globalPinned)}
                 onRename={() => setRenameOpen(true)}
                 onLinkPr={githubPrAwarenessEnabled ? () => setLinkPrOpen(true) : undefined}
+                onGroup={api ? () => setGroupOpen(true) : undefined}
                 linkedPr={linkedPr}
                 readTarget={session}
                 onToggleTranslateInput={inputTranslation.visible ? () => void handleToggleTranslateInput() : undefined}
@@ -729,6 +737,31 @@ export function SessionHeader(props: {
                 onRemovePrimary={primaryPrRef ? removePrimaryExternalRef : undefined}
                 isPending={isPending}
             />
+
+            {groupOpen ? (
+                <GroupDialog
+                    session={session}
+                    sessions={groupSessions}
+                    sessionsLoading={groupSessionsLoading}
+                    api={api}
+                    onClose={() => setGroupOpen(false)}
+                    onDissolve={() => {
+                        if (!groupSessions.some(row => row.id === session.id)) return
+                        setGroupOpen(false)
+                        setDissolveOpen(true)
+                    }}
+                />
+            ) : null}
+
+            {dissolveOpen && groupSessions.some(row => row.id === session.id) ? (
+                <DissolveGroupDialog
+                    leader={groupSessions.find(row => row.id === session.id)!}
+                    members={collectGroupMembers(groupSessions).get(session.id) ?? []}
+                    leaderTitle={title}
+                    api={api}
+                    onClose={() => setDissolveOpen(false)}
+                />
+            ) : null}
 
             <SessionExportDialog
                 isOpen={exportOpen}
