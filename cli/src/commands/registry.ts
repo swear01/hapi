@@ -51,6 +51,7 @@ const commandMap = new Map<string, () => Promise<CommandDefinition>>([
     ['set-mode', async () => (await import('./setMode')).setModeCommand],
     ...(['set-model', 'set-effort', 'rename', 'archive', 'delete', 'approve', 'deny'] as const).map((name) =>
         [name, async () => (await import('./sessionControl')).sessionControlCommand(name)] as const),
+    ['group', async () => (await import('./sessionGroup')).sessionGroupCommand],
     ['job', async () => (await import('./job')).jobCommand],
     ['usage', async () => (await import('./usage')).usageCommand]
 ])
