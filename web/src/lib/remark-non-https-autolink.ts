@@ -104,7 +104,7 @@ function visitAndLinkify(node: MdastNode, source: string): void {
         }
 
         if (child.type === 'text' && typeof child.value === 'string') {
-            const segments = linkifyText(child.value, source, getSourceSpan(child))
+            const segments = linkifyText(child, source, getSourceSpan(child))
             newChildren.push(...segments)
             continue
         }
@@ -121,9 +121,11 @@ function visitAndLinkify(node: MdastNode, source: string): void {
  * Split a raw text string around any `scheme://...` matches and return a
  * mixed array of text nodes and link nodes.
  */
-function linkifyText(text: string, source: string, span?: SourceSpan): MdastNode[] {
+function linkifyText(node: MdastNode, source: string, span?: SourceSpan): MdastNode[] {
+    const text = node.value ?? ''
     const matches = [...text.matchAll(new RegExp(NON_HTTPS_URI_RE))]
-    if (matches.length === 0) return [{ type: 'text', value: text }]
+    // Preserve identity (and source provenance) when there is no URI to link.
+    if (matches.length === 0) return [node]
 
     const result: MdastNode[] = []
     let lastIndex = 0
