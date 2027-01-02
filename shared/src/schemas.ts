@@ -49,7 +49,8 @@ export const OpencodeClearOperationSchema = z.object({
     replacementSessionId: z.string(),
     state: z.enum(['reserved', 'abort-needed', 'cleanup-confirmed', 'finalizing', 'pending', 'failed', 'completed', 'aborted']),
     updatedAt: z.number(),
-    error: z.string().optional()
+    error: z.string().optional(),
+    abortInvalidationPending: z.literal(true).optional()
 })
 export type OpencodeClearOperation = z.infer<typeof OpencodeClearOperationSchema>
 
@@ -68,6 +69,8 @@ export const WorktreeMetadataSchema = z.object({
     branch: z.string(),
     name: z.string(),
     worktreePath: z.string().optional(),
+    /** Cursor made this worktree itself: the session's `path` stays at the base checkout. */
+    cursorNative: z.boolean().optional(),
     createdAt: z.number().optional()
 })
 
@@ -289,6 +292,8 @@ export const MetadataSchema = z.object({
     agySessionId: z.string().optional(),
     /** Set while an agy session runs on `agy acp`; absent otherwise. */
     agyProtocol: z.literal('acp').optional(),
+    /** Mode ids advertised by agy ACP `session/new`/`session/load`/`session/resume`; gates agy-only modes such as `auto`. */
+    agyAvailableModes: z.array(z.string()).optional(),
     cursorSessionId: z.string().optional(),
     cursorSessionProtocol: z.enum(['acp', 'stream-json']).optional(),
     // Drives the web `CursorMigrationBanner`:
@@ -516,6 +521,36 @@ export const MetadataSchema = z.object({
 
 export type Metadata = z.infer<typeof MetadataSchema>
 
+/**
+ * One answer to a pending permission request. The CLI builds the list, already in
+ * display order; clients show it as is and reply with the chosen `id`.
+ */
+export const PermissionOptionSchema = z.object({
+    id: z.string().min(1),
+    // Reply route: 'allow' uses /approve, the others use /deny.
+    kind: z.enum(['allow', 'deny', 'abort']),
+    // The agent's own wording, or English text when `action` is set.
+    label: z.string(),
+    // Set when HAPI words the option, so that clients can translate it. A client
+    // that does not know the value shows `label`.
+    action: z.string().optional(),
+    // How long the answer lasts. 'permanent' outlives the session.
+    scope: z.enum(['once', 'session', 'permanent']).optional(),
+    // What 'allow_rules' covers, for example `npm run *`.
+    rules: z.array(z.string()).optional()
+})
+
+export type PermissionOption = z.infer<typeof PermissionOptionSchema>
+
+/** `action` values that clients translate. */
+export type PermissionOptionAction =
+    | 'allow'
+    | 'allow_rules'
+    | 'allow_same_request'
+    | 'allow_edits'
+    | 'deny'
+    | 'abort'
+
 export const AgentStateRequestSchema = z.object({
     tool: z.string(),
     // Correlation only; replies use the request map key, never this tool id.
@@ -525,6 +560,8 @@ export const AgentStateRequestSchema = z.object({
     arguments: z.unknown(),
     // The producer matched this input to an observed transcript tool call.
     inputInTranscript: z.boolean().optional(),
+    // Absent from older CLIs and for questions; clients then use their built-in buttons.
+    options: z.array(PermissionOptionSchema).optional(),
     createdAt: z.number().nullish()
 })
 
@@ -575,6 +612,9 @@ export const AgentStateSchema = z.object({
             placement: z.enum(['aboveEditor', 'belowEditor'])
         })).nullish()
     }).nullish(),
+    // Status lines of Claude Code plugins, keyed by plugin name. Absent unless
+    // a plugin shows one.
+    claudePluginStatus: z.record(z.string(), z.string()).nullish(),
     requests: z.record(z.string(), AgentStateRequestSchema).nullish(),
     completedRequests: z.record(z.string(), AgentStateCompletedRequestSchema).nullish()
 })
@@ -1109,6 +1149,16 @@ const SessionChangedSchema = SessionEventBaseSchema.extend({
     sessionId: z.string()
 })
 
+export const SessionScheduleSchema = z.object({
+    futureScheduledMessageCount: z.number().int().nonnegative(),
+    nextScheduledAt: z.number().nullable()
+})
+export type SessionSchedule = z.infer<typeof SessionScheduleSchema>
+
+const SessionScheduleChangedSchema = SessionChangedSchema.extend({
+    sessionSchedule: SessionScheduleSchema.optional()
+})
+
 const MachineChangedSchema = SessionEventBaseSchema.extend({
     machineId: z.string()
 })
@@ -1126,7 +1176,7 @@ export const SyncEventSchema = z.discriminatedUnion('type', [
         type: z.literal('session-removed'),
         sessionId: z.string()
     }),
-    SessionChangedSchema.extend({
+    SessionScheduleChangedSchema.extend({
         type: z.literal('message-received'),
         message: DecryptedMessageSchema
     }),
@@ -1144,8 +1194,11 @@ export const SyncEventSchema = z.discriminatedUnion('type', [
         reason: z.literal('rewind').optional(),
         truncateFromLocalId: z.string().min(1).optional()
     }),
-    SessionChangedSchema.extend({
+    SessionScheduleChangedSchema.extend({
         type: z.literal('scheduled-matured')
+    }),
+    SessionScheduleChangedSchema.extend({
+        type: z.literal('session-schedule-updated')
     }),
     SessionChangedSchema.extend({
         type: z.literal('session-ended'),
@@ -1172,24 +1225,24 @@ export const SyncEventSchema = z.discriminatedUnion('type', [
             url: z.string()
         })
     }),
-    SessionChangedSchema.extend({
+    SessionScheduleChangedSchema.extend({
         type: z.literal('messages-consumed'),
         localIds: z.array(z.string()),
         invokedAt: z.number(),
         // True when messages were steered into an active turn (not a normal queue drain).
         steered: z.boolean().optional()
     }),
-    SessionChangedSchema.extend({
+    SessionScheduleChangedSchema.extend({
         type: z.literal('messages-indeterminate'),
         localIds: z.array(z.string()),
         // Older clients conservatively retain the unresolved row.
         dispatching: z.literal(true).optional()
     }),
-    SessionChangedSchema.extend({
+    SessionScheduleChangedSchema.extend({
         type: z.literal('messages-requeued'),
         localIds: z.array(z.string())
     }),
-    SessionChangedSchema.extend({
+    SessionScheduleChangedSchema.extend({
         type: z.literal('message-cancelled'),
         messageId: z.string(),
         localId: z.string().optional()
@@ -1217,6 +1270,29 @@ export const SyncEventSchema = z.discriminatedUnion('type', [
 ])
 
 export type SyncEvent = z.infer<typeof SyncEventSchema>
+
+type SessionScheduleEvent = Extract<SyncEvent, { sessionSchedule?: SessionSchedule }>
+type ScheduledMessageReceived = Extract<SessionScheduleEvent, { type: 'message-received' }> & {
+    message: { scheduledAt: number }
+}
+
+export function affectsSessionSchedule(
+    event: SyncEvent
+): event is Exclude<SessionScheduleEvent, { type: 'message-received' }> | ScheduledMessageReceived {
+    switch (event.type) {
+        case 'message-received':
+            return event.message.scheduledAt != null
+        case 'messages-consumed':
+        case 'messages-indeterminate':
+        case 'messages-requeued':
+        case 'message-cancelled':
+        case 'scheduled-matured':
+        case 'session-schedule-updated':
+            return true
+        default:
+            return false
+    }
+}
 
 export const CancelMessageResponseSchema = z.discriminatedUnion('status', [
     z.object({ status: z.literal('cancelled'), localId: z.string().nullable() }),

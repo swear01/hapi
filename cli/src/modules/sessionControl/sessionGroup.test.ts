@@ -25,12 +25,13 @@ describe('sessionGroup', () => {
     it.each<[GroupChange, unknown]>([
         [{ action: 'join', target: 'lead' }, { action: 'join', leaderId: 'lead-1' }],
         [{ action: 'leave' }, { action: 'leave' }],
-        [{ action: 'promote' }, { action: 'promoteLeader' }]
+        [{ action: 'join', target: 'member' }, { action: 'join', leaderId: 'lead-1' }],
+        [{ action: 'ungroup' }, { action: 'ungroup' }]
     ])('sends %o', async (change, data) => {
         const { request, options } = setup()
 
         await sessionGroup('solo', change, options)
 
-        expect(request).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://hub.test/api/sessions/solo-1/group', data }))
+        expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: 'post', url: 'http://hub.test/api/sessions/solo-1/group', data }))
     })
 })

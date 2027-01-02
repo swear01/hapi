@@ -36,7 +36,7 @@ function createFakeSession() {
         session,
         queueItems,
         getAgentState: () => agentState,
-        deliverRpcResponse: (r: { id: string; approved?: boolean; allowTools?: string[]; answers?: Record<string, string[]> }) => rpcHandler!(r),
+        deliverRpcResponse: (r: { id: string; approved?: boolean; optionId?: string; allowTools?: string[]; answers?: Record<string, string[]>; mode?: string }) => rpcHandler!(r),
     };
 }
 
@@ -436,6 +436,64 @@ describe('PermissionHandler — tool call tracking', () => {
         await expect(second).resolves.toMatchObject({ behavior: 'deny' });
     });
 
+    it('applies a session grant to the requests already waiting', async () => {
+        const { session, getAgentState, deliverRpcResponse } = createFakeSession();
+        const handler = new PermissionHandler(session);
+
+        const granted = requestPermission(handler, 'Bash', { command: 'npm test' }, 'tc-1');
+        const covered = requestPermission(handler, 'Bash', { command: 'npm run lint' }, 'tc-2');
+        void requestPermission(handler, 'Bash', { command: 'rm -rf build' }, 'tc-3');
+        void requestPermission(handler, 'AskUserQuestion', { questions: [] }, 'tc-4');
+        void requestPermission(handler, 'ExitPlanMode', { plan: 'test' }, 'tc-5');
+
+        await deliverRpcResponse({ id: 'tc-1', approved: true, allowTools: ['Bash(npm:*)'] });
+
+        await expect(granted).resolves.toMatchObject({ behavior: 'allow' });
+        await expect(covered).resolves.toEqual({ behavior: 'allow', updatedInput: { command: 'npm run lint' } });
+        expect(getAgentState().completedRequests?.['tc-2']).toMatchObject({ status: 'approved' });
+        expect(Object.keys(getAgentState().requests ?? {})).toEqual(['tc-3', 'tc-4', 'tc-5']);
+
+        await deliverRpcResponse({ id: 'tc-3', approved: true, mode: 'bypassPermissions' });
+        expect(Object.keys(getAgentState().requests ?? {})).toEqual(['tc-4', 'tc-5']);
+    });
+
+    it('applies a mode picked while requests wait once one of them is approved', async () => {
+        const { session, getAgentState, deliverRpcResponse } = createFakeSession();
+        const handler = new PermissionHandler(session);
+
+        void requestPermission(handler, 'Edit', { file_path: '/tmp/a.txt' }, 'tc-1');
+        const covered = requestPermission(handler, 'Edit', { file_path: '/tmp/b.txt' }, 'tc-2');
+        void requestPermission(handler, 'Bash', { command: 'npm test' }, 'tc-3');
+
+        // The session mode picker sets the mode without answering a request.
+        session.setPermissionMode('acceptEdits');
+        await deliverRpcResponse({ id: 'tc-1', approved: true });
+
+        expect(Object.keys(getAgentState().requests ?? {})).toEqual(['tc-3']);
+        await expect(covered).resolves.toMatchObject({ behavior: 'allow' });
+    });
+
+    it('does not show a request Claude withdrew while its tool call was looked up', async () => {
+        vi.useFakeTimers();
+        try {
+            const { session, getAgentState } = createFakeSession();
+            const handler = new PermissionHandler(session);
+            const controller = new AbortController();
+
+            // No tool_use_id and no tool call yet, so the lookup is retried.
+            const result = handler.handleToolCall('Bash', { command: 'ls' }, { permissionMode: 'default' } as any, { signal: controller.signal });
+            const rejection = expect(result).rejects.toThrow('Permission request aborted');
+            controller.abort();
+            handler.onMessage(toolUse('tc-1', 'Bash', { command: 'ls' }));
+            await vi.advanceTimersByTimeAsync(1000);
+
+            expect(getAgentState().requests).toEqual({});
+            await rejection;
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('does not resolve a request to a call that already finished', async () => {
         vi.useFakeTimers();
         try {
@@ -471,5 +529,73 @@ describe('PermissionHandler — tool call tracking', () => {
         expect(ids).toHaveLength(1000);
         expect(ids[0]).toBe('tc-5');
         expect(ids[999]).toBe('tc-1004');
+    });
+});
+
+describe('PermissionHandler — rules suggested by Claude', () => {
+    const suggest = (toolName: string, ruleContent: string) => ({
+        type: 'addRules', rules: [{ toolName, ruleContent }], behavior: 'allow', destination: 'localSettings'
+    });
+    const ask = (handler: PermissionHandler, id: string, toolName: string, permissionSuggestions?: unknown, input: unknown = {}) => handler.handleToolCall(
+        toolName, input, { permissionMode: 'default' } as any,
+        { signal: new AbortController().signal, toolUseId: id, permissionSuggestions }
+    );
+
+    it('grants the offered rules for the session and keeps them until the conversation ends', async () => {
+        const { session, getAgentState, deliverRpcResponse } = createFakeSession();
+        const handler = new PermissionHandler(session);
+        const result = ask(handler, 'tc-1', 'Bash', [
+            suggest('Bash', 'echo "(a, b)" *'), suggest('Read', '//x/**'), { type: 'setMode', mode: 'acceptEdits', destination: 'session' }
+        ]);
+        expect(getAgentState().requests?.['tc-1'].options?.map(({ id, rules }) => ({ id, rules }))).toEqual([
+            { id: 'hapi:allow', rules: undefined },
+            { id: 'hapi:allow_rules', rules: ['echo "(a, b)" *', 'Read(//x/**)'] },
+            { id: 'hapi:deny', rules: undefined }
+        ]);
+
+        await deliverRpcResponse({ id: 'tc-1', approved: true, optionId: 'hapi:allow_rules' });
+        expect(await result).toMatchObject({
+            behavior: 'allow',
+            updatedPermissions: [{
+                type: 'addRules', behavior: 'allow', destination: 'session',
+                rules: [{ toolName: 'Bash', ruleContent: 'echo "(a, b)" *' }, { toolName: 'Read', ruleContent: '//x/**' }]
+            }]
+        });
+
+        handler.reset();
+        expect(handler.getGrantedRules()).toEqual(['Bash(echo "\\(a, b\\)" *)', 'Read(//x/**)']);
+        handler.forgetGrants();
+        expect(handler.getGrantedRules()).toEqual([]);
+    });
+
+    it('remembers the exact command when Claude would still ask for the directory, except in plan mode', async () => {
+        const { session, getAgentState, deliverRpcResponse } = createFakeSession();
+        const handler = new PermissionHandler(session);
+        const optionIds = (id: string) => getAgentState().requests?.[id].options?.map((option) => option.id);
+
+        const input = { command: 'touch /x/a\ntouch /x/b' };
+        const suggestions = [suggest('Bash', 'touch /x/a'), { type: 'addDirectories', directories: ['/x'], destination: 'session' }];
+        const first = ask(handler, 'tc-1', 'Bash', suggestions, input);
+        expect(optionIds('tc-1')).toEqual(['hapi:allow', 'hapi:allow_same_request', 'hapi:deny']);
+        await deliverRpcResponse({ id: 'tc-1', approved: true, optionId: 'hapi:allow_same_request' });
+        expect(await first).toEqual({ behavior: 'allow', updatedInput: input });
+        handler.reset();
+        expect((await ask(handler, 'tc-3', 'Bash', suggestions, input)).behavior).toBe('allow');
+
+        handler.handleModeChange('plan');
+        void ask(handler, 'tc-4', 'Bash', suggestions, input);
+        expect(optionIds('tc-4')).toEqual(['hapi:allow', 'hapi:deny']);
+    });
+
+    it('switches mode for file edits', async () => {
+        const { session, getAgentState, deliverRpcResponse } = createFakeSession();
+        const handler = new PermissionHandler(session);
+        const optionIds = (id: string) => getAgentState().requests?.[id].options?.map((option) => option.id);
+
+        const edit = ask(handler, 'tc-2', 'Write');
+        expect(optionIds('tc-2')).toEqual(['hapi:allow', 'hapi:allow_edits', 'hapi:deny']);
+        await deliverRpcResponse({ id: 'tc-2', approved: true, optionId: 'hapi:allow_edits' });
+        expect((await edit).behavior).toBe('allow');
+        expect(session.getPermissionMode()).toBe('acceptEdits');
     });
 });

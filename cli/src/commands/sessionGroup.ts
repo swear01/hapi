@@ -7,12 +7,12 @@ import type { CommandDefinition } from './types'
 const USAGE = `  hapi group <session>                Show its group
   hapi group join <session> <target>  Move it into the group of <target>
   hapi group leave <session>          Take it out of its group
-  hapi group promote <session>        Make this member the leader`
+  hapi group ungroup <session>        Release all members of this leader`
 
 function parse([first, second, third, ...rest]: string[]): { session: string; change: GroupChange | null } | null {
     if (!first || rest.length > 0) return null
     if (first === 'join') return second && third ? { session: second, change: { action: 'join', target: third } } : null
-    if (first === 'leave' || first === 'promote') return second && !third ? { session: second, change: { action: first } } : null
+    if (first === 'leave' || first === 'ungroup') return second && !third ? { session: second, change: { action: first } } : null
     return second ? null : { session: first, change: null }
 }
 
@@ -29,7 +29,7 @@ ${USAGE}
 
 ${chalk.bold('Notes:')}
   <session> and <target> are ids or unique id prefixes.
-  Groups have two levels. A leader that joins another group brings its members along.
+  Groups have two levels. Ungroup a leader with members before it joins another group.
 `)
             return
         }

@@ -10,7 +10,7 @@ import type { ApiClient } from '@/api/client'
 import { saveDraft, clearDraft, getDraft, getDraftRevision } from '@/lib/composer-drafts'
 import { sendVoiceMessage } from '@/lib/dictationSend'
 import type { ConversationStatus } from '@/realtime/types'
-import { appendTranscript, recoverFailedVoiceSend, transferVoiceDraftAfterSend, type DictationPendingSendOptions } from './useDictation'
+import { appendTranscript, appendTranscriptToDraft, recoverFailedVoiceSend, transferVoiceDraftAfterSend, type DictationPendingSendOptions } from './useDictation'
 import {
     startBrowserLocalTranscription,
     startDeepgramRealtimeTranscription,
@@ -18,6 +18,9 @@ import {
     type RealtimeTranscriptionCallbacks,
     type RealtimeTranscriptionSession
 } from './realtimeTranscription'
+
+// ElevenLabs commits by itself after about 36 seconds of audio.
+const ELEVENLABS_AUTO_COMMIT_MIN_MS = 30_000
 
 function realtimeBrowserSupport(provider: TranscriptionProvider | null): boolean {
     if (typeof navigator === 'undefined') return false
@@ -65,7 +68,9 @@ export function useRealtimeDictation(config: {
 
     const sendOnFinishRef = useRef<{ sessionId: string; initialText: string; draftAtStart: string; draftRevisionAtStart: number; deliveryMode?: MessageDeliveryMode; options: DictationPendingSendOptions } | null>(null)
 
-    const finish = useCallback(async (text: string) => {
+    const insertSessionIdRef = useRef<string | null>(null)
+
+    const finish = useCallback(async (text: string, incomplete = false) => {
         const pendingSend = sendOnFinishRef.current
         sendOnFinishRef.current = null
         updatePartial('')
@@ -130,7 +135,15 @@ export function useRealtimeDictation(config: {
             }
         } else if (mountedRef.current) {
             onFinalTranscriptRef.current(text)
+            // Send with an attachment submits only a finished transcript.
+            if (incomplete && insertSessionIdRef.current) {
+                setError('The transcript may be incomplete. Check it, then send.')
+                setStatus('error')
+                return
+            }
             setStatus('disconnected')
+        } else if (insertSessionIdRef.current) {
+            appendTranscriptToDraft(insertSessionIdRef.current, text)
         }
         if (mountedRef.current) {
             setStatus('disconnected')
@@ -152,6 +165,10 @@ export function useRealtimeDictation(config: {
                 draftAtStart: pendingSend.draftAtStart,
                 draftRevisionAtStart: pendingSend.draftRevisionAtStart,
             })
+        } else if (mountedRef.current && partialRef.current) {
+            // Keep what was heard before the failure.
+            onFinalTranscriptRef.current(partialRef.current)
+            updatePartial('')
         }
         elevenLabsActiveRef.current = false
         resolveElevenLabsCommitRef.current?.()
@@ -161,13 +178,14 @@ export function useRealtimeDictation(config: {
         if (!mountedRef.current) return
         setError(value instanceof Error ? value.message : 'Transcription failed')
         setStatus('error')
-    }, [config.getCurrentText])
+    }, [config.getCurrentText, updatePartial])
 
     const start = useCallback(async () => {
         if (!supported || !config.api || !config.provider || status === 'connecting' || status === 'connected') return
         const operation = ++operationRef.current
         const controller = new AbortController()
         startAbortRef.current = controller
+        insertSessionIdRef.current = null
         const provider = config.provider
         const language = localStorage.getItem('hapi-voice-lang') || undefined
         setError(null)
@@ -181,8 +199,8 @@ export function useRealtimeDictation(config: {
             onPartial: (text) => {
                 if (operationRef.current === operation) updatePartial(text)
             },
-            onFinal: (text) => {
-                if (operationRef.current === operation) finish(text)
+            onFinal: (text, incomplete) => {
+                if (operationRef.current === operation) finish(text, incomplete)
             },
             onError: (realtimeError) => {
                 if (operationRef.current === operation) fail(realtimeError)
@@ -203,17 +221,32 @@ export function useRealtimeDictation(config: {
                     microphone: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
                 })
                 elevenLabsRef.current = elevenLabs
+                // The service also commits long recordings by itself, so only a
+                // commit received after stop() ends the dictation.
+                let committedText = ''
+                let stopping = false
+                let segmentStartedAt = Date.now()
                 elevenLabs.on(RealtimeEvents.SESSION_STARTED, () => {
+                    segmentStartedAt = Date.now()
                     if (mountedRef.current && elevenLabsActiveRef.current) setStatus('connected')
                 })
                 elevenLabs.on(RealtimeEvents.PARTIAL_TRANSCRIPT, ({ text }) => {
-                    if (elevenLabsActiveRef.current && elevenLabsRef.current === elevenLabs) updatePartial(text)
+                    if (elevenLabsActiveRef.current && elevenLabsRef.current === elevenLabs) updatePartial(appendTranscript(committedText, text))
                 })
                 elevenLabs.on(RealtimeEvents.COMMITTED_TRANSCRIPT, ({ text }) => {
                     if (!elevenLabsActiveRef.current || elevenLabsRef.current !== elevenLabs) return
+                    committedText = appendTranscript(committedText, text)
+                    const segmentMs = Date.now() - segmentStartedAt
+                    segmentStartedAt = Date.now()
+                    // After stop(), a commit that ends a long segment may still be
+                    // the service's own. Ours then follows; stop() waits for it until its deadline.
+                    if (!stopping || segmentMs >= ELEVENLABS_AUTO_COMMIT_MIN_MS) {
+                        updatePartial(committedText)
+                        return
+                    }
                     elevenLabsFinalizedRef.current = true
                     elevenLabsActiveRef.current = false
-                    void finish(text)
+                    void finish(committedText)
                     resolveElevenLabsCommitRef.current?.()
                     resolveElevenLabsCommitRef.current = null
                 })
@@ -237,6 +270,7 @@ export function useRealtimeDictation(config: {
                 })
                 sessionRef.current = {
                     stop: async () => {
+                        stopping = true
                         if (mountedRef.current) setStatus('connecting')
                         const committed = new Promise<void>((resolve) => {
                             resolveElevenLabsCommitRef.current = resolve
@@ -248,7 +282,7 @@ export function useRealtimeDictation(config: {
                                 new Promise<void>((resolve) => setTimeout(resolve, 2_500))
                             ])
                         } finally {
-                            if (elevenLabsActiveRef.current && !elevenLabsFinalizedRef.current) finish(partialRef.current)
+                            if (elevenLabsActiveRef.current && !elevenLabsFinalizedRef.current) finish(partialRef.current, true)
                             elevenLabsActiveRef.current = false
                             resolveElevenLabsCommitRef.current = null
                             elevenLabs.close()
@@ -317,6 +351,11 @@ export function useRealtimeDictation(config: {
         await stop()
     }, [stop])
 
+    const stopAndInsert = useCallback(async (sessionId: string) => {
+        insertSessionIdRef.current = sessionId
+        await stop()
+    }, [stop])
+
     const toggle = useCallback(async () => {
         if (status === 'connected' || status === 'connecting') await stop()
         else await start()
@@ -326,7 +365,7 @@ export function useRealtimeDictation(config: {
         mountedRef.current = true
         return () => {
             mountedRef.current = false
-            if (sendOnFinishRef.current) return
+            if (sendOnFinishRef.current || insertSessionIdRef.current) return
             operationRef.current += 1
             startAbortRef.current?.abort()
             startAbortRef.current = null
@@ -339,5 +378,5 @@ export function useRealtimeDictation(config: {
         }
     }, [])
 
-    return { supported, status, error, partialTranscript, toggle, stopAndSend }
+    return { supported, status, error, partialTranscript, toggle, stopAndSend, stopAndInsert }
 }

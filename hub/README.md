@@ -75,7 +75,7 @@ provider. See the
 - `HAPI_LISTEN_PORT` - HTTP port (default: 3006).
 - `CORS_ORIGINS` - Comma-separated origins, or `*`.
 - `HAPI_HOME` - Data directory (default: ~/.hapi).
-- `DB_PATH` - SQLite database path (default: HAPI_HOME/hapi.db).
+- `DB_PATH` - SQLite database path (default: HAPI_HOME/hapi.db). A database created before the hub could shrink it is rewritten once at startup (needs free disk for two copies; skipped otherwise).
 - `TELEGRAM_NOTIFICATION` - Enable/disable Telegram notifications (default: true).
 - `HAPI_RELAY_API` - Relay API domain (default: relay.hapi.run).
 - `HAPI_RELAY_AUTH` - Explicit relay auth key. By default the hub obtains and persists an individually revocable key from the relay. A persisted key rejected with HTTP 403 is discarded and reissued once; an explicitly configured environment key must be updated manually.
@@ -194,7 +194,9 @@ for request/response shapes and error semantics, and `src/web/routes/` for all e
 
 ### Storage (`src/web/routes/storage.ts`)
 
-- `GET /api/storage/sqlite` - SQLite database/WAL/SHM sizes for the owner namespace.
+- `GET /api/storage/sqlite` - SQLite database/WAL/SHM sizes for the owner namespace (used by the native apps).
+- `GET /api/storage/usage` - Database size, free disk space, and the message size and last use of every session. Starts a background measurement when the last one is over 10 minutes old.
+- `POST /api/storage/cleanup` - Delete the given sessions. Those that are not archived, are pinned, have a running job, or were used within the given number of days are kept. Runs in the background; `GET /api/storage/usage` reports progress.
 
 ### Git/Files (`src/web/routes/git.ts`)
 
@@ -335,6 +337,18 @@ inside agent messages (giant tool output) are head+tail truncated at ingest,
 and payloads ≥256 chars are zstd-compressed (TEXT = plaintext JSON, BLOB =
 zstd). User prompts are never truncated — queued rows are delivered to the CLI
 verbatim.
+
+Sessions idle for more than 7 days are packed in the background
+(`src/store/messagePacker.ts`): consecutive messages move into
+`message_packs.data`, one zstd frame (level 9, with checksum) of up to 4 MB of
+JSON lines, and their `content` becomes `pack:<pack id>:<byte offset>:<byte length>`.
+Messages up to the first conversation message stay as they are, because every
+hub start reads them. Every read goes through `decodeMessageContent`, so nothing else changes. Triggers
+delete a pack with the last message that refers to it. To read a pack without HAPI:
+
+```bash
+sqlite3 hapi.db "SELECT hex(data) FROM message_packs WHERE id = 1" | xxd -r -p | zstd -dc
+```
 
 Maintenance scripts (run with the hub stopped before swapping files):
 

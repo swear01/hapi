@@ -1,3 +1,4 @@
+import { compareSessionsByOrderKeyDesc } from '@hapi/protocol'
 import type { SessionSummary } from '@/types/api'
 import { hasAgentForegroundWork, hasInProgressJobSession } from '@/lib/sessionInProgress'
 
@@ -6,17 +7,6 @@ import { hasAgentForegroundWork, hasInProgressJobSession } from '@/lib/sessionIn
  * (`metadata.groupLeaderId`, written by the hub). The list nests members under
  * their leader instead of showing them as rows of their own.
  */
-
-/** A self-pointer is not membership; the row is its own leader. */
-export function groupLeaderIdOf(session: {
-    id: string
-    metadata?: { groupLeaderId?: string | null } | null
-}): string | undefined {
-    const leaderId = session.metadata?.groupLeaderId
-    if (!leaderId || leaderId === session.id) return undefined
-    return leaderId
-}
-
 export type SessionGroupLayout = {
     /** Rows the list sections work with: ungrouped sessions and leaders. */
     topLevel: SessionSummary[]
@@ -66,12 +56,12 @@ function resolveLeader(
 ): SessionSummary | null {
     // A globally pinned member stays in the pinned section where it was put.
     if (session.globalPinned) return null
-    const leaderId = groupLeaderIdOf(session)
-    if (!leaderId) return null
+    const leaderId = session.metadata?.groupLeaderId
+    if (!leaderId || leaderId === session.id) return null
     const leader = knownById.get(leaderId)
     // A deleted or hidden leader leaves the member as an ordinary row. A leader
     // that is itself a member would hide its own members, so it does not count.
-    if (!leader || groupLeaderIdOf(leader)) return null
+    if (!leader || leader.metadata?.groupLeaderId) return null
     return leader
 }
 
@@ -79,8 +69,8 @@ function resolveLeader(
 export function collectGroupMembers(sessions: readonly SessionSummary[]): Map<string, SessionSummary[]> {
     const membersByLeader = new Map<string, SessionSummary[]>()
     for (const session of sessions) {
-        const leaderId = groupLeaderIdOf(session)
-        if (!leaderId) continue
+        const leaderId = session.metadata?.groupLeaderId
+        if (!leaderId || leaderId === session.id) continue
         const members = membersByLeader.get(leaderId)
         if (members) members.push(session)
         else membersByLeader.set(leaderId, [session])
@@ -131,4 +121,28 @@ export function summarizeGroupMembers(
         if (isUnread(member)) status.unread += 1
     }
     return status
+}
+
+export type GroupTarget = {
+    session: SessionSummary
+    memberCount: number
+}
+
+/**
+ * Where a session can move: sessions that already lead a group first, newest
+ * first within each part.
+ */
+export function listGroupTargets(
+    sessions: readonly SessionSummary[],
+    session: SessionSummary
+): GroupTarget[] {
+    const membersByLeader = collectGroupMembers(sessions)
+    return sessions
+        .filter(entry => entry.id !== session.id
+            && entry.id !== session.metadata?.groupLeaderId
+            && entry.metadata?.lifecycleState !== 'archived'
+            && !entry.metadata?.groupLeaderId)
+        .map(entry => ({ session: entry, memberCount: membersByLeader.get(entry.id)?.length ?? 0 }))
+        .sort((a, b) => Number(b.memberCount > 0) - Number(a.memberCount > 0)
+            || compareSessionsByOrderKeyDesc(a.session, b.session))
 }

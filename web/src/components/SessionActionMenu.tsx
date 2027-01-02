@@ -4,7 +4,7 @@ import { safeCopyToClipboard } from '@/lib/clipboard'
 import { buildSessionReferenceText } from '@/lib/sessionReference'
 import { usePlatform } from '@/hooks/usePlatform'
 import { useAnchoredMenu } from '@/hooks/useAnchoredMenu'
-import { ArchiveIcon, CheckIcon, CopyIcon, ForkIcon } from '@/components/icons'
+import { ArchiveIcon, ArrowRightIcon, CheckIcon, CopyIcon, ForkIcon, MinusIcon } from '@/components/icons'
 import { buildSessionWindowPath } from '@/lib/sessionNavigation'
 import { getSessionManualUnreadAt, sessionNeedsReadAction, markListedSessionSeen, markSessionUnread, useSessionLastSeenVersion } from '@/lib/sessionLastSeen'
 import type { SessionSummary } from '@/types/api'
@@ -70,8 +70,6 @@ type SessionActionMenuProps = {
     canArchive?: boolean
     onRename: () => void
     onLinkPr?: () => void
-    /** Present only on the session header menu. */
-    onGroup?: () => void
     /** When linked, shown at the top of the long-press / more menu. */
     linkedPr?: SessionActionMenuLinkedPr | null
     sessionPinned?: boolean
@@ -89,6 +87,9 @@ type SessionActionMenuProps = {
     onSyncCodex?: () => void
     onSyncPi?: () => void
     onArchive: () => void
+    onMoveToGroup?: () => void
+    onLeaveGroup?: () => void
+    onUngroup?: () => void
     /** Present on a group leader whose group still has sessions to archive. */
     onDissolveGroup?: () => void
     onReopen?: () => void
@@ -98,28 +99,6 @@ type SessionActionMenuProps = {
     onDelete: () => void
     anchorPoint: { x: number; y: number }
     menuId?: string
-}
-
-function GroupIcon(props: { className?: string }) {
-    return (
-        <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className={props.className}
-        >
-            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-            <circle cx="9" cy="7" r="4" />
-            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-        </svg>
-    )
 }
 
 function EditIcon(props: { className?: string }) {
@@ -302,7 +281,6 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
         canArchive = sessionActive,
         onRename,
         onLinkPr,
-        onGroup,
         linkedPr,
         sessionPinned = false,
         sessionGlobalPinned = false,
@@ -317,6 +295,9 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
         onSyncCodex,
         onSyncPi,
         onArchive,
+        onMoveToGroup,
+        onLeaveGroup,
+        onUngroup,
         onDissolveGroup,
         onReopen,
         reopenDisabledReason,
@@ -340,11 +321,6 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
         onLinkPr?.()
     }
 
-    const handleGroup = () => {
-        onClose()
-        onGroup?.()
-    }
-
     const handleCopyReference = async () => {
         onClose()
         try {
@@ -364,6 +340,12 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
         onClose()
         onArchive()
     }
+
+    const groupActions = [
+        { run: onMoveToGroup, Icon: ArrowRightIcon, label: t('sessions.members.moveToGroup') },
+        { run: onLeaveGroup, Icon: MinusIcon, label: t('sessions.members.leaveGroup') },
+        { run: onUngroup, Icon: ForkIcon, label: t('sessions.members.ungroup') }
+    ]
 
     const handleDissolveGroup = () => {
         onClose()
@@ -487,18 +469,6 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
                     >
                         <EditIcon className="text-[var(--app-hint)]" />
                         {t('session.menu.linkPr')}
-                    </button>
-                ) : null}
-
-                {onGroup ? (
-                    <button
-                        type="button"
-                        role="menuitem"
-                        className={`${baseItemClassName} hover:bg-[var(--app-subtle-bg)]`}
-                        onClick={handleGroup}
-                    >
-                        <GroupIcon className="text-[var(--app-hint)]" />
-                        {t('session.menu.group')}
                     </button>
                 ) : null}
 
@@ -640,6 +610,21 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
                     </button>
                 ) : null}
 
+                {groupActions.map(({ run, Icon, label }) => run ? (
+                    <button
+                        key={label}
+                        type="button"
+                        role="menuitem"
+                        className={`${baseItemClassName} hover:bg-[var(--app-subtle-bg)]`}
+                        onClick={() => {
+                            onClose()
+                            run()
+                        }}
+                    >
+                        <Icon className="h-[18px] w-[18px] text-[var(--app-hint)]" />
+                        {label}
+                    </button>
+                ) : null)}
                 {onDissolveGroup ? (
                     <button
                         type="button"

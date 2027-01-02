@@ -1,7 +1,7 @@
 import {
     getCodexCollaborationModeOptions,
     getCopilotAgentModeOptions,
-    getPermissionModeOptionsForFlavor,
+    getPermissionModeOptionsForSession,
     type CopilotAgentMode
 } from '@hapi/protocol'
 import { ComposerPrimitive, useAui, useAuiState, type Attachment } from '@assistant-ui/react'
@@ -55,6 +55,7 @@ import { persistInactiveComposerAttachments, setComposerDraftSnapshot, updateCom
 import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
 import { FloatingOverlay } from '@/components/ChatInput/FloatingOverlay'
 import { Autocomplete } from '@/components/ChatInput/Autocomplete'
+import { ClaudePluginStatus } from '@/components/AssistantChat/ClaudePluginStatus'
 import { PiExtensionUi } from '@/components/AssistantChat/PiExtensionUi'
 import { StatusBar, type StatusBarInputTranslation } from '@/components/AssistantChat/StatusBar'
 import {
@@ -345,6 +346,8 @@ export function HappyComposer(props: {
     disabled?: boolean
     isAborting?: boolean
     permissionMode?: PermissionMode
+    /** Mode ids advertised by agy ACP for this session; gates agy-only modes such as Auto. */
+    agyAvailableModes?: readonly string[] | null
     collaborationMode?: CodexCollaborationMode
     copilotAgentMode?: CopilotAgentMode
     model?: string | null
@@ -477,6 +480,7 @@ export function HappyComposer(props: {
         sessionId,
         disabled = false,
         permissionMode: rawPermissionMode,
+        agyAvailableModes,
         collaborationMode: rawCollaborationMode,
         copilotAgentMode: rawCopilotAgentMode,
         model: rawModel,
@@ -587,7 +591,26 @@ export function HappyComposer(props: {
     const composerTextRef = useRef(composerText)
     composerTextRef.current = composerText
     const getCurrentComposerText = useCallback(() => composerTextRef.current, [])
-    const setComposerText = useCallback((text: string) => api.composer().setText(text), [api])
+    // Send pressed during dictation: the draft as it was then, submitted once the
+    // transcript has been added to it. `submitText` is null until that happens.
+    const submitAfterDictationRef = useRef<{
+        intent: ComposerSendIntent
+        text: string
+        editGeneration: number
+        attachmentIds: string
+        scratchlistMode: boolean
+        pendingSchedule: PendingSchedule | null
+        submitText: string | null
+    } | null>(null)
+    const setComposerText = useCallback((text: string) => {
+        const pending = submitAfterDictationRef.current
+        // Unchanged text means nothing was recognized.
+        if (pending && composerTextRef.current === pending.text && text !== pending.text) {
+            pending.submitText = text
+        }
+        richInputRef.current?.expectAppend(text)
+        api.composer().setText(text)
+    }, [api])
     const voiceInput = useVoiceInputPreferences(props.voiceTranscriptionApi ?? null)
     const dictationConfig = useMemo(() => ({
         api: props.voiceTranscriptionApi ?? null,
@@ -649,6 +672,7 @@ export function HappyComposer(props: {
     const trimmed = composerText.trim()
     const hasText = trimmed.length > 0
     const hasAttachments = attachments.length > 0
+    const attachmentIdsKey = orderedAttachmentIds.join()
     const attachmentsReady = !hasAttachments || attachments.every((attachment) => {
         if (attachment.status.type === 'complete') {
             return true
@@ -772,20 +796,6 @@ export function HappyComposer(props: {
     const hasAnyAttachments = hasAttachments || hasHiddenAttachments
     const blocksScheduling =
         hasAttachments || hasHiddenAttachments || hiddenAttachmentStatePending
-    // Mirrors handleSend's dictation branch (see dictationDirectSendEligible):
-    // the dictation Send button must only appear when clicking it will actually
-    // run the session-bound stopAndSend path. With attachments (visible or
-    // hidden persisted) / a pending schedule / scratchlist mode handleSend
-    // falls back to dictation.toggle() (stop + transcribe), so a visible
-    // "Send" control would be misleading.
-    const dictationCanDirectSend = dictationActive
-        && dictationDirectSendEligible({
-            active,
-            resolveSessionIdAvailable: props.resolveSessionIdForVoice !== undefined,
-            blocksScheduling,
-            pendingSchedule,
-            scratchlistMode: props.scratchlistMode ?? false,
-        })
     const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled && !isUploadingPaste
 
     useEffect(() => {
@@ -1129,8 +1139,8 @@ export function HappyComposer(props: {
     }, [switchDisabled, onSwitchToRemote, haptic])
 
     const permissionModeOptions = useMemo(
-        () => getPermissionModeOptionsForFlavor(agentFlavor),
-        [agentFlavor]
+        () => getPermissionModeOptionsForSession({ flavor: agentFlavor, agyAvailableModes }),
+        [agentFlavor, agyAvailableModes]
     )
     const collaborationModeOptions = useMemo(
         () => agentFlavor === 'codex' ? getCodexCollaborationModeOptions() : [],
@@ -1251,7 +1261,7 @@ export function HappyComposer(props: {
     }, [pendingSendIntentRef])
 
     const handleSend = useCallback(async (intent: ComposerSendIntent = 'default') => {
-        if (pasteUploadRef.current) return
+        if (pasteUploadRef.current || submitAfterDictationRef.current) return
         if (dictationActive && (dictation.status === 'connected' || dictation.status === 'connecting')) {
             const canDirectSend = dictation.status === 'connected'
                 && dictationDirectSendEligible({
@@ -1283,7 +1293,21 @@ export function HappyComposer(props: {
                 } else {
                     await dictation.toggle()
                 }
+            } else if (dictation.status === 'connected' && !richInputRef.current?.isComposing()) {
+                // Attachments, schedules and scratchlist parks need the regular
+                // send path: insert the transcript first, then submit the draft.
+                submitAfterDictationRef.current = {
+                    intent,
+                    text: richInputRef.current?.flushSerializedText() ?? composerTextRef.current,
+                    editGeneration: userEditGenerationRef.current,
+                    attachmentIds: attachmentIdsKey,
+                    scratchlistMode: props.scratchlistMode ?? false,
+                    pendingSchedule,
+                    submitText: null,
+                }
+                await dictation.stopAndInsert(props.sessionId ?? '')
             } else {
+                // An open IME composition is not final text: add the transcript, then wait for a fresh Send.
                 await dictation.toggle()
             }
             return
@@ -1389,6 +1413,7 @@ export function HappyComposer(props: {
     }, [
         api,
         attachments,
+        attachmentIdsKey,
         canSend,
         blocksScheduling,
         draftHydration.hasStoredAttachments,
@@ -1408,6 +1433,7 @@ export function HappyComposer(props: {
         dictation.status,
         dictation.toggle,
         dictation.stopAndSend,
+        dictation.stopAndInsert,
         props.sessionId,
         props.agentFlavor,
         props.thinking,
@@ -1415,6 +1441,27 @@ export function HappyComposer(props: {
         props.resolveSessionIdForVoice,
         props.onVoiceSessionResolved,
     ])
+
+    useEffect(() => {
+        const pending = submitAfterDictationRef.current
+        if (!pending || dictation.status === 'connected' || dictation.status === 'connecting') return
+        // The composer store renders after the dictation status settles, and
+        // handleSend reads the editor back, so wait for the transcript to show.
+        if (pending.submitText !== null && composerText === pending.text) return
+        submitAfterDictationRef.current = null
+        // Submit exactly the draft Send was pressed on plus its transcript. Anything
+        // else (no transcript, an edit, a new destination) needs a fresh Send.
+        const scheduleExpired = pendingSchedule?.type === 'absolute' && pendingSchedule.ms <= Date.now()
+        if (dictation.status === 'disconnected'
+            && composerText === pending.submitText
+            // Also catches IME text that has not reached composerText yet.
+            && userEditGenerationRef.current === pending.editGeneration
+            && attachmentIdsKey === pending.attachmentIds
+            && pending.scratchlistMode === (props.scratchlistMode ?? false)
+            && pending.pendingSchedule === pendingSchedule
+            && !scheduleExpired
+            && canSend) void handleSend(pending.intent)
+    }, [dictation.status, composerText, attachmentIdsKey, canSend, handleSend, pendingSchedule, props.scratchlistMode])
 
     // Queue or Steer only differ while a turn is running; scheduled sends always queue.
     const sendMenu = Boolean(props.thinking) && !pendingSchedule
@@ -2557,6 +2604,7 @@ export function HappyComposer(props: {
     ])
 
     const piExtensionUi = agentFlavor === 'pi' && active !== false ? agentState?.piExtensionUi : null
+    const claudePluginStatus = agentFlavor === 'claude' && active !== false && !controlledByUser ? agentState?.claudePluginStatus : null
     const shellClassName = isExpanded
         ? `z-[60] flex min-h-0 flex-col bg-[var(--app-bg)] px-3 ${bottomPaddingClass} max-sm:fixed max-sm:inset-x-0 max-sm:top-0 max-sm:h-[var(--tg-viewport-stable-height,var(--app-viewport-height,100dvh))] max-sm:pt-[calc(0.5rem+env(safe-area-inset-top))] sm:absolute sm:inset-0 sm:pt-2`
         : `bg-[var(--app-bg)] px-3 ${bottomPaddingClass} pt-2`
@@ -2641,6 +2689,7 @@ export function HappyComposer(props: {
                     ) : null}
 
                     <PiExtensionUi state={piExtensionUi} placement="aboveEditor" />
+                    <ClaudePluginStatus status={claudePluginStatus} />
 
                     <div
                         className={`flex overflow-hidden rounded-[20px] bg-[var(--app-secondary-bg)] ${
@@ -2805,7 +2854,7 @@ export function HappyComposer(props: {
                                 onSwitch={handleSwitch}
                                 voiceEnabled={voiceEnabled}
                                 dictationEnabled={dictationActive}
-                                dictationCanDirectSend={dictationCanDirectSend}
+                                dictationSendReady={attachmentsReady && !isUploadingPaste}
                                 voiceStatus={effectiveVoiceStatus}
                                 voiceLabel={voiceLabel}
                                 voiceMicMuted={dictationActive ? false : voiceMicMuted}
@@ -2849,7 +2898,7 @@ export function HappyComposer(props: {
                                 voiceStatus={effectiveVoiceStatus}
                                 voiceEnabled={voiceEnabled}
                                 dictationEnabled={dictationActive}
-                                dictationCanDirectSend={dictationCanDirectSend}
+                                dictationSendReady={attachmentsReady && !isUploadingPaste}
                                 controlsDisabled={controlsDisabled}
                                 onSend={handleSend}
                                 sendMenu={sendMenu}

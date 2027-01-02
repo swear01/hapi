@@ -44,13 +44,15 @@ Source: `hub/src/web/routes/sessions.ts`; shapes `SessionSchema` (`shared/src/sc
 
 | Method & path | Request | Response |
 |---|---|---|
-| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt` | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt})[], serverTime: number}` — Hub epoch milliseconds at response time; use this clock to age job heartbeats. |
+| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt` | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt})[], sessionScheduleCursor?: string, serverTime: number}` — `sessionScheduleCursor` is the SSE position covered by the list's scheduled-message fields; `serverTime` is Hub epoch milliseconds at response time; use this clock to age job heartbeats. |
 | `GET /api/sessions/content-search` | Query: `query`, `limit?` (1–100, default 50), repeated `sessionId?` to scope | `SessionContentSearchResponse` `{results: [{session: SessionSummary, match}], hasPotentiallyIncompleteResults}` — message-text search across sessions |
 | `POST /api/sessions/content-search` | `{query, limit?, sessionIds?: string[]}` | Same as `GET`; use for long `sessionIds` scopes (`413` above the body limit) |
 | `GET /api/sessions/:id/content-search` | Query: `query`, `limit?` (1–1000) | `SessionContentMatchesResponse` `{matches, total, hasPotentiallyIncompleteResults}` — matches inside one session; empty `query` returns no matches |
 | `PUT /api/sessions/:id/read-state` | `{type: "read", readRevision, expectedVersion}` or `{type: "unread", expectedVersion}` | `{status, contentRevision, readState}`; see [Read state](./read-state.md) |
 | `GET /api/sessions/:id` | — | `{session: Session}` (full record incl. `metadata`, `agentState`, `todos`, versions) |
 | `GET /api/sessions/scratchlist-status` | — | `{sessionIds: string[]}` — session IDs in the caller's namespace with at least one scratchlist entry |
+
+The optional `sessionScheduleCursor` identifies the SSE position covered by the list's scheduled-message fields. See [Scheduled-message list updates](./sse.md#scheduled-message-list-updates) for how the web reconciles it with message events.
 
 Default list order is `globalPinned` → `pinned` →
 `lastUserMessageAt ?? createdAt` descending, then `createdAt` descending and
@@ -76,17 +78,17 @@ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiType
 
 | Method & path | Request | Response |
 |---|---|---|
-| `POST /api/sessions/:id/resume` | `{permissionMode?}` (`ResumeSessionRequestSchema`) | `{type: 'success', sessionId}` |
+| `POST /api/sessions/:id/resume` | `{permissionMode?}` (`ResumeSessionRequestSchema`) | `{type: 'success', sessionId}`. The body mode must be valid for the session (agy `auto` only when `metadata.agyAvailableModes` advertises it or it echoes the session's stored mode, else 400) and is resolved onto a launchable mode before the agent is launched (agy `auto` → `request-review`). |
 | `POST /api/sessions/:id/reopen` | `{}` | `{ok: true, sessionId, resumed: boolean, cursorSessionProtocol?}` (`ReopenSessionResponseSchema`); `422 {error, missing[]}` if metadata is incomplete |
 | `POST /api/sessions/:id/restart` | `{force?: boolean}` | Suspends an active runner-started session without archiving and reopens it on the runner's build after confirmed exit. Same success body as `reopen`. Only 409 `session_busy` can be retried with `force: true`. A running job or missing safe suspend support returns 409 `resume_unavailable` even with force. An unconfirmed exit returns 409 `resume_failed` without starting a replacement. |
 | `POST /api/sessions/:id/abort` | `{}` | `{ok: true}` (active sessions only) |
-| `POST /api/sessions/:id/archive` | `{}` | `{ok: true}` or `{ok: true, alreadyArchived: true}`; 409 for a plain inactive session; unconfirmed Runner cleanup returns 409 `archive-cleanup-unconfirmed` or 503 `archive-cleanup-unavailable` / `archive-cleanup-timeout` |
-| `DELETE /api/sessions/:id` | — | `{ok: true}`; 409 while active (archive first) |
+| `POST /api/sessions/:id/archive` | `{groupLeaderId?}` (`ArchiveSessionRequestSchema`) | `{ok: true}` or `{ok: true, alreadyArchived: true}`; 409 for a plain inactive session, `group_changed` when the session is not in the group of `groupLeaderId` anymore (`null`: when it is in a group), or `group_members_running` when it is `null` and a member of the session is running or starting; unconfirmed Runner cleanup returns 409 `archive-cleanup-unconfirmed` or 503 `archive-cleanup-unavailable` / `archive-cleanup-timeout` |
+| `DELETE /api/sessions/:id` | — | `{ok: true}`; 409 while active (archive first); 404 for an id merged into another session |
 | `PATCH /api/sessions/:id` | `{name?, titleLocked?}` (at least one; name: 1–255 chars; lock: boolean) | `{ok: true}` (rename) |
 | `PATCH /api/sessions/:id/summary` | `{text, titleLocked?}` (text: 1–255 chars; lock: boolean) | `{ok: true}` |
 | `PUT /api/sessions/:id/pin` | `{mode: 'none'\|'project'\|'global'}` | `{ok: true}` |
-| `PATCH /api/sessions/:id/group` | `{action:'join', leaderId}` \| `{action:'leave'}` \| `{action:'promoteLeader'}` (`UpdateSessionGroupRequestSchema`). `leaderId` may be the leader or any member of the target group | `{ok: true}`; 400 invalid body; 404 `not_found` / `group_target_not_found`; 409 `group_join_own` / `group_not_member` / `group_update_failed` |
 | `POST /api/sessions/:id/switch` | `{}` | `{ok: true}` — hands terminal-controlled session over to remote control |
+| `POST /api/sessions/:id/group` | `SessionGroupRequestSchema` (`join` + `leaderId`, `leave`, or `ungroup`) | `SessionGroupResponse` (`{ok: true, groupLeaderId?}` or `{ok: true, released}`); 400 invalid body; 404 `group_leader_not_found`; 409 `group_leader_invalid` / `group_has_members`; 500 `group_update_failed` |
 | `POST /api/sessions/:id/clear` | `{}` | `{sessionId}` — shared sessions only; resume inactive sessions through the Runner first, then create a new root; navigate only the initiating view |
 | `POST /api/sessions/:id/title-suggestion` | — | `{title}`; errors pass through 422/429/500/503 |
 | `GET /api/sessions/:id/slash-commands` | — | `SlashCommandsResponse` `{success, commands?, error?}` |
@@ -149,11 +151,12 @@ candidate. `canceled` can instead mean withdrawal after a transport disconnect.
 
 | Method & path | Request | Response |
 |---|---|---|
-| `POST /api/sessions/:id/permissions/:requestId/approve` | `{mode?, allowTools?: string[], decision?, answers?, instanceId?}` | `{ok: true, acknowledgement?}` |
-| `POST /api/sessions/:id/permissions/:requestId/deny` | `{decision?, instanceId?}` | `{ok: true, acknowledgement?}` |
+| `POST /api/sessions/:id/permissions/:requestId/approve` | `{mode?, allowTools?: string[], decision?, answers?, instanceId?, optionId?}` | `{ok: true, acknowledgement?}` |
+| `POST /api/sessions/:id/permissions/:requestId/deny` | `{decision?, instanceId?, optionId?}` | `{ok: true, acknowledgement?}` |
 
+- `optionId`: the `id` of the entry chosen from the request's `options`; send it alone. `kind: 'allow'` uses `/approve`, `'deny'` and `'abort'` use `/deny`. An id that the request does not offer on that route returns 400.
 - `decision`: `'approved' | 'approved_for_session' | 'denied' | 'abort'`.
-- `mode`: optionally switch permission mode while approving; validated against the session flavor.
+- `mode`: optionally switch permission mode while approving; validated against the session flavor. agy `auto` is rejected here; switch to it with `permission-mode` below.
 - `answers` has **two formats**, matching the requesting tool: flat `Record<string, string[]>` (AskUserQuestion) or nested `Record<string, {answers: string[]}>` (request_user_input). Both routes 404 with `Request not found` if the id is not currently pending, and 409 `session_inactive` when the session is inactive.
 - `instanceId` is optional. For a Codex async question, send the issuance id from `session.agentState.requests[requestId].instanceId`. The response carries `acknowledgement: {requestId, instanceId}` only when the runner confirms that same issuance; without an acknowledgement, the answer was submitted but not confirmed as consumed.
 - A Codex async question also returns 404 when the runner reports the question no longer pending (runner reason `Permission request not found or already resolved`; older runners answer `Request already resolved or submitted`, which the hub maps to the same 404, surfaced as `Permission request is no longer active: <requestId>`), and 409 `{error, code: 'codex_question_reissued'}` when the issuance id is stale. A rejected reply returns 422: `Question already submitted or unavailable` for a duplicate submission still in flight or a closed question manager, `An answer is required` when the runner received no answer, and `The agent rejected the answer` for any other runner rejection. A successful HTTP response alone does not settle the question; wait for the transcript result.
@@ -164,7 +167,7 @@ Source: `hub/src/web/routes/sessions.ts`; flavor gates in `shared/src/modes.ts` 
 
 | Method & path | Request | Applies to |
 |---|---|---|
-| `POST /api/sessions/:id/permission-mode` | `{mode: PermissionMode}` | All flavors except `dsh` (per-flavor allowed sets in `modes.ts`). For `pi`, `yolo` only skips the HAPI peer-tool confirmation. |
+| `POST /api/sessions/:id/permission-mode` | `{mode: PermissionMode}` | All flavors except `dsh` (per-flavor allowed sets in `modes.ts`). agy `auto` additionally requires an active session whose advertised modes (`metadata.agyAvailableModes`) include `auto`; otherwise 400 `Invalid permission mode for session flavor`. For `pi`, `yolo` only skips the HAPI peer-tool confirmation. |
 | `POST /api/sessions/:id/model` | `{model: string \| {provider, modelId} \| null, effort?: string \| null}` | Flavors with `supportsModelChange` (not `dsh`); remote-only for claude, codex, copilot, cursor, grok, kimi and opencode. Only claude and agy accept `effort` with a model change. |
 | `POST /api/sessions/:id/effort` | `{effort: string \| null}` | agy, claude, copilot, grok, kimi, pi (`supportsEffort`); remote-only for claude, copilot, grok and kimi |
 | `POST /api/sessions/:id/model-reasoning-effort` | `{modelReasoningEffort: string \| null}` | codex, opencode (remote-only) |
@@ -273,6 +276,7 @@ Source: `hub/src/web/routes/git.ts`. Git endpoints return the **raw command outp
 | `GET /api/sessions/:id/git-diff-numstat` | Query: `staged=true\|false` | `GitCommandResponse` (raw `git diff --numstat` stdout) |
 | `GET /api/sessions/:id/git-diff-file` | Query: `path` (required), `staged?` | `GitCommandResponse` (raw unified diff) |
 | `GET /api/sessions/:id/file` | Query: `path` (required) | `{success, content?, size?, modified?, error?, reason?}` — `content` is **base64** (decode before display; web ref: `web/src/routes/sessions/file.tsx`); `reason` is a stable failure code for UI retry and error handling |
+| `GET /api/sessions/:id/media-url` | Query: `path` (required): a video, audio or image file in the workspace, a file uploaded to this session, or the `stream.path` of a `generated-image` message; `version?`: refuse the file (`reason: file-changed`) if it is no longer this version | `{success, url?, size?, error?, reason?}` — `url` (`/api/media/<token>`) needs no auth header, works for this one file for 4 hours, and supports `Range` (`206`), so a player can start and seek without the whole file; add `?download=<file name>` to save it |
 | `GET /api/sessions/:id/files` | Query: `query?`, `limit?` (1–500, default 200) | `{success, files: [{fileName, filePath, fullPath, fileType: 'file', size?, modified?}], pathSearch?: boolean}`; filename queries use ripgrep-backed fuzzy search, non-wildcard queries containing a path separator use an exact workspace-relative/absolute path lookup, and a trailing `/` or Windows `\\` searches recursively under that directory |
 | `GET /api/sessions/:id/directory` | Query: `path?` (empty = session root) | `{success, entries?: [{name, type: 'file'\|'directory'\|'other', size?, modified?}], error?}` |
 
@@ -284,7 +288,7 @@ Source: `hub/src/web/routes/git.ts` (same file).
 
 | Method & path | Response |
 |---|---|
-| `GET /api/sessions/:id/generated-images/:imageId` | **Raw bytes** with `Content-Type`, `Content-Disposition`, `ETag: "<imageId>"`, `Cache-Control: private, max-age=31536000, immutable`; `404` JSON when missing |
+| `GET /api/sessions/:id/generated-images/:imageId` | **Raw bytes** with `Content-Type`, `Content-Disposition`, `ETag: "<imageId>"`, `Cache-Control: private, max-age=31536000, immutable`; `404` JSON when missing. The hub keeps a copy for 3 days (512 MB in total, oldest dropped first); after that only the running CLI process that produced the media can serve it |
 
 The image id is an immutable content fingerprint, so it doubles as the ETag: send `If-None-Match` and the hub answers `304` *without* the CLI round-trip. Cache aggressively (iOS: URLCache honors this automatically; Android: OkHttp cache).
 
@@ -342,6 +346,8 @@ Source: `hub/src/web/routes/usage.ts`, `hub/src/web/routes/storage.ts`. Both `40
 | `GET /api/usage/summary` | Query: `range=7d\|30d\|all` (default 7d), `timeZone` (IANA, validated) | `UsageSummaryResponse` `{range, totals, daily[], byAgent[], byModel[], updatedAt}` |
 | `GET /api/usage/quotas` | Query: `refresh=1\|true` (bypass Runner caches) | `UsageQuotasResponse` `{machines: [{machineId, machineName, supported, accounts[], fetchedAt, error?}], updatedAt}`; `Cache-Control: no-store` |
 | `GET /api/storage/sqlite` | — | `{path, databaseBytes, walBytes, shmBytes, totalBytes}` |
+| `GET /api/storage/usage` | — | `StorageUsageResponse` `{path, totalBytes, freeBytes, scan, sessions, cleanup}`; `sessions` lists every session with its message bytes and last use, and is `null` until the first background measurement finishes, so poll while `scan` is `running` |
+| `POST /api/storage/cleanup` | `{sessionIds[], olderThanDays}` | `202` `StorageCleanupStatus` `{running, total, deleted, failed[]}`; `409` if a clean-up is already running. Sessions that are not archived, are pinned, have a running job, or were used within `olderThanDays` are kept, so `deleted` can stay below `total`. Progress is in `cleanup` of `GET /api/storage/usage` |
 
 ### Agent activity
 
@@ -437,14 +443,10 @@ order `name`, `summary`, `promptTitle`, then the path fallback. Because
 `promptTitle` is separate from `summary`, it never blocks generated or native titles.
 
 `metadata.groupLeaderId` is an optional, Hub-owned session id carried on both
-the session and its list summary. Spawn with `parentSessionId` sets it to that
-session's own leader, or to that session when it has none. `PATCH
-/api/sessions/:id/group` changes it later: `join` moves this session under the
-target group's leader and, when this session itself leads a group, moves its
-members too; `leave` clears it; `promoteLeader` makes this member the leader
-and points the previous leader and the other members at it. Joining your own
-group is rejected. Agent metadata writes cannot set or clear it. The session
-it names is the leader of a two-level group and never has a `groupLeaderId` of
-its own. Clients may nest members under the leader; a client that ignores the
-field lists them as ordinary sessions. The leader can be deleted, so the id
-may not resolve.
+the session and its list summary. It is set when the session is created through
+`POST /api/machines/:id/spawn` with a `parentSessionId` and changed through
+`POST /api/sessions/:id/group`. Agent metadata writes cannot set or clear it.
+The session it names is the leader of
+a two-level group and never has a `groupLeaderId` of its own. Clients may nest
+members under the leader; a client that ignores the field lists them as
+ordinary sessions. The leader can be deleted, so the id may not resolve.

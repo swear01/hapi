@@ -1,5 +1,8 @@
+import { join } from 'node:path'
 import { createConfiguration, type ConfigSource } from './configuration'
 import { Store } from './store'
+import { GeneratedMediaCache } from './sync/generatedMediaCache'
+import { convertToIncrementalVacuum, markHubStartup } from './store/incrementalVacuum'
 import { SyncEngine, type SyncEvent } from './sync/syncEngine'
 import { NotificationHub } from './notifications/notificationHub'
 import type { NotificationChannel } from './notifications/notificationTypes'
@@ -123,6 +126,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     let notificationHub: NotificationHub | null = null
     let tunnelManager: TunnelManager | null = null
     let stopGithubCredentialRecheck: (() => void) | null = null
+    let stopMessagePacker: (() => void) | null = null
 
     // Load configuration (async - loads from env/file with persistence)
     const relayApiDomain = process.env.HAPI_RELAY_API || 'relay.hapi.run'
@@ -192,6 +196,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     // drift surfaces on its own rather than only at the next settings visit.
     stopGithubCredentialRecheck = startGithubCredentialRecheckTimer(config.dataDir)
 
+    using startup = markHubStartup(config)
+    convertToIncrementalVacuum(config.dbPath)
     const store = new Store(config.dbPath)
     const hubId = await getOrCreateHubId()
     const jwtSecret = await getOrCreateJwtSecret()
@@ -233,7 +239,10 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         onMaintenanceTurn: (sessionId) => syncEngine?.markMaintenanceTurn(sessionId)
     })
 
-    syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
+    syncEngine = new SyncEngine(
+        store, socketServer.io, socketServer.rpcRegistry, sseManager,
+        new GeneratedMediaCache(join(config.dataDir, 'media-cache'))
+    )
     syncEngine.subscribe((event) => {
         if (event.type === 'session-ended' || event.type === 'session-removed') liveText.clear(event.sessionId)
     })
@@ -347,6 +356,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         hubId
     })
 
+    startup?.[Symbol.dispose]()
+
     // Start the bot if configured
     if (happyBot) {
         await happyBot.start()
@@ -443,12 +454,18 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
 
         void announceTunnelAccess()
     }
+    stopMessagePacker = store.startMessagePacker({
+        isActive: (sessionId) => syncEngine?.isSessionActive(sessionId) === true,
+        beforePackingNewest: (sessionId) => syncEngine?.backfillTodosBeforePacking(sessionId)
+    })
+
     console.log('')
     console.log('HAPI Hub is ready!')
 
     return {
         stop: async () => {
             stopGithubCredentialRecheck?.()
+            stopMessagePacker?.()
             await tunnelManager?.stop()
             await happyBot?.stop()
             notificationHub?.stop()

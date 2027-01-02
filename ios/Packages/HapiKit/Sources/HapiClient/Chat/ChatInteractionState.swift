@@ -102,6 +102,9 @@ public enum PermissionAction: Equatable, Sendable {
     /// Codex family: deny with `{"decision":"abort"}`.
     case abort
 
+    /// One of the request's own `options`: `{"optionId":"…"}`.
+    case option(PermissionOption)
+
     /// AskUserQuestion: flat `{"<key>": ["label", …]}`.
     case flatAnswers([String: [String]])
 
@@ -179,6 +182,9 @@ public func permissionApproveBody(
                 .object(["answers": .array(values.map(JSONValue.string))])
             }
         ))
+
+    case .option(let option):
+        return PermissionApproveRequest(optionId: option.id)
 
     case .deny, .abort:
         assertionFailure("deny actions do not build approve bodies")
@@ -407,7 +413,12 @@ public func buildSessionConfigState(
         active: active,
         controlledByUser: controlledByUser,
         permissionMode: detail?.permissionMode,
-        permissionModes: permissionModeOptions(forFlavor: flavor),
+        // Session-aware gating (web getPermissionModesForSession): agy auto
+        // appears only when the session's running ACP build advertises it.
+        permissionModes: permissionModeOptions(
+            forFlavor: flavor,
+            agyAvailableModes: active ? detail?.metadata?.agyAvailableModes : nil
+        ),
         collaborationMode: detail?.collaborationMode,
         canChangeCollaborationMode: detail != nil && flavor == "codex" && active && !controlledByUser,
         model: model,

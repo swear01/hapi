@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import {
     CREATABLE_AGENT_FLAVORS,
-    getPermissionModesForFlavor,
+    getLaunchablePermissionModesForFlavor,
     getPermissionModeLabel,
     type AgentFlavor,
     type PermissionMode
@@ -69,8 +69,10 @@ export default function SettingsGeneralPage() {
 
     const peerDefaults = hubSettingsQuery.data?.peerSpawnDefaults
     const agentOptions = CREATABLE_AGENT_FLAVORS.map((value) => ({ value, label: value }))
+    // A saved default is a launch default: offer the launch catalog only, so
+    // session-only modes (agy auto) are not selectable here.
     // Pi never takes the hub default: its yolo is chosen per session.
-    const permissionModes = peerDefaults?.agent === 'pi' ? [] : getPermissionModesForFlavor(peerDefaults?.agent)
+    const permissionModes = peerDefaults?.agent === 'pi' ? [] : getLaunchablePermissionModesForFlavor(peerDefaults?.agent)
     const permissionOptions = permissionModes.map((mode) => ({
         value: mode,
         label: getPermissionModeLabel(mode)
