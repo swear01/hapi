@@ -1,4 +1,5 @@
 import axios from 'axios'
+import type { SessionGroupRequest } from '@hapi/protocol/apiTypes'
 import { normalizeSessionIdPrefix } from '@hapi/protocol/sessionCitation'
 import {
     PingPeerError,
@@ -14,7 +15,7 @@ import {
 } from '@/modules/pingPeer/pingPeer'
 import type { SessionControlOptions } from './sessionControl'
 
-export type GroupChange = { action: 'join'; target: string } | { action: 'leave' } | { action: 'promote' }
+export type GroupChange = { action: 'join'; target: string } | { action: 'leave' } | { action: 'ungroup' }
 
 const label = (session: PingPeerSessionSummary): string => `${session.id} (${resolvePeerSessionLabel(session)})`
 
@@ -38,11 +39,18 @@ export async function sessionGroup(prefix: string, change: GroupChange | null, o
             : [`leader  ${label(leader)}`, ...members.map((member) => `member  ${label(member)}`)]
     }
 
+    let request: SessionGroupRequest
+    if (change.action === 'join') {
+        const target = find(change.target)
+        // The hub accepts only a leader, so a member stands for its group.
+        request = { action: 'join', leaderId: target.metadata?.groupLeaderId ?? target.id }
+    } else {
+        request = { action: change.action }
+    }
     const response = await http.request({
-        method: 'patch',
+        method: 'post',
         url: `${apiUrl}/api/sessions/${encodeURIComponent(session.id)}/group`,
-        data: change.action === 'join' ? { action: 'join', leaderId: find(change.target).id }
-            : { action: change.action === 'promote' ? 'promoteLeader' : 'leave' },
+        data: request,
         headers: authHeaders(jwt),
         timeout: 30_000,
         validateStatus: () => true

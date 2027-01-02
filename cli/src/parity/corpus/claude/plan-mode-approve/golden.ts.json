@@ -27,6 +27,7 @@
       "<uuid:1>:listSlashCommands",
       "<uuid:1>:permission",
       "<uuid:1>:readFile",
+      "<uuid:1>:readFileRange",
       "<uuid:1>:readGeneratedImage",
       "<uuid:1>:rewind-conversation",
       "<uuid:1>:ripgrep",
@@ -965,6 +966,22 @@
                   },
                   "createdAt": "<ts>",
                   "inputInTranscript": true,
+                  "options": [
+                    {
+                      "action": "allow",
+                      "id": "hapi:allow",
+                      "kind": "allow",
+                      "label": "Allow",
+                      "scope": "once"
+                    },
+                    {
+                      "action": "deny",
+                      "id": "hapi:deny",
+                      "kind": "deny",
+                      "label": "Deny",
+                      "scope": "once"
+                    }
+                  ],
                   "tool": "ExitPlanMode"
                 }
               },
@@ -987,6 +1004,22 @@
                   },
                   "createdAt": "<ts>",
                   "inputInTranscript": true,
+                  "options": [
+                    {
+                      "action": "allow",
+                      "id": "hapi:allow",
+                      "kind": "allow",
+                      "label": "Allow",
+                      "scope": "once"
+                    },
+                    {
+                      "action": "deny",
+                      "id": "hapi:deny",
+                      "kind": "deny",
+                      "label": "Deny",
+                      "scope": "once"
+                    }
+                  ],
                   "tool": "ExitPlanMode"
                 }
               },

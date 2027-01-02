@@ -165,8 +165,15 @@ export type AuthResponse = {
     }
 }
 
-/** `hubGeneration`: see `SessionCache.hubGeneration` (#1717 cold-review round 29). */
-export type SessionsResponse = { sessions: SessionSummary[]; serverTime?: number; hubGeneration?: string }
+export type SessionsResponse = {
+    sessions: SessionSummary[]
+    /** SSE position included in this snapshot's scheduled-message fields. */
+    sessionScheduleCursor?: string
+    /** Hub epoch milliseconds at response time, used to age job heartbeats. */
+    serverTime?: number
+    /** `hubGeneration`: see `SessionCache.hubGeneration` (#1717 cold-review round 29). */
+    hubGeneration?: string
+}
 export type ScratchlistSessionIdsResponse = { sessionIds: string[] }
 export type SessionContentMatch = {
     messageId: string
@@ -213,6 +220,8 @@ export type MessagesResponse = {
         direction: 'latest' | 'before' | 'after'
         limit: number
         epoch: number
+        /** Oldest epoch since which rows were only added behind the head, so its cursors still hold. Absent when that is `epoch`. */
+        rewriteEpoch?: number
         reset: boolean
         nextBeforeSeq: number | null
         nextBeforeAt: number | null
@@ -593,23 +602,6 @@ export const SetSessionPinnedRequestSchema = z.object({
 
 export type SetSessionPinnedRequest = z.infer<typeof SetSessionPinnedRequestSchema>
 
-/** Manual session-group edit (`PATCH /api/sessions/:id/group`). Groups stay two levels.
- *  `join.leaderId` may name any session in the target group; a member resolves to that group's leader. */
-export const UpdateSessionGroupRequestSchema = z.discriminatedUnion('action', [
-    z.object({
-        action: z.literal('join'),
-        leaderId: z.string().min(1)
-    }),
-    z.object({
-        action: z.literal('leave')
-    }),
-    z.object({
-        action: z.literal('promoteLeader')
-    })
-])
-
-export type UpdateSessionGroupRequest = z.infer<typeof UpdateSessionGroupRequestSchema>
-
 /** Manual unblock (#1717). Reason is required — see `SessionBlockedAck`. */
 export const SetSessionBlockedAckRequestSchema = z.object({
     reason: z.string().trim().min(1).max(BLOCKED_ACK_REASON_MAX_CHARS),
@@ -625,6 +617,43 @@ export const SetSessionBlockedAckRequestSchema = z.object({
 })
 export type SetSessionBlockedAckRequest = z.infer<typeof SetSessionBlockedAckRequestSchema>
 export type SessionPinMode = SetSessionPinnedRequest['mode']
+
+/**
+ * POST /api/sessions/:id/group. `join` makes the session a member of
+ * `leaderId`, `leave` makes it stand alone, `ungroup` releases its members.
+ */
+export const SessionGroupRequestSchema = z.discriminatedUnion('action', [
+    z.object({ action: z.literal('join'), leaderId: z.string().min(1) }),
+    z.object({ action: z.literal('leave') }),
+    z.object({ action: z.literal('ungroup') })
+])
+
+export type SessionGroupRequest = z.infer<typeof SessionGroupRequestSchema>
+
+export type SessionGroupErrorCode =
+    | 'group_leader_not_found'
+    | 'group_leader_invalid'
+    | 'group_has_members'
+    | 'group_update_failed'
+
+/** `groupLeaderId` is set for `join` and `leave`, `released` for `ungroup`. */
+export type SessionGroupResponse = {
+    ok: true
+    groupLeaderId?: string | null
+    released?: number
+}
+
+/** POST /api/sessions/:id/archive */
+export const ArchiveSessionRequestSchema = z.object({
+    /**
+     * Archive only while the session is still a member of this leader, or with
+     * `null` while it is in no group and leads no running member.
+     */
+    groupLeaderId: z.string().min(1).nullable().optional()
+})
+
+/** 409 codes of an archive whose `groupLeaderId` no longer fits. */
+export type ArchiveGroupErrorCode = 'group_changed' | 'group_members_running'
 
 /**
  * An empty string clears the custom name, so unlike session rename there is no
@@ -1262,9 +1291,27 @@ export type FileReadResponse = {
     content?: string
     size?: number
     modified?: number
+    /** Range reads only. Changes when the file is replaced or edited, so a chat card never plays a newer file. */
+    version?: string
     error?: string
     reason?: FileReadFailureReason
 }
+
+/** Largest piece of a file sent in one RPC reply while streaming media. */
+export const FILE_RANGE_MAX_BYTES = 1024 * 1024
+
+/** `size` in the reply is the size of the whole file; `content` may be shorter than `length`. */
+export type ReadFileRangeRequest = {
+    path: string
+    offset: number
+    length: number
+}
+
+export type WorkspaceReadFileRangeRequest = ReadFileRangeRequest & { cwd: string }
+
+export type MediaUrlResponse =
+    | { success: true; url: string; size: number }
+    | { success: false; error: string; reason?: FileReadFailureReason }
 
 export type GeneratedImageResponse = {
     success: boolean
@@ -1636,6 +1683,44 @@ export type SqliteStorageUsageResponse = {
     walBytes: number
     shmBytes: number
     totalBytes: number
+}
+
+export type StorageUsageSession = {
+    id: string
+    title: string
+    agent: string
+    active: boolean
+    lastUsedAt: number
+    /** Stored message bytes. Indexes and search data are not included. */
+    bytes: number
+    /** A clean-up may delete it: archived, not pinned, no running job. */
+    deletable: boolean
+}
+
+export type StorageCleanupStatus = {
+    running: boolean
+    /** Confirmed sessions, including any that the hub kept because they were used or pinned since. */
+    total: number
+    deleted: number
+    failed: Array<{ id: string; title: string; error: string }>
+}
+
+export type StorageUsageResponse = {
+    path: string
+    totalBytes: number
+    freeBytes: number | null
+    /** Message sizes are measured in the background. */
+    scan: 'running' | 'done' | 'failed'
+    /** Null until the first measurement since the hub started has finished. */
+    sessions: StorageUsageSession[] | null
+    cleanup: StorageCleanupStatus | null
+}
+
+export type StorageCleanupRequest = {
+    /** The sessions the user confirmed. */
+    sessionIds: string[]
+    /** Sessions used within this many days, by the hub's clock, are kept. */
+    olderThanDays: number
 }
 
 export type UsageSummaryBucket = {

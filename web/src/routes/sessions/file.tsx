@@ -12,7 +12,9 @@ import { queryKeys } from '@/lib/query-keys'
 import { langAlias, useShikiHighlighter } from '@/lib/shiki'
 import { useTranslation } from '@/lib/use-translation'
 import { decodeBase64 } from '@/lib/utils'
+import { getPlayableMedia } from '@hapi/protocol'
 import { ImagePreview } from '@/components/ImagePreview'
+import { SessionMedia } from '@/components/SessionMedia'
 import { MarkdownRenderer } from '@/components/MarkdownRenderer'
 import { HtmlFilePreview } from '@/components/HtmlFilePreview'
 import { PdfPreview } from '@/components/PdfPreview'
@@ -237,6 +239,11 @@ export default function FilePage() {
     const filePath = useMemo(() => decodePath(encodedPath), [encodedPath])
     const fileName = filePath.split('/').pop() || filePath || t('file.page.fallbackName')
     const imageMimeType = useMemo(() => resolveImageMimeType(filePath), [filePath])
+    // Videos can be large, so they are streamed instead of read whole like other files.
+    const streamedMedia = useMemo(() => {
+        const kind = getPlayableMedia(filePath)?.kind
+        return kind === 'video' || kind === 'audio'
+    }, [filePath])
     const markdownFile = useMemo(() => isMarkdownFile(filePath), [filePath])
     const htmlFile = useMemo(() => isHtmlFile(filePath), [filePath])
     const pdfFile = isPdfFileName(filePath)
@@ -261,7 +268,7 @@ export default function FilePage() {
             }
             return await api.readSessionFile(sessionId, filePath)
         },
-        enabled: Boolean(api && sessionId && filePath)
+        enabled: Boolean(api && sessionId && filePath && !streamedMedia)
     })
 
     const diffContent = diffQuery.data?.success ? (diffQuery.data.stdout ?? '') : ''
@@ -396,7 +403,7 @@ export default function FilePage() {
 
     // Not the blob itself: a refetch must not take the reader away from the diff.
     const isPdf = pdfBlob !== null
-    const opensAsFile = Boolean(imageMimeType) || isPdf
+    const opensAsFile = Boolean(imageMimeType) || streamedMedia || isPdf
     useEffect(() => {
         if (!opensAsFile) return
         setDisplayMode('file')
@@ -544,7 +551,9 @@ export default function FilePage() {
                         <DiffDisplay diffContent={diffContent} />
                     ) : displayMode === 'diff' && diffError ? null
                     : displayMode === 'file' ? (
-                        imagePreviewUrl ? (
+                        streamedMedia && api ? (
+                            <SessionMedia key={filePath} api={api} sessionId={sessionId} path={filePath} fileName={fileName} />
+                        ) : imagePreviewUrl ? (
                             <ImagePreview
                                 src={imagePreviewUrl}
                                 fileName={fileName}

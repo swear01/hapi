@@ -2,6 +2,7 @@ import type { AgentState } from "@/api/types";
 import type { PermissionMode } from "@hapi/protocol/types";
 import { isHapiDisplayLinksToolName } from '@hapi/protocol';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
+import type { AgentStateRequest, PermissionOption } from '@hapi/protocol/schemas';
 
 type RpcHandlerManagerLike = {
     registerHandler<TRequest = unknown, TResponse = unknown>(
@@ -10,7 +11,9 @@ type RpcHandlerManagerLike = {
     ): void;
 };
 
-export type AutoApprovalDecision = 'approved' | 'approved_for_session';
+// Automatic approvals never use 'approved_for_session': several agents save that
+// answer to disk, where it outlives the permission mode that gave it.
+export type AutoApprovalDecision = 'approved';
 
 export type AutoApprovalRuleSet = {
     alwaysToolNameHints?: string[];
@@ -145,7 +148,6 @@ export function resolveToolAutoApprovalDecision(
 
     const lowerTool = toolName.toLowerCase();
     const lowerId = toolCallId.toLowerCase();
-    const decisionForMode: AutoApprovalDecision = (mode === 'yolo' || mode === 'always-proceed') ? 'approved_for_session' : 'approved';
 
     // link_pr mutates session metadata — never auto-approve in read-only,
     // even when the call arrives on a trusted HAPI MCP transport.
@@ -154,35 +156,31 @@ export function resolveToolAutoApprovalDecision(
     }
 
     if (isVerifiedHapiLinkPrTool(lowerTool, context)) {
-        return decisionForMode;
+        return 'approved';
     }
 
     if (isVerifiedHapiSearchPeersTool(lowerTool, context)) {
-        return decisionForMode;
+        return 'approved';
     }
 
     // Paint-only Cursor MCP tool — trusted HAPI MCP elicitation only.
     // ACP permission titles are not provenance; keep the operator prompt.
     if (isVerifiedHapiDisplayLinksTool(toolName, context)) {
-        return decisionForMode;
+        return 'approved';
     }
 
     if (
         exactToolNames.has(lowerTool)
         || rules.alwaysToolNameHints.some((name) => lowerTool.includes(name))
     ) {
-        return decisionForMode;
+        return 'approved';
     }
 
     if (rules.alwaysToolIdHints.some((name) => lowerId.includes(name))) {
-        return decisionForMode;
+        return 'approved';
     }
 
-    if (mode === 'yolo' || mode === 'always-proceed') {
-        return 'approved_for_session';
-    }
-
-    if (mode === 'safe-yolo') {
+    if (mode === 'yolo' || mode === 'always-proceed' || mode === 'safe-yolo') {
         return 'approved';
     }
 
@@ -274,7 +272,7 @@ export abstract class BasePermissionHandler<TResponse extends { id: string }, TR
         input: unknown,
         handlers: { resolve: (value: TResult) => void; reject: (error: Error) => void },
         toolCallId?: string,
-        options: { inputInTranscript?: boolean } = {}
+        options: { inputInTranscript?: boolean; choices?: PermissionOption[] } = {}
     ): void {
         this.pendingRequests.set(id, { ...handlers, toolName, input });
         this.onRequestRegistered(id, toolName, input);
@@ -287,6 +285,7 @@ export abstract class BasePermissionHandler<TResponse extends { id: string }, TR
                     ...(toolCallId ? { toolCallId } : {}),
                     arguments: input,
                     ...(options.inputInTranscript ? { inputInTranscript: true } : {}),
+                    ...(options.choices?.length ? { options: options.choices } : {}),
                     createdAt: Date.now()
                 }
             }
@@ -308,6 +307,7 @@ export abstract class BasePermissionHandler<TResponse extends { id: string }, TR
 
             const nextRequests = { ...currentState.requests };
             delete nextRequests[id];
+            const { options: _options, ...settled }: AgentStateRequest = request;
 
             return {
                 ...currentState,
@@ -315,7 +315,7 @@ export abstract class BasePermissionHandler<TResponse extends { id: string }, TR
                 completedRequests: {
                     ...currentState.completedRequests,
                     [id]: {
-                        ...request,
+                        ...settled,
                         completedAt: Date.now(),
                         status: completion.status,
                         reason: completion.reason,

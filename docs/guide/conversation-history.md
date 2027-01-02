@@ -1,5 +1,5 @@
 ---
-description: "Fork, rewind, branch across harnesses and export HAPI conversations, with per-agent support for Claude Code, Codex, OpenCode, Grok and Pi."
+description: "Fork, rewind, branch across harnesses and export HAPI conversations, with per-agent support for Claude Code, Codex, OpenCode, Grok, Pi and Antigravity."
 ---
 
 # Fork, rewind, branch and export
@@ -26,14 +26,16 @@ Fork and rewind use each agent's own history API, so support depends on the agen
 | Grok Build | Yes¹ | Yes¹ | Yes¹ | — | — |
 | OpenCode | v2 only¹ | v2 only¹ | v2 only¹ | — | — |
 | Pi | Yes¹ | Yes¹ | Yes¹ | — | Yes |
+| Antigravity | Yes¹ | Yes¹ | — | — | — |
 | Cursor | — | — | — | — | Yes |
-| Gemini, Kimi, Copilot, Antigravity, DeepSeek Harness | — | — | — | — | — |
+| Gemini, Kimi, Copilot, DeepSeek Harness | — | — | — | — | — |
 
 ¹ Detected when the session starts. HAPI shows the control only if the installed agent version provides the API:
 
 - **Grok Build:** its fork and rewind extension methods.
 - **OpenCode:** the v2 history API. OpenCode v1 never gets these controls. Rewind also needs v2's staged revert endpoints.
 - **Pi:** its fork and history-entry RPC commands. HAPI's code assumes Pi 0.83 or later.
+- **Antigravity:** its ACP `session/fork` method, offered only when the installed agy reports it. The first message of a conversation can't be forked at, because no turn comes before it. If agy can't resume a conversation and starts a new one, the session can no longer be forked, because the new conversation lacks the earlier messages.
 
 Export works for every session, whatever the agent.
 
@@ -47,7 +49,7 @@ When the agent finishes a turn, a **Fork** button appears in the action row of t
 
 ### Fork at a message
 
-On agents that support it, earlier user messages also show **Fork**. The new session keeps everything **before** that message. The message you picked and everything after it are left out, so you can send a different prompt from that point.
+On agents that support it, earlier user messages also show **Fork**. The new session keeps everything **before** that message. The message you picked and everything after it are left out, so you can send a different prompt from that point. If you stopped the latest message before the agent answered, it shows two buttons: **Fork** keeps it, and **Before** leaves it out.
 
 A message gets the button only if HAPI recorded a native history point for it. Messages from before the agent supported history points, or messages HAPI couldn't map to a native turn, have no button.
 
@@ -109,7 +111,7 @@ You can't rewind while the agent is working, while messages are queued, in local
 - The source can't have a turn running or queued messages. Inactive sources can be branched.
 - The reference text must fit in 256 KiB. If it doesn't, pick an earlier boundary.
 - **Use the current directory** needs the source's directory to still exist. If it was removed, the branch fails instead of recreating it empty.
-- Both workspace options follow a Cursor worktree only when HAPI recorded it. Some Cursor sessions started with `--cursor-worktree` by an older HAPI have no record. Their branch starts in the base checkout, or in a new worktree from that checkout's HEAD, which can be a different commit from the Cursor worktree's.
+- Cursor sessions started with `--cursor-worktree` by an older HAPI do not reliably record that worktree. If the record is unclear, HAPI refuses to branch. If there is none, the branch uses the base checkout, or a new worktree from that checkout's HEAD.
 
 If the request fails or its response is lost, submit the dialog again without changing any options. HAPI then recovers the same branch session instead of creating a second one.
 

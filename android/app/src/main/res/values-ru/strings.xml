@@ -425,6 +425,7 @@
 
     <!-- Conversation history: fork / rewind message actions (web message.fork.*) -->
     <string name="chat_history_fork">Форк</string>
+    <string name="chat_history_fork_before">Форк до этого сообщения</string>
     <string name="chat_history_fork_confirm_title">Форк диалога</string>
     <string name="chat_history_fork_confirm_description">Создать новую сессию с этого места?\nТекущая сессия не будет изменена.</string>
     <string name="chat_history_fork_pending">Создание форка…</string>
@@ -585,6 +586,11 @@
     <string name="chat_perm_allow_for_session">Разрешить для этой сессии</string>
     <string name="chat_perm_allow_all_edits">Разрешить все правки</string>
     <string name="chat_perm_more_options">Другие варианты</string>
+    <string name="chat_perm_option_allow_rules">Больше не спрашивать для %1$s</string>
+    <string name="chat_perm_option_allow_rules_session">Не спрашивать для %1$s в этой сессии</string>
+    <string name="chat_perm_option_allow_same_request">Не спрашивать об этом же запросе в этой сессии</string>
+    <string name="chat_perm_option_allow_edits">Разрешить все правки файлов в этой сессии</string>
+    <string name="chat_perm_option_permanent_hint">Сохраняется: в следующих сессиях запроса тоже не будет</string>
     <string name="chat_perm_already_handled">Уже обработано в другом месте</string>
     <string name="chat_perm_type_answer">Введите ответ…</string>
     <string name="chat_perm_add_note">Добавить примечание…</string>
@@ -856,6 +862,20 @@
     <string name="chat_translated_label">Переведено</string>
     <string name="chat_translated_show_sent">Показать английский текст для агента</string>
     <string name="chat_translated_show_original">Показать оригинал</string>
+    <string name="chat_receipt_label">Ответ от %1$s</string>
+    <plurals name="chat_receipt_covers">
+        <item quantity="one">ответ на %1$d сообщение</item>
+        <item quantity="few">ответ на %1$d сообщения</item>
+        <item quantity="many">ответ на %1$d сообщений</item>
+        <item quantity="other">ответ на %1$d сообщения</item>
+    </plurals>
+    <string name="chat_receipt_earlier">Более ранние ответы (%1$d)</string>
+    <string name="chat_receipt_no_reply">Одно сообщение осталось без ответа.</string>
+    <string name="chat_receipt_canceled">Одно сообщение отменено до запуска.</string>
+    <string name="chat_receipt_died">Сессия завершилась раньше времени (%1$s).</string>
+    <string name="chat_receipt_truncated">Ответ слишком длинный, остальное не приведено.</string>
+    <string name="chat_receipt_show_more">Показать больше</string>
+    <string name="chat_receipt_show_less">Свернуть</string>
     <string name="chat_full_message">Сообщение целиком</string>
     <string name="chat_previous_part">Предыдущая часть</string>
     <string name="chat_next_part">Следующая часть</string>

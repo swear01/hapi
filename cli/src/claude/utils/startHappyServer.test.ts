@@ -7,7 +7,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { promisify } from 'node:util'
-import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ApiSessionClient } from '@/api/apiSession'
@@ -466,6 +466,25 @@ describe('startHappyServer skill_lookup', () => {
             fileName: 'sample.wav',
             mimeType: 'audio/wav',
             source: { ingress: 'mcp', toolName: 'display_media' }
+        }))
+    })
+
+    it('streams a video that is too large to keep in memory', async () => {
+        const path = join(sandboxDir, 'long.mp4')
+        await writeFile(path, '')
+        await truncate(path, 25 * 1024 * 1024 + 1)
+        const mcp = await connect(false)
+
+        const display = async () => await mcp.callTool({ name: 'display_video', arguments: { path } }) as ToolResult
+        expect((await display()).isError).toBe(true)
+
+        await writeFile(path, '\0\0\0\x18ftypisom', { flag: 'r+' })
+        expect((await display()).isError).toBe(false)
+        expect(sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'generated-image',
+            fileName: 'long.mp4',
+            mimeType: 'video/mp4',
+            stream: { path: await realpath(path), version: expect.any(String) }
         }))
     })
 
@@ -1485,7 +1504,23 @@ describe('startHappyServer display_links', () => {
 
         const serverFile = mcpServerFilePath(TEST_SESSION_ID)
         expect(JSON.parse(readFileSync(serverFile, 'utf8'))).toEqual({ url: server.url, token: server.token })
-        if (process.platform !== 'win32') expect(statSync(serverFile).mode & 0o777).toBe(0o600)
+        if (process.platform === 'win32') {
+            const { execFileSync } = await import('node:child_process')
+            const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+                $ErrorActionPreference = 'Stop'
+                $acl = [IO.File]::GetAccessControl($env:HAPI_TEST_FILE)
+                $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+                $acl.AreAccessRulesProtected
+                $rules.Count
+                foreach ($rule in $rules) {
+                    $rule.IdentityReference.Value -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                    $rule.AccessControlType.ToString()
+                }
+            `], { env: { ...process.env, HAPI_TEST_FILE: serverFile }, encoding: 'utf8' })
+            expect(result.trim().split(/\r?\n/)).toEqual(['True', '1', 'True', 'Allow'])
+        } else {
+            expect(statSync(serverFile).mode & 0o777).toBe(0o600)
+        }
 
         const Authorization = `Bearer ${server.token}`
         const accepted = await request({ Authorization })
@@ -1915,6 +1950,8 @@ describe('startHappyServer default tool budget', () => {
         // longer description or a genuine new default tool should raise this
         // number deliberately — bump the constant in the same commit, with a
         // comment saying why — rather than let it drift unnoticed.
-        expect(totalDescriptionChars).toBeLessThanOrEqual(8200)
+        // Upstream's limit is 8200. This fork also has answer_peer_permission and
+        // delete_peer (#3099) and the streaming hint of display_media (#3240).
+        expect(totalDescriptionChars).toBeLessThanOrEqual(8400)
     })
 })

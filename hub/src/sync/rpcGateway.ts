@@ -68,6 +68,8 @@ import type {
     StatFilesResponse,
     UploadChunkResponse,
     UploadFileResponse,
+    ReadFileRangeRequest,
+    WorkspaceReadFileRangeRequest,
     WorkspaceReadFileRequest,
     WorkspaceListDirectoryRequest,
     WorkspaceStatFilesRequest,
@@ -219,7 +221,8 @@ export class RpcGateway {
         allowTools?: string[],
         decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort',
         answers?: Record<string, string[]> | Record<string, { answers: string[] }>,
-        instanceId?: string
+        instanceId?: string,
+        optionId?: string
     ): Promise<PermissionDecisionResponse['acknowledgement']> {
         const response = await this.sessionRpc(sessionId, RPC_METHODS.Permission, {
             id: requestId,
@@ -228,7 +231,8 @@ export class RpcGateway {
             allowTools,
             decision,
             answers,
-            instanceId
+            instanceId,
+            optionId
         })
         assertPermissionDecisionAccepted(requestId, response, 'answer')
         return requestId.startsWith(CODEX_ASYNC_QUESTION_REQUEST_PREFIX)
@@ -240,13 +244,15 @@ export class RpcGateway {
         sessionId: string,
         requestId: string,
         decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort',
-        instanceId?: string
+        instanceId?: string,
+        optionId?: string
     ): Promise<PermissionDecisionResponse['acknowledgement']> {
         const response = await this.sessionRpc(sessionId, RPC_METHODS.Permission, {
             id: requestId,
             approved: false,
             decision,
-            instanceId
+            instanceId,
+            optionId
         })
         assertPermissionDecisionAccepted(requestId, response, 'dismissal')
         return requestId.startsWith(CODEX_ASYNC_QUESTION_REQUEST_PREFIX)
@@ -613,6 +619,14 @@ export class RpcGateway {
 
     async readSessionFile(sessionId: string, path: string, options?: { maxBytes?: number }): Promise<RpcReadFileResponse> {
         return await this.sessionRpc(sessionId, RPC_METHODS.ReadFile, { path, ...options }) as RpcReadFileResponse
+    }
+
+    async readFileRange(sessionId: string, request: ReadFileRangeRequest): Promise<RpcReadFileResponse> {
+        return await this.sessionRpc(sessionId, RPC_METHODS.ReadFileRange, { sessionId, ...request }) as RpcReadFileResponse
+    }
+
+    async readWorkspaceFileRange(machineId: string, request: WorkspaceReadFileRangeRequest): Promise<RpcReadFileResponse> {
+        return await this.machineRpc(machineId, RPC_METHODS.WorkspaceReadFileRange, request) as RpcReadFileResponse
     }
 
     async readGeneratedImage(sessionId: string, imageId: string): Promise<RpcGeneratedImageResponse> {

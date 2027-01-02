@@ -1,6 +1,6 @@
 import { HubClock } from '@/lib/hubClock'
 import type { AttachedJob } from '@hapi/protocol'
-import type { BranchConversationRequest, BranchConversationResponse, PermissionDecisionResponse, UpdateSessionGroupRequest } from '@hapi/protocol/apiTypes'
+import type { BranchConversationRequest, BranchConversationResponse, PermissionDecisionResponse, SessionGroupRequest, SessionGroupResponse } from '@hapi/protocol/apiTypes'
 import { isAuthRejectionStatus } from '@/lib/authConnection'
 import type {
     AttachmentMetadata,
@@ -62,6 +62,7 @@ import type {
     DeleteUploadResponse,
     DshModelsResponse,
     FileReadResponse,
+    MediaUrlResponse,
     GitCommandResponse,
     GrokModelsResponse,
     KimiModelsResponse,
@@ -79,7 +80,9 @@ import type {
     ClaudeModelsResponse,
     QueuedStateResponse,
     ReopenSessionResponse,
-    SqliteStorageUsageResponse,
+    StorageCleanupRequest,
+    StorageCleanupStatus,
+    StorageUsageResponse,
     HubSettingsResponse,
     UpdateHubSettingsRequest,
     UsageQuotasResponse,
@@ -922,6 +925,14 @@ export class ApiClient {
         return await this.request<FileReadResponse>(url, signal ? { signal } : undefined)
     }
 
+    /** Short-lived URL for media elements, which cannot send the auth header. */
+    async getSessionMediaUrl(sessionId: string, path: string, version?: string): Promise<MediaUrlResponse> {
+        const response = await this.request<MediaUrlResponse>(
+            `/api/sessions/${encodeURIComponent(sessionId)}/media-url?${new URLSearchParams({ path, ...(version ? { version } : {}) })}`
+        )
+        return response.success ? { ...response, url: this.buildUrl(response.url) } : response
+    }
+
     async listSessionDirectory(sessionId: string, path?: string): Promise<ListDirectoryResponse> {
         const params = new URLSearchParams()
         if (path) {
@@ -1134,11 +1145,22 @@ export class ApiClient {
         )
     }
 
-    async archiveSession(sessionId: string): Promise<void> {
+    /** With `groupLeaderId` the hub refuses once the session is no longer in that group (`null`: in no group). */
+    async archiveSession(sessionId: string, groupLeaderId?: string | null): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/archive`, {
             method: 'POST',
-            body: JSON.stringify({})
+            body: JSON.stringify({ groupLeaderId })
         })
+    }
+
+    async changeSessionGroup(sessionId: string, request: SessionGroupRequest): Promise<SessionGroupResponse> {
+        return await this.request<SessionGroupResponse>(
+            `/api/sessions/${encodeURIComponent(sessionId)}/group`,
+            {
+                method: 'POST',
+                body: JSON.stringify(request)
+            }
+        )
     }
 
     async acknowledgeModelError(sessionId: string, eventId: string): Promise<void> {
@@ -1346,6 +1368,7 @@ export class ApiClient {
             decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort'
             answers?: Record<string, string[]> | Record<string, { answers: string[] }>
             instanceId?: string
+            optionId?: string
         }
     ): Promise<PermissionDecisionResponse> {
         const body = typeof modeOrOptions === 'string' || modeOrOptions === undefined
@@ -1363,6 +1386,7 @@ export class ApiClient {
         options?: {
             decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort'
             instanceId?: string
+            optionId?: string
         }
     ): Promise<PermissionDecisionResponse> {
         return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}/deny`, {
@@ -1383,8 +1407,15 @@ export class ApiClient {
         })
     }
 
-    async getSqliteStorageUsage(): Promise<SqliteStorageUsageResponse> {
-        return await this.request<SqliteStorageUsageResponse>('/api/storage/sqlite')
+    async getStorageUsage(): Promise<StorageUsageResponse> {
+        return await this.request<StorageUsageResponse>('/api/storage/usage')
+    }
+
+    async startStorageCleanup(request: StorageCleanupRequest): Promise<StorageCleanupStatus> {
+        return await this.request<StorageCleanupStatus>('/api/storage/cleanup', {
+            method: 'POST',
+            body: JSON.stringify(request)
+        })
     }
 
     async getHubSettings(): Promise<HubSettingsResponse> {
@@ -1756,13 +1787,6 @@ export class ApiClient {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/pin`, {
             method: 'PUT',
             body: JSON.stringify({ mode })
-        })
-    }
-
-    async updateSessionGroup(sessionId: string, body: UpdateSessionGroupRequest): Promise<void> {
-        await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/group`, {
-            method: 'PATCH',
-            body: JSON.stringify(body)
         })
     }
 

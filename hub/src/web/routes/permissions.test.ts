@@ -42,8 +42,10 @@ function createApp(opts?: {
     session?: Session
     approvePermission?: SyncEngine['approvePermission']
     denyPermission?: SyncEngine['denyPermission']
+    metadata?: Session['metadata']
 }) {
     const session = opts?.session ?? createSession()
+    if (opts?.metadata !== undefined) session.metadata = opts.metadata
     const engine = {
         resolveSessionAccess: () => ({ ok: true, sessionId: session.id, session }),
         approvePermission: opts?.approvePermission ?? (async () => {}),
@@ -89,6 +91,19 @@ describe('permissions routes (tiann/hapi#1735)', () => {
         })
         expect(res.status).toBe(200)
         expect(await res.json()).toEqual({ ok: true })
+    })
+
+    it('rejects agy auto on approve even when the session advertises it', async () => {
+        const app = createApp({
+            metadata: { path: '/tmp/project', host: 'localhost', flavor: 'agy', agyAvailableModes: ['default', 'auto'] }
+        })
+        const res = await app.request('/api/sessions/session-1/permissions/request-1/approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ mode: 'auto' })
+        })
+        expect(res.status).toBe(400)
+        expect(await res.json()).toEqual({ error: 'Invalid permission mode for session flavor' })
     })
 
     it('rejects a failed Codex async answer RPC and accepts a subsequent corrected answer', async () => {
@@ -334,5 +349,26 @@ describe('permissions routes (tiann/hapi#1735)', () => {
     it('still accepts an approve request without a body', async () => {
         const res = await createApp().request('/api/sessions/session-1/permissions/request-1/approve', { method: 'POST' })
         expect(res.status).toBe(200)
+    })
+
+    it('accepts only an option that the request offers on that route', async () => {
+        const session = createSession()
+        session.agentState!.requests!['request-1'].options = [
+            { id: 'once', kind: 'allow', label: 'Allow once' },
+            { id: 'no', kind: 'deny', label: 'Deny' }
+        ]
+        const chosen: unknown[] = []
+        const reply = async (...args: unknown[]) => { chosen.push(args.at(-1)); return undefined }
+        const app = createApp({ session, approvePermission: reply, denyPermission: reply })
+        const send = async (action: string, optionId: string) => (await app.request(
+            '/api/sessions/session-1/permissions/request-1/' + action,
+            { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ optionId }) }
+        )).status
+
+        expect(await send('approve', 'once')).toBe(200)
+        expect(await send('deny', 'no')).toBe(200)
+        expect(await send('approve', 'no')).toBe(400)
+        expect(await send('deny', 'gone')).toBe(400)
+        expect(chosen).toEqual(['once', 'no'])
     })
 })

@@ -54,7 +54,7 @@ Opaque record; carry it through. Known keys:
 
 | Key | Values | Meaning |
 |---|---|---|
-| `sentFrom` | `'webapp'`, `'telegram-bot'`, `'cli'`, … | Origin of a user message. **`'cli'` marks CLI-echo traffic**: user/assistant text containing `<command-name>`, `<command-args>`, `<command-message>`, or `<local-command-stdout>` tags renders as a monospace *cli-output* block instead of a chat bubble, and a `<command-name>` block merges with its `<local-command-stdout>` follow-up (`web/src/chat/reducerCliOutput.ts`). |
+| `sentFrom` | `'webapp'`, `'telegram-bot'`, `'cli'`, `'hapi-system'`, … | Origin of a user message. **`'cli'` marks CLI-echo traffic**: user/assistant text containing `<command-name>`, `<command-args>`, `<command-message>`, or `<local-command-stdout>` tags renders as a monospace *cli-output* block instead of a chat bubble, and a `<command-name>` block merges with its `<local-command-stdout>` follow-up (`web/src/chat/reducerCliOutput.ts`). **`'hapi-system'` marks messages the hub wrote itself**; one starting with `[hapi receipt]` is a peer session's reply and renders as a card (parser: `shared/src/sessionReceipts.ts`, pinned by `shared/fixtures/receipts/`). Text that does not parse, or has another origin, is shown as it is. |
 | `deliveryMode` | `'queue'` \| `'steer'` | Durable delivery intent of a user send (see [pagination](./pagination.md#send-constraints)). Absent = `queue`. |
 
 ---
@@ -100,7 +100,7 @@ Reference: `web/src/chat/normalizeUser.ts`.
 | `error` | `message: string` | Error event row. |
 | `tool-call` | `callId`, `name?`, `input?`, `description?`, `nativeTitle?/title?`, `nativeKind?/kind?`, `progress?` | Open a tool card keyed by `callId`. |
 | `tool-call-result` | `callId`, `output`, `is_error?` | Complete the tool card with the same `callId`. |
-| `generated-image` | `imageId`/`image_id`, `fileName`/`file_name`, `mimeType`/`mime_type`, `id?`, `source?` | Inline generated image (fetch via the images REST endpoint). Missing `imageId` ⇒ drop. |
+| `generated-image` | `imageId`/`image_id`, `fileName`/`file_name`, `mimeType`/`mime_type`, `id?`, `source?`, `stream?: {path, version}` | Inline generated image (fetch via the images REST endpoint). With `stream`, the file is a large video or audio file: request a [media URL](./rest.md) with that `path` and `version`, because the images endpoint does not have it. Missing `imageId` ⇒ drop. |
 | `context_compacted` | `trigger?`, `preTokens`/`pre_tokens` | `compact` event row. |
 | `compact-summary` | `summary`, `tokensBefore?`, `estimatedTokensAfter?` | `compact-summary` event row. |
 | `token_count` | `info: {last \| total \| …}`, `thread_id?`, `scope?` | Usage sample (event). Prefer `info.last*` over `info.total*`; `context_tokens` falls back to `input_tokens`; `modelContextWindow` → `context_window`. Unparseable usage ⇒ drop. |
@@ -251,7 +251,7 @@ Pending tool approvals never appear in the message stream. They live on the sess
 
 ```ts
 session.agentState = {
-  requests?:          Record<requestId, { tool: string, toolCallId?: string, arguments: unknown, createdAt?: number | null }>
+  requests?:          Record<requestId, { tool: string, toolCallId?: string, arguments: unknown, options?: PermissionOption[], createdAt?: number | null }>
   completedRequests?: Record<requestId, {
     tool, toolCallId?: string, arguments, createdAt?, completedAt?,
     status: 'canceled' | 'denied' | 'approved' | 'resolved',
@@ -268,6 +268,24 @@ session.agentState = {
 `resolved` means native completion is known, but the winning answer/decision
 is not. Render it neutrally; never infer approval or fill answers from an
 unconfirmed local draft.
+
+When a pending request has `options`, show exactly those buttons in that order and
+reply with `{optionId: option.id}`, on `/approve` for `kind: 'allow'` and on `/deny`
+for `'deny'` and `'abort'`:
+
+```ts
+type PermissionOption = {
+  id: string
+  kind: 'allow' | 'deny' | 'abort'
+  label: string       // the agent's own wording; show it verbatim
+  action?: 'allow' | 'allow_rules' | 'allow_same_request' | 'allow_edits' | 'deny' | 'abort'
+                      // HAPI's wording: translate it, or show `label` if unknown
+  scope?: 'once' | 'session' | 'permanent'   // 'permanent' outlives the session: say so
+  rules?: string[]    // what `allow_rules` covers
+}
+```
+
+Without `options` (older CLIs, questions), show the built-in buttons.
 
 Correlate a permission with the transcript using **`entry.toolCallId ?? requestId`**,
 but always submit approval/denial using **`requestId`**. Claude local-mode requests

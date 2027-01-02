@@ -24,9 +24,11 @@ agent's integration; their supported syntax varies by agent.
 | Kimi | `hapi kimi` | ACP (`kimi acp`) | ✓ | ✓ | `default` `read-only` `safe-yolo` `yolo` | ✓ |
 | OpenCode | `hapi opencode` | ACP (`opencode acp`) | ✓ | ✓ | `default` `plan` `yolo` | ✓ |
 | DeepSeek Harness | `hapi dsh` | ACP (`dsh --profile acp` or configured server) | — | ✓ | Managed by DSH ACP composition | ✓* |
-| Antigravity (agy) | `hapi agy` | ACP (`agy acp`); requires agy 1.5.0+ | — | ✓ | `request-review` `acceptEdits` `plan` `always-proceed` | ✓ |
+| Antigravity (agy) | `hapi agy` | ACP (`agy acp`); requires agy 1.5.0+ | — | ✓ | `request-review` `acceptEdits` `auto`* `plan` `always-proceed` | ✓ |
 | Pi | `hapi pi` | `pi --mode rpc` (JSON-line RPC over stdio) | — | ✓ | `default` `yolo` (core tools always run; `yolo` skips the HAPI peer-tool confirmation) | ✓ |
 | Gemini CLI | — | **Removed** — Google sunset the consumer Gemini CLI (2026-06-18) | — | — | — | — |
+
+\* agy advertises `auto` per session over ACP (agy 1.5.4+, some platforms), so HAPI offers it only for sessions whose advertised modes include it; it is never a launch mode — create forms don't offer it and `--permission-mode auto` / spawn bodies reject it.
 
 Gemini is no longer launchable: `hapi gemini` is kept as a tombstone command that prints a clear error, and existing Gemini sessions remain viewable in the web UI but cannot be resumed.
 
@@ -44,7 +46,7 @@ Steer, effort and history controls apply to sessions under remote control. The w
 | Kimi | — | ✓ | — | — | — |
 | OpenCode | ✓ | ✓ (reasoning effort) | Probed (OpenCode v2) | — | ✓ |
 | DeepSeek Harness | — | — | — | — | — |
-| Antigravity | ✓ (ACP sessions) | ✓ | — | — | — |
+| Antigravity | ✓ (ACP sessions) | ✓ | Fork, probed (no rewind) | — | — |
 | Pi | ✓ | ✓ | Probed | ✓ | ✓ |
 
 - **Steer** delivers a queued message into the running turn instead of waiting for it to end. See [Composer](./composer.md).
@@ -116,7 +118,9 @@ Local Markdown images must meet these requirements:
 - The file has a supported image extension and can be decoded by the browser.
 - The normalized path remains within the session workspace. Out-of-workspace paths and `file:`, `data:`, or `blob:` URLs are not supported.
 
-Recognized extensions are APNG, AVIF, BMP, GIF, ICO, JPEG, JPG, PNG, SVG, TIF, TIFF, and WebP. Recognizing an extension does not guarantee browser decoding; for example, Chromium does not normally display TIFF images. PNG, JPEG, GIF, and WebP are recommended for broad browser compatibility.
+Recognized extensions are APNG, AVIF, BMP, GIF, HEIC, HEIF, ICO, JPEG, JPG, PNG, SVG, TIF, TIFF, and WebP. Recognizing an extension does not guarantee browser decoding; for example, Chromium does not normally display TIFF images. PNG, JPEG, GIF, and WebP are recommended for broad browser compatibility.
+
+HEIC photos are shown in every browser: when the browser cannot decode one, HAPI Web converts a copy for display only. The file itself is never changed, and agents receive the original. Whether the model can read it depends on the agent, so an image that HAPI shows is not always one the model can see.
 
 Local images are read through the authenticated session file API. The referenced file and the session file-reading connection must remain available. A Markdown reference does not create a permanent attachment.
 
@@ -150,6 +154,14 @@ Normally show each image once. Do not deliver the same image through both Markdo
 
 Check each method's own requirements before using it. Do not switch delivery methods to bypass denied file access or tool approval.
 
+
+### Playing video and audio
+
+In Web/PWA, uploaded videos and audio, and those in the session workspace, play in the chat or on the file page. They are streamed from the session's machine, so that machine must be online and the file must still exist. Uploads are temporary files; workspace files remain playable after the session ends while the machine's runner is connected.
+
+Agents receive the original file. HAPI does not transcode it, so playback depends on the formats the browser supports; anything it cannot play can still be downloaded.
+
+Video and audio over 25 MiB that an agent sends with `display_video` or `display_media` are streamed from the original file instead of copied. The card stops working if that file is changed, moved or deleted, or, for a file outside the workspace, when the session ends. The native apps cannot play these yet.
 
 ### Mathematical formulas in HAPI Markdown
 
@@ -423,7 +435,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
 ## Other agents
 
-- **Claude Code** (`hapi claude`) — local sessions wrap the native TUI; remote sessions run the `claude` CLI with stream-json input/output. In remote sessions you can **Steer** a queued message into the running turn (Claude folds it in at the next tool boundary) and change the effort level without restarting Claude. [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code)
+- **Claude Code** (`hapi claude`) — local sessions wrap the native TUI; remote sessions run the `claude` CLI with stream-json input/output. In remote sessions you can **Steer** a queued message into the running turn (Claude folds it in at the next tool boundary) and change the effort level without restarting Claude. A status line set by a Claude Code plugin is shown above the message box, where web addresses and `[label](https://…)` in it open as links. [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code)
 - **Codex** (`hapi codex`) — OpenAI's Codex CLI, with terminal/Web control and a dedicated `plan` mode. See [Codex shared sessions](./codex-shared-sessions.md) for resume, terminal-exit behavior, and launch options. [openai/codex](https://github.com/openai/codex)
 
   The composer remembers and toggles **fast mode** (Codex's fast service tier) for remote sessions. Remote sessions also load the MCP servers configured in your Codex config alongside HAPI's own tools. To use a custom model catalog, set `HAPI_CODEX_MODEL_CATALOG_JSON` to an absolute path (or `~/…`); HAPI passes it to Codex as `model_catalog_json` unless you already pass that setting with `-c`.
@@ -465,7 +477,13 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   agy's `plan` mode, which writes a plan instead of running commands or
   edits. `always-proceed` approves every request automatically, including
   one a PreToolUse hook marks `force_ask` (agy does not tell HAPI a request
-  came from a hook). On ACP, mode changes apply to the next message without
+  came from a hook). `auto` is agy's `auto` mode; agy 1.5.4+ advertises it
+  over ACP only on some platforms, so HAPI offers it for a session only when
+  that session's ACP `availableModes` include `auto` (the CLI publishes them
+  in the session metadata). HAPI turns
+  Auto on for each prompt and off as soon as agy has answered it, so work agy
+  starts by itself after that runs in Request Review. On ACP, mode
+  changes apply to the next message without
   restarting agy. Conversation titles come from agy when available; otherwise
   HAPI uses a cleaned first-prompt preview. On ACP each response's
   details show the turn's token usage.

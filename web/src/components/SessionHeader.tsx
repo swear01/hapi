@@ -11,8 +11,6 @@ import { SessionActionMenu } from '@/components/SessionActionMenu'
 import { SessionExportDialog } from '@/components/SessionExportDialog'
 import { RenameSessionDialog } from '@/components/RenameSessionDialog'
 import { LinkPrDialog } from '@/components/LinkPrDialog'
-import { GroupDialog } from '@/components/GroupDialog'
-import { DissolveGroupDialog, getGroupDissolveTargets } from '@/components/DissolveGroupDialog'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
 import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
@@ -25,7 +23,6 @@ import { useTranslation } from '@/lib/use-translation'
 import { AgentFlavorIcon } from '@/components/AgentFlavorIcon'
 import { isFastServiceTier } from '@/components/AssistantChat/codexFastMode'
 import { getSessionTitle } from '@/lib/sessionTitle'
-import { collectGroupMembers } from '@/lib/sessionGroups'
 import { getSessionProjectLabel, getSessionProjectPath } from '@/lib/sessionProjectLabel'
 import { useToast } from '@/lib/toast-context'
 import { queryKeys } from '@/lib/query-keys'
@@ -41,7 +38,6 @@ import {
 } from '@hapi/protocol'
 import { formatGithubPrChipDetailParts } from '@/components/SessionPrChip'
 import { useMachines } from '@/hooks/queries/useMachines'
-import { useSessions } from '@/hooks/queries/useSessions'
 import { useMachineLabels } from '@/hooks/useMachineLabels'
 import { formatAbsoluteDateTime, formatRelativeTime } from '@/lib/relativeTime'
 import { useSessionHeaderMetadata } from '@/hooks/useSessionHeaderMetadata'
@@ -272,20 +268,6 @@ export function SessionHeader(props: {
     const menuAnchorRef = useRef<HTMLButtonElement | null>(null)
     const [renameOpen, setRenameOpen] = useState(false)
     const [linkPrOpen, setLinkPrOpen] = useState(false)
-    const [groupOpen, setGroupOpen] = useState(false)
-    const [dissolveOpen, setDissolveOpen] = useState(false)
-    const { sessions: groupSessions, isLoading: groupSessionsLoading, error: groupSessionsError } = useSessions(api, { enabled: groupOpen || dissolveOpen })
-    const dissolveLeader = dissolveOpen ? groupSessions.find(row => row.id === session.id) ?? null : null
-    useEffect(() => {
-        if (!dissolveOpen || groupSessionsLoading) return
-        if (!dissolveLeader) {
-            setDissolveOpen(false)
-            return
-        }
-        const members = collectGroupMembers(groupSessions).get(dissolveLeader.id) ?? []
-        const live = getGroupDissolveTargets(dissolveLeader, members, api?.getReadStateScope?.() ?? null).live
-        if (live.length === 0) setDissolveOpen(false)
-    }, [dissolveOpen, groupSessionsLoading, dissolveLeader, groupSessions, api])
     const [exportOpen, setExportOpen] = useState(false)
     const [archiveOpen, setArchiveOpen] = useState(false)
     const [deleteOpen, setDeleteOpen] = useState(false)
@@ -707,7 +689,6 @@ export function SessionHeader(props: {
                 sessionGlobalPinned={Boolean(session.globalPinned)}
                 onRename={() => setRenameOpen(true)}
                 onLinkPr={githubPrAwarenessEnabled ? () => setLinkPrOpen(true) : undefined}
-                onGroup={api ? () => setGroupOpen(true) : undefined}
                 linkedPr={linkedPr}
                 readTarget={session}
                 onToggleTranslateInput={inputTranslation.visible ? () => void handleToggleTranslateInput() : undefined}
@@ -759,45 +740,6 @@ export function SessionHeader(props: {
                 onRemovePrimary={primaryPrRef ? removePrimaryExternalRef : undefined}
                 isPending={isPending}
             />
-
-            {groupOpen ? (
-                <GroupDialog
-                    session={session}
-                    sessions={groupSessions}
-                    sessionsLoading={groupSessionsLoading}
-                    sessionsError={groupSessionsError}
-                    api={api}
-                    onClose={() => setGroupOpen(false)}
-                    onDissolve={() => {
-                        const leader = groupSessions.find(row => row.id === session.id)
-                        if (!leader) return
-                        const members = collectGroupMembers(groupSessions).get(leader.id) ?? []
-                        const targets = getGroupDissolveTargets(leader, members, api?.getReadStateScope?.() ?? null)
-                        if (targets.live.length === 0) {
-                            addToast({
-                                title: t('sessions.members.dissolve'),
-                                body: t('dialog.group.nothingToDissolve'),
-                                sessionId: session.id,
-                                url: `/sessions/${session.id}`
-                            })
-                            setGroupOpen(false)
-                            return
-                        }
-                        setGroupOpen(false)
-                        setDissolveOpen(true)
-                    }}
-                />
-            ) : null}
-
-            {dissolveLeader ? (
-                <DissolveGroupDialog
-                    leader={dissolveLeader}
-                    members={collectGroupMembers(groupSessions).get(session.id) ?? []}
-                    leaderTitle={title}
-                    api={api}
-                    onClose={() => setDissolveOpen(false)}
-                />
-            ) : null}
 
             <SessionExportDialog
                 isOpen={exportOpen}
